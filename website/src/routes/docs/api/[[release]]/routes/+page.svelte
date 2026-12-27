@@ -258,12 +258,15 @@
               {/if}
             {/if}
           {/if}
-          {#if op.access !== 'Public' || op.body !== undefined}<p>
-              <strong>Errors</strong> · {op.path.startsWith('/api/auth/')
-                ? 'Check the browser session and Origin.'
-                : '401 for missing or unknown credentials. 403 for denied access.'}
-              {op.path.includes('{') ? 'Check resource identifiers on 404.' : ''}
-              {op.body !== undefined
+          {#if op.refusals.length}<p>
+              <strong>Errors</strong> · {#each op.refusals as status (status)}<code>{status}</code
+                >{' '}{/each}·
+              {#if op.path.startsWith('/api/auth/')}Check the browser session and Origin.
+              {:else if op.refusals.includes('401')}401 for missing or unknown credentials. 403 for
+                denied access.{/if}
+              {op.refusals.includes('404') ? 'Check resource identifiers on 404.' : ''}
+              {op.refusals.includes('409') ? 'Read the current state before retrying on 409.' : ''}
+              {op.refusals.includes('415')
                 ? 'Check the JSON content type on 415 and validation messages on 422.'
                 : ''} <a href="/docs/api/access#errors">Status reference</a>
             </p>{/if}
