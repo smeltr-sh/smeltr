@@ -34,7 +34,7 @@ use crate::leader::api::accounts::{store_call, unavailable};
 use crate::leader::api::agent_catalog::CATALOG;
 use crate::leader::api::agents::{AGENTS_ARE_OFF, agents_are_on};
 use crate::leader::api::gate::{Auth, CSRF_HEADER, presented_key, presented_token};
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -49,7 +49,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      By default, the leader deletes a conversation 90 days after its last message. \
                      An administrator can change the number of days as `keepDays` in `PUT \
                      /api/settings/agent`.",
-                    list,
+                    refusing(&[409], list),
                 )
                 .post(
                     "Start a conversation with your AI agent",
@@ -63,8 +63,9 @@ pub(crate) fn routes() -> Routes<Auth> {
                      one of its `efforts` as `effort`. `page` tells the agent which page of the GUI \
                      you are on, so a script leaves it out.\n\n\
                      If AI agents are turned off, the request is refused with 409.",
-                    start,
-                ),
+                    refusing(&[404, 409], start),
+                )
+                .succeeds(202),
         )
         .route(
             "/api/agent/conversations/{id}",
@@ -89,25 +90,27 @@ pub(crate) fn routes() -> Routes<Auth> {
                      older matches, use `skip` to specify how many of the newest matches to skip.\n\n\
                      An agent can read only the conversation it works in. It sends `this` as the \
                      ID, and at least one of `from`, `to` and `q`.",
-                    read,
+                    refusing(&[404, 409], read),
                 )
                 .delete(
                     "Delete a conversation with your AI agent",
                     "You cannot undo this. If the agent is still answering, it stops.",
-                    delete,
+                    refusing(&[404, 409], delete),
                 ),
         )
         .route(
             "/api/agent/conversations/{id}/messages",
-            Methods::new().post(
-                "Send your AI agent another message",
-                "The status of the answer is 202, and the agent has not answered yet. Send `GET \
+            Methods::new()
+                .post(
+                    "Send your AI agent another message",
+                    "The status of the answer is 202, and the agent has not answered yet. Send `GET \
                      /api/agent/conversations/{id}` until `running` is false. If the agent is still \
                      answering your last message, the request is refused with 409.\n\n\
                      If you leave out `model` and `effort`, the agent uses those of its last \
                      answer.",
-                add_message,
-            ),
+                    refusing(&[404, 409], add_message),
+                )
+                .succeeds(202),
         )
         .route(
             "/api/agent/conversations/{id}/stop",
@@ -116,21 +119,23 @@ pub(crate) fn routes() -> Routes<Auth> {
                 "The agent stops before its next step, so it can still finish the request it is \
                      making. Send `GET /api/agent/conversations/{id}` until `running` is false. If \
                      the agent is not answering, nothing changes.",
-                stop,
+                refusing(&[404, 409], stop),
             ),
         )
         .route(
             "/api/agent/conversations/{id}/context",
-            Methods::new().post(
-                "Make your AI agent forget a conversation",
-                "From now on, the agent does not read what was said before in this \
+            Methods::new()
+                .post(
+                    "Make your AI agent forget a conversation",
+                    "From now on, the agent does not read what was said before in this \
                      conversation. If `summarize` is true, it reads a summary of it instead. You \
                      can still read the whole conversation.\n\n\
                      The status of the answer is 202. Send `GET /api/agent/conversations/{id}` \
                      until `running` is false. If nothing was said since the agent last forgot or \
                      summarized the conversation, the request is refused with 409.",
-                context,
-            ),
+                    refusing(&[404, 409], context),
+                )
+                .succeeds(202),
         )
         .route(
             "/api/agent/models",
@@ -141,7 +146,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      `efforts` and `contextTokens` are there only if the provider reports them.\n\n\
                      If AI agents are turned off, the request is refused with 409. If the provider \
                      does not answer, it is refused with 502.",
-                models,
+                refusing(&[409, 502], models),
             ),
         )
 }
