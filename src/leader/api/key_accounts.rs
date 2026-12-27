@@ -17,7 +17,7 @@ use crate::leader::{accounts, auth as tokens};
 
 use crate::leader::api::accounts::{AccountDto, current_account, display_name, known_roles, store_call, unprintable};
 use crate::leader::api::gate::Auth;
-use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::route_list::{CONFLICT, Methods, NOT_FOUND, Routes, refusing};
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -35,7 +35,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      If the account's `authSource` is not `key`, the request is refused with 404. \
                      If the account is disabled, it is refused with 409.\n\n\
                      The status of the answer is 201.",
-                    refusing(&[404, 409], create_key),
+                    refusing!(create_key, 404 => NOT_FOUND, 409 => CONFLICT),
                 )
                 .succeeds(201),
         )
@@ -45,7 +45,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                 "Revoke a key",
                 "You cannot undo this. The leader refuses the key from the next request on. In \
                      the path, use the key's `id` from `GET /api/accounts`, not the key itself.",
-                refusing(&[404], revoke_key),
+                refusing!(revoke_key, 404 => NOT_FOUND),
             ),
         )
 }
