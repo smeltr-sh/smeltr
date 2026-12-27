@@ -481,7 +481,7 @@ fn a_default_that_does_not_fit_the_type_is_a_compile_error() {
         ("bool", "maybe"),
         ("datetime", "abc"),
     ] {
-        let says = format!("lookup output `n` has the default {default:?}, which can't be read as {ty}");
+        let says = format!("lookup output `n` has the default {default:?}, which cannot be parsed as {ty}");
         let fields = format!("fields: {{n: [\"n\", {default:?}]}}");
         assert_eq!(
             refusal(ty, &format!("lookup(\"t\", k, {{column: \"k\", {fields}}})")),
@@ -516,7 +516,7 @@ fn a_datetime_default_is_checked_by_its_format() {
     let errs = compile_err_with(body("2026-12-31"), &table);
     assert_eq!(
         errs[0].message,
-        "lookup output `t` has the default \"2026-12-31\", which can't be read as datetime"
+        "lookup output `t` has the default \"2026-12-31\", which cannot be parsed as datetime"
     );
 }
 

@@ -3759,7 +3759,7 @@ impl Compiler<'_> {
                 return self.err(
                     Some(id),
                     format!(
-                        "lookup output `{}` has the default {default:?}, which can't be read as {}",
+                        "lookup output `{}` has the default {default:?}, which cannot be parsed as {}",
                         o.field, o.ty
                     ),
                 );
