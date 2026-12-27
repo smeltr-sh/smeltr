@@ -87,6 +87,15 @@ pub(crate) fn is_internal(key: &str) -> bool {
     key.starts_with("__")
 }
 
+/// The object whose fields say where a record goes.
+pub(crate) const DESTINATION: &str = "__destination";
+
+/// Whether `name` is `DESTINATION` or a field of it. Only the pipeline's code writes it: a key of that name in a
+/// record's data is a different thing, and says nothing about where the record goes.
+pub(crate) fn is_destination(name: &str) -> bool {
+    head(name) == DESTINATION
+}
+
 /// Whether `key` is written bare in a name: it is not empty and holds none of `.` `[` `]` `"` `\`. Any other key is
 /// written as a JSON string in brackets, `labels["app.kubernetes.io/name"]`, the way code reads it.
 pub(crate) fn is_plain(key: &str) -> bool {

@@ -95,7 +95,7 @@ pub(crate) fn flatten<'e>(
 pub(crate) fn layered(mut layers: Vec<Source<'_>>) -> Option<Source<'_>> {
     match layers.as_slice() {
         [] => None,
-        [Source::Slot(_) | Source::Unclaimed(..)] => layers.pop(),
+        [Source::Unclaimed(..)] => layers.pop(),
         _ => Some(Source::Layers(layers)),
     }
 }
@@ -260,7 +260,7 @@ impl<'e> Draft<'e> {
         for (key, node) in &o.fields {
             let at = tree::child(name, key);
             let laid = match (self.fields.remove(key), node) {
-                (None | Some(Part::Leaf(_)), Node::Leaf(slot)) if syms.filled.contains(slot) => {
+                (None | Some(Part::Leaf(_)), Node::Leaf(slot)) if syms.filled.contains_key(slot) => {
                     Part::Leaf(Source::Slot(*slot))
                 }
                 // An earlier spread's unclaimed fields may hold the key, which the leaf lays over (rule 3).
@@ -294,9 +294,7 @@ impl<'e> Draft<'e> {
                 // What is beneath keeps the keys it has on the rows it is an object, and any other value gives way.
                 (Some(Part::Leaf(beneath)), Node::Object(o)) => {
                     let mut child = Draft::default();
-                    if variant(&beneath, syms) {
-                        child.unclaimed.push(beneath);
-                    }
+                    child.unclaimed.push(beneath);
                     child.lay_object(&at, o, syms)?;
                     Part::Object(child)
                 }
@@ -305,7 +303,7 @@ impl<'e> Draft<'e> {
         }
         // `o`'s unclaimed fields may hold a key this object has as a field, which they replace on the rows they do.
         if let Some(u) = o.unclaimed.filter(|&u| !syms.is_null(u)) {
-            let laid = |k: &String| !o.fields.contains_key(k) && !o.removed.contains(k);
+            let laid = |k: &String| !o.fields.contains_key(k) && !o.removed.contains(k) && !tree::is_destination(k);
             for (key, part) in self.fields.iter_mut().filter(|(k, _)| laid(k)) {
                 part.lay(Source::Member(Box::new(Source::Slot(u)), key.clone()));
             }
@@ -321,6 +319,7 @@ impl<'e> Draft<'e> {
             unclaimed: self
                 .unclaimed
                 .iter()
+                .filter(|_| !tree::is_destination(key))
                 .map(|u| Source::Member(Box::new(u.clone()), key.to_string()))
                 .collect(),
             built: self.built,
@@ -330,7 +329,7 @@ impl<'e> Draft<'e> {
     /// Lay `value`, a variant, over this object: each field takes the value's key of its name on the rows the value
     /// holds one, and the value's keys are laid over the unclaimed fields.
     fn lay_variant(&mut self, value: Source<'e>) {
-        for (key, part) in self.fields.iter_mut() {
+        for (key, part) in self.fields.iter_mut().filter(|(key, _)| !tree::is_destination(key)) {
             part.lay(Source::Member(Box::new(value.clone()), key.clone()));
         }
         self.unclaimed.push(value);
@@ -347,16 +346,6 @@ impl<'e> Part<'e> {
             }
             Part::Object(draft) => draft.lay_variant(value),
         }
-    }
-}
-
-/// Whether `source` is a value only a row knows the type of.
-fn variant(source: &Source, syms: &SymbolTable) -> bool {
-    match source {
-        Source::Slot(s) => *syms.type_of(*s) == DataType::Variant,
-        Source::Expr(_) => false,
-        Source::Over(top, beneath) => variant(top, syms) || variant(beneath, syms),
-        _ => true,
     }
 }
 

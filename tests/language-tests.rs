@@ -17,7 +17,7 @@ use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{DeclaredField, LookupSource, LookupTable};
-use smeltr::plan::fields::SourceMeta;
+use smeltr::plan::fields::{Placement, SourceMeta};
 use smeltr::plan::output::run_to_json_marked;
 
 use crate::harness;
@@ -972,27 +972,85 @@ fn a_literals_value_keeps_its_type_over_a_key_nothing_names() {
     );
 }
 
-/// A write of the whole record names none of the engine's own fields. A key of that name in a record's data is no such
-/// field, wherever it comes from.
+/// `__destination` holds what the code wrote there and nothing else: a key of that name in a record's data does not say
+/// where the record goes.
 #[test]
-fn a_write_of_the_record_names_none_of_the_engines_fields() {
-    for write in [
-        "Object.assign($, {__destination: {topic: s}});",
-        "if (f) { Object.assign($, {__destination: {topic: s}}); }",
-        "Object.assign($, {__destination: {topic: s}, ...v});",
-        "o = {__destination: {topic: s}}; Object.assign($, o);",
-        "$ = {a: 1, __destination: {topic: s}};",
+fn a_records_data_never_says_where_it_goes() {
+    let code = "Object.assign($, json(_raw));";
+    for written in [
+        "",
+        r#"__destination.table = "x";"#,
+        "if (f) { Object.assign($, json(_raw)); }",
+        "o = {__destination: {topic: null}}; $ = {...$, ...o};",
+        "o = {__destination: {topic: null}}; if (f) { $ = {...$, ...o}; }",
     ] {
-        let code = format!("f: bool; s: str; Object.assign($, json(_raw)); v: {{...}} = $.v; {write}");
-        case(&code, &[], Error(&["`__destination.topic = …`"]));
+        case(
+            &format!(r#"f: bool; {code} {written} __destination.topic ??= "z"; $ = {{topic: __destination.topic}};"#),
+            &[r#"{"f": true, "__destination": {"topic": "data"}}"#],
+            Rows(&[(r#"{"topic": "z"}"#, None)]),
+        );
     }
     case(
-        r#"s: str; Object.assign($, json(_raw)); __destination = {topic: "z"}; Object.assign($, json(s)); Object.assign($, v); $ = {t: __destination.topic};"#,
-        &[
-            r#"{"s": "{\"__destination\": {\"topic\": \"data\"}}", "v": {"__destination": {"topic": "data"}}, "__destination": {"topic": "data"}}"#,
-        ],
-        Rows(&[(r#"{"t": "z"}"#, None)]),
+        &format!("{code} delete(_raw); own = $; $ = {{topic: __destination.topic, own: own}};"),
+        &[r#"{"__destination": {"topic": "data"}}"#],
+        Rows(&[(r#"{"own": {"__destination": {"topic": "data"}}}"#, None)]),
     );
+}
+
+/// A merge into the record merges `__destination` as it merges any field, wherever it stands.
+#[test]
+fn a_merge_into_the_record_reaches_its_destination() {
+    let row = |t| {
+        format!(
+            r#"{{"f": true, "t": {t}, "__destination": {{"topic": "data"}}, "v": {{"__destination": {{"topic": "data"}}}}}}"#
+        )
+    };
+    let merges = [
+        "Object.assign($, {__destination: {topic: t}});",
+        "Object.assign($, {__destination: {topic: t}, ...v});",
+        "Object.assign($, {__destination: {topic: t}}, v);",
+        "o = {__destination: {topic: t}}; Object.assign($, o);",
+    ];
+    for (place, merge) in ["#", "if (f) { # }", "try { # } catch { }"]
+        .iter()
+        .flat_map(|p| merges.map(|m| (p, m)))
+    {
+        for (made, kept) in [
+            ("", None),
+            (r#"__destination.table = "x";"#, None),
+            (r#"__destination = {topic: "z"};"#, Some("z")),
+        ] {
+            let code = format!(
+                "f: bool; t: str; v: {{...}}; Object.assign($, json(_raw)); {made} {}",
+                place.replace('#', merge)
+            );
+            assert_eq!(
+                topics(&code, &[&row(r#""a""#), &row("null")]),
+                [Some("a"), kept],
+                "{code}"
+            );
+        }
+    }
+}
+
+/// The topic `code` sends each of `input` to, as its destination reads it.
+fn topics(code: &str, input: &[&str]) -> Vec<Option<&'static str>> {
+    let plan = compile(&pipeline(vec![harness::code(0, code)]), &SourceMeta::KAFKA)
+        .unwrap_or_else(|e| panic!("`{code}`: {}", e[0]));
+    let slot = plan.placement_slots[Placement::Topic as usize];
+    let mut pool = BufferPool::new();
+    let mut errors = ErrorSink::new();
+    let mut batch = raw_batch(&plan, input, &mut pool);
+    let mut ctx = Ctx::new(&mut pool, &mut errors);
+    run_to_json_marked(&plan, &Default::default(), &mut batch, &mut ctx, false, None);
+    let topics = (0..input.len()).map(|row| {
+        let slot = slot.filter(|slot| batch.peek(*slot).is_valid(row))?;
+        let topic = batch.peek(slot).var().expect("a topic is text").get(row);
+        ["a", "z", "data"].into_iter().find(|t| t.as_bytes() == topic)
+    });
+    let topics = topics.collect();
+    batch.reclaim(&mut pool);
+    topics
 }
 
 /// An exception names the key a literal lays, as the author wrote it.
@@ -1030,6 +1088,34 @@ fn an_object_replaces_what_is_no_object() {
             );
         }
     }
+}
+
+/// What an object is laid over keeps its keys where it is an object, whatever gives it, and gives way where it is not.
+#[test]
+fn an_object_laid_over_any_value_keeps_the_keys_it_has() {
+    for (beneath, laid) in [
+        ("u.q", r#"{"m": 2, "n": 1}"#),
+        ("items[0]", r#"{"m": 3, "n": 1}"#),
+        ("u.k", r#"{"n": 1}"#),
+        ("5", r#"{"n": 1}"#),
+        ("length(s)", r#"{"n": 1}"#),
+        ("[1, 2]", r#"{"n": 1}"#),
+        ("null", r#"{"n": 1}"#),
+    ] {
+        case(
+            &format!(
+                "s = \"ab\"; items: array<{{m: i64}}> = [{{m: 3}}]; u = json(_raw); o = {{q: {{n: 1}}}}; \
+                 $ = {{x: {{q: {beneath}, ...o}}}};"
+            ),
+            &[r#"{"q": {"m": 2}, "k": 7}"#],
+            Rows(&[(&format!(r#"{{"x": {{"q": {laid}}}}}"#), None)]),
+        );
+    }
+    case(
+        "a = {x: 5}; b = json(_raw); c = {x: {n: 1}}; $ = {...a, ...b, ...c};",
+        &[r#"{"x": 6}"#, "{}"],
+        Rows(&[(r#"{"x": {"n": 1}}"#, None), (r#"{"x": {"n": 1}}"#, None)]),
+    );
 }
 
 /// Where a merge skips records, a variant stays one: it takes the object merged into what it holds on the records the

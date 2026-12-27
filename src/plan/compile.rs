@@ -442,6 +442,15 @@ impl Plan {
 /// (`inline::lexical`), so the record leaves it out. Code cannot spell it.
 const OBJECT_TEMP: &str = "__loc0_#object";
 
+/// Whether `ir` is a value the code writes out: a literal that is not null, or a list of them.
+fn is_constant(ir: &Ir) -> bool {
+    match &ir.kind {
+        IrKind::Literal(v) => *v != Value::Null,
+        IrKind::Array(items) => items.iter().all(is_constant),
+        _ => false,
+    }
+}
+
 /// The path by which the pipeline's schemas name what a parse writes into `target`. A parse into `OBJECT_TEMP` becomes
 /// the record, so its path is empty.
 fn schema_path(target: &str) -> &str {
@@ -1397,8 +1406,9 @@ impl Compiler<'_> {
             if self.syms.node(at).is_some() || self.syms.is_local(at) {
                 continue;
             }
-            // A key taken out of the unclaimed fields holds nothing to keep.
+            // A key taken out of the unclaimed fields holds nothing to keep, and `__destination` takes none.
             let u = self.syms.object(parent).and_then(|o| o.unclaimed);
+            let u = u.filter(|_| !tree::is_destination(at));
             let Some(u) = u.filter(|_| !self.syms.removed(parent).iter().any(|k| *k == seg)) else {
                 self.open_new(at, id);
                 continue;
@@ -2308,21 +2318,27 @@ impl Compiler<'_> {
                 (None, _) => {
                     let field = |name: String| Expr::new(source.span, ExprKind::Field(name));
                     let mut layers = vec![(None, field(target.to_string())), (None, source.clone())];
-                    // On the rows a write skips a variant holds any value, so it stays one, and takes the object whole.
+                    // `$` leaves `__destination` out, so its fields are named here. On the rows a write skips a variant
+                    // holds any value, so it stays one, and takes the object whole.
+                    let blended = here.guard.is_some() || self.in_loop();
                     if root
-                        && (here.guard.is_some() || self.in_loop())
                         && let ExprKind::Field(name) = &source.kind
                         && let Some(object) = self.syms.object(name)
                     {
                         object.walk("", &mut |key, node| {
                             let held = self.syms.lookup(key).map(|s| self.syms.type_of(s));
-                            if matches!(node, Node::Object(_)) && held == Some(&DataType::Variant) {
-                                let both = vec![(None, field(key.to_string())), (None, field(tree::join(name, key)))];
-                                let value = Box::new(Expr::new(source.span, ExprKind::Object(both)));
-                                let ty = DataType::Variant;
-                                let merged = Expr::new(source.span, ExprKind::Coerce { ty, value });
-                                layers.push((Some(key.to_string()), merged));
+                            let variant = blended && held == Some(&DataType::Variant);
+                            let destination = key == tree::DESTINATION && self.syms.object(key).is_some();
+                            if !matches!(node, Node::Object(_)) || !(variant || destination) {
+                                return;
                             }
+                            let both = vec![(None, field(key.to_string())), (None, field(tree::join(name, key)))];
+                            let mut merged = Expr::new(source.span, ExprKind::Object(both));
+                            if variant {
+                                let (ty, value) = (DataType::Variant, Box::new(merged));
+                                merged = Expr::new(source.span, ExprKind::Coerce { ty, value });
+                            }
+                            layers.push((Some(key.to_string()), merged));
                         });
                     }
                     let mut spread = Expr::new(source.span, ExprKind::Object(layers));
@@ -2423,15 +2439,6 @@ impl Compiler<'_> {
                 format!(
                     "`$ = …` writes the field `{local}`, and `{local}` is a local here; give the local another name"
                 ),
-            );
-        }
-        // The engine's own fields are no part of the record. Its data may hold keys of their names, and a merge would
-        // lay those beneath a field named here, so a record could choose where it goes.
-        if let Some((p, _)) = writes.iter().find(|(p, _)| tree::is_internal(tree::head(p.name()))) {
-            let name = p.name();
-            return self.err(
-                Some(id),
-                format!("`{name}` is not a field of the record, which this writes; write it by name, `{name} = …`"),
             );
         }
         // In a construct's typing pass, a field the record first takes here is noted, as any first write is, so the
@@ -2642,7 +2649,10 @@ impl Compiler<'_> {
     /// computes. `None` means an error was recorded.
     fn resolve_source(&mut self, source: &Source, id: FunctionId) -> Option<Resolved> {
         Some(match source {
-            Source::Slot(s) => Resolved::Slot(*s),
+            Source::Slot(s) => match self.syms.filled.get(s) {
+                Some(constant) => Resolved::Ir(constant.clone()),
+                None => Resolved::Slot(*s),
+            },
             Source::Unclaimed(s, removed) if removed.is_empty() => Resolved::Slot(*s),
             Source::Unclaimed(s, removed) => Resolved::Unclaimed(*s, removed.clone()),
             _ => match source_ir(source, &mut self.syms, &mut self.res) {
@@ -2852,8 +2862,7 @@ impl Compiler<'_> {
             Resolved::Unclaimed(s, removed) => unclaimed_ir(s, &removed, Span::default()),
             Resolved::Ir(ir) => ir,
         };
-        let filled =
-            tree::head(place.name()) == OBJECT_TEMP && matches!(&ir.kind, IrKind::Literal(v) if *v != Value::Null);
+        let filled = (tree::head(place.name()) == OBJECT_TEMP && is_constant(&ir)).then(|| ir.clone());
         // A write of null, or of a copy of what is null on every row, leaves its target null on every row, under any
         // guard, if nothing or only null was there before.
         let null = match ir.kind {
@@ -2885,8 +2894,8 @@ impl Compiler<'_> {
         if null {
             self.syms.note_null(out);
         }
-        if filled {
-            self.syms.filled.insert(out);
+        if let Some(constant) = filled {
+            self.syms.filled.insert(out, constant);
         }
         self.emit(Op::Eval { ir }, out, ty, id);
     }
@@ -5119,6 +5128,9 @@ mod tests {
             r#"for (let x of a.split(",")) { if (x == "y") { __destination.bloomFilters = ["b"]; } }"#,
             r#"__destination.bloomFilters = ["a"]; __destination.bloomFilters = null;"#,
             r#"function on(t) { __destination.table = t; __destination.bloomFilters = ["a"]; } on("t");"#,
+            r#"Object.assign($, { __destination: { bloomFilters: ["a"] } });"#,
+            r#"if (a == "x") { Object.assign($, { __destination: { bloomFilters: ["a"] } }); }"#,
+            r#"__destination.table = "t"; Object.assign($, { __destination: { bloomFilters: ["a"] } });"#,
         ] {
             assert_eq!(check(&format!("{record}{taken}")), None, "{taken}");
         }

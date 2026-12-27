@@ -84,8 +84,8 @@ pub struct SymbolTable {
     /// Slots null on every row: each was bound to null, or to a copy of another such slot, where nothing or only null
     /// was before.
     pub(crate) nulls: HashSet<SlotId>,
-    /// Slots that hold a value on every row an object is laid on (`Compiler::with_object`): a literal's constants.
-    pub(crate) filled: HashSet<SlotId>,
+    /// The constant each slot holds that an object being laid into another fills with one (`Compiler::with_object`).
+    pub(crate) filled: HashMap<SlotId, Ir>,
     /// Slots a parse or a lookup wrote over what its name held before: its output, else the prior.
     pub(crate) blends: HashSet<SlotId>,
     /// Names whose read is a slot's value where it holds one, else what the tree reads there (`over_plan_output`).
@@ -175,7 +175,7 @@ impl SymbolTable {
             open: Vec::new(),
             opened: 0,
             nulls: HashSet::new(),
-            filled: HashSet::new(),
+            filled: HashMap::new(),
             blends: HashSet::new(),
             unwritten: None,
             read_unwritten: Vec::new(),
@@ -194,7 +194,7 @@ impl SymbolTable {
             open: Vec::new(),
             opened: 0,
             nulls: HashSet::new(),
-            filled: HashSet::new(),
+            filled: HashMap::new(),
             blends: HashSet::new(),
             unwritten: None,
             read_unwritten: Vec::new(),
@@ -1518,7 +1518,8 @@ pub(crate) fn source_ir(
             blend(None, laid, held)?
         }
         Source::Member(value, member) => {
-            let base = source_ir(value, syms, res)?;
+            // A value of another type, as a variant, has no member and lays no key.
+            let base = coerce_ir(source_ir(value, syms, res)?, &DataType::Variant, span)?;
             let index = Ir::new(DataType::Str, base.span, IrKind::Literal(Value::Str(member.clone())));
             Ir::new(
                 DataType::Variant,
@@ -1532,7 +1533,11 @@ pub(crate) fn source_ir(
         Source::Layers(layers) => {
             let mut spreads = Vec::with_capacity(layers.len());
             for layer in layers {
-                spreads.push(Layer::Spread(source_ir(layer, syms, res)?));
+                spreads.push(Layer::Spread(coerce_ir(
+                    source_ir(layer, syms, res)?,
+                    &DataType::Variant,
+                    span,
+                )?));
             }
             Ir::new(DataType::Variant, span, IrKind::Merge(spreads))
         }
@@ -1615,10 +1620,10 @@ fn tree_read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut Resour
 
 /// `name` read through the deepest object on its way to it, where that object is open and has no field of the next
 /// key: the key's value in its unclaimed fields, a variant, and on down the path from there; null where a step took
-/// the key out. `None` where that object holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
+/// the key out, and for a field of `__destination` the code has not written (`tree::is_destination`). `None` where that object holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
 fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
     let (o, at, rest) = syms.root().deepest(name);
-    if syms.no_keys(o) {
+    if syms.no_keys(o) && !tree::is_destination(name) {
         return Ok(None);
     }
     let mut keys = tree::segments(rest);
@@ -1628,7 +1633,7 @@ fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<I
     }
     // Taking keys out of the unclaimed fields changes no other key, so the column is read as it is.
     let ir = match o.unclaimed {
-        Some(u) if !o.removed.iter().any(|k| *k == *key) => {
+        Some(u) if !tree::is_destination(name) && !o.removed.iter().any(|k| *k == *key) => {
             unclaimed_member(field_ir(u, span, syms), str_ir(&key, span), span)
         }
         _ => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),
