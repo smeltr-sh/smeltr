@@ -1813,8 +1813,8 @@ impl Open {
 /// The memory that a numeric column's dictionary uses from its first row (`parquet`'s `DEFAULT_DEDUP_CAPACITY`).
 const DICTIONARY_BYTES: usize = 72 << 10;
 
-/// The most memory that a column's dictionary and its rows' places in it use, for each byte of the dictionary page
-/// size: 4-byte numbers, every one different, use 4.9.
+/// The memory to plan for a column's dictionary and its rows' places in it, beyond the column's encoded bytes, for each
+/// byte of the dictionary page size. Numbers of 4 bytes, every one different, use 4.9. Some decimals use up to 6.5.
 const DICTIONARY_GROWTH: usize = 5;
 
 /// The name of a thread that encodes a block of rows.

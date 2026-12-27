@@ -3883,7 +3883,18 @@ mod tests {
         let rows = 32 << 10;
         let mut rng = crate::fuzz::Rng::seeded(1);
         let sparse = |row: i64| (row % 1000 == 0).then_some(row);
-        let columns: [(&str, ArrayRef); 4] = [
+        let decimals = |of: &dyn Fn(i64) -> i64| {
+            let values = arrow_array::Decimal128Array::from_iter_values((0..rows).map(|row| i128::from(of(row))));
+            Arc::new(values.with_precision_and_scale(9, 2).unwrap()) as ArrayRef
+        };
+        let fixed = (0..rows).map(|row| [(row % 50) as u8; 40]);
+        let columns: [(&str, ArrayRef); 7] = [
+            ("repeated decimals", decimals(&|row| row % 50)),
+            ("distinct decimals", decimals(&|row| row * 7919)),
+            (
+                "repeated bytes of one length",
+                Arc::new(arrow_array::FixedSizeBinaryArray::try_from_iter(fixed).unwrap()),
+            ),
             ("empty numbers", Arc::new((0..rows).map(sparse).collect::<Int64Array>())),
             (
                 "empty text",
