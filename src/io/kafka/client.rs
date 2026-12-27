@@ -2052,7 +2052,8 @@ fn take_back(consumer: &BaseConsumer<Routes>, tpl: &TopicPartitionList) -> Resul
     consumer.incremental_unassign(&given)
 }
 
-/// Those of `asked` that have a leader. A lookup that includes a partition without one answers for none of them.
+/// Those of `asked` that have a leader now. librdkafka looks up a start at the leader it last heard of, and asking this
+/// also tells it of a new one.
 fn with_leaders(consumer: &BaseConsumer<Routes>, asked: &TopicPartitionList) -> Result<TopicPartitionList, KafkaError> {
     let mut led = TopicPartitionList::new();
     let topics: HashSet<String> = asked.elements().iter().map(|e| e.topic().to_string()).collect();
@@ -2126,7 +2127,10 @@ fn resolve_starts(
     }
     let asked = with_leaders(consumer, &asked)?;
     if asked.count() > 0 {
-        for e in consumer.offsets_for_times(asked, PLACE_TIMEOUT)?.elements() {
+        let answered = consumer.offsets_for_times(asked, PLACE_TIMEOUT)?;
+        // A partition that has lost its leader meanwhile has an error, and its offset is still the value that was asked
+        // for, not an answer.
+        for e in answered.elements().iter().filter(|e| e.error().is_ok()) {
             let v = match e.offset() {
                 Offset::Offset(v) => v,
                 // Nothing at or after the time yet: the end, as a start at that time would wait there.
