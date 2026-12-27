@@ -108,14 +108,13 @@ it has no normal until it has a week of records again.
 
 The source's History tab on the Map charts its records against its range. It
 lists the source's warnings of the past year, including the one that is up, and
-the source's longest quiet spells, each shown Normal when it is learned and
-Outage when it is not. It says when a new source is not yet judged, when every
-day of its week is judged alike, and how long the source may go without a
-record before it warns. Each warning says why it began and opens on the records
-around it: at the width whose records fell below its range, or, for a warning a
-quiet spell raised, as the History chart draws them. Pointing at a warning a
-width raised, on the chart, draws that width's records and range over the
-chart.
+the source's longest quiet spells. It says when a new source is not yet judged,
+when every day of its week is judged alike, and how long the source may go
+without a record before it warns. Each warning says why it began and opens on
+the records around it: at the width whose records fell below its range, or, for
+a warning a quiet spell raised, as the History chart draws them. Pointing at a
+warning a width raised, on the chart, draws that width's records and range over
+the chart.
 
 The warning that is up can be marked from its row on the Issues page too. A
 mark names a warning by when it began, so every page marks the same warning. A
