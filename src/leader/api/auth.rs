@@ -27,7 +27,10 @@ use crate::leader::api::gate::{
     AccessDto, Auth, access_of, admitted, check_browser_protections, presented_token, store_unavailable,
     store_unavailable_because,
 };
-use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
+
+const NO_SESSION: &str = "There is no session, or it has ended. Sign in again.";
+const TOO_MANY_ATTEMPTS: &str = "There were too many attempts. Wait as many seconds as `Retry-After` says.";
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -64,10 +67,12 @@ pub(crate) fn routes() -> Routes<Auth> {
                      `GET`, also send `Origin`, and send `csrf` from the answer as the header \
                      `x-smeltr-csrf`.\n\n\
                      If `mustChangePassword` in the answer is true, send `PUT /api/auth/password` \
-                     before you do anything else.\n\n\
-                     After too many attempts, the request is refused with 429. The header \
-                     `Retry-After` in the answer says how many seconds to wait.",
-                login,
+                     before you do anything else.",
+                refusing! { login,
+                    401 => "The username or password is wrong, or the account is disabled.",
+                    403 => "`Origin` is not the leader's address, or no role gives the account access to anything.",
+                    429 => TOO_MANY_ATTEMPTS,
+                },
             ),
         )
         .route(
@@ -78,7 +83,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      /api/settings/sessions`. No other request keeps a session open. After \
                      `absoluteSeconds`, a session ends even if you send this request.\n\n\
                      A key needs no session, so a script that uses one never sends this.",
-                activity,
+                refusing!(activity, 401 => NO_SESSION),
             ),
         )
         .route(
@@ -93,7 +98,11 @@ pub(crate) fn routes() -> Routes<Auth> {
                      through your OpenID provider.\n\n\
                      To give another person a new password, send `POST \
                      /api/accounts/{id}/reset-password`.",
-                password,
+                refusing! { password,
+                    401 => NO_SESSION,
+                    401 => "The current password is wrong, or `username` is not your own.",
+                    429 => TOO_MANY_ATTEMPTS,
+                },
             ),
         )
 }

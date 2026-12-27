@@ -102,8 +102,8 @@ Elasticsearch's to check. A pipeline
 names the schemas it produces, and each is checked at save to name a schema the
 group can see. The
 pipeline editor exports a pipeline's Elasticsearch mapping with each field's
-mapping taken from the schemas the pipeline produces, when every one that names
-the field agrees and the type the pipeline writes can be indexed as it.
+mapping taken from the schemas the pipeline produces, when every one that gives
+the field a mapping agrees and the type the pipeline writes can be indexed as it.
 Otherwise the field keeps its type's own. A schema is also imported: a pipeline
 of the bundle run over an uploaded
 file's records writes one row per field, `field`, `type`, `requirement`,
@@ -131,10 +131,16 @@ is lacking wherever no object above it that the table names is absent, so ECS's
 for only where the object the table names for it is there. A recommended field
 is lacking only where the object it sits in is there and does not declare it,
 so a standard's recommended fields inside an object are asked for only where a
-record has that object. A field several schemas name is a misfit only where every
-one of them says so, a field one requires is missing only where every schema
-the pipeline produces requires it, and a field is recommended where every one
-of them requires or recommends it.
+record has that object.
+
+A pipeline must be able to write what each schema it produces requires. It may
+also write fields that none of them lists. Each schema is checked on its own,
+over every field the pipeline can write in any branch, and every finding
+counts. So a field that several schemas name is held to the strictest
+requirement among them, and to the type each gives it. A pipeline whose records
+match one of several schemas (such as two OCSF classes) is evaluated against
+all of them: a required field written by one branch and omitted by another does
+not trigger a finding.
 
 ## An Elasticsearch data stream takes its fields from its pipelines
 
@@ -310,8 +316,8 @@ session timeout before the group hands it on.
 ## A connector names a certificate
 
 A connector's TLS is its own settings: the certificate it presents, which is
-an entry of the leader's list named by name (`security.md`, A certificate
-travels with its key), and the trusted authorities it verifies the far end against,
+an entry of the leader's list named by name (`security.md`, A connector's
+certificate), and the trusted authorities it verifies the far end against,
 PEM in the bundle. A worker presents the entry's newest version. A form's
 save refuses a name the list does not hold. A client
 trusts the authorities on top of the public roots, Mozilla's and its host's,

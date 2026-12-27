@@ -8,6 +8,14 @@
       "what": "Its supervisor and the runtime running the deployment: their code, threads and allocator."
     },
     {
+      "id": "captures",
+      "part": "Captures",
+      "least": "64 MiB",
+      "most": "the shared memory for sources",
+      "each": "worker",
+      "what": "Records held for [sample captures](/docs/capture-sample). 64 MiB is reserved for them, even while nobody captures a sample. Captures that need more borrow from the shared memory for sources."
+    },
+    {
       "id": "transform",
       "part": "Columnar budget",
       "least": "64 MiB",
@@ -63,10 +71,10 @@
         "delta",
         "iceberg"
       ],
-      "least": "64 MiB",
+      "least": "365 MiB, or 391 MiB for Delta and Iceberg",
       "most": "the shared memory for sources",
       "each": "source",
-      "what": "A record of 64 MiB is reserved for it, with its decoder and a copy of the record. A larger record borrows from the shared memory for sources, and one larger than the worker can hold makes its object unreadable. A Delta or Iceberg source holds one row group of a data file in place of a record, and is reserved 16 MiB more to read the table's metadata."
+      "what": "This is reserved for one record of 64 MiB, its decoder, a copy of the record, and the objects fetched ahead. A larger record borrows from the memory that sources share. An object with a record too large for the worker cannot be read. If a source lists objects and leaves them in place after it reads them, add 10 MiB to remember what it has read. A Delta or Iceberg source holds one row group of a data file in place of a record. Its 391 MiB includes room to read the table's metadata and to remember what it has read."
     },
     {
       "id": "apiAnswer",
@@ -81,10 +89,10 @@
       "id": "sqlResult",
       "part": "Result",
       "kinds": ["postgres", "mysql"],
-      "least": "64 MiB",
+      "least": "64 MiB, or 74 MiB with mode “By comparing values”",
       "most": "the shared memory for sources",
       "each": "source",
-      "what": "64 MiB is reserved for it. In Incrementing and Updated at, the source holds only part of a result at a time. In Comparing and Every poll, it holds the whole result. If that result is over 64 MiB, it borrows from the shared memory for sources. If it is larger than the worker can hold, the poll fails."
+      "what": "64 MiB is reserved for a result. With mode “By comparing values”, 10 MiB more is reserved to remember what the source has read. With mode “By an incrementing column” or “By updated at”, the source holds only part of a result at a time. With mode “By comparing values” or “Every poll”, it holds the whole result. If that result is over 64 MiB, it borrows from the shared memory for sources. If it is larger than the worker can hold, the poll fails."
     },
     {
       "id": "buffer",
@@ -129,6 +137,15 @@
       "most": "the shared memory for destinations",
       "each": "destination",
       "what": "Rows not yet uploaded, and as much again for the open files encoding and uploading them. One batch is reserved for it. More borrows from the shared memory for destinations."
+    },
+    {
+      "id": "checkpoints",
+      "part": "Delta checkpoints",
+      "kinds": ["delta"],
+      "least": "128 MiB",
+      "most": "the shared memory for table maintenance, or for destinations if no destination has maintain table on",
+      "each": "worker with a Delta destination",
+      "what": "128 MiB is reserved to write checkpoints, even with maintain table off. One reserve serves every table. Memory by part shows it as table maintenance."
     },
     {
       "id": "maintenance",

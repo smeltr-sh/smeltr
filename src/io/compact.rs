@@ -3241,7 +3241,7 @@ mod tests {
 
     #[test]
     fn files_on_several_ranges_are_sorted_once_by_ranges_of_their_own_and_then_merged_with_every_row_kept() {
-        const ROWS: i64 = 20_000;
+        const ROWS: i64 = 21_000;
         let objects = objects();
         let schema = Arc::new(ArrowSchema::new(vec![longs("a"), longs("b")]));
         let rng = &mut crate::fuzz::Rng::seeded(6);

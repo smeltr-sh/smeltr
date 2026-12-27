@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Appends a row per reference pipeline to the log BENCH_LOG names: HEAD
 # against the pinned reference, interleaved, so host drift between runs
-# cancels out of the ratio. Redraws the chart beside it, as an .svg of the
-# same name. The log is kept outside the repository.
+# cancels out of the ratio. Each round runs every pipeline once, so a slow
+# spell of the host costs a pipeline a run or two, not all of them. Redraws
+# the chart beside it, as an .svg of the same name. The log is kept outside
+# the repository.
+#
+# The log's previous head, the last row's, runs in each round too. A line per
+# pipeline prints head's docs/s over that build's, the median over the rounds,
+# and ends in SLOWER when head is more than 5% slower.
 #
 # The host is shared and its speed drifts, so absolute rates are not
 # comparable across rows. The ratio is head's median docs/s over the
@@ -14,11 +20,12 @@
 # CPU µs/doc does, so read head against the reference, in parentheses, in the
 # same row.
 #
-# The reference is built with HEAD's copy of the workload (tests/reference,
-# tests/panos and the two tests over them), so both sides run the same
-# pipelines, and with its own driver (tests/reference/driver.rs), the part
-# that reaches into the engine. A pipeline the reference cannot run logs n/a
-# for the reference; HEAD failing one stops the log.
+# The reference and the previous head are built with HEAD's copy of the
+# workload (tests/reference, tests/panos and the two tests over them), so all
+# three run the same pipelines, and each with its own driver
+# (tests/reference/driver.rs), the part that reaches into the engine. A
+# pipeline the reference cannot run logs n/a for the reference, and one the
+# previous head fails prints no line for it; HEAD failing one stops the log.
 #
 # BENCH_HEAD logs another commit in HEAD's place, under the date BENCH_DATE
 # names (today unset), as when the log is filled in for days it missed.
@@ -35,9 +42,8 @@ root=$(git rev-parse --show-toplevel)
 log=${BENCH_LOG:?BENCH_LOG names the log file, kept outside the repository}
 [ -s "$log" ] || echo '| date | pipeline | head | reference | ratio | per-CPU ratio | docs/s | docs/CPU-s | MB/s in | MB/s out | faults/doc | CPU µs/doc | threads |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|' >"$log"
-grep -q '| per-CPU ratio |' "$log" || { echo "$log has the older columns: add per-CPU ratio and docs/CPU-s" >&2; exit 1; }
 grep -q '| threads |' "$log" || { echo "$log has the older columns: add threads, 1 for the rows before it" >&2; exit 1; }
-perf=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+perf=${BENCH_PERF:-$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)}
 [ -x "$perf" ] || { echo "perf missing: apt-get install linux-tools-generic" >&2; exit 1; }
 
 work=$(mktemp -d)
@@ -48,9 +54,10 @@ workload="tests/panos tests/reference tests/panos-ecs-profile.rs tests/reference
 workload_id=$(cd "$root" && { git ls-files -s $workload; git diff HEAD -- $workload; } | sha1sum | cut -c1-12)
 
 # Builds `commit` with HEAD's workload and the commit's own driver into `bin`, as `[profile.optimized]` builds: as
-# overrides of release, since the reference predates that profile. Each side has a target of its own: cargo hashes a
-# path package by name and version, so a shared one runs one side's build script for the other. The binary is kept
-# under target/bench-bins by commit and workload, so a run that comes back to either builds neither. The test
+# overrides of release, since the reference predates that profile. The reference has a target of its own, and the heads
+# share one. Cargo hashes a path package by name and version, so it takes two heads in one target for one package. It
+# still compiles the second, because the files of its worktree, just made, are newer than the last build. The binary is
+# kept under target/bench-bins by commit and workload, so a run that comes back to one does not build it. The test
 # binary's path changes with its hash, so cargo is asked for it. A commit from before the rename reads only
 # `SMELTR_ALLOW_STALE_GUI`, so both are set.
 build() {
@@ -86,33 +93,36 @@ build() {
 
 REF=$(git -C "$root" rev-parse --short=8 "$REF")
 HEAD_COMMIT=$(git -C "$root" rev-parse --short=8 "${BENCH_HEAD:-HEAD}")
+# The first log has no previous head, so the reference stands in for it.
+PREV=$(awk -F' *[|] *' -v head="$REF" '$2 ~ /^[0-9]/ { head = $4 } END { print head }' "$log")
 build "$REF" "$work/ref.bin" ref
+build "$PREV" "$work/prev.bin" head
 build "$HEAD_COMMIT" "$work/head.bin" head
 
 # Each pipeline runs in a process of its own, so `perf stat` counts one pipeline.
 names=$("$work/head.bin" --ignored --exact log_run --nocapture | sed -n 's/^NAMES //p')
-for name in $names; do
-    sides="ref head"
-    for i in $(seq "$RUNS"); do
-        for side in $sides; do
+for i in $(seq "$RUNS"); do
+    for name in $names; do
+        for side in ref prev head; do
+            [ -e "$work/$name.no-$side" ] && continue
             BENCH_PIPELINE=$name "$perf" stat -x, -e page-faults,task-clock -o "$work/$name.$side.$i.perf" \
                 "$work/$side.bin" --ignored --exact log_run --nocapture --test-threads=1 >"$work/$name.$side.$i.out" 2>&1 &&
                 grep -q '^BENCH ' "$work/$name.$side.$i.out" && continue
             tail -5 "$work/$name.$side.$i.out" >&2
-            # Only the driver's own load or compile panic means the reference cannot run this pipeline.
-            [ "$side" = ref ] && [ "$i" = 1 ] && grep -qE 'bundle loads: |the workload bundle must compile' \
-                "$work/$name.$side.$i.out" || { echo "$name on $side printed no result" >&2; exit 1; }
-            echo "$name: the reference cannot run it; logging n/a" >&2
-            touch "$work/$name.no-ref"
-            sides=head
+            # Only the driver's own load or compile panic means the reference cannot run this pipeline. The previous
+            # head may fail in any way: stopping would keep it the log's last row, and stop every later log too.
+            [ "$side" = prev ] || { [ "$side" = ref ] && [ "$i" = 1 ] && grep -qE 'bundle loads: |the workload bundle must compile' \
+                "$work/$name.$side.$i.out"; } || { echo "$name on $side printed no result" >&2; exit 1; }
+            echo "$name: $side cannot run it" >&2
+            touch "$work/$name.no-$side"
         done
     done
 done
 
-python3 - "$work" "$RUNS" "$REF" "$HEAD_COMMIT" "$log" "$BENCH_THREADS" "${BENCH_DATE:-$(date -u +%F)}" $names <<'EOF'
+python3 - "$work" "$RUNS" "$REF" "$HEAD_COMMIT" "$PREV" "$log" "$BENCH_THREADS" "${BENCH_DATE:-$(date -u +%F)}" $names <<'EOF'
 import os, statistics, sys
-work, runs, ref, head, log, threads, date, names = (sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4],
-                                                    sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8:])
+work, runs, ref, head, prev, log, threads, date, *names = sys.argv[1:]
+rounds = range(1, int(runs) + 1)
 
 def one(name, side, i):
     line = next(l for l in open(f"{work}/{name}.{side}.{i}.out") if l.startswith("BENCH "))
@@ -125,7 +135,7 @@ def one(name, side, i):
 
 with open(log, "a") as out:
     for name in names:
-        med = lambda side, f: statistics.median(f(one(name, side, i)) for i in range(1, runs + 1))
+        med = lambda side, f: statistics.median(f(one(name, side, i)) for i in rounds)
         docs_s = lambda r: r["docs"] / r["secs"]
         has_ref = not os.path.exists(f"{work}/{name}.no-ref")
         h = med("head", docs_s)
@@ -142,6 +152,9 @@ with open(log, "a") as out:
                f"| {cpu('head')} ({cpu('ref')}) | {threads} |")
         out.write(row + "\n")
         print(row)
+        if not os.path.exists(f"{work}/{name}.no-prev"):
+            pace = statistics.median(docs_s(one(name, "head", i)) / docs_s(one(name, "prev", i)) for i in rounds)
+            print(f"{name}: {pace:.3f} of {prev}'s docs/s{' SLOWER' if pace < 0.95 else ''}")
 EOF
 
 "$root/bench/bench-plot.py" "$log" "${log%.md}.svg"

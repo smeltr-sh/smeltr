@@ -89,8 +89,9 @@
     </li>
     <li><strong>429</strong> Wait as directed by <code>Retry-After</code>.</li>
     <li>
-      <strong>500, 502, 503</strong> Check the leader and its dependencies. Retry reads with backoff.
-      After an interrupted write, check whether it took effect first.
+      <strong>500, 502, 503</strong> Any request can get a 500 or a 503, so the API reference does not
+      list them. Check the leader and its dependencies. Retry reads with backoff. After an interrupted
+      write, check whether it took effect first.
     </li>
   </ul>
   <p><a href="/docs/api/routes#access">Related methods and paths</a></p></GuideLayout

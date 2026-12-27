@@ -2990,8 +2990,8 @@ fn a_keyed_write_with_a_null_key_writes_nothing() {
     );
 }
 
-/// `keys(o)` is each field that holds a value, then, where `o` is open, each unclaimed key: an object a JSON parser
-/// gives has the record's other keys under it, and an object literal has only its fields.
+/// `keys(o)` is each field that has a value, then, where `o` is open, each unclaimed key that has one: an object a JSON
+/// parser gives has the record's other keys under it, and an object literal has only its fields.
 #[test]
 fn keys_are_the_fields_holding_a_value_then_the_unclaimed_keys() {
     let plan = ok(vec![
@@ -3039,6 +3039,66 @@ fn entries_whose_values_do_not_meet_is_a_compile_error() {
         cols(&run(&plan, &[r#"{"m": {"a": 1, "b": true, "c": "x"}}"#]), &["e"]),
         rows![[[{"key": "a", "value": 1}, {"key": "b", "value": true}, {"key": "c", "value": "x"}]]]
     );
+}
+
+/// `entries(o, true)` lists each value in `o` at any depth that is neither an object nor an array, by its path, whether
+/// the type names its field or not. A null and an empty object or array are left out, and an array's item keeps its
+/// position.
+#[test]
+fn recursive_entries_list_every_nested_value_by_its_path() {
+    let doc = r#"{"o": {"n": 1, "s": {"ip": "10.0.0.1", "none": null, "empty": {}}, "a.b": true,
+        "peers": [{"addr": "x", "k.v": 2.5}, null, {"addr": "y"}, {}, {"addr": null}, {"x": {}}], "grid": [[1, 2], []]}}"#;
+    let listed = json!([
+        {"key": "n", "value": 1},
+        {"key": "s.ip", "value": "10.0.0.1"},
+        {"key": r#"["a.b"]"#, "value": true},
+        {"key": "peers[0].addr", "value": "x"},
+        {"key": r#"peers[0]["k.v"]"#, "value": 2.5},
+        {"key": "peers[2].addr", "value": "y"},
+        {"key": "grid[0][0]", "value": 1},
+        {"key": "grid[0][1]", "value": 2},
+    ]);
+    let closed = r#"{n: i64, s: {ip: str, none: str, empty: {...}}, "a.b": bool,
+        peers: array<{addr: str, "k.v": f64}>, grid: array<array<i64>>}"#;
+    for ty in ["{...}", "{n: i64, s: {ip: str, ...}, ...}", closed] {
+        let plan = ok(vec![
+            code(0, &json(&format!("o: {ty};"))),
+            code(1, "e = o.entries(true);"),
+        ]);
+        let mut found = run(&plan, &[doc])[0]["e"].as_array().unwrap().clone();
+        let mut want = listed.as_array().unwrap().clone();
+        // A type's fields come in its own order.
+        for list in [&mut found, &mut want] {
+            list.sort_by_key(|e| e["key"].to_string());
+        }
+        assert_eq!(found, want, "{ty}");
+    }
+}
+
+/// `recursive` must be a literal, because it decides the type of the values. Without it, `entries` does what it does with
+/// `false`.
+#[test]
+fn recursive_is_true_or_false_as_written() {
+    let plan = ok(vec![code(
+        0,
+        r#"o = {a: {b: 1}}; e = o.entries(false); f = o.entries(); n = {}.entries(true);"#,
+    )]);
+    let row = &run(&plan, &["{}"])[0];
+    assert_eq!(row["e"], json!([{"key": "a", "value": {"b": 1}}]));
+    assert_eq!(row["e"], row["f"]);
+    assert_eq!(row["n"], json!([]));
+    for args in ["flag", "1", "true, true"] {
+        let e = err(vec![code(
+            0,
+            &format!("let flag = true; o = {{a: 1}}; e = o.entries({args});"),
+        )]);
+        assert!(
+            e.contains(
+                "`entries` takes one object, then optionally `true` or `false`. A variable is not allowed there."
+            ),
+            "{args}: {e}"
+        );
+    }
 }
 
 /// `fromEntries(pairs)` is an open object holding each pair, a later key winning, each read by key as a variant.
@@ -7257,6 +7317,99 @@ fn an_empty_object_claims_its_name() {
     let plan = ok(vec![code(0, JSON), code(1, "a = {};")]);
     let rows = run(&plan, &[r#"{"a":{"x":1}}"#]);
     assert_eq!(fields(&rows[0]), json!({}));
+}
+
+/// An object no field of which holds a value is null wherever it is read: a field declared a variant or left
+/// undeclared, a member, and an element of an array. One that holds a value at any depth, or an empty array, is not.
+#[test]
+fn an_object_with_no_value_in_it_is_null_wherever_it_is_read() {
+    let objects = [
+        (r#"{}"#, true),
+        (r#"{"k":null}"#, true),
+        (r#"{"k":{"j":{}}}"#, true),
+        (r#"{"k":{"j":0}}"#, false),
+        (r#"{"k":[]}"#, false),
+        ("null", true),
+        ("[]", false),
+        ("\"\"", false),
+    ];
+    for (place, record) in [
+        ("v", "{\"v\":@}"),
+        ("v.in", "{\"v\":{\"in\":@,\"z\":1}}"),
+        ("v[1]", "{\"v\":[1,@]}"),
+    ] {
+        for declared in ["", "v: variant;"] {
+            let plan = ok(vec![code(
+                0,
+                &format!(
+                    "{declared} {JSON} none = isNull({place}); eq = {place} == null; ne = {place} != null;
+                     other = isNull({place} ?? \"other\") ? \"null\" : \"value\"; took = ({place} ?? \"other\") as str;"
+                ),
+            )]);
+            let texts: Vec<String> = objects.iter().map(|(o, _)| record.replace('@', o)).collect();
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            for ((object, null), row) in objects.iter().zip(run(&plan, &texts)) {
+                let what = format!("{declared} {place} of {object}: {row}");
+                assert_eq!(row["none"], *null, "{what}");
+                assert_eq!(row["eq"], *null, "{what}");
+                assert_eq!(row["ne"], !null, "{what}");
+                assert_eq!(row["other"], "value", "{what}");
+                assert_eq!(row["took"] == "other", *null, "{what}");
+            }
+        }
+    }
+}
+
+/// An object whose only field is an empty object in a variant has no value, so it converts to null, not to an array of
+/// one.
+#[test]
+fn an_object_with_no_value_in_it_converts_to_no_array() {
+    let plan = ok(vec![code(
+        0,
+        &format!("{JSON} o = v[0] as {{a: i64, ...}}; none = isNull(o); list = isNull(o as array<{{a: i64, ...}}>);"),
+    )]);
+    let rows = run(&plan, &[r#"{"v":[{"z":{}}]}"#, r#"{"v":[{"z":{"y":0}}]}"#]);
+    for (row, null) in rows.iter().zip([true, false]) {
+        assert_eq!(row["none"], null, "{row}");
+        assert_eq!(row["list"], null, "{row}");
+    }
+}
+
+/// `keys` and `entries` leave out a field whose value is an object with no value in it, whether the type names the field
+/// or not.
+#[test]
+fn keys_and_entries_leave_out_an_object_with_no_value_in_it() {
+    for ty in [
+        "{f: variant, g: variant}",
+        "{...}",
+        "{f: {k: variant}, g: {k: variant}}",
+    ] {
+        let plan = ok(vec![code(
+            0,
+            &format!("{JSON} o = v[0] as {ty}; k = o.keys(); e = o.entries();"),
+        )]);
+        let docs = [
+            r#"{"v":[{"f":{},"g":{"k":1}}]}"#,
+            r#"{"v":[{"f":{"k":{}},"g":{"k":1}}]}"#,
+            r#"{"v":[{"f":{"k":0},"g":{"k":1}}]}"#,
+            r#"{"v":[{"f":{}}]}"#,
+        ];
+        let rows = run(&plan, &docs);
+        let g = json!({"key": "g", "value": {"k": 1}});
+        for row in &rows[..2] {
+            assert_eq!(row["k"], json!(["g"]), "{ty}: {row}");
+            assert_eq!(row["e"], json!([g]), "{ty}: {row}");
+        }
+        assert_eq!(rows[2]["k"], json!(["f", "g"]), "{ty}: {}", rows[2]);
+        assert_eq!(
+            rows[2]["e"],
+            json!([{"key": "f", "value": {"k": 0}}, g]),
+            "{ty}: {}",
+            rows[2]
+        );
+        assert_eq!(rows[3]["k"], json!([]), "{ty}: {}", rows[3]);
+        assert_eq!(rows[3]["e"], json!([]), "{ty}: {}", rows[3]);
+    }
 }
 
 /// A spread of an object lays its unclaimed keys over the fields before it, as it lays its leaves.

@@ -161,6 +161,14 @@
           {
             "text": "Workers can share their memory differently after the upgrade. If destinations or sources fall behind, raise `worker.runtime.destinations_weight` or `worker.runtime.sources_weight` in the worker's startup settings, or give the worker more memory. The number of sources and destinations no longer changes how much weight each part has.",
             "prs": [1878]
+          },
+          {
+            "text": "If a pipeline produces several schemas, check its Produces bar before you upgrade. Remove each schema whose records the pipeline does not write. After the upgrade, Smeltr reports a field that any one of the schemas requires and the pipeline never writes. It also reports a field whose type does not match one of the schemas, even if it matches another. These findings show in the pipeline editor, in review, and on the Issues page as Rows do not fit a schema. They never block a deploy. Before, a missing field was reported only when every schema required it, and a wrong type only when it matched none of the schemas that name the field.",
+            "prs": [2056]
+          },
+          {
+            "text": "Kafka and Azure Event Hubs sources and destinations that connect over TLS: before you upgrade, check that each broker accepts TLS 1.2 or 1.3 with an AES-GCM cipher suite. With TLS 1.2, the suite must use ECDHE. The broker must also accept the P-256, P-384 or X25519MLKEM768 group, and sign its handshake with SHA-256 or stronger, or with Ed25519. After the upgrade, Smeltr offers a broker nothing else. To keep connecting to a broker that needs something else, name what it accepts in the Kafka connector's `ssl.cipher.suites`, `ssl.curves.list` and `ssl.sigalgs.list` properties. Azure Event Hubs connectors do not have these properties.",
+            "prs": [2070]
           }
         ]
       },
@@ -228,8 +236,20 @@
             "prs": [1671]
           },
           {
+            "text": "In a Code step, you can now use `typeOf()` to get the name of a value's type, such as `\"object\"`, `\"array\"` or `\"str\"`. When a field has different types in different records, `typeOf()` gives the field's type in each record, so you can handle each type differently.",
+            "prs": [2051]
+          },
+          {
             "text": "In a Code step, you can now put a variant, such as `$.user`, in an array: write `[$.user]`, or use `push`, `insert` or `a[0] = $.user` on an `array<variant>`. An array can also mix types: `[1, \"a\"]`, `[1] + [\"a\"]` and `push([1], \"a\")` are each an `array<variant>`. `+`, `concat`, `slice`, `remove` and `resize` now also take arrays whose items are variants, objects or arrays. In a function you write, a parameter or return declared as `variant` now accepts a variant.",
             "prs": [2020]
+          },
+          {
+            "text": "In a Code step, use `o.entries(true)` to list every value inside the object `o`, however deeply nested. Each value comes with its path, such as `peers[0].addr`. Use it to find values, such as IP addresses, in fields whose names you do not know.",
+            "prs": [2087]
+          },
+          {
+            "text": "In the pipeline editor's Fields menu, Export Elasticsearch mapping now uses a field's mapping even when another of the pipeline's schemas lists the field without one. Before, the field got the default mapping for its type.",
+            "prs": [2056]
           }
         ]
       },
@@ -405,6 +425,10 @@
             "prs": [1896]
           },
           {
+            "text": "Each worker with a Delta destination now reserves 128 MiB of memory to write checkpoints. If a worker then logs that its parts add up to more than its memory limit, raise the limit. Before, a busy Delta destination could leave no memory for a checkpoint. The worker then logged a warning and tried again after its next commit.",
+            "prs": [2073]
+          },
+          {
             "text": "The worker assigned to a Delta table now also writes a compacted commit for every 10 commits since the last checkpoint. These are `.compacted.json` files in `_delta_log/`. A reader that supports them can open the table from fewer files.",
             "prs": [1904]
           },
@@ -466,8 +490,12 @@
             "prs": [1702]
           },
           {
-            "text": "To write a script that calls the leader's API, start with the new API pages in the docs. In the API reference, choose your release to see every request it supports. For each request, the reference shows the access it needs and an example.",
-            "prs": [1703, 1760]
+            "text": "The Size a worker page in the docs now estimates how many workers you need, and how many cores and how much memory to give each one. Enter how much uncompressed data you get per day, and choose your average record size. The estimate has no extra room, so add some for busy times and for compaction of Iceberg and Delta tables.",
+            "prs": [2055]
+          },
+          {
+            "text": "To write a script that calls the leader's API, start with the new API pages in the docs. In the API reference, choose your release to see every request it supports. For each request, the reference shows an example, the access it needs and the status codes it can be refused with.",
+            "prs": [1703, 1760, 2058]
           },
           {
             "text": "Anyone who can reach your leader can now read its docs without signing in. To read them from a script or an AI tool, call `GET /api/docs` and `GET /api/docs/page` on your leader. Before, both needed a signed-in account or an API key.",
@@ -586,6 +614,10 @@
           {
             "text": "Saving a list, such as an area's destinations, is now refused if Smeltr cannot read the file that holds it. The error names the file. Repair or delete the file, then save again. Before, the save replaced the file, and everything in it was lost from the branch without a warning.",
             "prs": [1918]
+          },
+          {
+            "text": "In your code and conditions, `isNull`, `== null`, `!= null` and `??` now always treat an object as null if it has no fields or all its fields are null. `keys` and `entries` now always leave out a field that holds such an object. Before, some of these objects counted as values, such as `{}` in an array or in a field declared as a `variant`.",
+            "prs": [2052]
           },
           {
             "text": "In a Code step, a number, text or an object that you add to an `array<variant>` with `push` or `insert` now keeps its value. Before, a number or an object became null, and text made the whole batch fail.",
@@ -1797,7 +1829,7 @@
       },
       {
         "title": "A smaller image with no known CVEs",
-        "text": "The image is built on Wolfi and holds only glibc beside smeltr: no shell, git, curl or OpenSSL. All of smeltr's cryptography, Kafka's included, goes through AWS-LC's FIPS module.",
+        "text": "The image is built on Wolfi and holds only glibc beside smeltr: no shell, git, curl or OpenSSL. Smeltr's TLS uses AWS-LC's FIPS module.",
         "href": "/docs/release-extras"
       }
     ],
@@ -1954,7 +1986,7 @@
             "text": "The image holds no shell, git, curl or OpenSSL, and Trivy finds no known CVEs in it."
           },
           {
-            "text": "Kafka's TLS and SASL go through AWS-LC's FIPS module, as the rest of smeltr's cryptography does."
+            "text": "Kafka's TLS now uses AWS-LC's FIPS module."
           },
           {
             "text": "Revoking sessions, abandoning a certificate switch or rotation, and disconnecting the Git remote each ask first."

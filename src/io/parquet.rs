@@ -2001,9 +2001,6 @@ impl FileWriter {
     /// that sorts its rows encodes them when its row group ends, on the caller's thread.
     pub(crate) fn write_beside(&mut self, batch: RecordBatch, threads: usize) {
         self.sketching.update(&batch);
-        if let Some(spreading) = &mut self.spreading {
-            (spreading.add(&batch)).expect("columns of types that sort");
-        }
         self.rows += batch.num_rows() as u64;
         self.held_bytes += batch.get_array_memory_size();
         let held = |column: &ArrayRef| column.to_data().get_slice_memory_size().expect("a type Parquet holds");
@@ -2037,13 +2034,23 @@ impl FileWriter {
     fn encode_beside(&mut self, more: usize) {
         let mut open = self.take_open();
         self.encoded = open.encoded();
-        let held = std::mem::take(&mut self.held);
-        let bytes = std::mem::take(&mut self.held_bytes);
+        let bytes = self.held_bytes;
+        let held = self.take_held();
         let thread = crate::sync::spawn_joined(BLOCK_ENCODER, move || {
             open.write(held, more);
             open
         });
         self.away = Some(Away { thread, bytes });
+    }
+
+    /// Takes the rows in `held`, and adds them to the spread that the file's footer has.
+    fn take_held(&mut self) -> Vec<RecordBatch> {
+        self.held_bytes = 0;
+        let held = std::mem::take(&mut self.held);
+        if let Some(spreading) = &mut self.spreading {
+            spreading.add(&held).expect("columns of types that sort");
+        }
+        held
     }
 
     /// The open file, once no other thread encodes into it. If it is not open yet, the rows in `held` choose its
@@ -2073,8 +2080,7 @@ impl FileWriter {
     /// those rows choose its columns first.
     pub(crate) fn opened(&mut self) -> &mut Open {
         let mut open = self.take_open();
-        self.held_bytes = 0;
-        let held = std::mem::take(&mut self.held);
+        let held = self.take_held();
         match &self.sorter {
             Some(sorter) => (sorter.sort(&held, |batch| open.write([batch], 0)))
                 .expect("columns of the types the sorter was made for"),
@@ -2161,10 +2167,10 @@ impl FileWriter {
     /// Ends the file: the remaining bytes (the last row group and the footer), and what was written.
     pub(crate) fn finish(mut self) -> (Vec<u8>, Written) {
         let sort_order = self.sort_order().cloned();
-        let spreading = self.spreading.take();
         let (rows, compacted) = (self.rows, self.compacted);
+        self.opened().end_row_group();
+        let spreading = self.spreading.take();
         let open = self.opened();
-        open.end_row_group();
         if let Some(spreading) = spreading {
             open.writer.append_key_value_metadata(spreading.footer(rows, compacted));
         }

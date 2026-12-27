@@ -33,9 +33,9 @@ anything a stranger may not see.
 
 **Worker.** Every other route under `/api/worker/`, judged by the worker's
 Bearer token from enrollment. These messages cross builds, so they follow the
-control plane's rule for messages between builds
-([control-plane.md](control-plane.md), Upgrades): they only grow, a field added
-is optional, and a field a reader does not know is ignored. They carry no
+rule for messages between builds
+([upgrades.md](upgrades.md)): they only grow, added fields
+are optional, and any field a reader doesn't recognize is ignored. They carry no
 envelope: a failure is a status, with at most a line of text.
 
 **Operator.** Everything else under `/api/`, outside `/api/worker/`. A person
@@ -135,9 +135,18 @@ list: its method and path, what it does, and its handler. The router, the AI
 agent's catalog and the website's API reference are all made from that entry.
 The catalog leaves out the uploads, and what is not the agent's to call, such
 as signing in. What the route takes and answers is read from its handler's
-types, and who may call it from the gate's table. A test calls every listed
-route on a running leader and checks what it takes and answers against that
-description.
+types, and who may call it from the gate's table.
+
+The entry also names the statuses the route refuses with and the causes of
+each, apart from those that follow from who may call it and from its path,
+query and body. The leader adds those. 500 and 503 are not listed, because any
+route can answer them. In a build with debug assertions, an answer whose status
+is not listed becomes a 500 that names the route and the status, so a test that
+gets one fails. The cost is that a missing status goes unnoticed until a test
+gets it.
+
+A test calls every listed route on a running leader and checks what it takes and
+answers against that description.
 
 Cutting a release records the whole API reference in the repository. The
 website offers every recorded release's reference and opens on the newest, so

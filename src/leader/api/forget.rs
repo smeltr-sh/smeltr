@@ -1,7 +1,7 @@
 //! Removing or revoking a worker, and how long the leader keeps a worker that went quiet.
 
 use crate::core::time::now_millis;
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{CONFLICT, INVALID, Methods, NOT_FOUND, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::forget::{
     DEFAULT_FORGET_AFTER, Forgetting, MAX_FORGET_AFTER, MIN_FORGET_AFTER, checked, forget_after, free_assignments,
@@ -20,7 +20,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Remove a worker for good",
                 "You cannot undo this, and the worker's ID cannot enroll again. If the worker is online, \
                  shut it down or revoke it first.",
-                remove_worker,
+                refusing!(remove_worker, 404 => NOT_FOUND, 409 => CONFLICT),
             ),
         )
         .route(
@@ -29,7 +29,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Revoke a worker's credential",
                 "Plan how to enroll a replacement first. The worker loses its access to the leader, and \
                  its single-worker sources move to another worker.",
-                revoke_worker,
+                refusing!(revoke_worker, 404 => NOT_FOUND),
             ),
         )
         .route(
@@ -38,7 +38,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 .get(
                     "Read how long a silent ephemeral worker stays in the list",
                     "`minSeconds` and `maxSeconds` are the limits of what you can set.",
-                    get_settings,
+                    refusing!(get_settings, 422 => INVALID),
                 )
                 .put(
                     "Set how long a silent ephemeral worker stays in the list",

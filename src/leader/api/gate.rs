@@ -225,7 +225,7 @@ const LAST_USED_EVERY: i64 = 60_000;
 
 /// Whether a method changes anything. `GET` and `HEAD` do not, and there are no state-changing `GET`s here, so
 /// this is also the list of methods that skip the CSRF check.
-fn is_safe(method: &Method) -> bool {
+pub(crate) fn is_safe(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
