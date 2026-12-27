@@ -6,8 +6,8 @@
   pencil is the one step further into the editor. The selection is the route's, so it is a link and the back
   button undoes it. The map has its own group filter, defaulting to all groups: unrelated to the
   scope chip in the nav, which stays the authoring surface's -- "a group is a filter on that view
-  rather than a mode that hides the rest" (`docs/user-stories.md` G2). A group that does not
-  load shows its problems where its band would be; the groups that do still draw.
+  rather than a mode that hides the rest" (`docs/user-stories.md` G2). A group with an
+  error lists it above its drawing. A group that does not load shows its errors alone.
 
   Geometry, search, lines and the path are `map.ts`'s, pure and tested there; this wires them to
   a fetch, a search box, the group filter and a click.
@@ -535,7 +535,7 @@
     dimmed: boolean;
   };
 
-  /** One group's band: either its problems, or its diagram. A group with no surviving node --
+  /** One group's band: its problems, if any, above its diagram. A group with no surviving node --
    * filtered out entirely, or emptied by search -- has no band at all, the same "the rest closes
    * up" search already gives a single diagram. */
   type Band = {
@@ -592,9 +592,12 @@
 
   let summaries = $derived(
     new Map(
-      // A group drawn as its errors alone gets a summary only when a warning names it.
+      // A group with an error gets a summary only when a warning names it.
       shownGroups
-        .filter((g) => filteredNodes.some((n) => n.group === g) || needs.some((a) => a.group === g))
+        .filter(
+          (g) =>
+            !filteredGroupErrors.some((e) => e.group === g) || needs.some((a) => a.group === g),
+        )
         .map((g) => [
           g,
           groupSummary(
@@ -641,22 +644,13 @@
 
     for (const group of [...ids].sort((a, b) => a.localeCompare(b))) {
       const error = filteredGroupErrors.find((e) => e.group === group);
-      if (error) {
-        out.push({
-          group,
-          error,
-          diagram: { positions: [], columns: [], nodeW, width: 0, height: 0 },
-          edges: [],
-        });
-        continue;
-      }
       const edges = stacked.edges.filter((e) => groupOfKey(e.from) === group);
       const diagram = layout(
         drawnCards.filter((n) => n.group === group),
         edges,
         nodeW,
       );
-      out.push({ group, diagram, edges: bandEdges(diagram, edges) });
+      out.push({ group, error, diagram, edges: bandEdges(diagram, edges) });
     }
     return out;
   });
@@ -977,9 +971,8 @@
                   >
                 {/each}
               </div>
-              {#if !open}
-                <!-- Folded: the header's summary says what is in it. -->
-              {:else if band.error}
+              <!-- Folded: the header's summary says what is in it. -->
+              {#if open && band.error}
                 <UnreadableFiles
                   problems={band.error.errors}
                   scope={band.group}
@@ -993,7 +986,8 @@
                     </ul>
                   {/snippet}
                 </UnreadableFiles>
-              {:else}
+              {/if}
+              {#if open && band.diagram.positions.length > 0}
                 <div class="diagram-scroll" bind:clientWidth={diagramRoom}>
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                   <!-- Escape clears from the keyboard (`onWindowKey`). -->

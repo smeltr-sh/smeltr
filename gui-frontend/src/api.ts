@@ -4791,8 +4791,8 @@ export type ExceptionEdge = {
   kinds: string[];
 };
 
-/** Why one group has no graph: every problem `src/leader/map.rs` raised for it, as plain strings:
- * there is no second, structured form of the same message. */
+/** What is wrong in one group: why it did not load, or why a worker would refuse some of its sources
+ * and destinations. Plain strings: there is no second, structured form of the same message. */
 export type MapGroupError = {
   group: string;
   errors: string[];

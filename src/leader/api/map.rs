@@ -200,9 +200,7 @@ async fn get_stats(
             let loaded = api::config::Reading::open(&branch, &group).and_then(|reading| {
                 let repo = crate::leader::git::repo_path(&crate::startup_config::leader_data_dir());
                 crate::leader::tree::known_group_at(&repo, &reading.commit, &group)?
-                    .ok_or_else(|| Refusal::not_found(format!("there is no worker group {group:?}")))?
-                    .without_errors()
-                    .map_err(|e| Refusal::internal(e.to_string()))
+                    .ok_or_else(|| Refusal::not_found(format!("there is no worker group {group:?}")))
             });
             Ok(match loaded {
                 Err(e) => crate::leader::stats::Stats::failed(&group, kind, &id, e),

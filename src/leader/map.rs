@@ -7,9 +7,10 @@
 //! into a band of its own: the map draws the COMPILED topology, and a shared source running in two groups is two
 //! running things (design doc "One fleet, many groups" -- "a group is a filter on that view rather than a mode that
 //! hides the rest"). Each group draws what its workers would run (`LoadedSystem::compile_runnable`): a pipeline no
-//! route names is left out, and a source with an error is drawn without its routes. A group whose workers would refuse
-//! the whole configuration reports its problems in `group_errors` instead of a graph. "Every group" is every group the
-//! caller holds viewer in ([`visible_groups`]): a group they do not hold is not drawn, nor read.
+//! route names is left out, and a source with an error is drawn without its routes. `group_errors` says why a worker
+//! would refuse a source or destination. A group whose workers would refuse the whole configuration has errors there
+//! and no graph. "Every group" is every group the caller holds viewer in ([`visible_groups`]): a group they do not hold
+//! is not drawn, nor read.
 //!
 //! A call is never a node or an edge here -- `expand_calls` (`config_file::load`) has already spliced it away before
 //! anything compiles, so the compiled topology has no calls to draw. A pipeline nothing routes to directly is, for
@@ -268,7 +269,8 @@ pub struct Map {
     pub unmatched: Vec<UnmatchedEdge>,
     pub exceptions: Vec<ExceptionEdge>,
     pub poison: Vec<PoisonEdge>,
-    /// One entry per group that did not load. Empty when every group the branch holds drew.
+    /// One entry per group with an error, drawn or not: why it did not load, or why a worker would refuse some of its
+    /// sources and destinations.
     pub group_errors: Vec<GroupError>,
     /// The commit this was compiled from. `measurements::Measurements::commit` moving away from it is what says the
     /// topology has changed since.
@@ -333,6 +335,11 @@ pub fn build(
             Ok(mut system) if errors.is_empty() => {
                 system.compile_runnable();
                 build_group_graph(&system, &group.id, &shared.file, &types, &mut map);
+                let sources = system.topology.sources.iter().map(|s| &s.refused);
+                let destinations = system.topology.destinations.iter().map(|d| &d.refused);
+                // One broken pipeline makes a worker refuse every source that feeds it, for the same reason.
+                let refused: BTreeSet<&String> = sources.chain(destinations).flatten().collect();
+                errors.extend(refused.into_iter().cloned());
             }
             loaded => {
                 if let Err(e) = loaded {
@@ -341,11 +348,13 @@ pub fn build(
                         other => vec![other.to_string()],
                     });
                 }
-                map.group_errors.push(GroupError {
-                    group: group.id,
-                    errors,
-                });
             }
+        }
+        if !errors.is_empty() {
+            map.group_errors.push(GroupError {
+                group: group.id,
+                errors,
+            });
         }
     }
 
@@ -964,7 +973,8 @@ mod tests {
     }
 
     /// A route that does not compile and one naming a pipeline that does not exist each stop their own source, which is
-    /// drawn with no line leaving it, the unmatched one included. The group's other source draws whole.
+    /// drawn with no line leaving it, the unmatched one included, and the group's errors say why. The group's other
+    /// source draws whole.
     #[test]
     fn a_source_with_an_error_is_drawn_without_its_routes() {
         let uncompiled = RouteDto {
@@ -985,7 +995,8 @@ mod tests {
             };
             let map = build_fleet(vec![group_bundle("ingest-1", file)]);
 
-            assert_eq!(map.group_errors, vec![]);
+            assert_eq!(map.group_errors.len(), 1);
+            assert_eq!(map.group_errors[0].errors.len(), 1, "{:?}", map.group_errors);
             assert_eq!(drawn(&map), ["orders-west", "orders-east", "leftovers", "normalize"]);
             let routes: Vec<&str> = map.routes.iter().map(|r| r.route.as_str()).collect();
             assert_eq!(routes, ["good"]);
@@ -1008,7 +1019,9 @@ mod tests {
         );
         let map = build_fleet(vec![group_bundle("ingest-1", file)]);
 
-        assert_eq!(map.group_errors, vec![]);
+        let errors = &map.group_errors[0].errors;
+        assert!(errors.iter().any(|e| e.contains(r#"source "hook""#)), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains(r#"destination "out""#)), "{errors:?}");
         let drawn: Vec<_> = map.nodes.iter().map(|n| (n.system, n.config_type.as_deref())).collect();
         assert_eq!(drawn, [(None, Some("httpReceiver")), (None, Some("kafka"))]);
     }
