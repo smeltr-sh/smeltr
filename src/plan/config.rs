@@ -666,7 +666,7 @@ pub struct LookupOutput {
     pub time_source: Option<TimeSource>,
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct CompileError {
     pub function: Option<FunctionId>,
     /// Which pipeline this came from. `FunctionId`s are local to one pipeline (`load::to_pipeline` restarts the

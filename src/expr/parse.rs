@@ -1830,8 +1830,8 @@ impl<'s> Parser<'s> {
                 self.advance();
                 let inner = self.expr_bp(0)?;
                 self.reached = self.reached.shallower();
-                self.expect_punct(Punct::RParen, "`)`")?;
-                Ok(inner)
+                let end = self.expect_punct(Punct::RParen, "`)`")?;
+                Ok(Expr::new(sp.join(end), inner.kind))
             }
             Token::Punct(Punct::LBracket) => {
                 self.advance();

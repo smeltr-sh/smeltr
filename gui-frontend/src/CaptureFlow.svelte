@@ -419,7 +419,7 @@
           <ValidatedField
             bind:value={filter}
             errors={readsNone ? skipErrors : []}
-            warnings={readsNone ? [] : skipErrors}
+            warnings={readsNone ? [] : skipErrors.map((message) => ({ message }))}
             placeholder={filterPlaceholder(at)}
             autocomplete="condition"
             ask={captureSource
