@@ -19008,6 +19008,7 @@
           {
             "properties": {
               "indexes": {
+                "default": [],
                 "items": {
                   "type": "string"
                 },
@@ -19026,6 +19027,7 @@
             },
             "required": [
               "type",
+              "indexes",
               "rows"
             ],
             "type": "object"
