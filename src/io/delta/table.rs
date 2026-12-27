@@ -20,6 +20,7 @@
 
 use crate::core::time::now_millis;
 use crate::sync::Mutex;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -926,11 +927,12 @@ impl DeltaMaintainer {
         let newest_checkpoint = |fit: &Fit| fit.snapshot.checkpoint.as_ref().map(|checkpoint| checkpoint.version);
         let before = newest_checkpoint(fit);
         let checkpointed = !checkpoint::due(&fit.snapshot, landed) || self.checkpoint(fit);
-        // From the checkpoint before a new one, so that no version between them is left out.
-        let summed = match before.or(newest_checkpoint(fit)) {
-            Some(checkpoint) => self.write_checksums(checkpoint, fit.snapshot.version),
-            None => Ok(()),
-        };
+        // Checksum files are written from the previous checkpoint as well as the newest, so that no version between them
+        // is left out. After a commit whose files cannot be counted, the checksum files start again at the newest
+        // checkpoint.
+        let last = fit.snapshot.version;
+        let summed = (BTreeSet::from([before, newest_checkpoint(fit)]).into_iter().flatten())
+            .try_for_each(|checkpoint| Checksum::newest(&self.log, checkpoint, last)?.write_through(&self.log, last));
         if let Err(why) = &summed {
             tracing::warn!(name: "checksums_not_written", target: "destinations", destination = subject, error = %why, "failed to write a Delta table's version checksum files; will retry on the next run");
         }
@@ -959,12 +961,6 @@ impl DeltaMaintainer {
             tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "the table's expired log entries could not be deleted: the worker that writes the next checkpoint tries again");
         }
         true
-    }
-
-    /// Writes the checksum file of each version from `checkpoint`, a checkpoint's, through `last`. After a commit whose
-    /// files cannot be counted, the files start again at the next checkpoint.
-    fn write_checksums(&self, checkpoint: i64, last: i64) -> Result<(), String> {
-        Checksum::newest(&self.log, checkpoint, last)?.write_through(&self.log, last)
     }
 }
 
@@ -3789,6 +3785,25 @@ mod tests {
         assert_eq!(checkpoints(&table), [3, 7]);
         let each = (3..=7).map(|version| (version, (version - 1, (version - 1) * size)));
         assert_eq!(checksums(&table), each.collect());
+    }
+
+    #[test]
+    fn after_a_commit_that_cannot_be_counted_checksum_files_start_again_at_the_checkpoint_that_follows() {
+        let (table, mut committer, checkpoints) = checkpointed_every_other();
+        let memory = crate::memory_bank::ample();
+        let mut maintainer = maintainer(&committer);
+        let mut commit = || committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+        commit();
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        let add = json!({"add": {"path": "b.parquet", "partitionValues": {}, "size": 1, "modificationTime": 0,
+                                 "dataChange": true}});
+        // Another tool's commit, which does not say what operation it is.
+        table.put(3, &[add]);
+        commit();
+
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checkpoints(&table), [2, 4]);
+        assert_eq!(checksums(&table).into_keys().collect::<Vec<_>>(), [2, 4]);
     }
 
     #[test]

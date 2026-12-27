@@ -1248,30 +1248,38 @@ pub(super) mod tests {
 
     #[test]
     fn each_worker_merges_its_own_files_and_names_the_merged_file_for_itself() {
-        let fake = Arc::new(Mutex::new(Fake::default()));
-        let url = serve(fake.clone());
-        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
-        let store = Arc::new(InMemory::new());
-        let open = || committer(&url, &config(&url, &["host"]), &record, &store);
-        let (mut one, mut other) = (open(), open());
-        other.writer = crate::io::writers::tests::lowest_writer();
-        for id in 0..2 {
-            for committer in [&mut one, &mut other] {
-                committer.reload().unwrap();
-                commit_rows(committer, &store, "a", &[id]);
+        // With both properties, each new file's name starts with a hash.
+        let hashed = [("enabled", "true"), ("partitioned-paths", "false")];
+        for properties in [&[][..], &hashed] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+            let store = Arc::new(InMemory::new());
+            let open = || committer(&url, &config(&url, &["host"]), &record, &store);
+            drop(open());
+            let properties = properties.iter();
+            (fake.lock().table.as_mut().unwrap().properties)
+                .extend(properties.map(|(name, value)| (format!("write.object-storage.{name}"), value.to_string())));
+            let (mut one, mut other) = (open(), open());
+            other.writer = crate::io::writers::tests::lowest_writer();
+            for id in 0..2 {
+                for committer in [&mut one, &mut other] {
+                    committer.reload().unwrap();
+                    commit_rows(committer, &store, "a", &[id]);
+                }
             }
-        }
-        for (committer, files) in [(&mut one, 3), (&mut other, 2)] {
-            assert_eq!(compaction(committer, Maintenance::Daily), Ok(1));
-            let live = live_files(committer);
-            let live = data_of(&live, "a");
-            assert_eq!(live.len(), files);
-            assert_eq!(
-                live.iter()
-                    .filter(|file| crate::io::writers::tests::named_by(&committer.writer, &file.file_path))
-                    .count(),
-                1
-            );
+            for (committer, files) in [(&mut one, 3), (&mut other, 2)] {
+                assert_eq!(compaction(committer, Maintenance::Daily), Ok(1));
+                let live = live_files(committer);
+                let live = data_of(&live, "a");
+                assert_eq!(live.len(), files);
+                assert_eq!(
+                    live.iter()
+                        .filter(|file| crate::io::writers::tests::named_by(&committer.writer, &file.file_path))
+                        .count(),
+                    1
+                );
+            }
         }
     }
 

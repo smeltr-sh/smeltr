@@ -57,9 +57,14 @@ impl WriterId {
         }
     }
 
-    /// The writer that the file name `name` gives, and the rest of the name. None when a writer put no id there.
+    /// The writer that the file name `name` gives, and the rest of the name. None when a writer put no id there. An
+    /// Iceberg table can ask for a hash of eight binary digits in front of its files' names. The hash is skipped, and the
+    /// id is read after it.
     pub(crate) fn split(name: &str) -> Option<(WriterId, &str)> {
         let (id, rest) = name.split_once('-')?;
+        if id.len() == WriterId::CHARS && id.bytes().all(|digit| matches!(digit, b'0' | b'1')) {
+            return WriterId::split(rest);
+        }
         (is_hex(id, WriterId::CHARS) && started(rest).is_some()).then(|| (WriterId(id.to_string()), rest))
     }
 }
@@ -151,7 +156,7 @@ pub(crate) mod tests {
 
     /// The lowest id there is, so its worker is the caretaker of each table it has written lately.
     pub(crate) fn lowest_writer() -> WriterId {
-        id('0')
+        WriterId("00000002".into())
     }
 
     /// The path of a file that `writer` started at `at`.
@@ -193,15 +198,17 @@ pub(crate) mod tests {
             writer_of(&format!("s3://b/t/host=a-1/{name}.parquet")),
             Some((writer, at))
         );
+        assert_eq!(WriterId::split(&format!("01101001-{name}")), WriterId::split(&name));
         for other in [
             format!("{id}.parquet"),
+            format!("01101001-{id}.parquet"),
             format!("{id}-0.parquet"),
             format!("ABCDEF01-{id}.parquet"),
             "part-00000-2f0e6f43-5b5c-4c1c-9d0e-0a5a1d6f9f10-c000.snappy.parquet".into(),
             // A UUIDv4, which has no time in it.
-            "00000001-2f0e6f43-5b5c-4c1c-9d0e-0a5a1d6f9f10.parquet".into(),
-            "00000001-1.parquet".into(),
-            "00000001".into(),
+            "00000002-2f0e6f43-5b5c-4c1c-9d0e-0a5a1d6f9f10.parquet".into(),
+            "00000002-1.parquet".into(),
+            "00000002".into(),
         ] {
             assert_eq!(WriterId::split(&other), None, "{other}");
         }
@@ -218,7 +225,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_caretaker_has_the_lowest_id_on_the_files_of_the_last_two_hours_before_the_newest() {
-        let (low, high) = (id('1'), id('2'));
+        let (low, high) = (id('3'), id('4'));
         let now = UNIX_EPOCH + 100 * HOUR;
         let mut writers = Writers::default();
         assert!(
@@ -248,7 +255,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_worker_merges_its_own_files_and_the_caretaker_every_file_a_day_old() {
-        let (low, high) = (id('1'), id('2'));
+        let (low, high) = (id('3'), id('4'));
         let now = UNIX_EPOCH + 100 * HOUR;
         let merges = |writer: &WriterId, file: &str, at| merges(writer, *writer == low, file, at, now);
         let file = |writer, at| path(writer, at);
@@ -268,7 +275,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_file_loses_its_deleted_rows_to_its_writer_until_that_writer_stops_writing() {
-        let (low, high) = (id('1'), id('2'));
+        let (low, high) = (id('3'), id('4'));
         let now = UNIX_EPOCH + 100 * HOUR;
         let mut writers = Writers::default();
         let highs = path(&high, now - RECENT + HOUR);
