@@ -218,10 +218,6 @@
       with a sort order takes too long, add cores.
     </li>
     <li>
-      If the worker warns that table maintenance needs more memory, add memory. Until then,
-      compaction rewrites the table's rows more often.
-    </li>
-    <li>
       If other programs on the worker's host need some of its cores, set
       <code>worker.runtime.thread_limit</code> below the number of cores the worker has. Transform then
       has fewer threads, and compaction of a table with a sort order takes longer.
