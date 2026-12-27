@@ -3,7 +3,7 @@
   list on Admin -> Certificates, and the authorities it verifies the far end
   against. A source or destination presents it as a client and trusts the
   public roots beside its authorities unless told not to; a receiver serves it
-  and admits a sender whose certificate chains to its authorities alone.
+  and admits a sender by its authorities or by the fingerprints it lists.
 
   The fields are the connector's own (`TlsDto`), so `value` is the connector.
 -->
