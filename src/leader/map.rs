@@ -6,9 +6,11 @@
 //! two groups is therefore two nodes, one per group, each marked that it came from `shared/`, never deduplicated
 //! into a band of its own: the map draws the COMPILED topology, and a shared source running in two groups is two
 //! running things (design doc "One fleet, many groups" -- "a group is a filter on that view rather than a mode that
-//! hides the rest"). A group that cannot load reports its own problems in `group_errors` instead of a graph for that
-//! group; every group that does compile still draws. "Every group" is every group the caller holds viewer in
-//! ([`visible_groups`]): a group they do not hold is not drawn, nor read.
+//! hides the rest"). Each group draws what its workers would run (`LoadedSystem::compile_runnable`): a pipeline no
+//! route names is left out, and a source with an error is drawn without its routes. `group_errors` says why a worker
+//! would refuse a source or destination. A group whose workers would refuse the whole configuration has errors there
+//! and no graph. "Every group" is every group the caller holds viewer in ([`visible_groups`]): a group they do not hold
+//! is not drawn, nor read.
 //!
 //! A call is never a node or an edge here -- `expand_calls` (`config_file::load`) has already spliced it away before
 //! anything compiles, so the compiled topology has no calls to draw. A pipeline nothing routes to directly is, for
@@ -76,10 +78,11 @@ pub enum System {
     Delta,
 }
 
-impl From<&crate::io::settings::SourceKind> for System {
-    fn from(kind: &crate::io::settings::SourceKind) -> Self {
+impl System {
+    /// The system behind a source of `kind`, or `None` where its settings do not load.
+    fn of_source(kind: &crate::io::settings::SourceKind) -> Option<System> {
         use crate::io::settings::SourceKind;
-        match kind {
+        Some(match kind {
             SourceKind::Kafka(k) => match k.service {
                 crate::io::settings::KafkaService::Kafka => System::Kafka,
                 crate::io::settings::KafkaService::EventHubs => System::EventHubs,
@@ -104,15 +107,14 @@ impl From<&crate::io::settings::SourceKind> for System {
             },
             SourceKind::Delta(_) => System::Delta,
             SourceKind::Iceberg(_) => System::Iceberg,
-            SourceKind::Refused => unreachable!("the map draws only a group without errors"),
-        }
+            SourceKind::Refused => return None,
+        })
     }
-}
 
-impl From<&crate::io::settings::DestinationKind> for System {
-    fn from(kind: &crate::io::settings::DestinationKind) -> Self {
+    /// The system behind a destination of `kind`, or `None` where its settings do not load.
+    pub fn of_destination(kind: &crate::io::settings::DestinationKind) -> Option<System> {
         use crate::io::settings::DestinationKind;
-        match kind {
+        Some(match kind {
             DestinationKind::Kafka(k) => match k.service {
                 crate::io::settings::KafkaService::Kafka => System::Kafka,
                 crate::io::settings::KafkaService::EventHubs => System::EventHubs,
@@ -132,8 +134,8 @@ impl From<&crate::io::settings::DestinationKind> for System {
             DestinationKind::Iceberg(_) => System::Iceberg,
             DestinationKind::Delta(_) => System::Delta,
             DestinationKind::Postgres(_) => System::Postgres,
-            DestinationKind::Refused => unreachable!("the map draws only a group without errors"),
-        }
+            DestinationKind::Refused => return None,
+        })
     }
 }
 
@@ -149,7 +151,8 @@ pub struct MapNode {
     author_id: String,
     name: String,
     kind: NodeKind,
-    /// The system behind a source or destination; `None` for a pipeline.
+    /// The system behind a source or destination; `None` for a pipeline, and for a source or destination whose settings
+    /// do not load.
     #[serde(skip_serializing_if = "Option::is_none")]
     system: Option<System>,
     /// A source's or destination's type, as the Sources and Destinations pages name it: the `type` its config names,
@@ -245,7 +248,7 @@ pub struct PoisonEdge {
     throughput: f64,
 }
 
-/// Why one group has no graph: it names the group and every problem `validate` or an unreadable file raised for
+/// Why one group has no graph: it names the group and every problem that loading or an unreadable file raised for
 /// it, the same wording an all-in-one-scope bundle would have raised on its own (`config_file` load errors).
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -255,9 +258,9 @@ pub struct GroupError {
 }
 
 /// The fleet's map. Its envelope is not `ok` only for a problem that stopped every group from being read at all --
-/// the repository, the branch, or `shared/` itself; one group failing to compile does not clear `nodes`, it is
+/// the repository, the branch, or `shared/` itself; one group failing to load does not clear `nodes`, it is
 /// reported in `group_errors` while every other group still draws (module doc).
-#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Map {
     pub nodes: Vec<MapNode>,
@@ -266,7 +269,8 @@ pub struct Map {
     pub unmatched: Vec<UnmatchedEdge>,
     pub exceptions: Vec<ExceptionEdge>,
     pub poison: Vec<PoisonEdge>,
-    /// One entry per group that did not compile. Empty when every group the branch holds drew.
+    /// One entry per group with an error, drawn or not: why it did not load, or why a worker would refuse some of its
+    /// sources and destinations.
     pub group_errors: Vec<GroupError>,
     /// The commit this was compiled from. `measurements::Measurements::commit` moving away from it is what says the
     /// topology has changed since.
@@ -277,17 +281,6 @@ pub struct Map {
 /// Recently poisoned batches, keyed by (group, source, destination): a poison edge is drawn from this alone, so the
 /// batch's own destination has to come with it ([`latest_by_group_pair`]).
 type Poisoned = HashMap<(String, String, String), f64>;
-
-/// The fleet's graph, accumulated one group at a time by [`build_group_graph`].
-#[derive(Default)]
-struct Graph {
-    nodes: Vec<MapNode>,
-    routes: Vec<RouteEdge>,
-    delivers: Vec<DeliverEdge>,
-    unmatched: Vec<UnmatchedEdge>,
-    exceptions: Vec<ExceptionEdge>,
-    poison: Vec<PoisonEdge>,
-}
 
 /// One worker group's own bundle, as `api::config::Reading` reads it: `id` is the group, `raw` its own subtree
 /// (never merged with `shared/` -- `build` does that), `at` is where it was read from, for a relative lookup path.
@@ -322,8 +315,7 @@ pub fn build(
         .iter()
         .map(|(path, message)| format!("{}/{path}: {message}", config_file::SHARED_DIR))
         .collect();
-    let mut graph = Graph::default();
-    let mut group_errors = Vec::new();
+    let mut map = Map::default();
 
     for group in groups {
         let mut errors = shared_unreadable.clone();
@@ -339,41 +331,40 @@ pub fn build(
         let types = ConfigTypes::of(&file);
         let declared_at = merged_declared_at(&shared, shared_at, &group.raw, &group.at);
 
-        match config_file::validate(file, &declared_at) {
-            Ok(system) if errors.is_empty() => build_group_graph(&system, &group.id, &shared.file, &types, &mut graph),
-            Ok(_) => group_errors.push(GroupError {
+        match config_file::from_file_config_at(file, &declared_at, &config_file::Resolved::default()) {
+            Ok(mut system) if errors.is_empty() => {
+                system.compile_runnable();
+                build_group_graph(&system, &group.id, &shared.file, &types, &mut map);
+                let sources = system.topology.sources.iter().map(|s| &s.refused);
+                let destinations = system.topology.destinations.iter().map(|d| &d.refused);
+                // One broken pipeline makes a worker refuse every source that feeds it, for the same reason.
+                let refused: BTreeSet<&String> = sources.chain(destinations).flatten().collect();
+                errors.extend(refused.into_iter().cloned());
+            }
+            loaded => {
+                if let Err(e) = loaded {
+                    errors.extend(match e {
+                        LoadError::Validation(found) => found.iter().map(ToString::to_string).collect(),
+                        other => vec![other.to_string()],
+                    });
+                }
+            }
+        }
+        if !errors.is_empty() {
+            map.group_errors.push(GroupError {
                 group: group.id,
                 errors,
-            }),
-            Err(e) => {
-                errors.extend(match e {
-                    LoadError::Validation(errs) => errs.into_iter().map(|e| e.to_string()).collect(),
-                    other => vec![other.to_string()],
-                });
-                group_errors.push(GroupError {
-                    group: group.id,
-                    errors,
-                });
-            }
+            });
         }
     }
 
-    mark_warnings(&mut graph.nodes, warnings);
+    mark_warnings(&mut map.nodes, warnings);
     if let Some(store) = series_store {
         let since_ms = now_millis() - POISON_WINDOW_BUCKETS * Tier::TenSeconds.bucket_ms();
-        draw_poison(&mut graph, &latest_by_group_pair(store, BATCHES_DLQ_METRIC, since_ms));
+        draw_poison(&mut map, &latest_by_group_pair(store, BATCHES_DLQ_METRIC, since_ms));
     }
 
-    Map {
-        nodes: graph.nodes,
-        routes: graph.routes,
-        delivers: graph.delivers,
-        unmatched: graph.unmatched,
-        exceptions: graph.exceptions,
-        poison: graph.poison,
-        group_errors,
-        commit: None,
-    }
+    map
 }
 
 /// `shared`'s bundle merged with one group's own: shared's objects first, then the group's own, the order
@@ -483,7 +474,7 @@ fn build_group_graph(
     group: &str,
     shared: &config_file::FileConfig,
     types: &ConfigTypes,
-    graph: &mut Graph,
+    map: &mut Map,
 ) {
     let topo = &system.topology;
     let pipeline_author = |id: usize| -> String {
@@ -491,28 +482,28 @@ fn build_group_graph(
             .pipeline_ids
             .get(id)
             .cloned()
-            .expect("a validated system's pipeline ids are assigned 0..len in file order")
+            .expect("a loaded system's pipeline ids are assigned 0..len in file order")
     };
 
     for s in &topo.sources {
-        graph.nodes.push(MapNode {
+        map.nodes.push(MapNode {
             group: group.to_string(),
             author_id: s.name.clone(),
             name: s.name.clone(),
             kind: NodeKind::Source,
-            system: Some(System::from(&s.kind)),
+            system: System::of_source(&s.kind),
             config_type: types.sources.get(&s.name).cloned(),
             shared: shared.sources.iter().any(|shared| shared.id == s.name),
             warning: false,
         });
     }
     for d in &topo.destinations {
-        graph.nodes.push(MapNode {
+        map.nodes.push(MapNode {
             group: group.to_string(),
             author_id: d.name.clone(),
             name: d.name.clone(),
             kind: NodeKind::Destination,
-            system: Some(System::from(&d.kind)),
+            system: System::of_destination(&d.kind),
             config_type: types.destinations.get(&d.name).cloned(),
             shared: shared.destinations.iter().any(|shared| shared.id == d.name),
             warning: false,
@@ -526,9 +517,9 @@ fn build_group_graph(
             .pipelines
             .iter()
             .find(|p| p.id == id)
-            .expect("a validated system's routes only name pipelines that exist");
+            .expect("a loaded system's routes only name pipelines that exist");
         let author_id = pipeline_author(id);
-        graph.nodes.push(MapNode {
+        map.nodes.push(MapNode {
             group: group.to_string(),
             shared: shared.pipelines.iter().any(|shared| shared.id == author_id),
             author_id,
@@ -546,10 +537,10 @@ fn build_group_graph(
     for r in &topo.routes {
         let source = sources_by_id
             .get(&r.source)
-            .expect("a validated system's routes only name sources that exist");
+            .expect("a loaded system's routes only name sources that exist");
         let pipeline = pipeline_author(r.pipeline);
 
-        graph.routes.push(RouteEdge {
+        map.routes.push(RouteEdge {
             group: group.to_string(),
             route: r.id.clone(),
             name: r.name.clone(),
@@ -562,8 +553,8 @@ fn build_group_graph(
             for dest_id in &rule.to {
                 let destination = destinations_by_id
                     .get(dest_id)
-                    .expect("a validated system's deliver rules only name destinations that exist");
-                graph.delivers.push(DeliverEdge {
+                    .expect("a loaded system's deliver rules only name destinations that exist");
+                map.delivers.push(DeliverEdge {
                     group: group.to_string(),
                     route: r.id.clone(),
                     when: rule.when.clone(),
@@ -577,7 +568,7 @@ fn build_group_graph(
         for (to, kinds) in delivered_by(&r.on_exception, |kind, category| {
             category != Category::Delivery || kind == "Unmatched"
         }) {
-            graph.exceptions.push(ExceptionEdge {
+            map.exceptions.push(ExceptionEdge {
                 group: group.to_string(),
                 from_kind: "pipeline",
                 from: pipeline.clone(),
@@ -591,9 +582,13 @@ fn build_group_graph(
     for t in topo.on_exception.answer(&ExceptionKind::Unmatched).targets() {
         let destination = destinations_by_id
             .get(t)
-            .expect("a validated system's answers name destinations that exist");
-        for s in topo.sources.iter().filter(|s| topo.falls_through(s.id)) {
-            graph.unmatched.push(UnmatchedEdge {
+            .expect("a loaded system's answers name destinations that exist");
+        for s in topo
+            .sources
+            .iter()
+            .filter(|s| s.refused.is_empty() && topo.falls_through(s.id))
+        {
+            map.unmatched.push(UnmatchedEdge {
                 group: group.to_string(),
                 source: s.name.clone(),
                 destination: destination.name.clone(),
@@ -603,7 +598,7 @@ fn build_group_graph(
 
     for d in &topo.destinations {
         for t in d.on_reject.targets() {
-            graph.exceptions.push(ExceptionEdge {
+            map.exceptions.push(ExceptionEdge {
                 group: group.to_string(),
                 from_kind: "destination",
                 from: d.name.clone(),
@@ -619,8 +614,8 @@ fn build_group_graph(
 /// never from the answer to `Unprocessable`: a batch was diverted to the destination the worker was running, which a
 /// branch since edited need not still name. An end its group did not draw has no node to draw to, so that edge is
 /// passed over rather than drawn to nothing.
-fn draw_poison(graph: &mut Graph, poisoned: &Poisoned) {
-    let drawn: HashSet<(&str, &str)> = graph
+fn draw_poison(map: &mut Map, poisoned: &Poisoned) {
+    let drawn: HashSet<(&str, &str)> = map
         .nodes
         .iter()
         .filter(|n| n.kind != NodeKind::Pipeline)
@@ -641,7 +636,7 @@ fn draw_poison(graph: &mut Graph, poisoned: &Poisoned) {
         .collect();
     // The map is served from a `HashMap`, so an order has to be imposed for one branch to draw the same picture twice.
     poison.sort_by(|a, b| (&a.group, &a.source, &a.destination).cmp(&(&b.group, &b.source, &b.destination)));
-    graph.poison = poison;
+    map.poison = poison;
 }
 
 /// The most recent value of `metric`'s series for each (group, source, destination), among points at or after
@@ -838,6 +833,11 @@ mod tests {
         build(shared, &shared_at, groups, &[], None)
     }
 
+    /// The author id of each node, in the order the map holds them.
+    fn drawn(map: &Map) -> Vec<&str> {
+        map.nodes.iter().map(|n| n.author_id.as_str()).collect()
+    }
+
     #[test]
     fn a_delta_destination_is_drawn_as_delta() {
         let delta: DestinationDto =
@@ -947,48 +947,83 @@ mod tests {
         assert_eq!(deliver.destination, "es-prod");
     }
 
-    /// A group that cannot load draws no graph for itself: the errors it would refuse to deploy with, not an empty
-    /// topology that looks like a group with nothing in it. It is still reported by name.
+    /// A shared pipeline reads a field only another group's source gives. The group that does not route it draws whole.
     #[test]
-    fn a_group_that_does_not_compile_is_answered_with_its_problems() {
-        let file = config(
-            vec![source("orders-west", "orders")],
-            vec![],
-            vec![RouteDto {
-                condition: Some("not a valid expression (".to_string()),
-                ..route("r1", "orders-west", "orders-normalize", &[])
-            }],
-            vec![pipeline("orders-normalize", "Normalize orders", vec![])],
+    fn an_unrouted_pipeline_that_does_not_compile_hides_nothing() {
+        let step =
+            serde_json::json!({ "id": "s", "type": "eval", "assignments": [{ "target": "x", "expr": "action_id" }] });
+        let staff_actions = pipeline(
+            "staff-actions",
+            "Staff actions",
+            vec![serde_json::from_value(step).unwrap()],
         );
-        let map = build_fleet(vec![group_bundle("ingest-1", file)]);
+        let shared = raw(config(vec![], vec![], vec![], vec![staff_actions]));
+        let own = config(
+            vec![source("orders-west", "orders")],
+            vec![destination("es-prod")],
+            vec![route("r1", "orders-west", "normalize", &["es-prod"])],
+            vec![pipeline("normalize", "Normalize", vec![])],
+        );
+        let at = config_file::BundleAt::Dir(std::env::temp_dir());
+        let map = build(shared, &at, vec![group_bundle("shop", own)], &[], None);
 
-        assert!(map.nodes.is_empty());
-        assert!(map.routes.is_empty());
-        assert!(map.delivers.is_empty());
-        assert_eq!(map.group_errors.len(), 1);
-        assert_eq!(map.group_errors[0].group, "ingest-1");
-        assert!(!map.group_errors[0].errors.is_empty());
+        assert_eq!(map.group_errors, vec![]);
+        assert_eq!(drawn(&map), ["orders-west", "es-prod", "normalize"]);
+        assert_eq!((map.routes.len(), map.delivers.len()), (1, 1));
     }
 
-    /// A route naming a pipeline that does not exist is exactly this: there is no topology to draw for that group
-    /// until the dangling reference is fixed.
+    /// A route that does not compile and one naming a pipeline that does not exist each stop their own source, which is
+    /// drawn with no line leaving it, the unmatched one included, and the group's errors say why. The group's other
+    /// source draws whole.
     #[test]
-    fn a_route_to_a_missing_pipeline_is_a_problem_not_a_graph() {
+    fn a_source_with_an_error_is_drawn_without_its_routes() {
+        let uncompiled = RouteDto {
+            condition: Some("not a valid expression (".to_string()),
+            ..route("bad", "orders-east", "normalize", &[])
+        };
+        for bad in [uncompiled, route("bad", "orders-east", "does-not-exist", &[])] {
+            let file = FileConfig {
+                on_exception: Some(
+                    serde_json::from_str(r#"{"kinds":{"Unmatched":{"deliver":["leftovers"]}}}"#).unwrap(),
+                ),
+                ..config(
+                    vec![source("orders-west", "orders"), source("orders-east", "orders")],
+                    vec![destination("leftovers")],
+                    vec![route("good", "orders-west", "normalize", &[]), bad],
+                    vec![pipeline("normalize", "Normalize", vec![])],
+                )
+            };
+            let map = build_fleet(vec![group_bundle("ingest-1", file)]);
+
+            assert_eq!(map.group_errors.len(), 1);
+            assert_eq!(map.group_errors[0].errors.len(), 1, "{:?}", map.group_errors);
+            assert_eq!(drawn(&map), ["orders-west", "orders-east", "leftovers", "normalize"]);
+            let routes: Vec<&str> = map.routes.iter().map(|r| r.route.as_str()).collect();
+            assert_eq!(routes, ["good"]);
+            let unmatched: Vec<&str> = map.unmatched.iter().map(|e| e.source.as_str()).collect();
+            assert_eq!(unmatched, ["orders-west"]);
+        }
+    }
+
+    /// Settings that do not load say no system, and the config still says the type.
+    #[test]
+    fn a_source_or_destination_whose_settings_do_not_load_is_drawn_by_its_type() {
+        let receiver = serde_json::json!({ "id": "hook", "type": "httpReceiver", "framing": "lines", "port": 0,
+            "tokens": { "t": "TOKEN" } });
+        let kafka = serde_json::json!({ "id": "out", "type": "kafka", "brokers": "", "defaultTopic": "t" });
         let file = config(
-            vec![source("orders-west", "orders")],
+            vec![serde_json::from_value(receiver).unwrap()],
+            vec![serde_json::from_value(kafka).unwrap()],
             vec![],
-            vec![route("r1", "orders-west", "does-not-exist", &[])],
             vec![],
         );
         let map = build_fleet(vec![group_bundle("ingest-1", file)]);
 
-        assert!(map.nodes.is_empty());
-        assert_eq!(map.group_errors.len(), 1);
-        assert!(
-            map.group_errors[0].errors.iter().any(|e| e.contains("does-not-exist")),
-            "{:?}",
-            map.group_errors
-        );
+        let errors = &map.group_errors[0].errors;
+        assert!(errors.iter().any(|e| e.contains(r#"source "hook""#)), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains(r#"destination "out""#)), "{errors:?}");
+        let drawn: Vec<_> = map.nodes.iter().map(|n| (n.system, n.config_type.as_deref())).collect();
+        assert_eq!(drawn, [(None, Some("httpReceiver")), (None, Some("kafka"))]);
     }
 
     /// A callee spliced into its caller is not on the map at all: not as a node, and not as any edge naming it --
@@ -1045,15 +1080,15 @@ mod tests {
         assert_eq!(everyone.len(), 2);
     }
 
-    /// One group failing to compile does not blank the fleet: every group that does compile still draws, and the
-    /// broken one is reported by name.
+    /// Two sources with one id make workers refuse the whole configuration, so that group is reported by name with its
+    /// problems and every other group still draws.
     #[test]
-    fn a_group_that_does_not_compile_is_reported_while_others_still_draw() {
+    fn a_group_that_does_not_load_is_reported_while_others_still_draw() {
         let healthy = config(vec![source("orders-west", "orders")], vec![], vec![], vec![]);
         let broken = config(
-            vec![source("orders-east", "orders")],
+            vec![source("orders-east", "orders"), source("orders-east", "orders")],
             vec![],
-            vec![route("r1", "orders-east", "does-not-exist", &[])],
+            vec![],
             vec![],
         );
         let map = build_fleet(vec![
