@@ -95,12 +95,12 @@ Resolution walks the tree: `a.b.c` is the leaf `c` under the object `a.b`.
 - A write under a key of an object's unclaimed fields makes that key an object
   of its own, whose unclaimed fields are the key's other keys.
 
-A parser's slots are its declared fields, and a declared object is its leaves.
-A parser that discovers keys lays every other key into the unclaimed fields of
-the deepest object at its name. A write under a guard reaches the unclaimed
-fields as it reaches a leaf: it goes to a fresh slot and is blended into the
-prior value. So a parse, or any other object, merges on the rows the guard
-takes.
+A parser's slots are its declared fields, and a declared object's slots are its
+leaves. A parser that discovers keys lays every other key into the unclaimed
+fields of the deepest object at its name. A write under a guard reaches the
+unclaimed fields as it reaches a leaf: it goes to a fresh slot and is blended
+into the prior value. So a parse, or any other object, merges on the rows the
+guard takes.
 
 The plan carries the tree to the encoder, which writes each object's fields
 over its unclaimed fields. So a step that writes a name claims the record's
