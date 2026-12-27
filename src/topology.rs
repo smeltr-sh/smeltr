@@ -748,6 +748,42 @@ mod tests {
                 SourceMeta::S3_SQS,
                 [record("landing/2026/a.json", None), record("other/a.json", None)],
             ),
+            // A directory with a digit in it is any directory with one, and only one directory.
+            (
+                SourceMeta::S3_SQS,
+                [
+                    record(
+                        "landing/AWSLogs/123456789012/CloudTrail/us-east-1/2026/10/14/a.gz",
+                        None,
+                    ),
+                    record(
+                        "landing/AWSLogs/123456789012/vpcflowlogs/us-east-1/2026/10/14/a.gz",
+                        None,
+                    ),
+                ],
+            ),
+            (
+                SourceMeta::S3_SQS,
+                [
+                    record("landing/logs/v2/app/a.json", None),
+                    record("landing/logs/v2/eu/app/a.json", None),
+                ],
+            ),
+            (
+                SourceMeta::S3_SQS,
+                [
+                    record("landing/logs/v2/app/a.json", None),
+                    record("landing/logs/archive/app/a.json", None),
+                ],
+            ),
+            // What a pattern reads as its own is escaped.
+            (
+                SourceMeta::S3_SQS,
+                [
+                    record("landing/v2/a.b [x]/a.json", None),
+                    record("landing/v2/a-b x/a.json", None),
+                ],
+            ),
             (
                 SourceMeta::DELTA,
                 [
@@ -770,6 +806,26 @@ mod tests {
                 .each_ref()
                 .map(|r| taken_by_stream(meta.clone(), &key, std::slice::from_ref(r)));
             assert_eq!(taken.concat(), [true, false], "{key} on {}", meta.kind);
+        }
+    }
+
+    /// One route takes a stream from every account and region it is filed from.
+    #[test]
+    fn an_object_streams_condition_takes_each_directory_that_varies() {
+        use crate::io::Meta;
+        let object = |key: &'static str| {
+            let fields = [
+                ("__source.bucket", Meta::Str(b"landing")),
+                ("__source.key", Meta::Str(key.as_bytes())),
+            ];
+            crate::io::SourceRecord::with_fields(b"{}", &fields)
+        };
+        for key in [
+            "AWSLogs/123456789012/CloudTrail/us-east-1/2026/10/14/a.gz",
+            "AWSLogs/210987654321/CloudTrail/eu-west-2/2026/11/02/b.gz",
+        ] {
+            let taken = taken_by_stream(SourceMeta::S3_SQS, "landing/AWSLogs/*/CloudTrail/", &[object(key)]);
+            assert_eq!(taken, [true], "{key}");
         }
     }
 
