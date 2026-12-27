@@ -95,10 +95,10 @@ Resolution walks the tree: `a.b.c` is the leaf `c` under the object `a.b`.
 - A write under a key of an object's unclaimed fields makes that key an object
   of its own, whose unclaimed fields are the key's other keys.
 
-A parser's slots are its declared fields, and a declared object is its leaves.
-A parser that discovers keys lays every other key into the unclaimed fields of
-the deepest object at its name. No guard reaches the unclaimed fields, so a
-dynamic parser under a guard is a compile error.
+A parser's slots are its declared fields, and a declared object's slots are its
+leaves. A parser that discovers keys lays every other key into the unclaimed
+fields of the deepest object at its name. No guard reaches the unclaimed
+fields, so a dynamic parser under a guard is a compile error.
 
 The plan carries the tree to the encoder, which writes each object's fields
 over its unclaimed fields. So a step that writes a name claims the record's
