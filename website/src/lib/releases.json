@@ -437,8 +437,8 @@
             "prs": [1896, 2081]
           },
           {
-            "text": "Each worker with a Delta destination now reserves 128 MiB of memory to write checkpoints. If a worker then logs that its parts add up to more than its memory limit, raise the limit. Before, a busy Delta destination could leave no memory for a checkpoint. The worker then logged a warning and tried again after its next commit.",
-            "prs": [2073]
+            "text": "Each worker with a Delta destination now reserves 160 MiB of memory to write checkpoints. If a worker then logs that its parts add up to more than its memory limit, raise the limit. Before, a busy Delta destination could leave no memory for a checkpoint. The worker then logged a warning and tried again after its next commit.",
+            "prs": [2073, 2137]
           },
           {
             "text": "A Delta destination now also writes a compacted commit for every 10 commits since the last checkpoint. These are `.compacted.json` files in `_delta_log/`. A reader that supports them can open the table from fewer files.",
