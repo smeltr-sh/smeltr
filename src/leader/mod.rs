@@ -1511,6 +1511,7 @@ mod authority_delivery_tests {
 #[cfg(test)]
 mod worker_lifecycle_tests {
     use axum::extract::{Path, State};
+    use axum::http::StatusCode;
 
     use super::secrets_delivery_tests::{answer, beat, state};
     use super::*;
@@ -1545,6 +1546,15 @@ mod worker_lifecycle_tests {
         assert_eq!(sent.action, DirectiveAction::Restart);
         assert_eq!(answer(&state, accepting(None)).await.directive, Some(sent.clone()));
         assert!(answer(&state, accepting(Some(&sent.id))).await.directive.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_worker_that_exists_is_refused_for_being_offline() {
+        let state = state("lifecycle-unknown");
+        heard(&state);
+        let asked = |id: &str| restart_worker(State(state.clone()), None, Path(id.to_string()));
+        assert_eq!(asked("w1").await.unwrap_err().status, StatusCode::CONFLICT);
+        assert_eq!(asked("w9").await.unwrap_err().status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

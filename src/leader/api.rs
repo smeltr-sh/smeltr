@@ -55,9 +55,10 @@ pub(crate) mod updates;
 pub(crate) mod worker;
 pub mod worker_groups;
 
-/// How large a body a signed-in person may send: a bundle edited as JSON, an uploaded file to import or preview, a
-/// lookup table's contents. The sign-in gate refuses a request before its body is read, so only a person the leader
-/// knows can make it hold this much. Sign-in, enrollment and the worker routes keep axum's default.
+/// How large a body a signed-in person may send to a route that sets no limit of its own, such as a bundle edited as
+/// JSON. The sign-in gate refuses a request before its body is read, so only a person the leader knows can make it hold
+/// this much. A route that takes a file sets a larger limit of its own, a worker's heartbeat and capture report each
+/// have their own, and sign-in, enrollment and the certificate routes keep axum's default.
 const PEOPLE_BODY_LIMIT: usize = 1 << 30;
 
 /// How long a request's body may pause before the request is refused. The time starts again whenever data arrives, so a

@@ -1,7 +1,7 @@
 //! Digests of text: `md5`, `sha1`, `sha256` and `sha512`, each written as lowercase hex.
 //!
-//! The digest is of the text's bytes, UTF-8 for a `str`. AWS-LC computes the SHAs, as it does every other hash this
-//! process takes; `md-5` computes MD5, which AWS-LC's Rust API does not offer (`Cargo.toml`).
+//! The digest is of the text's bytes, UTF-8 for a `str`. AWS-LC computes the SHAs; `md-5` computes MD5, which
+//! AWS-LC's Rust API does not offer (`Cargo.toml`).
 
 use aws_lc_rs::digest;
 use md5::Digest;
