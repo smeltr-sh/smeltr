@@ -43,7 +43,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "Read how long a silent ephemeral worker stays in the list",
                     "`minSeconds` and `maxSeconds` are the limits of what you can set.",
                     refusing! { get_settings,
-                        422 => "The stored time cannot be read, or is not from 60 to 2592000 seconds. Set another \
+                        422 => "The stored time cannot be read, or is not between 60 and 2592000 seconds. Set another \
                             with `PUT /api/settings/workers`.",
                     },
                 )
