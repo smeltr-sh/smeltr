@@ -1945,7 +1945,9 @@ fn run(seed: u64) -> Result<(), String> {
         true => describing_some(&mut comments, &record),
         false => Vec::new(),
     };
-    let comment = comments.chance(2).then(|| "Rows of one kind".to_string());
+    let comment = Rng::seeded(comments.0.rotate_left(11))
+        .chance(2)
+        .then(|| "Rows of one kind".to_string());
     let table = Table::new();
     let log = table.log();
     let mut workers = Rng::seeded(seed.rotate_left(29));
@@ -3105,12 +3107,14 @@ impl Run {
                         self.cleared |= comments.remove("comment").is_some();
                     }
                 }
+                // The table's comment changes in this same commit, drawn from a copy of the random stream, so each seed
+                // still makes the same commits by other writers.
+                let mut table = Rng::seeded(self.comments.0.rotate_left(11));
+                if self.config.comment.is_some() && table.chance(2) {
+                    reach("other table comment");
+                    metadata.description = table.chance(2).then(|| "another writer's".into());
+                }
                 metadata.schema_string = schema.to_json();
-                lines.push(json!({"metaData": metadata}));
-            }
-            _ if self.config.comment.is_some() && self.comments.chance(8) => {
-                reach("other table comment");
-                metadata.description = self.comments.chance(2).then(|| "another writer's".into());
                 lines.push(json!({"metaData": metadata}));
             }
             _ if order.keys.len() > 1 && self.sorts.chance(3) => {
