@@ -2,7 +2,7 @@
 
 use super::super::{ACK_DEADLINE_MAX, ItemErrors, check_not_blank, check_visibility, to_secret_ref};
 use super::{AccessDto, AnnouncedDto, BucketDto, DefaultEncryptionDto, NameRule, QueueDto, plain_name};
-use crate::config_file::dto::{GCS_ENDPOINT, GcsAccessDto, PUBSUB_ENDPOINT, SecretRefDto, VisibilitySecs};
+use crate::config_file::dto::{GCS_ENDPOINT, GcsAccessDto, PUBSUB_ENDPOINT, SecretRefDto, VisibilitySecs, is_default};
 use crate::io::settings::{Cloud, GcsAccess, GcsStore, ListPlace, ObjectQueue};
 use crate::plan::fields::SourceMeta;
 use serde::{Deserialize, Serialize};
@@ -67,7 +67,7 @@ pub struct PubSubDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pubsub_endpoint: Option<String>,
     /// At most 600, Pub/Sub's longest ack deadline.
-    #[serde(default, skip_serializing_if = "VisibilitySecs::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     visibility_secs: VisibilitySecs,
 }
 

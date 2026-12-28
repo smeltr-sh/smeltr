@@ -166,14 +166,20 @@ fn queued_rows_hold_their_chunk_whole_and_once() {
     };
     let one = smeltr::io::held_bytes(&[row(0)]);
     assert!(one >= c.bytes() && c.bytes() > 10_000, "{one} {}", c.bytes());
-    assert_eq!(smeltr::io::held_bytes(&[row(0), row(1)]), one);
+    let record = std::mem::size_of::<smeltr::io::OwnedRecord>();
+    assert_eq!(smeltr::io::held_bytes(&[row(0), row(1)]), one + record);
 
-    let form: Arc<[u8]> = Arc::from(&b"one source record"[..]);
+    let form: Arc<[u8]> = vec![b'x'; 10_000].into();
     let unrolled = |at: u32| smeltr::io::OwnedRecord {
         kept: vec![(smeltr::plan::config::Payload::source_bytes(), form.clone())],
         ..row(at)
     };
-    assert_eq!(smeltr::io::held_bytes(&[unrolled(0), unrolled(1)]), one + form.len());
+    let alone = smeltr::io::held_bytes(&[unrolled(0)]);
+    let both = smeltr::io::held_bytes(&[unrolled(0), unrolled(1)]);
+    assert!(
+        alone >= one + form.len() && both < alone + form.len(),
+        "{one} {alone} {both}"
+    );
 }
 
 /// A row taken alone holds only itself, and keeps why it does not fit.

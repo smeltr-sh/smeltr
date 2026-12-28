@@ -136,9 +136,10 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// The longest wait after a `Conflict`. A longer wait could leave the table free with writers still to commit.
 const CONFLICT_WAIT_MAX: Duration = Duration::from_secs(2);
 
-/// What a commit leaves free of the egress budget: five batches, each counted as the queue's account counts it: its
-/// rows and `encoded`. Egress refuses a batch past the budget, so a writer that waited for the budget to fill would
-/// never see the batch that fills it, and its sources would wait out the commit interval.
+/// What a commit leaves free of the egress budget: room for three batches of 4 MiB, in rows of 1 KiB or more. Smaller
+/// rows take more room for the same bytes. A batch is counted as the queue's account counts it: its rows and `encoded`.
+/// Egress refuses a batch past the budget, so a writer that waited for the budget to fill would never see the batch
+/// that fills it, and its sources would wait out the commit interval.
 const COMMIT_ROOM: usize = 5 * 2 * crate::worker::deploy::TICK_MAX_BYTES;
 
 /// Tables are closed only once every file is committed (`Writer::next_interval`).

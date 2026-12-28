@@ -95,9 +95,9 @@ pub(crate) fn read_texts(batch: &Batch, slot: SlotId, row: usize) -> Option<impl
     if !list.validity.is_valid(row) {
         return None;
     }
-    let texts = (list.offsets[row]..list.offsets[row + 1])
-        .filter_map(move |item| std::str::from_utf8(list.child.bytes_at(item as usize)?).ok());
-    Some(texts)
+    let child = list.child.str().ok();
+    let items = list.offsets[row] as usize..list.offsets[row + 1] as usize;
+    Some(items.filter_map(move |item| child.filter(|c| c.validity.is_valid(item)).map(|c| c.get(item))))
 }
 
 #[cfg(test)]

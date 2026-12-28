@@ -2,7 +2,7 @@
 
 use super::super::{ItemErrors, blank, check_not_blank, check_queue, to_s3_access};
 use super::{AccessDto, AnnouncedDto, BucketDto, EncryptionDto, NameRule, QueueDto, plain_name};
-use crate::config_file::dto::{S3_ENDPOINT, S3AccessDto, SecretRefDto, VisibilitySecs};
+use crate::config_file::dto::{S3_ENDPOINT, S3AccessDto, SecretRefDto, VisibilitySecs, is_default};
 use crate::io::settings::{Cloud, ListPlace, ObjectQueue, S3Store};
 use crate::plan::fields::SourceMeta;
 use serde::{Deserialize, Serialize};
@@ -181,7 +181,7 @@ impl S3AccessDto {
 pub struct SqsDto {
     /// The queue's own URL, which names its region and account.
     queue_url: String,
-    #[serde(default, skip_serializing_if = "VisibilitySecs::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     visibility_secs: VisibilitySecs,
 }
 

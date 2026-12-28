@@ -9,21 +9,21 @@
 
 use super::helpers::map_i64;
 use super::stdfuncs::{Field, object_type};
-use crate::core::column::{Column, DataType, StrBuilder, VarLen, VarType};
+use crate::core::column::{Column, DataType, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
 use crate::core::error::ExceptionKind;
 
 mod entities;
 
 /// Whether `text` is blank: no exception where nothing was there to read.
-fn blank(text: &[u8]) -> bool {
-    text.iter().all(u8::is_ascii_whitespace)
+fn blank(text: &str) -> bool {
+    text.trim_ascii().is_empty()
 }
 
 /// A text-to-text kernel: `f` gives the row's text, or `None` where it does not read.
-fn text_map(ctx: &mut Ctx, ins: &[&Column], f: impl Fn(&[u8], &mut Vec<u8>) -> bool) -> Column {
+fn text_map(ctx: &mut Ctx, ins: &[&Column], f: impl Fn(&str, &mut Vec<u8>) -> bool) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
     let mut out = Vec::new();
     for i in 0..len {
@@ -57,8 +57,8 @@ pub(crate) fn url_decode(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 
 /// A `%` that two hex digits do not follow stays a `%`, as the WHATWG URL standard decodes it. Bytes that do not
 /// form UTF-8 become U+FFFD.
-fn form_decode(text: &[u8], out: &mut Vec<u8>) -> Option<()> {
-    let bytes = percent_decode(text, true, true)?;
+fn form_decode(text: &str, out: &mut Vec<u8>) -> Option<()> {
+    let bytes = percent_decode(text.as_bytes(), true, true)?;
     out.extend_from_slice(String::from_utf8_lossy(&bytes).as_bytes());
     Some(())
 }
@@ -110,11 +110,10 @@ fn hex_digit(b: u8) -> Option<u8> {
 /// without both `<` and `>` is returned as it is, as Elastic's `html_strip` does.
 pub(crate) fn html_strip(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     text_map(ctx, ins, |text, out| {
-        let text = String::from_utf8_lossy(text);
         if !(text.contains('<') && text.contains('>')) {
             out.extend_from_slice(text.as_bytes());
         } else {
-            strip_html(&text, out);
+            strip_html(text, out);
         }
         true
     })
@@ -124,7 +123,7 @@ pub(crate) fn html_strip(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 /// reads one. Everything else, tags too, stays as it is.
 pub(crate) fn html_decode(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     text_map(ctx, ins, |text, out| {
-        let mut rest = &*String::from_utf8_lossy(text);
+        let mut rest = text;
         while let Some(at) = rest.find('&') {
             out.extend_from_slice(&rest.as_bytes()[..at]);
             rest = decode_reference(&rest[at..], out);
@@ -412,24 +411,24 @@ pub(super) enum Value<'a> {
 }
 
 /// An object kernel: `parse` gives the row's fields by name, or `None` where the text does not read.
-fn object_map<'t, P>(ctx: &mut Ctx, ins: &[&'t Column], fields: &'static [(&'static str, Field)], parse: P) -> Column
+fn object_map<P>(ctx: &mut Ctx, ins: &[&Column], fields: &'static [(&'static str, Field)], parse: P) -> Column
 where
     P: Fn(&str) -> Option<Box<dyn Fn(&str) -> Option<Value<'static>>>>,
 {
     let len = ins[0].len();
     let ty = object_type(fields);
-    let v: VarLen<'t> = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let mut b = ObjectBuilder::new(ctx, fields, len);
     for i in 0..len {
-        let text = v.validity.is_valid(i).then(|| String::from_utf8_lossy(v.get(i)));
-        match text.as_deref().and_then(&parse) {
+        let text = v.validity.is_valid(i).then(|| v.get(i));
+        match text.and_then(&parse) {
             Some(get) => b.push(ctx, &|path| match path {
                 [name] => get(name),
                 _ => None,
             }),
             None => {
                 b.push(ctx, &|_| None);
-                if text.is_some_and(|t| !blank(t.as_bytes())) {
+                if text.is_some_and(|t| !blank(t)) {
                     ctx.raise(i, ExceptionKind::CoercionRefused { to: ty.clone() });
                 }
             }

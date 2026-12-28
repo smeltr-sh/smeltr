@@ -2635,10 +2635,10 @@ fn direct(col: &Column, node: &Node, rows: &[u32]) -> ArrayRef {
             )
         }
         Kind::Text => {
-            let v = col.var().expect("a text column");
+            let v = col.str().expect("a text column");
             Arc::new(
                 rows.iter()
-                    .map(|r| valid(r).then(|| String::from_utf8_lossy(v.get(*r as usize))))
+                    .map(|r| valid(r).then(|| v.get(*r as usize)))
                     .collect::<StringArray>(),
             )
         }

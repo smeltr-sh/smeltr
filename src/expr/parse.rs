@@ -15,6 +15,15 @@ pub(crate) struct ParseError {
     pub(crate) message: String,
 }
 
+impl ParseError {
+    pub(crate) fn new(span: Span, message: impl Into<String>) -> ParseError {
+        ParseError {
+            span,
+            message: message.into(),
+        }
+    }
+}
+
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}", self.message)
@@ -351,23 +360,16 @@ pub(crate) fn parse_block_shaped(src: &str) -> Result<(Vec<Stmt>, Shape), ParseE
         while p.eat_punct(Punct::Semi) {}
     }
     if let Some((span, Some(message))) = p.open_tails.iter().find(|(_, refusal)| refusal.is_some()) {
-        return Err(ParseError {
-            span: *span,
-            message: message.clone(),
-        });
+        return Err(ParseError::new(*span, message.clone()));
     }
     Ok((out, p.shape))
 }
 
 impl<'s> Parser<'s> {
     fn new(src: &'s str) -> Result<Parser<'s>, ParseError> {
-        let tokens = Lexer::tokenize(src).map_err(|e| ParseError {
-            span: e.span,
-            message: e.message,
-        })?;
         Ok(Parser {
             src,
-            tokens,
+            tokens: Lexer::tokenize(src)?,
             pos: 0,
             depth: Depth::default(),
             reached: Depth::default(),
@@ -480,10 +482,7 @@ impl<'s> Parser<'s> {
                 token: Token::Ident(n),
                 span,
             } => Ok((n, span)),
-            s => Err(ParseError {
-                span: s.span,
-                message: format!("expected {what}"),
-            }),
+            s => Err(ParseError::new(s.span, format!("expected {what}"))),
         }
     }
 
@@ -573,10 +572,7 @@ impl<'s> Parser<'s> {
     }
 
     fn error(&self, message: impl Into<String>) -> ParseError {
-        ParseError {
-            span: self.peek_span(),
-            message: message.into(),
-        }
+        ParseError::new(self.peek_span(), message)
     }
 
     // -- statements ----------------------------------------------------------
@@ -670,11 +666,7 @@ impl<'s> Parser<'s> {
         if name.contains('.') {
             return Err(self.error(format!("a local's name cannot be dotted: `{name}`")));
         }
-        let ty = if self.eat_punct(Punct::Colon) {
-            Some(self.type_expr()?)
-        } else {
-            None
-        };
+        let ty = self.annotation()?;
         self.expect_punct(Punct::Assign, "`=` after `let` binding")?;
         let value = self.deeper_by(u32::from(ty.is_some()), |p| p.expr_bp(0))?;
         let value = declared(&name, ty, value);
@@ -688,21 +680,13 @@ impl<'s> Parser<'s> {
         let e = self.expr_bp(0)?;
         if let ExprKind::Call { name, .. } = &e.kind
             && STATEMENT_CALLS.contains(&name.as_str())
-            && !self.at_assigning()
+            && !self.peek().assigns()
         {
             return self.call_stmt(e, out);
         }
         let stmt = self.assignment(e, start)?;
         out.push(stmt);
         Ok(())
-    }
-
-    /// Whether the next token makes the expression before it a place written to: `:`, `=`, `op=`, `++` or `--`.
-    fn at_assigning(&self) -> bool {
-        matches!(
-            self.peek(),
-            Token::Punct(Punct::Colon | Punct::Assign | Punct::AssignOp(_) | Punct::PlusPlus | Punct::MinusMinus)
-        )
     }
 
     /// The statement `e` begins, `start` the token it began at: a declaration, an assignment, or `e` itself.
@@ -764,10 +748,10 @@ impl<'s> Parser<'s> {
                 true,
             ) = (args.first(), args.len() > 1)
             else {
-                return Err(ParseError {
-                    span: e.span,
-                    message: "`Object.assign` takes a name to assign into, then one or more sources".into(),
-                });
+                return Err(ParseError::new(
+                    e.span,
+                    "`Object.assign` takes a name to assign into, then one or more sources",
+                ));
             };
             return Ok(Stmt::Assign {
                 target: target.clone(),
@@ -805,10 +789,10 @@ impl<'s> Parser<'s> {
         match name.as_str() {
             "delete" => {
                 if args.is_empty() {
-                    return Err(ParseError {
+                    return Err(ParseError::new(
                         span,
-                        message: "`delete` takes one or more names: `delete(a, b.c)`".into(),
-                    });
+                        "`delete` takes one or more names: `delete(a, b.c)`",
+                    ));
                 }
                 let names = args
                     .iter()
@@ -822,10 +806,10 @@ impl<'s> Parser<'s> {
             }
             "drop" => {
                 if let Some(a) = args.first() {
-                    return Err(ParseError {
-                        span: a.span,
-                        message: "`drop()` takes no arguments; write `if (cond) drop()`".into(),
-                    });
+                    return Err(ParseError::new(
+                        a.span,
+                        "`drop()` takes no arguments; write `if (cond) drop()`",
+                    ));
                 }
                 out.push(Stmt::Drop(span));
             }
@@ -840,21 +824,20 @@ impl<'s> Parser<'s> {
                         },
                     ] => (field, *keep),
                     [_, keep] => {
-                        return Err(ParseError {
-                            span: keep.span,
-                            message: format!(
+                        return Err(ParseError::new(
+                            keep.span,
+                            format!(
                                 "`unroll`'s second argument is `true` or `false`, found `{}`",
                                 keep.span.slice(self.src)
                             ),
-                        });
+                        ));
                     }
                     _ => {
-                        return Err(ParseError {
+                        return Err(ParseError::new(
                             span,
-                            message: "`unroll` takes a name, then optionally `true` or `false`: `unroll(field)`, \
-                                      `unroll(field, true)`"
-                                .into(),
-                        });
+                            "`unroll` takes a name, then optionally `true` or `false`: `unroll(field)`, \
+                             `unroll(field, true)`",
+                        ));
                     }
                 };
                 let field = self.name_arg(field, "unroll")?;
@@ -862,10 +845,7 @@ impl<'s> Parser<'s> {
             }
             "move" => {
                 let [from, to] = args.as_slice() else {
-                    return Err(ParseError {
-                        span,
-                        message: "`move` takes two names: `move(from, to)`".into(),
-                    });
+                    return Err(ParseError::new(span, "`move` takes two names: `move(from, to)`"));
                 };
                 let (from_name, to_name) = (self.name_arg(from, "move")?, self.name_arg(to, "move")?);
                 self.temps += 1;
@@ -880,13 +860,13 @@ impl<'s> Parser<'s> {
     fn name_arg(&self, arg: &Expr, what: &str) -> Result<String, ParseError> {
         match &arg.kind {
             ExprKind::Field(name) => Ok(name.clone()),
-            _ => Err(ParseError {
-                span: arg.span,
-                message: format!(
+            _ => Err(ParseError::new(
+                arg.span,
+                format!(
                     "`{what}` takes names; `{}` is not one (write `a.b` or `$[\"a b\"]`)",
                     arg.span.slice(self.src)
                 ),
-            }),
+            )),
         }
     }
 
@@ -935,27 +915,13 @@ impl<'s> Parser<'s> {
         if !self.eat_punct(Punct::LParen) {
             return Ok((None, Vec::new(), self.stmt_block()?));
         }
-        let var = match self.advance() {
-            Spanned {
-                token: Token::Ident(n),
+        let (name, span) = self.expect_name("a name in `catch (name)`")?;
+        if name.contains('.') || name == tree::ROOT {
+            return Err(ParseError::new(
                 span,
-            } if !n.contains('.') && n != "$" => (n, span),
-            Spanned {
-                token: Token::Ident(n),
-                span,
-            } => {
-                return Err(ParseError {
-                    span,
-                    message: format!("`catch` binds a plain name, found `{n}`"),
-                });
-            }
-            s => {
-                return Err(ParseError {
-                    span: s.span,
-                    message: "expected a name in `catch (name)`".into(),
-                });
-            }
-        };
+                format!("`catch` binds a plain name, found `{name}`"),
+            ));
+        }
         let mut kinds = Vec::new();
         if self.eat_punct(Punct::Colon) {
             loop {
@@ -966,10 +932,10 @@ impl<'s> Parser<'s> {
             }
         }
         self.expect_punct(Punct::RParen, "`)` after the `catch` name")?;
-        self.catches.push(var.0.clone());
+        self.catches.push(name.clone());
         let body = self.stmt_block();
         self.catches.pop();
-        Ok((Some(var), kinds, body?))
+        Ok((Some((name, span)), kinds, body?))
     }
 
     /// The position in `ExceptionKind::KINDS` of one kind a typed `catch` names.
@@ -991,10 +957,10 @@ impl<'s> Parser<'s> {
             .filter(|(_, c)| c.caught())
             .map(|(n, _)| format!("`{n}`"))
             .collect();
-        Err(ParseError {
-            span: s.span,
-            message: format!("{message}; a `catch` takes {}", kinds.join(", ")),
-        })
+        Err(ParseError::new(
+            s.span,
+            format!("{message}; a `catch` takes {}", kinds.join(", ")),
+        ))
     }
 
     /// `throw e`: `e` must be a name a `catch` around it binds.
@@ -1003,13 +969,13 @@ impl<'s> Parser<'s> {
         let s = self.advance();
         match s.token {
             Token::Ident(n) if self.catches.contains(&n) => Ok(Stmt::Throw(Expr::new(s.span, ExprKind::Field(n)))),
-            Token::Ident(n) => Err(ParseError {
-                span: s.span,
-                message: format!(
-                    "`throw {n}`: `throw` takes only the name a `catch` around it binds, and raises that exception \
-                     again; `{n}` is not one"
+            Token::Ident(n) => Err(ParseError::new(
+                s.span,
+                format!(
+                    "`throw {n}`: `throw` can only re-raise an exception bound by an enclosing `catch`; `{n}` is \
+                     not one"
                 ),
-            }),
+            )),
             _ => unreachable!("`stmt_inner` reads `throw` before a name"),
         }
     }
@@ -1075,16 +1041,13 @@ impl<'s> Parser<'s> {
             let label_span = self.peek_span();
             self.shape.case_labels.push(label_span.start);
             if seen_default {
-                return Err(ParseError {
-                    span: label_span,
-                    message: "`default` must be the last case of a `switch`".into(),
-                });
+                return Err(ParseError::new(
+                    label_span,
+                    "`default` must be the last case of a `switch`",
+                ));
             }
             if let Some(span) = running_on.take() {
-                return Err(ParseError {
-                    span,
-                    message: runs_on_message(span.slice(self.src).trim()),
-                });
+                return Err(ParseError::new(span, runs_on_message(span.slice(self.src).trim())));
             }
             let label = if self.at_case_label() {
                 self.advance(); // `case`
@@ -1139,11 +1102,7 @@ impl<'s> Parser<'s> {
 
     /// `case` starting a label: the name, unless what follows it writes to a field named `case`.
     fn at_case_label(&self) -> bool {
-        self.at_word("case")
-            && !matches!(
-                self.peek_next(),
-                Token::Punct(Punct::Colon | Punct::Assign | Punct::AssignOp(_) | Punct::PlusPlus | Punct::MinusMinus)
-            )
+        self.at_word("case") && !self.peek_next().assigns()
     }
 
     /// `default:`. Inside a `switch` this is the label, never the declaration of a field named `default`.
@@ -1175,10 +1134,7 @@ impl<'s> Parser<'s> {
                 Stmt::Leave { to: Region::Loop, span } => Some(*span),
                 _ => None,
             }) {
-                return Err(ParseError {
-                    span,
-                    message: BREAK_ENDS_A_CASE.into(),
-                });
+                return Err(ParseError::new(span, BREAK_ENDS_A_CASE));
             }
             while self.eat_punct(Punct::Semi) {}
         }
@@ -1195,7 +1151,7 @@ impl<'s> Parser<'s> {
         }
         self.expect_punct(Punct::LParen, "`(` after the function name")?;
         let mut function = self.params()?;
-        function.ret = self.return_type()?;
+        function.ret = self.annotation()?;
         function.body = self.function_body()?;
         Ok(Stmt::Function {
             name,
@@ -1213,43 +1169,25 @@ impl<'s> Parser<'s> {
             body: Vec::new(),
         };
         self.list(Punct::RParen, "`)` to close the parameter list", |p| {
-            let (param, span) = match p.advance() {
-                Spanned {
-                    token: Token::Ident(param),
-                    span,
-                } => (param, span),
-                s => {
-                    return Err(ParseError {
-                        span: s.span,
-                        message: "expected a parameter name".into(),
-                    });
-                }
-            };
+            let (param, span) = p.expect_name("a parameter name")?;
             if param.contains('.') || param == tree::ROOT {
-                return Err(ParseError {
+                return Err(ParseError::new(
                     span,
-                    message: format!("a parameter is a plain name, found `{param}`"),
-                });
+                    format!("a parameter is a plain name, found `{param}`"),
+                ));
             }
             if f.param_names().any(|n| *n == param) {
-                return Err(ParseError {
-                    span,
-                    message: format!("duplicate parameter `{param}`"),
-                });
+                return Err(ParseError::new(span, format!("duplicate parameter `{param}`")));
             }
-            let ty = if p.eat_punct(Punct::Colon) {
-                Some(p.type_expr()?)
-            } else {
-                None
-            };
+            let ty = p.annotation()?;
             f.params.push(Parameter { name: param, span, ty });
             Ok(())
         })?;
         Ok(f)
     }
 
-    /// The `: type` after a parameter list, where one is written.
-    fn return_type(&mut self) -> Result<Option<DataType>, ParseError> {
+    /// The `: type` after a name or a parameter list, where one is written.
+    fn annotation(&mut self) -> Result<Option<DataType>, ParseError> {
         if !self.eat_punct(Punct::Colon) {
             return Ok(None);
         }
@@ -1350,12 +1288,11 @@ impl<'s> Parser<'s> {
                         span,
                     } => (span, vec![n]),
                     s => {
-                        return Err(ParseError {
-                            span: s.span,
-                            message: "expected a field name in an object type: a name, or a string for a key that \
-                                      holds a dot"
-                                .into(),
-                        });
+                        return Err(ParseError::new(
+                            s.span,
+                            "expected a field name in an object type: a name, or a string for a key that \
+                             holds a dot",
+                        ));
                     }
                 };
                 p.expect_punct(Punct::Colon, "`:` after the field name")?;
@@ -1366,16 +1303,10 @@ impl<'s> Parser<'s> {
             })?;
             return object_type(entries, open);
         }
-        let (name, span) = match self.peek() {
-            Token::Ident(_) => match self.advance() {
-                Spanned {
-                    token: Token::Ident(n),
-                    span,
-                } => (n, span),
-                _ => unreachable!("peeked an identifier"),
-            },
-            _ => return Err(self.error(format!("expected a type, found {}", self.describe()))),
+        let Token::Ident(name) = self.peek().clone() else {
+            return Err(self.error(format!("expected a type, found {}", self.describe())));
         };
+        let span = self.advance().span;
         Ok(match name.as_str() {
             "bool" => DataType::Bool,
             "i64" => DataType::I64,
@@ -1392,13 +1323,13 @@ impl<'s> Parser<'s> {
             }
             "variant" => DataType::Variant,
             other => {
-                return Err(ParseError {
+                return Err(ParseError::new(
                     span,
-                    message: format!(
+                    format!(
                         "unknown type `{other}` (expected bool, i64, f64, datetime, duration, str, bytes, variant, \
                          array<T> or {{name: T, ...}})"
                     ),
-                });
+                ));
             }
         })
     }
@@ -1465,17 +1396,10 @@ impl<'s> Parser<'s> {
         if var.contains('.') {
             return Err(self.error(format!("a loop variable's name cannot be dotted: `{var}`")));
         }
-        match self.advance() {
-            Spanned {
-                token: Token::Ident(s), ..
-            } if s == "of" => {}
-            s => {
-                return Err(ParseError {
-                    span: s.span,
-                    message: "expected `of` in `for (let var of iterable)`".into(),
-                });
-            }
+        if !self.at_word("of") {
+            return Err(self.error("expected `of` in `for (let var of iterable)`"));
         }
+        self.advance();
         let iterable = self.expr_bp(0)?;
         self.expect_punct(Punct::RParen, "`)` after `for...of` iterable")?;
         let body = self.stmt_block()?;
@@ -1736,7 +1660,7 @@ impl<'s> Parser<'s> {
         let at = self.pos;
         let mark = self.shape.mark();
         self.advance(); // `(`
-        let head = match (self.params(), self.return_type()) {
+        let head = match (self.params(), self.annotation()) {
             (Ok(f), Ok(ret)) if self.peek() == &Token::Punct(Punct::FatArrow) => Some(Function { ret, ..f }),
             _ => None,
         };
@@ -1749,19 +1673,21 @@ impl<'s> Parser<'s> {
 
     fn atom(&mut self) -> Result<Expr, ParseError> {
         let sp = self.peek_span();
-        match self.peek().clone() {
-            Token::Int(v) => {
-                self.advance();
-                Ok(Expr::new(sp, ExprKind::Literal(Value::I64(v))))
-            }
-            Token::Float(v) => {
-                self.advance();
-                Ok(Expr::new(sp, ExprKind::Literal(Value::F64(v))))
-            }
-            Token::Str(s) => {
-                self.advance();
-                Ok(Expr::new(sp, ExprKind::Literal(Value::Str(s))))
-            }
+        let token = self.peek().clone();
+        let literal = match &token {
+            Token::Int(v) => Some(Value::I64(*v)),
+            Token::Float(v) => Some(Value::F64(*v)),
+            Token::Str(s) => Some(Value::Str(s.clone())),
+            Token::Keyword(Keyword::True) => Some(Value::Bool(true)),
+            Token::Keyword(Keyword::False) => Some(Value::Bool(false)),
+            Token::Keyword(Keyword::Null) => Some(Value::Null),
+            _ => None,
+        };
+        if let Some(value) = literal {
+            self.advance();
+            return Ok(Expr::new(sp, ExprKind::Literal(value)));
+        }
+        match token {
             Token::Template(parts) => {
                 self.advance();
                 self.template(parts, sp)
@@ -1791,10 +1717,10 @@ impl<'s> Parser<'s> {
                 }
                 if self.peek() == &Token::Punct(Punct::FatArrow) {
                     if name.contains('.') || name == tree::ROOT {
-                        return Err(ParseError {
-                            span: sp,
-                            message: format!("a parameter is a plain name, found `{name}`"),
-                        });
+                        return Err(ParseError::new(
+                            sp,
+                            format!("a parameter is a plain name, found `{name}`"),
+                        ));
                     }
                     return self.arrow(
                         Function {
@@ -1810,18 +1736,6 @@ impl<'s> Parser<'s> {
                     );
                 }
                 Ok(Expr::new(sp, ExprKind::Field(name)))
-            }
-            Token::Keyword(Keyword::True) => {
-                self.advance();
-                Ok(Expr::new(sp, ExprKind::Literal(Value::Bool(true))))
-            }
-            Token::Keyword(Keyword::False) => {
-                self.advance();
-                Ok(Expr::new(sp, ExprKind::Literal(Value::Bool(false))))
-            }
-            Token::Keyword(Keyword::Null) => {
-                self.advance();
-                Ok(Expr::new(sp, ExprKind::Literal(Value::Null)))
             }
             Token::Punct(Punct::LParen) => {
                 if let Some(head) = self.arrow_head() {
@@ -1853,10 +1767,7 @@ impl<'s> Parser<'s> {
                             token: Token::Str(s), ..
                         } => (tree::spell(&s).into_owned(), None),
                         s => {
-                            return Err(ParseError {
-                                span: s.span,
-                                message: "object keys must be names or strings".into(),
-                            });
+                            return Err(ParseError::new(s.span, "object keys must be names or strings"));
                         }
                     };
                     // `{level}` is `{level: level}`, for a plain name only, as in TypeScript: not `a.b`, nor `$.a`,
@@ -1927,6 +1838,36 @@ pub(crate) fn index_of(base: Expr, index: Expr, span: Span) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_parameter_a_catch_and_a_loop_variable_are_plain_names() {
+        for (src, message) in [
+            (
+                "function f(a.b) { return 1; }",
+                "a parameter is a plain name, found `a.b`",
+            ),
+            ("function f(1) { return 1; }", "expected a parameter name"),
+            ("function f(a, a) { return 1; }", "duplicate parameter `a`"),
+            (
+                "try { x = 1; } catch (e.f) { y = 1; }",
+                "`catch` binds a plain name, found `e.f`",
+            ),
+            (
+                "try { x = 1; } catch ($) { y = 1; }",
+                "`catch` binds a plain name, found `$`",
+            ),
+            (
+                "try { x = 1; } catch (1) { y = 1; }",
+                "expected a name in `catch (name)`",
+            ),
+            (
+                "for (let a.b of c) { y = 1; }",
+                "a loop variable's name cannot be dotted: `a.b`",
+            ),
+        ] {
+            assert_eq!(parse_block(src).unwrap_err().message, message, "{src}");
+        }
+    }
 
     /// A type reads back as it is spelled, whatever it nests.
     #[test]

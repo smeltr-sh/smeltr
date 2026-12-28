@@ -600,9 +600,9 @@
   /** What opened the menu, so a keyboard close hands focus back to it rather than to the page. */
   let trigger: HTMLElement | null = null;
 
-  function openMenu(m: Menu, at: DOMRect, opener?: HTMLElement) {
-    if (opener) trigger = opener;
-    menu = { ...m, at };
+  function openMenu(m: Menu, by: HTMLElement | DOMRect) {
+    if (by instanceof HTMLElement) trigger = by;
+    menu = { ...m, at: by instanceof HTMLElement ? by.getBoundingClientRect() : by };
     void tick().then(() => {
       if (!menuEl || !menu) return;
       // A menu with nothing to choose takes focus itself, so focus can leave it and close it.
@@ -873,12 +873,7 @@
         class="ib"
         aria-label="more"
         title="more"
-        onclick={(e) =>
-          openMenu(
-            { kind: 'pipe', route },
-            e.currentTarget.getBoundingClientRect(),
-            e.currentTarget,
-          )}>&#8943;</button
+        onclick={(e) => openMenu({ kind: 'pipe', route }, e.currentTarget)}>&#8943;</button
       >
     {/if}
     {#if !line}
@@ -887,8 +882,7 @@
         class="sock sock-out"
         aria-label="drag to a destination, or click to choose"
         use:wire={fromBox(`p:${i}`, route)}
-        onclick={(e) =>
-          openMenu({ kind: 'to', route }, e.currentTarget.getBoundingClientRect(), e.currentTarget)}
+        onclick={(e) => openMenu({ kind: 'to', route }, e.currentTarget)}
       ></button>
     {/if}
   </div>
@@ -924,12 +918,7 @@
         class="sock sock-out"
         aria-label="drag to a destination, or click to choose"
         use:wire={fromBox(`w:${i}:${k}`, route, rule)}
-        onclick={(e) =>
-          openMenu(
-            { kind: 'to', route, rule },
-            e.currentTarget.getBoundingClientRect(),
-            e.currentTarget,
-          )}
+        onclick={(e) => openMenu({ kind: 'to', route, rule }, e.currentTarget)}
       ></button>
     {/if}
   </div>
@@ -964,12 +953,7 @@
           class="sock sock-in"
           aria-label="choose what sends to {dest}"
           use:wire={fromPill(spot, false)}
-          onclick={(e) =>
-            openMenu(
-              { kind: 'from', spot },
-              e.currentTarget.getBoundingClientRect(),
-              e.currentTarget,
-            )}
+          onclick={(e) => openMenu({ kind: 'from', spot }, e.currentTarget)}
         ></button>
       {/if}
       <PickOrNew
@@ -987,12 +971,7 @@
           class="ib"
           aria-label="more"
           title="more"
-          onclick={(e) =>
-            openMenu(
-              { kind: 'dest', spot },
-              e.currentTarget.getBoundingClientRect(),
-              e.currentTarget,
-            )}>&#8943;</button
+          onclick={(e) => openMenu({ kind: 'dest', spot }, e.currentTarget)}>&#8943;</button
         >
       {:else if !readOnly}
         <CrossButton removes label="stop sending to {dest}" onclick={() => setPill(spot)} />
@@ -1019,12 +998,7 @@
     class="ghost newdest"
     class:over={overKey === 'add'}
     data-drop="add"
-    onclick={(e) =>
-      openMenu(
-        { kind: 'add', then: arrive },
-        e.currentTarget.getBoundingClientRect(),
-        e.currentTarget,
-      )}>+ destination</button
+    onclick={(e) => openMenu({ kind: 'add', then: arrive }, e.currentTarget)}>+ destination</button
   >
 {/snippet}
 
@@ -1091,11 +1065,7 @@
         >{/if}
       <span class="lbl" style:grid-row="1" style:grid-column="5"
         >destination {@render addButton('add a destination', (e) =>
-          openMenu(
-            { kind: 'add', then: arrive },
-            e.currentTarget.getBoundingClientRect(),
-            e.currentTarget,
-          ),
+          openMenu({ kind: 'add', then: arrive }, e.currentTarget),
         )}</span
       >
       <div class="cell" style:grid-row="2" style:grid-column="1">{@render sourceBox()}</div>
@@ -1162,11 +1132,7 @@
 
       <span class="lbl" style:grid-row="5"
         >destination {@render addButton('add a destination', (e) =>
-          openMenu(
-            { kind: 'add', then: arrive },
-            e.currentTarget.getBoundingClientRect(),
-            e.currentTarget,
-          ),
+          openMenu({ kind: 'add', then: arrive }, e.currentTarget),
         )}</span
       >
       <div class="cell span pills" style:grid-row="5">

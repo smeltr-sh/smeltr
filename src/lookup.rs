@@ -588,7 +588,7 @@ impl<'a> View<'a> {
             }
             MatchKind::Cidr => {
                 scratch.clear();
-                match crate::ops::netops::parse_ip(key.as_bytes()) {
+                match crate::ops::netops::parse_ip(key) {
                     Some(IpAddr::V4(a)) => trie_hits(self.v4, u128::from(u32::from(a)) << 96, 32, scratch),
                     Some(IpAddr::V6(a)) => trie_hits(self.v6, u128::from(a), 128, scratch),
                     None => return,
@@ -717,6 +717,12 @@ fn index(
     Ok(pack(match_kind, key, width, rows, text.len(), sections))
 }
 
+/// The limit the `regex` crate puts on one thread's cache for matching a regex table. The cache can take up to twice
+/// this, because the crate does not count the spare room in its lists. Patterns that need more fall back to a search
+/// many times slower, and a thousand can outgrow the crate's default of 2 MiB. The cache grows only as the text being
+/// matched needs it. `worker::memory::fit` does not count it.
+const REGEX_CACHE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+
 /// A regex table's set, row `i`'s key as pattern `i`.
 fn regex_set(view: &View<'_>) -> Result<RegexSet, LookupError> {
     let patterns: Vec<&str> = (0..view.same_key.len())
@@ -725,6 +731,7 @@ fn regex_set(view: &View<'_>) -> Result<RegexSet, LookupError> {
     // Each pattern may be as large as one compiled alone.
     RegexSetBuilder::new(&patterns)
         .size_limit(patterns.len().max(1).saturating_mul(10 << 20))
+        .dfa_size_limit(REGEX_CACHE_BYTES)
         .build()
         .map_err(|e| {
             // The set says what failed, not which row; only a failure goes back over the rows to name it.
@@ -930,8 +937,8 @@ fn stringify_key(col: &Column, row: usize) -> Option<Cow<'_, str>> {
         }
         // Borrowed: a `Str` column always holds text.
         DataType::Str => {
-            let v = col.var().ok()?;
-            v.validity.is_valid(row).then(|| String::from_utf8_lossy(v.get(row)))
+            let v = col.str().ok()?;
+            v.validity.is_valid(row).then(|| Cow::Borrowed(v.get(row)))
         }
         // As bytes are spelled everywhere they become text.
         DataType::Bytes => {
@@ -1101,7 +1108,7 @@ pub(crate) fn run(
             Table::Mmdb(m) => {
                 let record = key
                     .as_deref()
-                    .and_then(|k| crate::ops::netops::parse_ip(k.as_bytes()))
+                    .and_then(crate::ops::netops::parse_ip)
                     .and_then(|ip| m.find(ip));
                 let values: Option<&Vec<Option<String>>> = record.map(|record| {
                     let offset = record.offset().expect("a found record has data");
@@ -1638,6 +1645,51 @@ mod tests {
         run_on(&table, Best, &[("agent", out_slot, None)], &mut batch, &mut pool);
         assert_eq!(batch.peek(out_slot).var().unwrap().get(0), b"Chrome Mobile");
         batch.reclaim(&mut pool);
+    }
+
+    /// A thousand patterns with `.*` outgrow the `regex` crate's default cache, and then matching the same keys again
+    /// takes about as long as the first time. With room to remember them, it takes a small fraction of that time.
+    #[test]
+    fn a_large_regex_table_matches_known_keys_from_its_cache() {
+        const KEYS: usize = 200;
+        let rows = (0..1000)
+            .map(|i| vec![format!(".*value{i}x.*"), format!("owner{i}")])
+            .collect();
+        let table = RowTable::build(vec!["pat".into(), "owner".into()], rows, "pat", MatchKind::Regex).unwrap();
+        let table = std::sync::Arc::new(Table::Row(table));
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let keys: Vec<String> = (0..KEYS)
+            .map(|i| format!("{:x} value{i}x {:x}", rng.next_u64(), rng.next_u64()))
+            .collect();
+        let out_slot: SlotId = SlotId::at(raw_layout().len());
+        let pass = || {
+            let mut pool = BufferPool::new();
+            let mut batch = Batch::new(&layout_with_extra(2), KEYS, 0);
+            seed_str_slot(
+                &mut pool,
+                &mut batch,
+                SLOT_RAW,
+                &keys.iter().map(|k| Some(&**k)).collect::<Vec<_>>(),
+            );
+            let start = std::time::Instant::now();
+            run_on(&table, Best, &[("owner", out_slot, None)], &mut batch, &mut pool);
+            let took = start.elapsed();
+            for i in 0..KEYS {
+                assert_eq!(
+                    batch.peek(out_slot).var().unwrap().get(i),
+                    format!("owner{i}").as_bytes()
+                );
+            }
+            batch.reclaim(&mut pool);
+            took
+        };
+        let first = pass();
+        // The quickest of three, so another test taking the core for a moment does not count against it.
+        let later = (0..3).map(|_| pass()).min().unwrap();
+        assert!(
+            later * 10 < first,
+            "the first pass took {first:?}, a later one {later:?}"
+        );
     }
 
     // -- run: MMDB -------------------------------------------------------
