@@ -764,7 +764,8 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
             &mut cut_off,
             &mut backoff,
         );
-        // A sender that ended gave back its memory, and nothing else wakes a lane that waits for it.
+        // A sender that ended gave back its memory. This wakes a lane waiting for that memory at once, without it waiting
+        // for the next regular look at every lane.
         let senders_held_before = std::mem::replace(&mut senders_held, queue.senders_held());
         if senders_held < senders_held_before {
             queue.wake_for_room();

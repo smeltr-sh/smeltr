@@ -49,7 +49,8 @@ pub trait Sender: Send + 'static {
 const IDLE: Duration = Duration::from_millis(100);
 
 /// How long an extra sender waits for a job before it ends. About every 10 seconds, pacing halves what a destination is
-/// sent for at least 200 ms. The wait is longer than that, so a sender does not end then only to connect again.
+/// sent, for at least 200 ms and at least one round trip. The wait is longer than that unless round trips are slow, so a
+/// sender seldom ends then only to connect again.
 const EXTRA_IDLE: Duration = Duration::from_secs(1);
 
 /// Jobs waiting for a sender.
@@ -249,7 +250,6 @@ impl<S: Sender> Pool<S> {
     /// its batch's completion, naming what did not land.
     pub fn poll(&self) -> Result<Vec<BatchCompletion>, IoError> {
         let mut pool = self.state.lock();
-        // Read before the answers are taken, so none a sender gave before it stopped is missed.
         let stopped = pool.handles.iter().all(JoinHandle::is_finished);
         pool.take_arrived();
         if stopped {
