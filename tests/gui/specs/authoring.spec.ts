@@ -1699,6 +1699,7 @@ test('A1: a capture of a Kafka source starts where it is asked to', async ({
   const from = dialog.getByLabel(/^from/);
   const chosen = await from.inputValue();
   await from.fill('');
+  await from.blur();
   await expect(from, 'a cleared time shows the time still sent').toHaveValue(chosen);
   await admin.screenshot({ path: test.info().outputPath('capture-start-cleared-time.png') });
   await dialog.getByRole('combobox', { name: /^Start at/ }).selectOption('earliest');
