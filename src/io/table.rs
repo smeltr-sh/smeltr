@@ -663,19 +663,25 @@ pub(crate) fn takes_leaf(t: &DataType, own: impl FnOnce(&DataType) -> bool, narr
 /// The comment for the column at `path`: the description `schemas` give its field, on one line. None when they give
 /// none.
 pub(crate) fn comment(schemas: &[Arc<crate::schema::Schema>], path: &str) -> Option<String> {
-    let words: Vec<&str> = crate::schema::description(schemas, path)?.split_whitespace().collect();
-    Some(words.join(" "))
+    one_line(crate::schema::description(schemas, path)?)
 }
 
-/// Logs whether `destination` gave `table`'s columns comments. Records are written with or without them.
+/// `description` as a comment, on one line. None when it is blank.
+pub(crate) fn one_line(description: &str) -> Option<String> {
+    let words: Vec<&str> = description.split_whitespace().collect();
+    let text = words.join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
+/// Logs whether `destination` gave `table` or its columns comments. Records are written with or without them.
 pub(crate) fn log_commented(destination: &str, table: &str, commented: Result<bool, String>) {
     match commented {
         Ok(true) => {
-            tracing::info!(name: "column_comments_added", target: "destinations", destination, table, "a table's columns without a comment were given the descriptions in the pipeline's schemas")
+            tracing::info!(name: "comments_added", target: "destinations", destination, table, "descriptions from the pipeline were added as comments to a table or its columns")
         }
         Ok(false) => {}
         Err(why) => {
-            tracing::warn!(name: "column_comments_not_added", target: "destinations", destination, table, error = %why, "a table's columns could not be given comments; the destination tries again when it next opens the table")
+            tracing::warn!(name: "comments_not_added", target: "destinations", destination, table, error = %why, "comments could not be added to a table or its columns; the destination tries again when it next opens the table")
         }
     }
 }
@@ -1179,6 +1185,14 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// A comment is one line, however long. A blank description makes none.
+    #[test]
+    fn a_description_is_put_on_one_line() {
+        assert_eq!(one_line("two\n  lines ").as_deref(), Some("two lines"));
+        assert_eq!(one_line(&"é".repeat(300)), Some("é".repeat(300)));
+        assert_eq!(one_line(" \n "), None);
+    }
+
     /// One or two schemas that each describe some of `record`'s fields, at any depth, in the kinds of text a person
     /// writes: blank, on several lines, or long.
     pub(crate) fn describing_some(rng: &mut Rng, record: &DataType) -> Vec<Arc<crate::schema::Schema>> {
@@ -1218,6 +1232,20 @@ pub(crate) mod tests {
                 crate::schema::tests::describing(&rows)
             })
             .collect()
+    }
+
+    /// Whether `after` is the comment a table should have, when its comment was `before` and its rows gave `comment`.
+    /// An empty string stands for no comment.
+    pub(crate) fn table_as_described(comment: Option<&str>, before: &str, after: &str) -> Result<(), String> {
+        let expected = if before.is_empty() {
+            comment.unwrap_or_default()
+        } else {
+            before
+        };
+        match after == expected {
+            true => Ok(()),
+            false => Err(format!("the table's comment is {after:?}, not {expected:?}")),
+        }
     }
 
     /// Whether `after`, each column's comment by its path, is `before` once `schemas` gave the columns without a

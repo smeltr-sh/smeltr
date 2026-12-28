@@ -376,6 +376,8 @@ pub struct Plan {
     pub placement_slots: [Option<SlotId>; Placement::ALL.len()],
     /// `__destination.id`'s final slot, if the pipeline binds it.
     pub id_out_slot: Option<SlotId>,
+    /// `__destination.tableDescription`'s final slot, if the pipeline binds it.
+    pub table_description_slot: Option<SlotId>,
     /// Each `ColumnList`'s final slot, in `ColumnList::ALL` order, if the pipeline binds it.
     pub column_list_slots: [Option<SlotId>; ColumnList::ALL.len()],
     /// Whether any instruction reads the source's metadata field `i`; the runtime skips building that column otherwise.
@@ -731,6 +733,7 @@ pub(crate) fn compile_steps(
         id_label: p.id.to_string(),
         placement_slots: Placement::ALL.map(|p| c.syms.lookup(p.field())),
         id_out_slot: c.syms.lookup(crate::plan::fields::DOC_ID),
+        table_description_slot: c.syms.lookup(crate::plan::fields::TABLE_DESCRIPTION),
         column_list_slots: ColumnList::ALL.map(|list| c.syms.lookup(list.field())),
         slot_layout: c.syms.layout,
         instrs: c.instrs,

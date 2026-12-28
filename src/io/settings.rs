@@ -801,6 +801,8 @@ pub struct IcebergDestinationConfig {
     pub count_distinct_values: bool,
     /// What the rows a table is opened for list for it. Set as a table is opened, as its name is.
     pub listed: ListedColumns,
+    /// The comment those rows give it, if any.
+    pub comment: Option<String>,
 }
 
 /// What a table destination may change of its table. When the table needs a change the destination may not make, the
@@ -810,8 +812,8 @@ pub struct TableChanges {
     /// Whether the destination creates the table from the route's record when the table is missing.
     pub auto_create: bool,
     /// Whether the destination adds what an existing table lacks: a column for each field of the record, the sort
-    /// order, and for Iceberg the bloom filters its rows name. It also decides whether the destination adds column
-    /// comments to any table.
+    /// order, and for Iceberg the bloom filters its rows name. It also decides whether the destination adds comments
+    /// to any table and its columns.
     pub evolve_schema: bool,
     /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
     /// table's old log entries, and either table's orphan files.
@@ -852,6 +854,8 @@ pub struct DeltaDestinationConfig {
     pub changes: TableChanges,
     /// What the rows a table is opened for list for it. Set as a table is opened, as its name is.
     pub listed: ListedColumns,
+    /// The comment those rows give it, if any.
+    pub comment: Option<String>,
 }
 
 /// A table source: the rows of the table `T` says, and then of each commit to it.

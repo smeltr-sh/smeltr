@@ -59,7 +59,7 @@ use crate::io::parquet::{Chunk, Columns};
 use crate::io::sort::curve::{self, tests::property_for};
 use crate::io::sort::{SortKey, SortOrder, Sorter};
 use crate::io::table::TableKey;
-use crate::io::table::tests::{as_described, describing_some};
+use crate::io::table::tests::{as_described, describing_some, table_as_described};
 use crate::io::writers::{WriterId, file_id_at, started};
 use crate::plan::config::OtherKeys;
 
@@ -94,6 +94,9 @@ const COVERED: &[&str] = &[
     "evolve schema off",
     "evolve schema refused",
     "comments given",
+    "table comment given",
+    "table comment kept",
+    "other table comment",
     "comments given again",
     "comments with evolve schema off",
     "other comment",
@@ -1942,6 +1945,9 @@ fn run(seed: u64) -> Result<(), String> {
         true => describing_some(&mut comments, &record),
         false => Vec::new(),
     };
+    let comment = Rng::seeded(comments.0.rotate_left(11))
+        .chance(2)
+        .then(|| "Rows of one kind".to_string());
     let table = Table::new();
     let log = table.log();
     let mut workers = Rng::seeded(seed.rotate_left(29));
@@ -1965,6 +1971,7 @@ fn run(seed: u64) -> Result<(), String> {
                 sort_order,
                 ..ListedColumns::default()
             },
+            comment,
             ..config(&[])
         },
         committer: None,
@@ -2202,7 +2209,10 @@ impl Run {
             Ok(_) => return Err("a new key added its column with evolve schema off".into()),
             Err(why) if no_max && why.contains("lacks `delta.columnMapping.maxColumnId`") => {}
             // Another writer's change refuses any row first.
-            Err(why) if why.starts_with("another ") => {}
+            Err(why)
+                if why.starts_with("another ")
+                    || (self.dropped.as_ref())
+                        .is_some_and(|f| why.contains(&format!("partitioned by {}, which is no column", f.name))) => {}
             Err(why) => return Err(format!("a new key was refused: {why}")),
         }
         self.harvest()
@@ -2627,17 +2637,18 @@ impl Run {
             .collect())
     }
 
-    /// Gives the open table's columns the descriptions of the pipeline's schemas, as the destination does after each
-    /// opening.
+    /// Gives the open table its rows' comment and its columns the descriptions of the pipeline's schemas, as the
+    /// destination does after each opening.
     fn describe(&mut self) -> Result<(), String> {
         let (before, had) = (self.latest(), self.column_comments()?);
+        let table_had = self.load()?.metadata.description.unwrap_or_default();
         let committer = self.committer.as_mut().expect("the table is open");
         committer.describe(&self.schemas);
         self.harvest()?;
         let has = self.column_comments()?;
         if !self.config.changes.evolve_schema {
             if self.latest() != before {
-                return Err("the writer gave columns comments with evolve schema off".into());
+                return Err("the writer gave comments with evolve schema off".into());
             }
             if !self.schemas.is_empty() {
                 reach("comments with evolve schema off");
@@ -2646,6 +2657,13 @@ impl Run {
         }
         // The destination commits again after a fault, so every comment is there.
         as_described(&self.schemas, &had, &has)?;
+        let table_has = self.load()?.metadata.description.unwrap_or_default();
+        table_as_described(self.config.comment.as_deref(), &table_had, &table_has)?;
+        if table_has != table_had {
+            reach("table comment given");
+        } else if table_has == "another writer's" && self.config.comment.is_some() {
+            reach("table comment kept");
+        }
         if has != had {
             reach("comments given");
             if std::mem::take(&mut self.cleared) {
@@ -3097,6 +3115,13 @@ impl Run {
                         reach("other comment cleared");
                         self.cleared |= comments.remove("comment").is_some();
                     }
+                }
+                // The table's comment changes in this same commit, drawn from a copy of the random stream, so each seed
+                // still makes the same commits by other writers.
+                let mut table = Rng::seeded(self.comments.0.rotate_left(11));
+                if self.config.comment.is_some() && table.chance(2) {
+                    reach("other table comment");
+                    metadata.description = table.chance(2).then(|| "another writer's".into());
                 }
                 metadata.schema_string = schema.to_json();
                 lines.push(json!({"metaData": metadata}));

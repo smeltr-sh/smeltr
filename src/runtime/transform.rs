@@ -1329,6 +1329,7 @@ impl Transform {
                         unfit,
                         placement,
                         doc_id,
+                        table_description: row.table_description.clone(),
                         listed: row.listed.clone(),
                         key: None,
                         salvaged: false,
