@@ -606,7 +606,7 @@
     void tick().then(() => {
       if (!menuEl || !menu) return;
       // A menu with nothing to choose takes focus itself, so focus can leave it and close it.
-      (menuEl.querySelector<HTMLElement>('button') ?? menuEl).focus();
+      (menuEl.querySelector<HTMLElement>('button, input:enabled') ?? menuEl).focus();
     });
   }
   function closeMenu(restoreFocus = false) {
@@ -1292,31 +1292,27 @@
     {:else if menu.kind === 'move'}
       {@const route = menu.route}
       <span class="menu-note">move to source</span>
-      {#each sourceIds.filter((s) => s !== route.source) as s (s)}
-        <button
-          type="button"
-          onclick={() => {
-            const r = route;
-            closeMenu();
-            moveRoute(r, s);
-          }}
-        >
-          <span class="k"></span><span class="mono">{label(s)}</span>
-        </button>
-      {/each}
-      {#if onnewsource}
-        <hr />
-        <button
-          type="button"
-          onclick={() => {
+      <PickOrNew
+        label="move to source"
+        mono
+        value=""
+        choices={sourceIds.filter((s) => s !== route.source)}
+        choiceLabel={label}
+        placeholder={CHOOSE.source}
+        newLabel="+ New source…"
+        onnew={onnewsource &&
+          (() => {
+            // Read before the menu closes: `route` is the open menu's, and is gone with it.
             const r = route;
             closeMenu();
             onnewsource((s) => moveRoute(r, s));
-          }}
-        >
-          <span class="k">+</span>New source&hellip;
-        </button>
-      {/if}
+          })}
+        onpick={(s) => {
+          const r = route;
+          closeMenu();
+          moveRoute(r, s);
+        }}
+      />
     {:else if menu.kind === 'from'}
       {@const dest = menu.spot.dest}
       {@const at = menu.spot.at}
@@ -1345,37 +1341,29 @@
       {/each}
     {:else}
       {@const then = menu.then}
-      {@const choices = offCard(destinationIds, onCard)}
       <span class="menu-note">destinations not on this card</span>
-      {#each choices as d (d)}
-        <button
-          type="button"
-          onclick={() => {
-            bring(d);
-            then?.(d);
-            closeMenu(true);
-          }}
-        >
-          <span class="k"></span><span class="mono">{label(d)}</span>
-        </button>
-      {/each}
-      {#if choices.length === 0}
-        <span class="menu-note">every destination is on the card</span>
-      {/if}
-      {#if onnewdest}
-        <hr />
-        <button
-          type="button"
-          onclick={() => {
+      <PickOrNew
+        label="destinations not on this card"
+        mono
+        value=""
+        choices={offCard(destinationIds, onCard)}
+        choiceLabel={label}
+        placeholder="choose destination"
+        empty="every destination is on the card"
+        newLabel="+ New destination…"
+        onnew={onnewdest &&
+          (() => {
             // Read before the menu closes: `then` is the open menu's, and is gone with it.
             const wire = then;
             closeMenu(true);
             newDest(wire);
-          }}
-        >
-          <span class="k">+</span>New destination&hellip;
-        </button>
-      {/if}
+          })}
+        onpick={(d) => {
+          bring(d);
+          then?.(d);
+          closeMenu(true);
+        }}
+      />
     {/if}
   </div>
 {/if}
@@ -1751,6 +1739,9 @@
     font-size: var(--text-label);
     color: var(--ink);
     cursor: pointer;
+  }
+  .menu :global(.pick-or-new) {
+    width: 18rem;
   }
   .menu button:hover {
     background: var(--bg);

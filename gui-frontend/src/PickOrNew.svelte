@@ -4,10 +4,12 @@
 -->
 <script lang="ts">
   import SearchBox from './SearchBox.svelte';
+  import { finds } from './finds';
   let {
     value,
     choices,
     choiceLabel = (v) => v,
+    choiceSection,
     placeholder = '',
     none,
     newLabel,
@@ -15,6 +17,7 @@
     onpick,
     label,
     invalid = false,
+    disabled = false,
     empty = 'nothing to choose yet',
     mono = false,
     class: className,
@@ -22,6 +25,8 @@
     value: string;
     choices: string[];
     choiceLabel?: (v: string) => string;
+    /** The heading a choice is listed under. Choices under one heading are next to each other in `choices`. */
+    choiceSection?: (v: string) => string;
     /** The blank choice's text, shown while nothing is picked. */
     placeholder?: string;
     /** The text of a choice that picks nothing, offered in place of the placeholder and kept once something is
@@ -33,8 +38,9 @@
     onpick: (v: string) => void;
     /** The picker's name, for a screen reader, where no field label names it. */
     label?: string;
-    /** Marks the picker `aria-invalid` when its value would make the save refused. The caller draws the mark. */
+    /** Marks the picker when its value would make the save fail. */
     invalid?: boolean;
+    disabled?: boolean;
     /** Why there is nothing to choose, said in place of the placeholder while the picker has neither a choice nor
      * `onnew`, and is disabled. */
     empty?: string;
@@ -47,24 +53,26 @@
   /** No id is ever this, since it is not a word. */
   const NEW = '\u0000new';
   const id = $props.id();
+  let root: HTMLElement | undefined = $state();
 
-  let nothing = $derived(choices.length === 0 && !onnew);
+  let nothing = $derived(choices.length === 0 && !onnew && !value);
   /** What the box shows while no one types in it: the chosen item, or the label for choosing nothing. */
   let shown = $derived(value ? choiceLabel(value) : (none ?? ''));
   let query = $derived(shown);
   let items: Item[] = $derived.by(() => {
     // Text that differs from `shown` was typed by a person, and narrows the list.
-    const q = query === shown ? '' : query.trim().toLowerCase();
+    const typed = query === shown ? '' : query;
     const all = [
       ...(none !== undefined ? [{ value: '', text: none || placeholder }] : []),
-      ...choices.map((c) => ({ value: c, text: choiceLabel(c) })),
-    ].filter((c) => `${c.text}\n${c.value}`.toLowerCase().includes(q));
+      ...choices.map((c) => ({ value: c, text: choiceLabel(c), section: choiceSection?.(c) })),
+    ].filter((c) => finds(typed, `${c.text}\n${c.value}`));
     return onnew ? [...all, { value: NEW, text: newLabel ?? '' }] : all;
   });
 </script>
 
 <!-- Focused, the text is selected, so typing replaces it and narrows the list. -->
 <div
+  bind:this={root}
   class="pick-or-new {className ?? ''}"
   data-why={nothing ? empty : undefined}
   onfocusin={(e) => e.target instanceof HTMLInputElement && e.target.select()}
@@ -77,14 +85,18 @@
     placeholder={nothing ? empty : placeholder}
     {mono}
     picker
-    disabled={nothing}
+    disabled={disabled || nothing}
     {invalid}
     pinned={(c) => c.value === NEW}
     chosen={(c) => c.value === value}
     onpick={(c) => {
       query = shown;
       if (c.value === NEW) onnew?.();
-      else onpick(c.value);
+      else {
+        onpick(c.value);
+        // As a select does, so the field around it drops an error the pick answers.
+        root?.dispatchEvent(new Event('change', { bubbles: true }));
+      }
       return true;
     }}
     onleave={() => (query = shown)}

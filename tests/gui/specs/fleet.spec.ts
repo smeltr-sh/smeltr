@@ -9,6 +9,7 @@ import { test as base, expect, goto, type Api } from '../fleet';
 import { freePort } from '../ports';
 import { FakeElasticsearch, type SinkMode } from '../sinks';
 import { described, workerDetail } from '../moves/admin';
+import { pick } from '../pick';
 
 type Pipeline = { id: string; name: string; steps: unknown[] };
 type Bundle = {
@@ -692,7 +693,7 @@ test('the Metrics page charts any stored metric, split by a label, as a rate or 
   // Narrowed to one group, the other's row goes, and the view is in the address to hand on.
   await panel.getByRole('button', { name: '+ Filter' }).click();
   await panel.getByRole('combobox', { name: 'Filter by' }).selectOption('group');
-  await panel.getByRole('combobox', { name: 'Filter value' }).selectOption('east');
+  await pick(panel.getByRole('combobox', { name: 'Filter value' }), 'east');
   await expect(table.getByRole('row', { name: /^west\b/ })).toHaveCount(0);
   await expect(admin).toHaveURL(/filter=group%3Aeast/);
 
@@ -928,7 +929,7 @@ test('a capture of a blocked source shows the records that blocked it, and why',
   await admin.getByRole('button', { name: 'Capture', exact: true }).click();
   const dialog = admin.getByRole('dialog');
   await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue(
-    'source:own-metrics',
+    'own-metrics',
   );
   await expect(dialog.getByRole('combobox', { name: /^Worker group/ })).toHaveValue('west');
   await dialog.getByRole('spinbutton', { name: 'records' }).fill('1');
@@ -1179,12 +1180,12 @@ test('the whole fleet is one view, grouped by group, and a group only filters it
     await expect(band(admin, g).getByRole('link', { name: /own-metrics/ })).toBeVisible();
 
   const filter = admin.getByLabel('filter by worker group');
-  await filter.selectOption({ label: 'west' });
+  await pick(filter, { label: 'west' });
   await expect(admin.getByRole('heading', { name: 'west', exact: true })).toBeVisible();
   await expect(admin.getByRole('heading', { name: 'east', exact: true })).toHaveCount(0);
   await expect(admin.getByRole('heading', { name: 'north', exact: true })).toHaveCount(0);
 
-  await filter.selectOption({ label: 'All worker groups' });
+  await pick(filter, { label: 'All worker groups' });
   for (const g of groups)
     await expect(admin.getByRole('heading', { name: g, exact: true })).toBeVisible();
 });

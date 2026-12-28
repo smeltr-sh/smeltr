@@ -18,10 +18,13 @@
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import SearchBox from './SearchBox.svelte';
   import { float } from './float';
 
   let {
     open = $bindable(false),
+    query = $bindable(''),
+    find,
     kind,
     align = 'right',
     compact = false,
@@ -32,6 +35,10 @@
     children,
   }: {
     open?: boolean;
+    /** What is typed in the panel's search, empty as the panel opens. The caller narrows its choices by it. */
+    query?: string;
+    /** The name of a search above the choices, which takes focus as the panel opens. */
+    find?: string;
     /** Which chip this is. Styles the face, nothing else. */
     kind: 'branch' | 'identity' | 'scope' | 'columns' | 'row' | 'step' | 'model' | 'error';
     /** The edge the panel hangs from. `left` where the chip sits in a column narrower than the
@@ -54,12 +61,14 @@
 
   function toggle() {
     open = !open;
+    query = '';
     if (open) void onopen?.();
   }
 
   $effect(() => {
     if (!open) return;
-    if (compact) picker?.querySelector<HTMLElement>('.pick')?.focus({ preventScroll: true });
+    if (find || compact)
+      picker?.querySelector<HTMLElement>(find ? 'input' : '.pick')?.focus({ preventScroll: true });
     const away = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (wrapper?.contains(target)) return;
@@ -113,6 +122,9 @@
       bind:this={picker}
       {@attach float(() => chip?.getBoundingClientRect(), { edge: align })}
     >
+      {#if find}<div class="find">
+          <SearchBox bind:query label={find} placeholder={find} />
+        </div>{/if}
       {@render children()}
     </div>
   {/if}
@@ -256,6 +268,16 @@
   .picker :global(.pick.on) {
     color: var(--ink);
     font-weight: 600;
+  }
+
+  /* A search above the picks. */
+  .find {
+    display: flex;
+    padding: 0.4rem;
+  }
+
+  .find :global(.search-wrap) {
+    max-width: none;
   }
 
   /* Between groups of picks. */

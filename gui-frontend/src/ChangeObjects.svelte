@@ -7,6 +7,7 @@
 <script lang="ts">
   import Button, { BUSY } from './Button.svelte';
   import StateMark from './StateMark.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import InlineError from './InlineError.svelte';
   import { reported } from './errors.svelte';
   import { Latest } from './latest.svelte';
@@ -689,12 +690,14 @@
     {#if view === 'objects' && !load.running && !load.error}
       <span class="dim note">{count(changes.length, 'object')}</span>
     {/if}
-    <select class="saves" aria-label="Saves" bind:value={range}>
-      <option value="all">All saves</option>
-      {#each withCommit as save, i (save.commit)}
-        <option value={String(i)}>{saveLabel(save, i)}</option>
-      {/each}
-    </select>
+    <PickOrNew
+      class="saves"
+      label="Saves"
+      value={range}
+      choices={['all', ...withCommit.map((_, i) => String(i))]}
+      choiceLabel={(i) => (i === 'all' ? 'All saves' : saveLabel(withCommit[+i], +i))}
+      onpick={(i) => (range = i)}
+    />
   </div>
 
   {#if away.length > 0}
@@ -749,7 +752,7 @@
     align-items: center;
     gap: 0.8rem;
   }
-  .pane-head .saves {
+  .pane-head :global(.saves) {
     margin-left: auto;
     width: auto;
     max-width: 22rem;

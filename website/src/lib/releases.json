@@ -124,8 +124,12 @@
             "prs": [1596, 1598]
           },
           {
-            "text": "You can now change a route's destination from its pill, and type to narrow the longer dropdowns, such as those for pipelines and secrets.",
-            "prs": [1570, 1572]
+            "text": "You can now change a route's destination from its pill.",
+            "prs": [1570]
+          },
+          {
+            "text": "You can now type to search lists of things you add, such as pipelines, sources and secrets.",
+            "prs": [1572]
           },
           {
             "text": "The Pipelines page now has a search.",

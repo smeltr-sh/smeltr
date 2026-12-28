@@ -16,6 +16,7 @@
   import { unreported } from './errors.svelte';
   import { Latest } from './latest.svelte';
   import InlineError from './InlineError.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import RouteDiagram from './RouteDiagram.svelte';
   import LockTestDialog from './LockTestDialog.svelte';
   import { routeCounts } from './routeCounts';
@@ -401,10 +402,15 @@
     {#if selected && !named}
       <label class="stands-for">
         <span class="field-name">Source it stands for</span>
-        <select bind:value={standsFor} onchange={() => (result = null)}>
-          <option value="" disabled></option>
-          {#each sources as s (s)}<option value={s}>{s}</option>{/each}
-        </select>
+        <PickOrNew
+          label="Source it stands for"
+          value={standsFor}
+          choices={sources}
+          onpick={(source) => {
+            standsFor = source;
+            result = null;
+          }}
+        />
       </label>
     {/if}
     <Button

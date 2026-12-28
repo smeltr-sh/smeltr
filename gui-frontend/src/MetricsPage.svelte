@@ -6,6 +6,7 @@
 <script lang="ts">
   import { Polled } from './poll.svelte';
   import SectionShell from './SectionShell.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import PageHeader from './PageHeader.svelte';
   import Segmented from './Segmented.svelte';
   import Toggle from './Toggle.svelte';
@@ -302,7 +303,7 @@
   let addLabel = $state('');
   function addFilter(value: string) {
     adding = false;
-    if (value) go({ filter: [...view.filter, [addLabel, value]] });
+    go({ filter: [...view.filter, [addLabel, value]] });
   }
 
   // -- the answer ---------------------------------------------------------------------------------------------------
@@ -656,12 +657,14 @@
               <select aria-label="Filter by" bind:value={addLabel}>
                 {#each labels as l (l)}<option value={l}>{labelName(l)}</option>{/each}
               </select>
-              <select aria-label="Filter value" onchange={(e) => addFilter(e.currentTarget.value)}>
-                <option value="">Value</option>
-                {#each metric.labels[addLabel] ?? [] as v (v)}<option value={v}
-                    >{valueName(addLabel, v)}</option
-                  >{/each}
-              </select>
+              <PickOrNew
+                label="Filter value"
+                value=""
+                choices={metric.labels[addLabel] ?? []}
+                choiceLabel={(v) => valueName(addLabel, v)}
+                placeholder="Value"
+                onpick={addFilter}
+              />
             </span>
           {:else if metric}
             <button
