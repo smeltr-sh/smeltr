@@ -1,0 +1,42 @@
+# Scratch, never merged: times smeltr built for three Arm CPU targets on one Arm runner.
+name: Arm CPU target timing
+on:
+  push:
+    branches: [claude/project-thread-vtkod0]
+permissions:
+  contents: read
+jobs:
+  time:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: lscpu
+      - name: Build
+        env:
+          SMELTR_NO_GUI: 1
+          SMELTR_ALLOW_STALE_FRONTENDS: 1
+        run: |
+          cp -r tests/{certs,harness,panos,reference} examples/
+          mkdir -p "$RUNNER_TEMP/bin"
+          for n in base neoverse-n1 neoverse-n2; do
+            f=""; [ $n = base ] || f="-C target-cpu=$n"
+            RUSTFLAGS="$f" cargo test --profile optimized --example bench_pipelines --no-run 2>&1 | tee build.log | tail -3
+            cp "$(grep -o '[^ (]*target/optimized[^)]*' build.log | tail -1)" "$RUNNER_TEMP/bin/$n"
+            df -h . | tail -1
+          done
+      - name: Time
+        run: |
+          names="base neoverse-n1 neoverse-n2"
+          for i in $(seq 9); do
+            for p in json_app k8s fortigate panos nginx asa suricata includes lower regex; do
+              for n in $names; do
+                s=$(BENCH_PIPELINE=$p taskset -c 1 "$RUNNER_TEMP/bin/$n" --ignored --exact log_run --nocapture 2>&1 | grep -o 'secs=[0-9.]*' | cut -d= -f2 || true)
+                echo "T $p $n $s"
+              done
+            done
+            names="${names#* } ${names%% *}"
+          done
