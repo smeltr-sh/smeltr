@@ -100,7 +100,7 @@
     onpick={(c) => {
       query = shown;
       if (c.value === NEW) onnew?.();
-      else {
+      else if (c.value !== value) {
         onpick(c.value);
         // As a select does, so the field around it drops an error the pick answers.
         root?.dispatchEvent(new Event('change', { bubbles: true }));

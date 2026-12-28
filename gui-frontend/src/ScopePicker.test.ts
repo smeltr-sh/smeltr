@@ -56,3 +56,12 @@ it('narrows the worker groups by id or name from a search that has focus, and op
   await tick();
   expect([search().value, groups()]).toEqual(['', ['edge-lon', 'edge-nyc']]);
 });
+
+it('gives focus back to its chip as Escape closes it', async () => {
+  chip().click();
+  await tick();
+  expect(document.activeElement).toBe(search());
+  search().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  flushSync();
+  expect([search(), document.activeElement]).toEqual([null, chip()]);
+});

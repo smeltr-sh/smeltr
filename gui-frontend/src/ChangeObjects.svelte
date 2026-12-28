@@ -754,8 +754,7 @@
   }
   .pane-head :global(.saves) {
     margin-left: auto;
-    width: auto;
-    max-width: 22rem;
+    width: 22rem;
   }
   .note {
     font-size: var(--text-note);

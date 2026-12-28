@@ -96,7 +96,7 @@
       document.removeEventListener('pointerdown', away, true);
       document.removeEventListener('keydown', escape);
       window.removeEventListener('hashchange', left);
-      if (compact) chip?.focus();
+      if (find || compact) chip?.focus();
     };
   });
 </script>
