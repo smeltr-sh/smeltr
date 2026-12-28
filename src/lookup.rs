@@ -1661,7 +1661,7 @@ mod tests {
             .map(|i| format!("{:x} value{i}x {:x}", rng.next_u64(), rng.next_u64()))
             .collect();
         let out_slot: SlotId = SlotId::at(raw_layout().len());
-        let mut pass = || {
+        let pass = || {
             let mut pool = BufferPool::new();
             let mut batch = Batch::new(&layout_with_extra(2), KEYS, 0);
             seed_str_slot(
