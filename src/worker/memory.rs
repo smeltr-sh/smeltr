@@ -281,8 +281,8 @@ pub const CHECKPOINT_RESERVE: usize = 160 * 1024 * 1024;
 /// The least a batch may be cut to when memory is short: below it the work per batch outweighs the batch.
 pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 
-/// The most of its bank a regex table's account reserves for each transform thread. A small table's caches fit in it, so
-/// only a large one borrows.
+/// The most of its bank a regex table's account reserves for each transform thread, unless a thread's cache uses more
+/// after its first key. A small table's caches fit in it, so only a large one borrows.
 const REGEX_RESERVE_PER_THREAD: usize = 4 * 1024 * 1024;
 
 /// The bank for regex tables' caches takes at most one part in this many of the worker's memory, or the accounts'
@@ -303,14 +303,14 @@ impl RegexMemory {
     /// Opens a bank sized to the caches `tables` may fill on `threads` transform threads of a worker with `memory`, and
     /// charges each table's caches to an account on it.
     pub(super) fn open(tables: &[&RegexTable], memory: usize, threads: usize) -> RegexMemory {
-        let reserve = |t: &RegexTable| t.cache_most().min(REGEX_RESERVE_PER_THREAD) * threads;
+        let reserve = |t: &RegexTable| t.cache_most().min(REGEX_RESERVE_PER_THREAD).max(t.cache_least()) * threads;
         let caches: usize = tables.iter().map(|t| t.cache_most() * threads).sum();
-        let reserves: usize = tables.iter().map(|t| reserve(t)).sum();
-        let capacity = caches.min(memory / REGEX_BANK_PART).max(reserves);
+        let reserves: Vec<usize> = tables.iter().map(|t| reserve(t)).collect();
+        let capacity = caches.min(memory / REGEX_BANK_PART).max(reserves.iter().sum());
         let bank = MemoryBank::new(capacity);
-        let accounts = (tables.iter())
-            .map(|table| {
-                let account = bank.open(reserve(table));
+        let accounts = (tables.iter().zip(reserves))
+            .map(|(table, reserve)| {
+                let account = bank.open(reserve);
                 table.charge_to(&account);
                 account
             })
@@ -705,6 +705,21 @@ mod tests {
             open(&[100 * MIB; 5], 1024 * MIB).bank,
             5 * THREADS * REGEX_RESERVE_PER_THREAD,
             "the reserves, where they are more than an eighth"
+        );
+
+        let patterns = (0..200).map(|i| format!(r"\w+ user{i} \S+ .*from"));
+        let patterns = regex::RegexSetBuilder::new(patterns)
+            .size_limit(100 * MIB)
+            .dfa_size_limit(100 * MIB)
+            .build();
+        let table = RegexTable::new(patterns.unwrap(), 100 * MIB);
+        let first_key = table.cache_least();
+        assert!(first_key > REGEX_RESERVE_PER_THREAD, "{first_key} bytes");
+        let regex = RegexMemory::open(&[&table], 256 * MIB, THREADS);
+        assert_eq!(
+            regex.accounts[0].reserve(),
+            THREADS * first_key,
+            "every thread has room for its first key"
         );
     }
 

@@ -377,16 +377,20 @@ matches. A large table matches many times slower without it. A worker with a reg
 table has a bank for these caches, scaled to the size of the compiled patterns
 and limited to a part of the worker's memory.
 
-- Each regex table has an account. Its reserve has room for a small table's caches,
-  so only a large table borrows.
-- A cache is charged as it grows. When its account has no room, the table
-  empties its caches on every thread and fills them again. A transform thread
-  never waits for this memory.
-- A batch keeps the caches it began with, so a table can use more than its
-  account until the batches using the old caches end.
+- Each regex table has an account. Its reserve has room for a small table's
+  caches, so only a large table borrows. It always has room for what a first,
+  typical key adds on every transform thread. With less, a thread would build
+  its cache again for every key.
+- Each transform thread has a cache of its own for each regex table, charged as
+  it grows. A thread refused room empties its own cache and fills it again. It
+  never waits for this memory, nor for another thread.
+- A cache is charged just after it grows. So the caches can hold more than the
+  bank, by what one key adds on each running thread.
 
-The cost is that the other banks and the columnar budget get less memory when
-a worker has a regex table, even while the caches are small.
+The cost is that the other banks and the columnar budget get less memory when a
+worker has a regex table, even while the caches are small. When the bank is too
+small for every thread, some threads keep a full cache and the others empty
+theirs again and again. Those threads match many times slower.
 
 ### How a worker divides its memory
 

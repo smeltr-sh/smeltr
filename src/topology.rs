@@ -329,7 +329,7 @@ impl CompiledTopology {
         self.pipelines.get(&(self.meta_for(source), pipeline))
     }
 
-    /// The regex table of each Lookup step that has one.
+    /// The regex table of each lookup that matches by regex.
     pub(crate) fn regex_tables(&self) -> Vec<&crate::lookup::RegexTable> {
         let mut tables = Vec::new();
         for plan in self.pipelines.values() {

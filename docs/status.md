@@ -83,7 +83,7 @@ document's systems.
 | Egress: one thread per destination behind a queue sized to the worker's memory (Runtime stages) | built |
 | A destination paced to its link, `runtime::egress::pacing`, each queue to its share of its memory bank (Runtime stages) | built |
 | Commit tracker, `runtime/commit.rs` (Runtime stages) | built |
-| A worker sized to its memory, `worker::memory::fit` (Runtime stages) | built. Lookup tables are not counted: they are mapped files. A regex table's compiled patterns and caches are counted |
+| A worker sized to its memory, `worker::memory::fit` (Runtime stages) | built. Lookup tables are not counted: they are mapped files. A regex table's compiled patterns and caches are counted. The caches of Regex and Grok patterns and of the language's regex functions are not counted |
 | `MemoryBudget`, split on refusal (Runtime stages) | built; chunked materialization not built |
 | A batch run in slices sized to the CPU's L2, `cpu_cache` (Runtime stages) | built on Linux and Windows |
 | Bundle format, `Call`, shared lookup tables (Runtime stages) | built |
