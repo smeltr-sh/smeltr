@@ -359,8 +359,9 @@ fn eval_merge<'a>(layers: &[Layer], batch: &'a Batch, ctx: &mut Ctx, rows: usize
 }
 
 /// The layer that alone gives the merge's result: the only spread with a value on any row. Each of its values is an
-/// object with a key, and every other layer removes a key that none of its rows has.
+/// object with a key and no null member, and every other layer removes a key that none of its rows has.
 fn merged_whole(layers: &[Layer], cols: &[(Option<Column>, Val)], rows: usize) -> Option<usize> {
+    use crate::core::variant::{self, Value};
     let holds = |at: usize| (0..rows).any(|row| cols[at].1.as_col().is_valid(row));
     let mut spreads = (0..layers.len()).filter(|&at| matches!(layers[at], Layer::Spread(_)) && holds(at));
     let (at, None) = (spreads.next()?, spreads.next()) else {
@@ -373,9 +374,10 @@ fn merged_whole(layers: &[Layer], cols: &[(Option<Column>, Val)], rows: usize) -
         }
     }
     let objects = cols[at].1.as_col().variant().ok()?;
-    let unchanged = |row: usize| match crate::core::variant::read(objects.get(row)) {
-        crate::core::variant::Value::Object(mut entries) => {
-            entries.len() > 0 && !entries.any(|(key, _)| taken_out.contains(&key))
+    let unchanged = |row: usize| match variant::read(objects.get(row)) {
+        Value::Object(mut entries) => {
+            entries.len() > 0
+                && entries.all(|(key, value)| !taken_out.contains(&key) && !matches!(variant::read(value), Value::Null))
         }
         _ => false,
     };
@@ -841,22 +843,10 @@ mod tests {
     use crate::core::error::ErrorSink;
     use crate::core::id::SlotId;
     use crate::expr::ast::Span;
-    use crate::format::row_value::variant_of;
+    use crate::format::row_value::variants_of;
     use crate::format::tag;
 
     const NULL: &str = "null";
-
-    /// A variant column of `rows`, each JSON.
-    fn variants(rows: &[&str], pool: &mut BufferPool) -> Column {
-        let mut b = StrBuilder::new(pool, VarType::Variant, rows.len());
-        for row in rows {
-            match *row {
-                NULL => b.push_null(),
-                json => b.push_encoded(pool, variant_of(json).get()),
-            }
-        }
-        b.finish()
-    }
 
     fn texts(col: &Column) -> Vec<String> {
         (0..col.len())
@@ -891,7 +881,7 @@ mod tests {
         layout.extend(vec![DataType::Variant; cols.len()]);
         let mut batch = Batch::new(&layout, cols[0].len(), 0);
         for (at, rows) in cols.iter().enumerate() {
-            let col = variants(rows, &mut pool);
+            let col = variants_of(rows, &mut pool);
             batch.put(slot(at), col, &mut pool);
         }
         let merged = ir(DataType::Variant, IrKind::Merge(layers));
@@ -978,7 +968,7 @@ mod tests {
         let mut batch = Batch::new(&layout, 3, 0);
         let rows: [&[&str]; 4] = [&["1", "2", "3"], &["1", NULL, "3"], &[NULL, "2", NULL], &[NULL; 3]];
         for (at, rows) in rows.iter().enumerate() {
-            let col = variants(rows, &mut pool);
+            let col = variants_of(rows, &mut pool);
             batch.put(slot(at), col, &mut pool);
         }
         let mut taken = Column::alloc(&mut pool, &DataType::Bool, 3);

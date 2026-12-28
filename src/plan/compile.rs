@@ -4816,8 +4816,9 @@ pub(crate) fn walk_slots(ir: &Ir, f: &mut impl FnMut(SlotId)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::batch::Batch;
+    use crate::core::batch::{Batch, SLOT_RAW};
     use crate::core::buffer::BufferPool;
+    use crate::core::column::{StrBuilder, VarType};
     use crate::core::ctx::Ctx;
     use crate::core::error::ErrorSink;
     use crate::plan::config::{FunctionConfig, PipelineConfig};
@@ -4850,6 +4851,55 @@ mod tests {
         let mut ctx = Ctx::new(pool, &mut errors);
         let out = crate::plan::output::run_to_json(plan, &mut batch, &mut ctx);
         (out.iter().map(|r| serde_json::from_slice(r).unwrap()).collect(), batch)
+    }
+
+    /// A value from a later parse that does not fit the schema's type is null, so the value from an earlier parse stays.
+    #[test]
+    fn a_later_parse_with_no_value_for_a_key_leaves_the_earlier_one() {
+        use crate::config_file::{SchemaDto, SchemaFieldDto};
+        let schema = crate::schema::read(&SchemaDto {
+            id: "s".into(),
+            fields: vec![SchemaFieldDto {
+                field: "port".into(),
+                ty: "i64".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let parse = |id: u32, input: &str, declared: Vec<DeclaredField>| {
+            Step::Function(FunctionConfig::new(
+                FunctionId::new(id),
+                FunctionKind::Parser {
+                    input: input.into(),
+                    into: tree::ROOT.to_string(),
+                    kind: ParserKind::Json { split_dots: false },
+                    declared,
+                },
+            ))
+        };
+        let mut p = eval_pipeline(&[]);
+        let message = DeclaredField {
+            name: "m".into(),
+            ty: DataType::Str,
+            time_source: None,
+        };
+        p.body = vec![parse(0, "_raw", vec![message]), parse(1, "m", Vec::new())];
+        p.step_ids = vec!["json-1".into(), "json-2".into()].into();
+        p.produces = vec![std::sync::Arc::new(schema.unwrap())];
+        let plan = compile(&p, &SourceMeta::KAFKA).unwrap();
+        let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
+        let mut batch = Batch::new(&plan.slot_layout, 1, 0);
+        let mut raw = StrBuilder::new(&mut pool, VarType::Str, 1);
+        raw.push_grow(&mut pool, br#"{"port":443,"m":"{\"port\":\"\",\"b\":1}"}"#);
+        batch.put(SLOT_RAW, raw.finish(), &mut pool);
+        let out = crate::plan::output::run_to_json(&plan, &mut batch, &mut Ctx::new(&mut pool, &mut errors));
+        let got: serde_json::Value = serde_json::from_slice(&out[0]).unwrap();
+        assert_eq!(
+            (&got["port"], &got["b"]),
+            (&serde_json::json!(443), &serde_json::json!(1)),
+            "{got}"
+        );
+        batch.reclaim(&mut pool);
     }
 
     /// A literal only the serializer reads stays one value for the batch. Read by anything else -- the very next

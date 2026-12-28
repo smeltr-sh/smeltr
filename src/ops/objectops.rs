@@ -320,6 +320,7 @@ mod tests {
     use super::*;
     use crate::core::buffer::{BufferPool, MemoryBudget, Scratch};
     use crate::core::error::ErrorSink;
+    use crate::format::row_value::variants_of;
 
     /// Listing nested values checks the memory budget as it reads, so an object whose paths take far more than the
     /// budget is refused before they are all made.
@@ -343,27 +344,16 @@ mod tests {
     #[test]
     fn a_value_laid_over_another_merges_only_objects() {
         let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
-        let variants = |rows: &[Option<&str>], pool: &mut BufferPool| {
-            let mut b = StrBuilder::new(pool, VarType::Variant, rows.len());
-            for row in rows {
-                match row {
-                    Some(json) => b.push_encoded(pool, crate::format::row_value::variant_of(json).get()),
-                    None => b.push_null(),
-                }
-            }
-            b.finish()
-        };
-        let object = Some(r#"{"a":{"x":1},"b":2}"#);
-        let beneath = variants(&[object, object, object, Some("5"), None, Some("{}")], &mut pool);
-        let top = [Some(r#"{"a":{"y":3}}"#), Some("7"), None, object, None, Some("{}")];
-        let over = variants(&top, &mut pool);
+        let object = r#"{"a":{"x":1},"b":2}"#;
+        let beneath = variants_of(&[object, object, object, "5", "null", "{}"], &mut pool);
+        let over = variants_of(&[r#"{"a":{"y":3}}"#, "7", "null", object, "null", "{}"], &mut pool);
         let mut ctx = Ctx::new(&mut pool, &mut errors);
         let out = lay(&mut ctx, &beneath, &over);
         let got: Vec<_> = (0..6)
             .map(|row| tag::row_encoded(&out, row).map(tag::json_text))
             .collect();
-        let merged = Some(r#"{"a":{"x":1,"y":3},"b":2}"#);
-        let want = [merged, Some("7"), object, object, None, Some("{}")];
+        let merged = r#"{"a":{"x":1,"y":3},"b":2}"#;
+        let want = [Some(merged), Some("7"), Some(object), Some(object), None, Some("{}")];
         assert_eq!(got, want.map(|w| w.map(str::to_string)));
         for c in [beneath, over, out] {
             c.reclaim(ctx.pool);

@@ -461,7 +461,7 @@ pub(crate) fn dedupe(out: &mut Vec<u8>, open: Open) -> usize {
     count
 }
 
-/// An object being merged: its keys, each with its value's encoding. A value is moved whole, so a merge decodes nothing.
+/// An object being merged: its keys, each with its value's encoding. A merge moves a value's bytes and never decodes them.
 #[derive(Default)]
 pub(crate) struct Laid<'a> {
     keys: Keys<Cow<'a, str>, Cow<'a, [u8]>>,
@@ -469,13 +469,13 @@ pub(crate) struct Laid<'a> {
 
 impl<'a> Laid<'a> {
     /// Lays the keys of the object `over` on these. Where both have an object under one name, the two merge key by key.
-    /// Any other value replaces the one there.
+    /// Any other value replaces the one there. A null is no entry, so it leaves the value there.
     pub(crate) fn spread(&mut self, over: Encoded<'a>) {
         let Value::Object(entries) = read(over) else {
             return;
         };
         let empty = self.keys.len() == 0;
-        for (key, value) in entries {
+        for (key, value) in entries.filter(|(_, value)| !matches!(read(*value), Value::Null)) {
             let at = if empty { None } else { self.keys.find(key) };
             let Some((_, held)) = at.and_then(|at| self.keys.at_mut(at)) else {
                 self.keys.push(key.into(), value.bytes().into());
@@ -582,6 +582,31 @@ mod tests {
         assert!(matches!(read(items[0]), Value::Str("x")));
         assert!(matches!(read(items[1]), Value::Null));
         assert!(matches!(read(items[2]), Value::F64(f) if f == 1.5));
+    }
+
+    /// A null member is no entry: laid over a value it leaves the value, and alone it adds no key.
+    #[test]
+    fn a_null_member_lays_nothing() {
+        let object = |entries: &[(&str, Option<i64>)]| {
+            let mut out = Vec::new();
+            let open = begin_object(&mut out);
+            for (key, value) in entries {
+                put_key(&mut out, key);
+                match value {
+                    Some(value) => put_i64(&mut out, *value),
+                    None => put_null(&mut out),
+                }
+            }
+            end(&mut out, open, entries.len());
+            out
+        };
+        let (beneath, over) = (
+            object(&[("a", Some(1)), ("n", None)]),
+            object(&[("a", None), ("b", Some(2))]),
+        );
+        let mut out = Vec::new();
+        lay(Encoded::check(&beneath), Encoded::check(&over), &mut out);
+        assert_eq!(out, object(&[("a", Some(1)), ("b", Some(2))]));
     }
 
     #[test]
