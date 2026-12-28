@@ -4,6 +4,8 @@
 use axum::extract::Json;
 
 use crate::config_file::{self, NoUnknownKeys};
+use crate::heartbeat::CaptureBatch;
+use crate::leader::access::Access;
 use crate::leader::api::capture::STILL_RUNNING;
 use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::api::samples::{NO_SAMPLE, read_sample};
@@ -158,7 +160,7 @@ pub(crate) fn routes() -> Routes<AppState> {
 async fn route_preview(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
-    axum::extract::Extension(access): axum::extract::Extension<crate::leader::access::Access>,
+    axum::extract::Extension(access): axum::extract::Extension<Access>,
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<RoutePreviewRequest>>,
@@ -250,7 +252,7 @@ fn as_it_runs_on(
 async fn completions(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
-    axum::extract::Extension(access): axum::extract::Extension<crate::leader::access::Access>,
+    axum::extract::Extension(access): axum::extract::Extension<Access>,
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<CompletionsRequest>>,
@@ -338,7 +340,7 @@ impl<T> OverCapture<T> {
     fn opened(
         self,
         state: &crate::leader::AppState,
-        access: &crate::leader::access::Access,
+        access: &Access,
         actor: &crate::leader::store::Actor,
     ) -> Result<(T, Option<config_file::SampleDto>), String> {
         let Self {
@@ -354,7 +356,7 @@ impl<T> OverCapture<T> {
 async fn preview(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
-    axum::extract::Extension(access): axum::extract::Extension<crate::leader::access::Access>,
+    axum::extract::Extension(access): axum::extract::Extension<Access>,
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<PreviewRequest>>,
@@ -365,7 +367,8 @@ async fn preview(
     };
     // Reading the branch reads the repository from disk, so it goes off the async executor.
     let branch = q.name().to_string();
-    blocking(move || preview_on(&crate::startup_config::leader_data_dir(), &branch, &area, req, given)).await
+    let data_dir = crate::startup_config::leader_data_dir();
+    blocking(move || preview_on(&data_dir, &branch, &area, &access, req, given)).await
 }
 
 /// A preview of what the editor is looking at on `branch`: its sample and any lookup path in it resolve the same way
@@ -377,6 +380,7 @@ fn preview_on(
     data_dir: &std::path::Path,
     branch: &str,
     scope: &str,
+    access: &Access,
     mut req: PreviewRequest,
     given: Option<config_file::SampleDto>,
 ) -> Result<Envelope<Preview>, Refusal> {
@@ -386,17 +390,32 @@ fn preview_on(
         .filter(|_| given.is_none())
         .and_then(|id| config_file::read_test(&mut reading.files(), id).ok().flatten())
         .filter(|test| Some(&test.sample) == req.sample.as_ref() && test.pipeline == req.pipeline);
-    // An editor with no sample chosen yet previews over none.
-    let sample =
-        sample_to_run(&reading, given, req.sample.as_deref()).map(|sample| sample.map(|s| s.table).unwrap_or_default());
-    Ok(match sample {
-        Ok(table) => {
-            with_branch_schemas(&mut req.config, &reading);
-            let declared_at = merge_shared_into(&mut req, &reading);
-            run_preview(req, declared_at, &table)
+    let tables = match sample_to_run(&reading, given, req.sample.as_deref()) {
+        Ok(Some(sample)) => vec![sample.table],
+        Ok(None) => {
+            let pipeline = req.pipeline.as_deref().unwrap_or_default();
+            let object = config_file::Object::new(config_file::Kind::Pipeline, pipeline);
+            let sources = api::connections::connections_of(&reading, access, &object)?.source_columns;
+            (sources.into_iter())
+                .map(|columns| CaptureBatch {
+                    columns,
+                    rows: Vec::new(),
+                })
+                .collect()
         }
-        Err(refusal) => Preview::failed("sample", vec![ApiError::new(refusal.message())], vec![]),
-    })
+        Err(refusal) => {
+            let errors = vec![ApiError::new(refusal.message())];
+            return Ok(Preview::failed("sample", errors, vec![]));
+        }
+    };
+    with_branch_schemas(&mut req.config, &reading);
+    let declared_at = merge_shared_into(&mut req, &reading);
+    let over = |table: &CaptureBatch| run_preview(req.clone(), declared_at.clone(), table);
+    // An error shows only if the pipeline fits none of its sources. A pipeline that no route runs has no source, so
+    // it is checked over `_raw` alone.
+    Ok((tables.iter().map(over))
+        .min_by_key(|preview| preview.errors.len())
+        .unwrap_or_else(|| over(&CaptureBatch::default())))
 }
 
 /// A schema imported by a pipeline: `pipeline` of `config` run over the records of `text`, an uploaded file, on
@@ -418,6 +437,7 @@ pub(crate) struct ImportRequest {
 }
 
 async fn import_schema(
+    axum::extract::Extension(access): axum::extract::Extension<Access>,
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(req): Json<ImportRequest>,
@@ -430,6 +450,7 @@ async fn import_schema(
             &crate::startup_config::leader_data_dir(),
             &branch,
             &area,
+            &access,
             PreviewRequest {
                 config: req.config,
                 pipeline: Some(req.pipeline),
@@ -1321,6 +1342,7 @@ mod tests {
             &data,
             "work",
             "west",
+            &Access::Administrator,
             super::PreviewRequest {
                 config: serde_json::to_string(&group).unwrap(),
                 pipeline: None,
@@ -1361,6 +1383,7 @@ mod tests {
                 &data,
                 "work",
                 "west",
+                &Access::Administrator,
                 super::PreviewRequest {
                     config: serde_json::to_string(&empty_file()).unwrap(),
                     pipeline: None,
@@ -1378,6 +1401,115 @@ mod tests {
             )
             .unwrap()
             .succeeded()
+        );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// With no sample chosen, a pipeline is checked against the fields its sources give: `_raw` and `__source` fields
+    /// for Kafka, columns for PostgreSQL. A shared pipeline's sources are those of every group that routes to it.
+    #[test]
+    fn with_no_sample_a_pipeline_is_checked_against_its_sources_fields() {
+        let data = std::env::temp_dir().join(format!("smeltr-preview-sources-{}", std::process::id()));
+        let sample = config_file::SampleDto {
+            id: "s".to_string(),
+            name: "s".to_string(),
+            source: None,
+            table: CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+            unknown: Default::default(),
+        };
+        let errors = |sources: &[&str], expr: &str, sample_id: Option<&str>, access: &Access| -> Vec<String> {
+            let routes: Vec<_> = (sources.iter())
+                .map(|id| serde_json::json!({"id": id, "source": id, "pipeline": "staff", "deliver": []}))
+                .collect();
+            let group = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "sources": [
+                    {"id": "kafka", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"},
+                    {"id": "audits", "type": "postgres", "host": "db", "database": "d", "user": "u",
+                     "query": "SELECT action_id FROM audits", "mode": {"type": "everyPoll"},
+                     "fields": [{"name": "action_id", "type": "i64"}]},
+                ],
+                "routes": routes,
+            }));
+            seed_west_over_shared(&data, &group.unwrap(), &sample);
+            // The shared pipeline as it is being edited, with `expr` not saved yet.
+            let edited = config_file::FileConfig {
+                pipelines: vec![config_file::PipelineDto {
+                    folder: None,
+                    id: "staff".to_string(),
+                    name: "staff".to_string(),
+                    steps: vec![eval_step("next", "next", expr)],
+                    produces: vec![],
+                }],
+                ..empty_file()
+            };
+            let request = PreviewRequest {
+                config: serde_json::to_string(&edited).unwrap(),
+                pipeline: Some("staff".to_string()),
+                sample: sample_id.map(str::to_string),
+                show_internal: false,
+                filter: None,
+                attribution: false,
+                stops_early: false,
+                as_sample: None,
+                dictionary: false,
+                test: None,
+                locked: None,
+            };
+            let given = sample_id.map(|_| sample.clone());
+            let answer = preview_on(&data, "work", "shared", access, request, given).unwrap();
+            answer.errors.into_iter().map(|e| e.message).collect()
+        };
+        let all = &Access::Administrator;
+        let none: Vec<String> = Vec::new();
+
+        assert_eq!(errors(&["kafka"], "__source.topic", None, all), none);
+        assert_eq!(errors(&["audits"], "action_id + 1", None, all), none);
+        assert_ne!(
+            errors(&["kafka"], "action_id + 1", None, all),
+            none,
+            "Kafka gives no such field"
+        );
+        assert_ne!(
+            errors(&["audits"], "_raw", None, all),
+            none,
+            "PostgreSQL gives no `_raw`"
+        );
+
+        let both = &["kafka", "audits"];
+        assert_eq!(
+            errors(both, "__source.topic", None, all),
+            none,
+            "it fits the first source"
+        );
+        assert_eq!(
+            errors(both, "action_id + 1", None, all),
+            none,
+            "it fits the second source"
+        );
+        assert_ne!(
+            errors(both, "[__source.topic, action_id.str()]", None, all),
+            none,
+            "it fits neither"
+        );
+        assert_eq!(
+            errors(both, "missing", None, all).len(),
+            1,
+            "one source's errors show, not each one's"
+        );
+
+        assert_eq!(errors(&[], "_raw", None, all), none, "no route runs it");
+        assert_ne!(errors(&[], "__source.topic", None, all), none, "no route runs it");
+        assert_ne!(
+            errors(&["kafka"], "__source.topic", Some("s"), all),
+            none,
+            "the sample decides"
+        );
+        let outsider = &Access::of(&[], &[]);
+        assert_ne!(
+            errors(&["kafka"], "__source.topic", None, outsider),
+            none,
+            "a source its reader may not see"
         );
         std::fs::remove_dir_all(&data).ok();
     }
@@ -1514,6 +1646,7 @@ mod tests {
             &data,
             "work",
             "west",
+            &Access::Administrator,
             super::PreviewRequest {
                 config: serde_json::to_string(&sent).unwrap(),
                 pipeline: None,

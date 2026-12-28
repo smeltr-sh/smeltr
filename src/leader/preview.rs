@@ -28,7 +28,7 @@ use crate::plan::tree;
 use crate::schema::Schema;
 use axum::http::StatusCode;
 
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
 pub struct PreviewRequest {
     /// A single-file `config_file` JSON document.
     pub config: String,
@@ -72,7 +72,7 @@ pub struct PreviewRequest {
 }
 
 /// The fields and rows on screen: what a saved sample keeps of the output.
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShownCut {
     /// Leaf names, as the records grid names its columns. `None` keeps every field the rows hold.
@@ -778,7 +778,8 @@ pub fn run_preview(
 
     // A pipeline preview is of the pipeline alone, over the columns its sample was captured under, each read from the
     // record as it was stored, `__source` fields included. Not the metadata of a source that routes to this pipeline,
-    // which would make `__source.topic` compile here and read null against records that never carried one.
+    // which would make `__source.topic` compile here and read null against records that never carried one. A preview
+    // with no sample has no such records, so its caller passes the columns of a source that routes here.
     let meta = match SourceMeta::of_columns(&table.columns) {
         Ok(meta) => meta,
         Err(e) => return Preview::failed("sample", vec![ApiError::new(e)], pipeline_names),
