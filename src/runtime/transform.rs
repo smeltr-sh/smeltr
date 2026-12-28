@@ -599,15 +599,13 @@ impl Transform {
                         // It may wait on a full DLQ long after its batch is done, so it holds none of the batch.
                         Some(mut rec) => {
                             let riders = std::mem::take(&mut rec.riders);
-                            let value = rec.value.clone();
                             rows.push(OwnedRecord {
                                 columns: rec.columns.as_ref().map(Columns::alone),
                                 ..rec
                             });
-                            // Riders go on as themselves, each with the value they shared.
+                            // Riders go on as themselves, each with the one copy they all kept of the value they shared.
                             for rider in riders {
                                 rows.push(OwnedRecord {
-                                    value: value.clone(),
                                     columns: rider.columns.as_ref().map(Columns::alone),
                                     ..rider
                                 });
@@ -659,25 +657,27 @@ impl Transform {
             // A source record's bytes, by address, to the row that carries them: its rows share one copy.
             let mut carriers: HashMap<*const u8, usize> = HashMap::new();
             for r in &s.rows {
-                let Some(out) = r.salvage_for(dlq, &payload) else {
+                let Some(mut out) = r.salvage_for(dlq, &payload) else {
                     continue;
                 };
-                let at = out.value.as_ptr();
+                // A DLQ that writes source bytes gets each source record once in each part; its other rows ride along.
+                let mut carrier = rows.len();
+                if matches!(payload, Payload::Bytes { .. }) && !out.value.is_empty() {
+                    carrier = *carriers.entry(out.value.as_ptr()).or_insert(carrier);
+                }
+                // Emptied before the row is copied: the source record can be large, and its rows many.
+                if carrier < rows.len() {
+                    out.value = &[];
+                }
                 let mut row = OwnedRecord::from(&out);
                 // A DLQ further down may write the form the row was sent in, which only its own value holds.
                 if r.unfit.is_none() && !row.kept.iter().any(|(p, _)| *p == r.payload) {
                     row.kept.push((r.payload.clone(), r.value.as_slice().into()));
                 }
-                // A DLQ that writes source bytes gets each source record once in each part; its other rows ride along.
-                if matches!(payload, Payload::Bytes { .. }) && !row.value.is_empty() {
-                    if let Some(&carrier) = carriers.get(&at) {
-                        row.value = Vec::new();
-                        rows[carrier].riders.push(row);
-                        continue;
-                    }
-                    carriers.insert(at, rows.len());
+                match rows.get_mut(carrier) {
+                    Some(carrier) => carrier.riders.push(row),
+                    None => rows.push(row),
                 }
-                rows.push(row);
             }
             if rows.is_empty() {
                 continue;

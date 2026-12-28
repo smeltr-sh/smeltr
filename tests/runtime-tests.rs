@@ -3028,6 +3028,81 @@ fn a_refused_unroll_reaches_a_source_bytes_dlq_once_and_goes_on_whole() {
     }
 }
 
+/// Rows that share a large source record go to a DLQ that writes source bytes as one copy of it, and on to the next such
+/// DLQ as one copy if the first refuses it. A copy for each row could take more memory than the worker has.
+#[cfg(unix)]
+#[test]
+fn refused_rows_that_share_a_source_record_copy_it_once() {
+    const ROWS: usize = 1_000;
+    let tags = vec!["1"; ROWS].join(",");
+    // Spaces make the record large and are in none of its rows.
+    let record_text = format!(r#"{{"tags":[{tags}]{}}}"#, " ".repeat(256 * 1024));
+    for refused_again in [false, true] {
+        let src = FakeSource::new([record(&record_text, 0, 0)]);
+        let (main, first, second) = (AsyncDestination::new(), FakeDestination::new(), FakeDestination::new());
+        first.reject_next_sends(usize::from(refused_again));
+        let p = pipeline(
+            0,
+            vec![
+                code(0, "tags: array<i64>; Object.assign($, json(_raw));"),
+                code(1, "unroll(tags);"),
+            ],
+        );
+        let dlqs = [
+            (DestId::new(0), vec![DestId::new(1), DestId::new(2)]),
+            (DestId::new(1), vec![DestId::new(2)]),
+        ];
+        let mut w = worker_with_dlqs(plain_route(), vec![p], &src, &dlqs);
+        writes(&mut w, DestId::new(1), Payload::source_bytes());
+        writes(&mut w, DestId::new(2), Payload::source_bytes());
+        w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
+        w.add_destination(target_with(
+            DestId::new(1),
+            first.clone(),
+            salvage_to(&[DestId::new(2)]),
+        ));
+        w.add_destination(target(DestId::new(2), second.clone()));
+
+        turn(&mut w).unwrap();
+        let [batch] = arrived(&main, 1)[..] else { unreachable!() };
+        let taker = if refused_again { &second } else { &first };
+        let before = thread_allocated_ever();
+        main.complete_with(batch, (0..ROWS).map(refusal).collect());
+        settle_until(&mut w, "the record to reach the DLQ that takes it", || {
+            !taker.sent().is_empty()
+        });
+        let copied = thread_allocated_ever() - before;
+
+        assert_eq!(taker.sent().len(), 1, "the record once");
+        assert_eq!(taker.sent()[0].value, record_text.as_bytes());
+        // The rows themselves are allocated too, at about 3 KB each.
+        let most = (ROWS / 10 * record_text.len()) as u64;
+        assert!(
+            copied < most,
+            "{copied} bytes allocated, {} in the record",
+            record_text.len()
+        );
+    }
+}
+
+/// Every byte this thread has allocated, freed or not.
+#[cfg(unix)]
+fn thread_allocated_ever() -> u64 {
+    let (mut bytes, mut size) = (0u64, std::mem::size_of::<u64>());
+    // SAFETY: the name is a C string, and `thread.allocated` writes one `u64` into `bytes`, whose size `size` gives.
+    let failed = unsafe {
+        tikv_jemalloc_sys::mallctl(
+            c"thread.allocated".as_ptr(),
+            (&raw mut bytes).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert_eq!(failed, 0, "jemalloc counts what a thread allocates");
+    bytes
+}
+
 /// A batch a destination refuses whole is salvaged in one hand-over, and one DLQ's tally splits between the rows it
 /// took and the rows it would not, which its own policy drops.
 #[test]

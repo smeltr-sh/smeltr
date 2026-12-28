@@ -797,7 +797,8 @@ pub struct OwnedRecord {
     pub record_of: Option<RecordOf>,
     pub columns: Option<Columns>,
     /// The other rows of this record's source record, sent to a DLQ that writes source bytes as this one copy. They
-    /// hold no value of their own: refused, each takes this one's back and goes on as itself.
+    /// have no value of their own. If the DLQ refuses it, each goes on as itself, with the value in its `kept`, one copy
+    /// for all.
     pub riders: Vec<OwnedRecord>,
 }
 
@@ -855,8 +856,8 @@ impl OwnedRecord {
             None => (self.doc_id.as_deref(), None),
         };
         let (value, unfit) = match self.kept.iter().find(|(p, _)| p == payload) {
-            _ if *payload == self.payload => (&self.value[..], self.unfit.as_deref().map(Cow::Borrowed)),
             Some((_, kept)) => (&kept[..], None),
+            None if *payload == self.payload => (&self.value[..], self.unfit.as_deref().map(Cow::Borrowed)),
             None => (&[][..], Some(Cow::Owned(no_form(payload)))),
         };
         Some(OutgoingRecord {
