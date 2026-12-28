@@ -296,9 +296,10 @@ fn sample_to_run(
     }
 }
 
-/// The tables `pipeline` is checked over, at least one: its sample ([`sample_to_run`]), or with none chosen, a capture
-/// with no records of each of its sources. A pipeline that no route runs has no source, so it is checked over a
-/// capture with no columns.
+/// The tables `pipeline` is checked over, at least one. With a sample ([`sample_to_run`]), there is one table, the
+/// sample's. With none, there is an empty capture of each of its sources, with the source's columns and no records. A
+/// pipeline that no route runs has no source, so it is checked over one capture with no columns, which reads as `_raw`
+/// and `__source.bytes`.
 fn tables_to_run(
     reading: &api::config::Reading,
     access: &Access,

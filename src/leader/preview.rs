@@ -665,7 +665,7 @@ pub fn check_capture_filter(
     Ok(check)
 }
 
-/// The answer to `asked`. `tables` are what its pipeline is checked over.
+/// The answer to `asked`. `tables` are the ones its pipeline is checked over.
 pub fn completions(
     asked: &CompletionsRequest,
     declared_at: &config_file::DeclaredAt,
@@ -674,8 +674,8 @@ pub fn completions(
     completions_in(asked, &load(&asked.config, declared_at)?, tables).map_err(Refusal::invalid)
 }
 
-/// The answer to `asked` against `system`. A step's names read the record its pipeline's sample was captured under, as
-/// a preview of that pipeline does; a source's, the record the source gives; a `when`'s, the route's pipeline's output
+/// The answer to `asked` against `system`. A step's names read the columns of `tables`, and a name in several tables has
+/// the type that covers them all; a source's, the record the source gives; a `when`'s, the route's pipeline's output
 /// for that source. `Err` names an id `system` does not hold.
 fn completions_in(
     asked: &CompletionsRequest,
