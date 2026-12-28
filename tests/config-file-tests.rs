@@ -4651,7 +4651,7 @@ fn a_parquet_destination_writes_each_routes_own_record() {
         .unwrap()
         .id;
     let n = |route: u32| {
-        let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(route)] else {
+        let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(route)].record else {
             panic!("{:?}", compiled.records[&lake]);
         };
         fields.iter().find(|(name, _)| name == "n").map(|(_, t)| t.clone())
@@ -4702,7 +4702,7 @@ fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
         .unwrap()
         .id;
     let expected = DataType::Struct(vec![("exception".into(), DataType::Variant)], true);
-    let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(0)] else {
+    let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(0)].record else {
         panic!("{:?}", compiled.records[&lake]);
     };
     assert_eq!(
@@ -4740,7 +4740,7 @@ fn a_parquet_destination_only_the_group_answer_reaches_writes_each_source_s_reco
         .find(|d| d.name == "lake")
         .unwrap()
         .id;
-    let of = |name: &str| &compiled.records[&lake][&smeltr::io::RecordOf::Source(id(name))];
+    let of = |name: &str| &compiled.records[&lake][&smeltr::io::RecordOf::Source(id(name))].record;
     assert_eq!(*of("s"), DataType::Struct(vec![("_raw".into(), DataType::Str)], false));
     assert_eq!(
         *of("pg"),
@@ -6420,12 +6420,13 @@ fn postgres_config(query: &str, mode: &str, extra: &str) -> String {
 const EVENTS: &str = "SELECT event_id, occurred_at, user_name, tags FROM auth.events";
 const BY_TIME: &str = r#"{"type":"incrementing","position":["occurred_at","event_id"]}"#;
 
-/// A PostgreSQL source declares its record, waits 30 seconds behind a time position by default, and is read by one
+/// A PostgreSQL source declares its record, waits 30 seconds for late commits by default, and is read by one
 /// worker under a place that names its database.
 #[test]
 fn a_postgres_source_loads_with_the_defaults() {
     use smeltr::core::column::DataType;
     use smeltr::io::settings::{SecretRef, SourceKind, SqlDatabase};
+    use smeltr::io::sql::Settle;
     use smeltr::io::sql_source::{Mode, Position, Start};
 
     let json = postgres_config(EVENTS, BY_TIME, "");
@@ -6450,7 +6451,7 @@ fn a_postgres_source_loads_with_the_defaults() {
         sql.source.mode,
         Mode::Incrementing(Position {
             columns: vec!["occurred_at".into(), "event_id".into()],
-            settle_secs: Some(30),
+            settle: Some(Settle::Clock(30)),
             start: Start::Now,
         })
     );
@@ -6468,6 +6469,22 @@ fn a_postgres_source_loads_with_the_defaults() {
     );
     let place = kind.single_worker().expect("one worker reads it");
     assert!(place.starts_with("postgres://db.internal:5432/auth#"), "{place}");
+    let settle = |mode: &str| {
+        let system = load_str(&postgres_config(EVENTS, mode, "")).expect("must load");
+        match &system.topology.sources[0].kind {
+            SourceKind::Sql(sql) => match &sql.source.mode {
+                Mode::Incrementing(p) => p.settle,
+                other => panic!("expected a position, got {other:?}"),
+            },
+            other => panic!("expected an SQL source, got {other:?}"),
+        }
+    };
+    let noted = |secs| Some(Settle::Noted(std::time::Duration::from_secs(secs)));
+    assert_eq!(settle(r#"{"type":"incrementing","position":["event_id"]}"#), noted(30));
+    assert_eq!(
+        settle(r#"{"type":"incrementing","position":["event_id"],"settleSecs":10}"#),
+        noted(10)
+    );
     let key = SecretRef::LeaderStored {
         name: "pg".into(),
         version: 2,
@@ -6601,15 +6618,6 @@ fn a_postgres_source_with_bad_settings_is_refused() {
             postgres_config(EVENTS, r#"{"type":"updatedAt","position":["event_id"]}"#, ""),
             "mode",
             "not a datetime",
-        ),
-        (
-            postgres_config(
-                EVENTS,
-                r#"{"type":"incrementing","position":["event_id"],"settleSecs":10}"#,
-                "",
-            ),
-            "mode",
-            "only a time can wait",
         ),
         (
             postgres_config(EVENTS, &start(r#""start":"from""#), ""),

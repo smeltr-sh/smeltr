@@ -2071,7 +2071,7 @@
       "binds": [
         "start"
       ],
-      "sql": "SELECT * FROM (\nSELECT id, total FROM orders\n) AS q\nWHERE q.\"id\" >= $1\nORDER BY q.\"id\"\nLIMIT 100000"
+      "sql": "SELECT * FROM (\nSELECT id, total FROM orders\n) AS q\nWHERE q.\"id\" >= $1\n  AND q.\"id\" <= $2\nORDER BY q.\"id\"\nLIMIT 100000"
     },
     "later": {
       "binds": [
@@ -2079,12 +2079,12 @@
           "last": "id"
         }
       ],
-      "sql": "SELECT * FROM (\nSELECT id, total FROM orders\n) AS q\nWHERE q.\"id\" > $1\nORDER BY q.\"id\"\nLIMIT 100000"
+      "sql": "SELECT * FROM (\nSELECT id, total FROM orders\n) AS q\nWHERE q.\"id\" > $1\n  AND q.\"id\" <= $2\nORDER BY q.\"id\"\nLIMIT 100000"
     },
     "ok": true,
     "run": {
       "binds": [],
-      "sql": "SELECT * FROM (\nSELECT id, total FROM orders\n) AS q\nORDER BY q.\"id\"\nLIMIT 20"
+      "sql": "SELECT * FROM (\nSELECT id, total FROM orders\n) AS q\nWHERE q.\"id\" IS NOT NULL\nORDER BY q.\"id\"\nLIMIT 20"
     }
   },
   "POST /api/secrets": {

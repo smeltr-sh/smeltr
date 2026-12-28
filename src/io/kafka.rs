@@ -3433,7 +3433,8 @@ mod tests {
         };
         let records = HashMap::from([(
             crate::io::RecordOf::Route(0),
-            crate::core::column::DataType::Struct(vec![("id".into(), crate::core::column::DataType::I64)], false),
+            crate::core::column::DataType::Struct(vec![("id".into(), crate::core::column::DataType::I64)], false)
+                .into(),
         )]);
         let dest = KafkaDestination::new(
             &destination(KafkaDestinationConfig {

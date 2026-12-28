@@ -6,6 +6,7 @@
 ${examples.postgresSource.query}
 ) AS q
 WHERE q."event_id" > $1
+  AND q."event_id" <= $2
 ORDER BY q."event_id"
 LIMIT 100000`;
 </script>

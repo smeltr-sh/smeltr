@@ -27,7 +27,7 @@ use smeltr::io::mysql::{MySqlConnection, MySqlDriver};
 use smeltr::io::postgres::{PostgresConnection, PostgresDriver};
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::SecretRef;
-use smeltr::io::sql::{Dialect, Query};
+use smeltr::io::sql::{Dialect, Query, Settle};
 use smeltr::io::sql_connection::Encrypted;
 use smeltr::io::sql_source::{Mode, Position, SqlSource, SqlSourceConfig, Start};
 use smeltr::io::values::Value;
@@ -44,6 +44,9 @@ const SEEDS: std::ops::Range<u64> = 0..30;
 
 /// How long a time position waits for late commits here.
 const SETTLE_SECS: u32 = 1;
+
+/// How long an integer position waits for late commits here.
+const NOTED_WAIT: Duration = Duration::from_millis(20);
 
 /// The record each row becomes.
 fn fields() -> Vec<(String, DataType)> {
@@ -263,7 +266,7 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
                 [_] => coverage.reach("position of one column"),
                 _ => coverage.reach("position with a tie-break"),
             }
-            // A time position waits for late commits; a start is drawn only for a position of integers.
+            // A start is drawn only for a position of integers.
             let time = columns[0] == "at";
             let start = match (time, rng.below(3)) {
                 (true, _) | (false, 0) => Start::Beginning,
@@ -271,16 +274,19 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
                 (false, _) => Start::From(Value::Int(rng.below(30) as i64)),
             };
             coverage.reach(match (&start, time) {
-                (_, true) => "settle".to_string(),
+                (_, true) => "settle by the clock".to_string(),
                 (Start::Beginning, _) => "start beginning".to_string(),
                 (Start::Now, _) => "start now".to_string(),
                 (Start::From(_), _) => "start from".to_string(),
             });
-            let position = Position {
-                settle_secs: time.then_some(SETTLE_SECS),
-                start,
-                columns,
+            let settle = match time {
+                true => Some(Settle::Clock(SETTLE_SECS)),
+                false => rng.chance(2).then_some(Settle::Noted(NOTED_WAIT)),
             };
+            if matches!(settle, Some(Settle::Noted(_))) {
+                coverage.reach("settle by a noted value");
+            }
+            let position = Position { settle, start, columns };
             match n {
                 0 => {
                     coverage.reach("mode incrementing");
@@ -486,7 +492,8 @@ impl Run<'_> {
         self.restarted = true;
     }
 
-    /// Polls, committing everything, until three polls in a row find nothing new.
+    /// Polls, committing everything, until five polls in a row send nothing. A poll that notes a value sends nothing,
+    /// nor does one that waits, nor one that asks for a wider read.
     fn drain(&mut self) -> Result<(), String> {
         self.source.release().expect("released");
         self.blocked = false;
@@ -498,7 +505,7 @@ impl Run<'_> {
             let n = self.poll(100_000)?;
             self.commit_all();
             quiet = if n == 0 { quiet + 1 } else { 0 };
-            if quiet == 3 {
+            if quiet == 5 {
                 return Ok(());
             }
         }
@@ -688,7 +695,8 @@ fn options() -> Coverage {
         "start beginning",
         "start now",
         "start from",
-        "settle",
+        "settle by the clock",
+        "settle by a noted value",
         ":last filter",
         "a row deleted",
         "a row updated",

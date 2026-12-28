@@ -909,7 +909,7 @@ mod tests {
             &super::super::sql::Poll {
                 position: &position,
                 from: super::super::sql::ReadFrom::LastRow,
-                settle_secs: None,
+                settle: None,
                 batch: 500,
                 fields: &[],
             },

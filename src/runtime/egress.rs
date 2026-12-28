@@ -1120,7 +1120,7 @@ fn note_concurrency(metrics: &MetricsHandle, id: DestId, now: Option<usize>, rep
     );
 }
 
-/// Report what the destination's open files buffer, written on change.
+/// Report the memory the destination's open files hold, written on change.
 fn note_open(metrics: &MetricsHandle, id: DestId, now: Option<usize>, reported: &mut Option<usize>) {
     let Some(bytes) = now else { return };
     if *reported == Some(bytes) {

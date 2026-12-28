@@ -53,6 +53,8 @@ pub(crate) struct FakeStore {
     pub(crate) uploading: Arc<Mutex<(usize, usize)>>,
     /// How long a part's upload takes, so that parts sent together are uploading at the same time.
     pub(crate) part_takes: Duration,
+    /// Set it, and the next multipart upload fails once `part_takes` has passed.
+    pub(crate) fail_next_upload: AtomicBool,
 }
 
 /// A multipart upload that counts its parts in [`FakeStore::uploading`].
@@ -165,6 +167,10 @@ impl ObjectStore for FakeStore {
     }
 
     async fn put_multipart_opts(&self, to: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        if self.fail_next_upload.swap(false, Ordering::Relaxed) {
+            tokio::time::sleep(self.part_takes).await;
+            return Err(lost_answer());
+        }
         Ok(Box::new(Parts {
             inner: self.now().put_multipart_opts(to, opts).await?,
             uploading: self.uploading.clone(),
