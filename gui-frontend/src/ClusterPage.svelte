@@ -32,7 +32,8 @@
   import SearchBox from './SearchBox.svelte';
   import Ticked from './Ticked.svelte';
   import Button, { BUSY } from './Button.svelte';
-  import WorkerGroupIcon from './WorkerGroupIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import ChevronIcon from './ChevronIcon.svelte';
   import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
@@ -872,7 +873,7 @@
                   selectedGroupId = selectedGroupId === group ? null : group;
                 }}
               >
-                <WorkerGroupIcon /><strong>{group}</strong><span
+                <GlyphMark glyph={ICONS.workerGroup} /><strong>{group}</strong><span
                   >{workers.length} {workers.length === 1 ? 'worker' : 'workers'}</span
                 >
                 <span class="group-spacer"></span>
@@ -985,7 +986,7 @@
                 ? 'never'
                 : `${selectedWorker.stopAfterUnreachableSecs}s`}
             </dd>
-            <dt class="glyphed"><WorkerGroupIcon />Group</dt>
+            <dt class="glyphed"><GlyphMark glyph={ICONS.workerGroup} />Group</dt>
             <dd>{selectedWorker.groupId ?? '--'}</dd>
             <dt>Threads</dt>
             <dd>{runningThreads(selectedWorker.threads)}</dd>
@@ -1191,7 +1192,7 @@
                 >
                 <th aria-sort={totalsSort.aria('group')}
                   ><SortButton sort={totalsSort} key="group"
-                    ><WorkerGroupIcon />Worker group</SortButton
+                    ><GlyphMark glyph={ICONS.workerGroup} />Worker group</SortButton
                   ></th
                 >
                 {#if kind === 'route'}<th aria-sort={totalsSort.aria('source')}
@@ -1281,7 +1282,7 @@
                   ><SortButton sort={rankedSort} key="name">Name</SortButton></th
                 ><th aria-sort={rankedSort.aria('group')}
                   ><SortButton sort={rankedSort} key="group"
-                    ><WorkerGroupIcon />Worker group</SortButton
+                    ><GlyphMark glyph={ICONS.workerGroup} />Worker group</SortButton
                   ></th
                 ><th class="num" aria-sort={rankedSort.aria('now')}
                   ><SortButton sort={rankedSort} key="now">Now, rows/s</SortButton></th

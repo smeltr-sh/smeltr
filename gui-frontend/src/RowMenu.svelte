@@ -5,7 +5,8 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import ChipPicker from './ChipPicker.svelte';
-  import MoreIcon from './MoreIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
 
   let { label, children }: { label: string; children: Snippet } = $props();
   let open = $state(false);
@@ -14,7 +15,7 @@
 <!-- Inline, so it sits beside a row's own buttons. -->
 <div class="row-menu">
   <ChipPicker kind="row" compact ariaLabel={label} bind:open>
-    {#snippet face()}<MoreIcon />{/snippet}
+    {#snippet face()}<GlyphMark glyph={ICONS.more} />{/snippet}
     <!-- Choosing closes the menu (`ChipPicker` leaves that to its caller). -->
     <div class="menu-picks" onclick={() => (open = false)} role="presentation">
       {@render children()}

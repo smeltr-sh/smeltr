@@ -5,46 +5,40 @@
   reader.
 -->
 <script lang="ts">
+  import GlyphMark from './GlyphMark.svelte';
   import { STATE_GLYPHS, type State } from './stateGlyphs';
 
   let { state, size = 14, label }: { state: State; size?: number; label?: string } = $props();
 </script>
 
-<svg
+<GlyphMark
+  glyph={STATE_GLYPHS[state]}
+  {size}
   class="state-mark {state}"
-  viewBox="0 0 64 64"
-  width={size}
-  height={size}
   role={label ? 'img' : undefined}
   aria-label={label}
   aria-hidden={label ? undefined : 'true'}
->
-  <path
-    d={STATE_GLYPHS[state].d}
-    fill="currentColor"
-    fill-rule={STATE_GLYPHS[state].evenodd ? 'evenodd' : 'nonzero'}
-  />
-</svg>
+/>
 
 <style>
-  .state-mark {
+  :global(.state-mark) {
     flex: none;
     vertical-align: -0.15em;
   }
 
-  .info {
+  :global(.state-mark.info) {
     color: var(--dim);
   }
 
-  .ok {
+  :global(.state-mark.ok) {
     color: var(--added);
   }
 
-  .warning {
+  :global(.state-mark.warning) {
     color: var(--warn);
   }
 
-  .error {
+  :global(.state-mark.error) {
     color: var(--error);
   }
 </style>

@@ -75,8 +75,8 @@
   import ChipPicker from './ChipPicker.svelte';
   import RangePicker from './RangePicker.svelte';
   import { chartRange } from './map';
-  import MoreIcon from './MoreIcon.svelte';
-  import DisableIcon from './DisableIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import CrossButton from './CrossButton.svelte';
   import { glideTo } from './glide';
   import { stepMoves } from './stepMoves.svelte';
@@ -514,7 +514,7 @@
       bind:open={actionsOpen}
     >
       {#snippet face()}
-        <MoreIcon />
+        <GlyphMark glyph={ICONS.more} />
       {/snippet}
       {#if step.type !== 'if' && step.type !== 'comment'}
         <button
@@ -612,7 +612,8 @@
         class:active={step.disabled}
         onclick={() => (step.disabled = !step.disabled)}
         aria-label={step.disabled ? 'Enable this step' : 'Disable this step'}
-        title={step.disabled ? 'Enable this step' : 'Disable this step'}><DisableIcon /></button
+        title={step.disabled ? 'Enable this step' : 'Disable this step'}
+        ><GlyphMark glyph={ICONS.disable} size="1em" /></button
       >
     {/if}
     <button

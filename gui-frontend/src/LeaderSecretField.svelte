@@ -7,7 +7,8 @@
   `replacing` is the caller's to reset once a save has landed, which is when the input has done its work.
 -->
 <script lang="ts">
-  import LockIcon from './LockIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import PasswordField from './PasswordField.svelte';
 
   let {
@@ -29,7 +30,7 @@
 
 {#if stored && !replacing}
   <div class="row">
-    <span class="held"><LockIcon /> Stored</span>
+    <span class="held"><GlyphMark glyph={ICONS.credential} /> Stored</span>
     <button type="button" aria-label="replace the {ariaLabel}" onclick={() => (replacing = true)}
       >Replace</button
     >

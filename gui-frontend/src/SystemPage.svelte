@@ -15,6 +15,7 @@
   import Help from './Help.svelte';
   import Version from './Version.svelte';
   import Panel from './Panel.svelte';
+  import Setting from './Setting.svelte';
   import Field from './Field.svelte';
   import UnitInput from './UnitInput.svelte';
   import Toggle from './Toggle.svelte';
@@ -192,46 +193,36 @@
         {:else if info === null}
           <p>Reading what this leader is set to…</p>
         {:else}
-          <div class="setting">
-            <div>
-              <h3>Version</h3>
-            </div>
-            <div class="fields">
-              <Version {info} build newerHref={info.newerRelease?.url} />
-            </div>
-          </div>
+          <Setting name="Version">
+            <Version {info} build newerHref={info.newerRelease?.url} />
+          </Setting>
           {#if info.release && updates}
-            <div class="setting">
-              <div>
-                <h3>Updates</h3>
-              </div>
-              <div class="fields">
-                <Field label="Check for new releases" group>
-                  <div class="toggle-row">
-                    <Toggle bind:checked={checkShown} ariaLabel="Check for new releases" />
-                    {#if updates.check}
-                      <Button
-                        type="button"
-                        class="compact"
-                        onclick={checkNow}
-                        disabled={checking.on ? BUSY : ''}
-                        >{checking.on ? 'Checking…' : 'Check now'}</Button
-                      >
-                    {/if}
-                  </div>
-                </Field>
-                {#if updates.check && info.releaseCheck}
-                  {@const check = info.releaseCheck}
-                  <p class="checked">
-                    {#if check.failure}
-                      Last check failed {ago(check.checkedAt / 1000)}: {check.failure}
-                    {:else}
-                      Checked {ago(check.checkedAt / 1000)}
-                    {/if}
-                  </p>
-                {/if}
-              </div>
-            </div>
+            <Setting name="Updates">
+              <Field label="Check for new releases" group>
+                <div class="toggle-row">
+                  <Toggle bind:checked={checkShown} ariaLabel="Check for new releases" />
+                  {#if updates.check}
+                    <Button
+                      type="button"
+                      class="compact"
+                      onclick={checkNow}
+                      disabled={checking.on ? BUSY : ''}
+                      >{checking.on ? 'Checking…' : 'Check now'}</Button
+                    >
+                  {/if}
+                </div>
+              </Field>
+              {#if updates.check && info.releaseCheck}
+                {@const check = info.releaseCheck}
+                <p class="checked">
+                  {#if check.failure}
+                    Last check failed {ago(check.checkedAt / 1000)}: {check.failure}
+                  {:else}
+                    Checked {ago(check.checkedAt / 1000)}
+                  {/if}
+                </p>
+              {/if}
+            </Setting>
           {/if}
         {/if}
         {#if updatesMessage}
@@ -262,39 +253,35 @@
       <p>Reading what this leader is set to…</p>
     {:else}
       <Panel title="Sessions" onsubmit={save}>
-        <div class="setting">
-          <div>
-            <h3>
-              Session lifetime
-              <Help label="Session lifetime"
-                >Working in Smeltr restarts the idle timeout; a page merely left open does not. The
-                maximum session age counts from sign-in and nothing restarts it.</Help
-              >
-            </h3>
-          </div>
-          <div class="fields">
-            <Field required label="Idle timeout">
-              <UnitInput
-                bind:value={idleShown}
-                unit={idleUnit.label}
-                min={idleMin}
-                max={idleMax}
-                step="any"
-                required
-              />
-            </Field>
-            <Field required label="Maximum session age">
-              <UnitInput
-                bind:value={absoluteShown}
-                unit={absoluteUnit.label}
-                min={absoluteMin}
-                max={absoluteMax}
-                step="any"
-                required
-              />
-            </Field>
-          </div>
-        </div>
+        <Setting>
+          {#snippet name()}
+            Session lifetime
+            <Help label="Session lifetime"
+              >Working in Smeltr restarts the idle timeout; a page merely left open does not. The
+              maximum session age counts from sign-in and nothing restarts it.</Help
+            >
+          {/snippet}
+          <Field required label="Idle timeout">
+            <UnitInput
+              bind:value={idleShown}
+              unit={idleUnit.label}
+              min={idleMin}
+              max={idleMax}
+              step="any"
+              required
+            />
+          </Field>
+          <Field required label="Maximum session age">
+            <UnitInput
+              bind:value={absoluteShown}
+              unit={absoluteUnit.label}
+              min={absoluteMin}
+              max={absoluteMax}
+              step="any"
+              required
+            />
+          </Field>
+        </Setting>
 
         {#if impossible}
           <InlineError>
@@ -324,29 +311,6 @@
     max-width: 52rem;
   }
 
-  .setting {
-    display: grid;
-    grid-template-columns: minmax(10rem, 1fr) minmax(13rem, 1.3fr);
-    gap: 1.6rem;
-    padding-bottom: 0.9rem;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .setting:last-of-type {
-    border-bottom: 0;
-  }
-
-  h3 {
-    font-size: var(--text-body);
-    font-weight: 600;
-    margin: 0 0 0.25rem;
-  }
-
-  .fields {
-    display: grid;
-    gap: 0.9rem;
-  }
-
   .toggle-row {
     display: flex;
     align-items: center;
@@ -361,12 +325,5 @@
 
   p {
     margin: 0;
-  }
-
-  @media (max-width: 720px) {
-    .setting {
-      grid-template-columns: 1fr;
-      gap: 0.8rem;
-    }
   }
 </style>
