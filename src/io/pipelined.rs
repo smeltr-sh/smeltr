@@ -67,7 +67,8 @@ struct JobsState<J> {
 }
 
 impl<J> Jobs<J> {
-    /// Queues `job`, and returns how many senders there are to take it. None of them ends before the job is taken.
+    /// Queues `job`, and returns how many senders there are to take it. The extra ones may end first, and
+    /// leave the job to the others.
     fn push(&self, job: (BatchId, J)) -> usize {
         let mut state = self.0.lock();
         state.waiting.push_back(job);
@@ -83,17 +84,20 @@ impl<J> Jobs<J> {
         state.idle.drain(..).for_each(|(sender, _)| sender.unpark());
     }
 
-    /// The next job, or `None` when the sender is to end: once closed, or once an `extra` sender has been idle for
-    /// `EXTRA_IDLE`. A sender hands its thread's free pages back once per idle stretch.
-    fn take(&self, extra: bool) -> Option<(BatchId, J)> {
+    /// The next job, or `None` when the sender is to end: once closed, or, for an extra sender, once it has been idle
+    /// for `EXTRA_IDLE` or a claim waits in its memory bank. `charge` is an extra sender's memory. A sender hands its
+    /// thread's free pages back once per idle stretch.
+    fn take(&self, charge: Option<&Charge>) -> Option<(BatchId, J)> {
         let (me, since) = (std::thread::current(), Instant::now());
+        let extra = charge.is_some();
         let mut released = false;
         loop {
             let idle = since.elapsed();
+            let claimed = charge.is_some_and(|c| c.held.lock().claimed());
             let mut state = self.0.lock();
-            if !state.waiting.is_empty() || state.closed || (extra && idle >= EXTRA_IDLE) {
+            if !state.waiting.is_empty() || state.closed || claimed || (extra && idle >= EXTRA_IDLE) {
                 state.idle.retain(|(sender, _)| sender.id() != me.id());
-                let job = state.waiting.pop_front();
+                let job = if claimed { None } else { state.waiting.pop_front() };
                 state.senders -= usize::from(job.is_none());
                 return job;
             }
@@ -277,7 +281,7 @@ impl<S: Sender> PoolState<S> {
         let (jobs, done_tx, charge) = (jobs.clone(), self.done_tx.clone(), charge.cloned());
         self.handles.push(
             crate::sync::spawn("smeltr-destination-sender", move || {
-                while let Some((batch, job)) = jobs.take(charge.is_some()) {
+                while let Some((batch, job)) = jobs.take(charge.as_ref()) {
                     let outcome = s.send_one(job);
                     if done_tx.send((batch, outcome)).is_err() {
                         break;

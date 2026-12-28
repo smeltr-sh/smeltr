@@ -2203,15 +2203,9 @@ impl smeltr::io::http::Transport for Gated {
     }
 }
 
-/// A destination that needed many senders for a moment has the memory of its idle ones back, so neither it nor
-/// another destination on its bank waits for that memory.
-#[test]
-fn senders_no_longer_needed_leave_their_memory_to_every_queue() {
-    const MIB: usize = 1024 * 1024;
-    const RESERVE: usize = 4 * MIB;
-    /// What a worker of 1.5 GiB lets its destinations borrow.
-    const SHARED: usize = 101 * MIB;
-    let config = smeltr::io::settings::HttpDestinationConfig {
+/// An HTTP destination that starts with 4 senders.
+fn http_config() -> smeltr::io::settings::HttpDestinationConfig {
+    smeltr::io::settings::HttpDestinationConfig {
         address: smeltr::io::settings::Address::new("http://search"),
         body: Default::default(),
         payload: smeltr::plan::config::Payload::Record,
@@ -2220,8 +2214,19 @@ fn senders_no_longer_needed_leave_their_memory_to_every_queue() {
         headers: Vec::new(),
         credentials: Vec::new(),
         in_flight: 4,
-        max_request_bytes: MIB,
-    };
+        max_request_bytes: 1024 * 1024,
+    }
+}
+
+/// A destination that needed many senders for a moment gets back the memory of its idle ones, so neither it nor
+/// another destination on its bank waits for that memory.
+#[test]
+fn senders_no_longer_needed_leave_their_memory_to_every_queue() {
+    const MIB: usize = 1024 * 1024;
+    const RESERVE: usize = 4 * MIB;
+    /// What a worker of 1.5 GiB lets its destinations borrow.
+    const SHARED: usize = 101 * MIB;
+    let config = http_config();
     let bank = MemoryBank::new(2 * RESERVE + SHARED);
     let accounts = [bank.open(RESERVE), bank.open(RESERVE)];
     let answers = Arc::new(AtomicBool::new(false));
@@ -2265,5 +2270,56 @@ fn senders_no_longer_needed_leave_their_memory_to_every_queue() {
     });
     wait_until("the archive to have room beside it", timeout(), || {
         has_room(&archive, 30 * MIB)
+    });
+}
+
+/// A service that takes 20 ms to answer.
+struct Slowish;
+
+impl smeltr::io::http::Transport for Slowish {
+    fn post(&mut self, _: &str, _: &[u8], _: Duration) -> Result<smeltr::io::http::Response, IoError> {
+        std::thread::sleep(Duration::from_millis(20));
+        Ok(smeltr::io::http::Response {
+            status: 200,
+            headers: Vec::new(),
+            body: Vec::new(),
+        })
+    }
+}
+
+/// Small requests that keep every extra sender busy do not keep a large row from its room.
+#[test]
+fn a_large_row_gets_its_room_beside_steady_traffic() {
+    const MIB: usize = 1024 * 1024;
+    const OPEN: u64 = 40;
+    let config = http_config();
+    let account = MemoryBank::new(105 * MIB).open(4 * MIB);
+    let destination = smeltr::io::http::HttpDestinationBuilder::new(smeltr::io::http_post::Post::new(&config))
+        .with_senders_from(|| Slowish, config.in_flight, &account);
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(destination),
+        timeout(),
+        101 * MIB,
+        account.clone(),
+        metrics(),
+    );
+    let (mut small, large) = (Handle::of(&egress), Handle::of(&egress));
+    let (mut batch, mut open) = (0, 0);
+    let mut keep_busy = || {
+        while open < OPEN && offer(&mut small, batch, &[OutgoingRecord::new(b"one line")]) {
+            batch += 1;
+            open += 1;
+        }
+        open -= small.poll_completions().unwrap().len() as u64;
+    };
+    wait_until("the extra senders to take the memory", timeout(), || {
+        keep_busy();
+        account.try_take(6 * MIB).unwrap().is_none()
+    });
+    wait_until("the large row to have room", timeout(), || {
+        keep_busy();
+        has_room(&large, 10 * MIB)
     });
 }

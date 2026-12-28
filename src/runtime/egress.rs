@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::id::DestId;
 use crate::io::{BatchCompletion, BatchId, Destination, IoError, Opener, OwnedRecord, Rejection, Unsent};
-use crate::memory_bank::{MemoryAccount, MemoryGrant, TooLarge};
+use crate::memory_bank::{Claim, MemoryAccount, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::runtime::handoff::{BlockCause, Ready, Report, Reports, Returned};
 use crate::runtime::refusals::{RefusalRing, report_rejections};
@@ -201,6 +201,8 @@ struct Queue {
     holds_refusals: AtomicBool,
     /// Where its bytes are held: its account on the egress bank.
     account: Arc<MemoryAccount>,
+    /// The claim for a single row that does not fit beside the extra senders, and the bytes the row needs.
+    claim: Mutex<Option<(usize, Claim)>>,
     /// The captures told this destination is sent to here. See [`Egress::with_captures`].
     captures: OnceLock<Arc<crate::worker::capture::session::Captures>>,
     /// Where the rows it refuses and keeps are counted. See [`Egress::with_refusals`].
@@ -246,6 +248,7 @@ impl Queue {
             pool: Mutex::new(None),
             holds_refusals: AtomicBool::new(false),
             account,
+            claim: Mutex::new(None),
             captures: OnceLock::new(),
             refusals: OnceLock::new(),
             signs_in: OnceLock::new(),
@@ -294,10 +297,14 @@ impl Queue {
             return Ok((self.phase() == Phase::Closed).then(|| account.grant()));
         }
         let charged = self.charged(rows);
-        // Several rows are split to fit beside the senders. One row cannot be split, so it waits for the extra
-        // senders to end.
-        let senders = if rows.len() > 1 { self.senders_held() } else { 0 };
-        let largest = account.largest().saturating_sub(senders);
+        // Several rows are split to fit beside the senders. One row cannot be split, so it claims its room, and the
+        // extra senders end for it.
+        let beside_senders = account.largest().saturating_sub(self.senders_held());
+        let largest = if rows.len() > 1 {
+            beside_senders
+        } else {
+            account.largest()
+        };
         if charged > largest {
             return Err(TooLarge {
                 bytes: charged,
@@ -321,10 +328,23 @@ impl Queue {
             true => Ok(None),
             false => account.try_take(charged),
         };
-        if matches!(taken, Ok(None)) {
-            self.denied.store(true, Ordering::Relaxed);
+        let mut waiting = self.claim.lock();
+        // Dropped unless this row still waits.
+        let own = waiting.take_if(|(bytes, _)| *bytes == charged);
+        if !matches!(taken, Ok(None)) {
+            return taken;
         }
-        taken
+        self.denied.store(true, Ordering::Relaxed);
+        // While the destination is down, no sender ends soon, and a claim would only keep others from borrowing.
+        if self.is_down() || (own.is_none() && charged <= beside_senders) {
+            return Ok(None);
+        }
+        let mut claim = (own.or_else(|| waiting.take())).map_or_else(|| account.claim(), |(_, claim)| claim);
+        if claim.try_fill(charged)? {
+            return Ok(Some(claim.into_room()));
+        }
+        *waiting = Some((charged, claim));
+        Ok(None)
     }
 
     /// What the delivery units hold of the queue's account: all its grants hold, less what the senders hold of it.
@@ -1324,6 +1344,14 @@ mod tests {
         vec![OwnedRecord::default(); count]
     }
 
+    /// One row with as many bytes as `count` of `rows`.
+    fn large_row(count: usize) -> [OwnedRecord; 1] {
+        [OwnedRecord {
+            value: vec![0; (count - 1) * ROW],
+            ..OwnedRecord::default()
+        }]
+    }
+
     /// A bank with room for `count` of `rows`.
     fn bank(count: usize) -> Arc<MemoryBank> {
         MemoryBank::new(count * ROW)
@@ -1678,6 +1706,44 @@ mod tests {
         held.store(0, Ordering::Relaxed);
         assert!(room(&queue, 1), "the senders ended");
         assert!(room(&queue, 15), "and left all their room");
+    }
+
+    /// While a row's claim waits, no other queue borrows. The claim ends once the row has its room.
+    #[test]
+    fn a_row_that_does_not_fit_beside_the_senders_claims_its_room() {
+        let bank = bank(20);
+        let (account, neighbor) = (bank.open(0), queue(100, &bank, 0));
+        let sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
+        let held = Arc::new(AtomicUsize::new(6 * ROW));
+        let queue = opened(100, account, Box::new(Senders(held.clone())));
+        assert!(matches!(queue.try_take(&large_row(15)), Ok(None)), "14 are free");
+        assert!(sender.claimed(), "so the sender ends");
+        assert!(!room(&neighbor, 1), "nobody else borrows");
+        assert!(!room(&queue, 1), "nor does the queue's other traffic");
+        assert!(matches!(queue.try_take(&large_row(15)), Ok(None)), "it waits on");
+        drop(sender);
+        held.store(0, Ordering::Relaxed);
+        assert!(
+            matches!(queue.try_take(&large_row(15)), Ok(Some(_))),
+            "the sender ended"
+        );
+        assert!(room(&neighbor, 1), "the claim ended");
+    }
+
+    #[test]
+    fn a_row_waiting_on_a_destination_that_is_down_has_no_claim() {
+        let bank = bank(20);
+        let (account, neighbor) = (bank.open(0), queue(100, &bank, 0));
+        let _sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
+        let queue = opened(100, account, Box::new(Senders(Arc::new(AtomicUsize::new(6 * ROW)))));
+        assert!(matches!(queue.try_take(&large_row(15)), Ok(None)));
+        assert!(!room(&neighbor, 1), "its claim waits");
+        take_down(&queue);
+        assert!(
+            matches!(queue.try_take(&large_row(15)), Ok(None)),
+            "the row still waits"
+        );
+        assert!(room(&neighbor, 1), "its claim does not");
     }
 
     /// Nothing is acknowledged as a sender ends, so its queue wakes the lanes that wait for the memory it gave back.

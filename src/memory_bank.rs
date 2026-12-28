@@ -399,6 +399,11 @@ impl MemoryGrant {
         self.of_reserve + self.borrowed
     }
 
+    /// Whether a claim waits in its bank.
+    pub(crate) fn claimed(&self) -> bool {
+        !self.account.bank.state.lock().claims.is_empty()
+    }
+
     /// Whether any of its bytes are borrowed rather than of its account's reserve.
     pub(crate) fn borrows(&self) -> bool {
         self.borrowed > 0
@@ -633,7 +638,7 @@ impl Claim {
 
     /// Fills its room to `need` if it is the oldest claim waiting and there is room for it whole; otherwise it waits in
     /// line.
-    fn try_fill(&mut self, need: usize) -> Result<bool, TooLarge> {
+    pub(crate) fn try_fill(&mut self, need: usize) -> Result<bool, TooLarge> {
         let bank = &self.account.bank;
         let account = self.account.id;
         let mut state = bank.state.lock();
@@ -666,6 +671,11 @@ impl Claim {
         // Others waited behind it.
         bank.freed.notify_waiters();
         Ok(true)
+    }
+
+    /// The room it was granted, for a taker that takes it all at once.
+    pub(crate) fn into_room(mut self) -> MemoryGrant {
+        self.room.split(self.room.bytes())
     }
 
     /// Puts `part` back in its room, for the taker's next read.
