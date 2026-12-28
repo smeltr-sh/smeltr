@@ -139,8 +139,10 @@ key = "/etc/smeltr/secrets/sealing.key"</code
     it again with the same volume, which keeps its identity:
   </p>
   <pre><code
-      >docker rm -f smeltr-worker
+      >docker stop -t 430 smeltr-worker
+docker rm smeltr-worker
 docker run -d --name smeltr-worker --restart unless-stopped \
+  --stop-timeout 430 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --env-file worker.env \
   -v smeltr-worker:/var/lib/smeltr \

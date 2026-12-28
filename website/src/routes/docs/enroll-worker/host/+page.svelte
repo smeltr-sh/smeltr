@@ -122,11 +122,17 @@ state_dir = "/var/lib/smeltr-worker"</code
   </p>
   <pre><code
       >docker run -d --name smeltr-worker --restart unless-stopped \
+  --stop-timeout 430 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --env-file worker.env \
   -v smeltr-worker:/var/lib/smeltr \
   smeltr:{version}</code
     ></pre>
+  <p>
+    Keep <code>--stop-timeout 430</code>. It gives a stopping worker time to deliver or save the
+    records its receivers have taken. Most stops take seconds, and 430 seconds allows for the
+    slowest.
+  </p>
   <p>
     The container needs no inbound published port unless its group runs a receiver. Docker can
     publish a new port only by recreating the container, so publish the ports of the receivers the
