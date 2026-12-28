@@ -21,9 +21,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::ParquetMetaData;
 use smeltr::core::column::DataType;
 use smeltr::io::files::{
-    CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat, FileRow,
-    Layout, Opener, ParquetFormat, Partition, Partitioner, Refused, Reopen, TAKE_BYTES, Tables, Target, Unpartitioned,
-    Writes,
+    CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat, FileRow, Layout, Opener,
+    ParquetFormat, Partition, Partitioner, Refused, Reopen, TAKE_BYTES, Tables, Target, Unpartitioned, Writes,
 };
 use smeltr::io::parquet::{Chunk, Columns, RowGroups, Schema};
 use smeltr::io::settings::{Compression, RecordOf};
@@ -748,6 +747,26 @@ fn a_group_larger_than_a_row_group_is_written_in_several_row_groups() {
     assert_eq!(read, texts);
 }
 
+/// The open files' room is smaller than a part, so bytes waiting to make up a part fill the room. The rows after them
+/// still go into row groups of many rows.
+#[test]
+fn a_room_smaller_than_a_part_still_makes_row_groups_of_many_rows() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    c.commit_interval = LONG;
+    let mut t = sharing(c, &[], TAKE_BYTES / 4);
+    let texts: Vec<String> = (0..6000).map(|i| format!("{i:08}").repeat(128)).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    assert!(t.deliver(1, &rows(&schema, &texts)).is_empty());
+    t.d.finish();
+    assert_eq!(t.completed(1), [1]);
+    let files = t.commits().concat();
+    let groups: usize = (files.iter())
+        .map(|file| file.metadata.as_ref().unwrap().num_row_groups())
+        .sum();
+    assert!(groups <= 12, "{groups} row groups");
+}
+
 #[test]
 fn a_row_group_ends_at_the_bytes_asked_past_a_files_share_or_short_of_it() {
     // Forty distinct texts of a mebibyte each, uncompressed.
@@ -1353,8 +1372,8 @@ impl FileFormat for UnfitLines {
         Box::new(LineEncoder::default())
     }
 
-    fn codec_bytes(&self) -> CodecBytes {
-        CodecBytes::default()
+    fn codec_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -1373,8 +1392,8 @@ impl FileFormat for SlowUnlessUnfit {
         SlowLines.open(partition)
     }
 
-    fn codec_bytes(&self) -> CodecBytes {
-        CodecBytes::default()
+    fn codec_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -1391,8 +1410,8 @@ impl FileFormat for Watched {
         Lines.open(partition)
     }
 
-    fn codec_bytes(&self) -> CodecBytes {
-        CodecBytes::default()
+    fn codec_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -1410,9 +1429,9 @@ const ONE_ENCODER_COMMITS: Duration = Duration::from_secs(60);
 /// `Lines`, each file's codec holding this many bytes while it is open.
 struct HeavyCodecLines(usize);
 
-/// `Lines` whose files may each end at their first take, as a sorted Parquet file does. Two files' codecs leave 4 KiB of
+/// `Lines` whose files each end at their first take, as a sorted Parquet file does. Two files' codecs leave 4 KiB of
 /// the open files' room for rows.
-struct LinesEndingAtTake(bool);
+struct LinesEndingAtTake;
 
 /// `HeavyCodecLines` whose writes take `SLOW_WRITE`, as `SlowLines`.
 struct SlowHeavyCodecLines(usize);
@@ -1441,11 +1460,8 @@ impl FileFormat for HeavyCodecLines {
         })
     }
 
-    fn codec_bytes(&self) -> CodecBytes {
-        CodecBytes {
-            file: self.0,
-            encoder: 0,
-        }
+    fn codec_bytes(&self) -> usize {
+        self.0
     }
 }
 
@@ -1456,17 +1472,14 @@ impl FileFormat for LinesEndingAtTake {
 
     fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
         Box::new(LineEncoder {
-            ends_at_take: self.0,
+            ends_at_take: true,
             codec: SHARE / 2 - 2 * 1024,
             ..LineEncoder::default()
         })
     }
 
-    fn codec_bytes(&self) -> CodecBytes {
-        CodecBytes {
-            file: SHARE / 2,
-            encoder: 0,
-        }
+    fn codec_bytes(&self) -> usize {
+        SHARE / 2
     }
 }
 
@@ -1483,11 +1496,8 @@ impl FileFormat for SlowHeavyCodecLines {
         })
     }
 
-    fn codec_bytes(&self) -> CodecBytes {
-        CodecBytes {
-            file: self.0,
-            encoder: 0,
-        }
+    fn codec_bytes(&self) -> usize {
+        self.0
     }
 }
 
@@ -1500,8 +1510,8 @@ impl FileFormat for Lines {
         Box::new(LineEncoder::default())
     }
 
-    fn codec_bytes(&self) -> CodecBytes {
-        CodecBytes::default()
+    fn codec_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -1517,8 +1527,8 @@ impl FileFormat for SlowLines {
         })
     }
 
-    fn codec_bytes(&self) -> CodecBytes {
-        CodecBytes::default()
+    fn codec_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -1540,8 +1550,8 @@ impl FileEncoder for LineEncoder {
         self.buffered.len()
     }
 
-    fn codec_bytes(&self) -> usize {
-        self.codec
+    fn memory_bytes(&self) -> usize {
+        self.buffered.len() + self.codec
     }
 
     fn ends_at_take(&self) -> bool {
@@ -1621,24 +1631,50 @@ fn an_open_files_codec_filling_the_room_closes_it_before_another_partition_is_wr
 fn a_file_that_ends_at_its_take_gets_no_rows_after_one_that_makes_room() {
     let schema = raw_schema();
     let row = "x".repeat(1024);
-    let files = |ends_at_take| {
-        let mut c = config(&schema, Arc::new(ByFirstChar));
-        c.layout.format = Arc::new(LinesEndingAtTake(ends_at_take));
-        c.commit_interval = LONG;
-        let mut t = table(c, &[]);
-        for batch in 1..=32 {
-            let partition = ["a", "b"][usize::from(batch % 2 == 0)];
-            let rows = partitioned_rows(&schema, &[&format!("{partition}{row}")]);
-            assert!(t.deliver(batch, &rows).is_empty());
-        }
-        t.d.finish();
-        assert_eq!(t.completed(32), (1..=32).collect::<Vec<_>>());
-        let files = t.commits().concat();
-        assert_eq!(files.iter().map(|f| f.record_count).sum::<u64>(), 32);
-        files.len()
-    };
-    assert_eq!(files(false), 2, "one file for each partition");
-    assert!(files(true) > 2, "a file that is taken from ends");
+    let mut c = config(&schema, Arc::new(ByFirstChar));
+    c.layout.format = Arc::new(LinesEndingAtTake);
+    c.commit_interval = LONG;
+    let mut t = table(c, &[]);
+    for batch in 1..=32 {
+        let partition = ["a", "b"][usize::from(batch % 2 == 0)];
+        let rows = partitioned_rows(&schema, &[&format!("{partition}{row}")]);
+        assert!(t.deliver(batch, &rows).is_empty());
+    }
+    t.d.finish();
+    assert_eq!(t.completed(32), (1..=32).collect::<Vec<_>>());
+    let files = t.commits().concat();
+    assert_eq!(files.iter().map(|f| f.record_count).sum::<u64>(), 32);
+    let files = files.len();
+    assert!(
+        (3..32).contains(&files),
+        "a file that is taken from ends, but not at every row: {files}"
+    );
+}
+
+/// Twenty-six files of a hundred columns would use more than the open files' room if each opened its columns at its
+/// first row. Their rows wait instead, so each partition still gets one file of one row group.
+#[test]
+fn many_small_files_of_many_columns_are_each_written_whole() {
+    let names: Vec<String> = (0..100).map(|c| format!("c{c}")).collect();
+    let mut fields = vec![("_raw".into(), DataType::Str)];
+    fields.extend(names.iter().map(|name| (name.as_str().into(), DataType::Str)));
+    let schema = Schema::new(&DataType::Struct(fields, true)).unwrap();
+    let mut c = config(&schema, Arc::new(ByFirstChar));
+    c.commit_interval = LONG;
+    let mut t = table(c, &[]);
+    let texts: Vec<String> = ('a'..='z').map(|partition| format!("{partition}-text")).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    for batch in 1..=4 {
+        assert!(t.deliver(batch, &partitioned_rows(&schema, &texts)).is_empty());
+    }
+    t.d.finish();
+    assert_eq!(t.completed(4), [1, 2, 3, 4]);
+    let files = t.commits().concat();
+    assert_eq!(files.len(), 26);
+    for file in &files {
+        assert_eq!(file.record_count, 4);
+        assert_eq!(file.metadata.as_ref().unwrap().num_row_groups(), 1);
+    }
 }
 
 /// The codec of the file being written counts too: four files whose codecs each hold under a third of the share close

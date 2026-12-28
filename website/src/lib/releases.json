@@ -441,8 +441,12 @@
             "prs": [1896, 2081]
           },
           {
-            "text": "Each worker with a Delta destination now reserves 128 MiB of memory to write checkpoints. If a worker then logs that its parts add up to more than its memory limit, raise the limit. Before, a busy Delta destination could leave no memory for a checkpoint. The worker then logged a warning and tried again after its next commit.",
-            "prs": [2073]
+            "text": "Each worker with a Delta destination now reserves 160 MiB of memory to write checkpoints. If a worker then logs that its parts add up to more than its memory limit, raise the limit. Before, a busy Delta destination could leave no memory for a checkpoint. The worker then logged a warning and tried again after its next commit.",
+            "prs": [2073, 2137]
+          },
+          {
+            "text": "Smeltr now tracks all memory used by a destination's open files, including column dictionaries and pending uploads. When a worker is short of memory, a destination may write more, smaller files, most of all for tables with many columns of numbers. To get larger files, give the worker more memory. Before, the open files could use more than the destination's share of the memory, and the worker could be killed.",
+            "prs": [2137]
           },
           {
             "text": "A Delta destination now also writes a compacted commit for every 10 commits since the last checkpoint. These are `.compacted.json` files in `_delta_log/`. A reader that supports them can open the table from fewer files.",
@@ -499,6 +503,10 @@
           {
             "text": "A receiver can now admit a sender by the sender's own certificate, such as a self-signed one. Paste the certificate into trusted authorities.",
             "prs": [2103]
+          },
+          {
+            "text": "Date and time pickers now show your browser's time zone, and its equivalent in UTC. Pick the time in your own time zone. Before, some pickers did not say which time zone they used.",
+            "prs": [2148]
           }
         ]
       },
@@ -524,6 +532,10 @@
           {
             "text": "To write a script that calls the leader's API, start with the new API pages in the docs. In the API reference, choose your release to see every request it supports. For each request, the reference shows an example, the access it needs and the status codes it can be refused with.",
             "prs": [1703, 1760, 2058]
+          },
+          {
+            "text": "You can now download the API reference as an OpenAPI 3.1 file, for tools such as client generators. On the API reference, choose the release that your leader runs, and then choose Download as OpenAPI.",
+            "prs": [2142]
           },
           {
             "text": "Anyone who can reach your leader can now read its docs without signing in. To read them from a script or an AI tool, call `GET /api/docs` and `GET /api/docs/page` on your leader. Before, both needed a signed-in account or an API key.",

@@ -38,11 +38,8 @@ impl FileFormat for LineFormat {
         Box::new(LineEncoder::open(joiner, self.compression))
     }
 
-    fn codec_bytes(&self) -> super::files::CodecBytes {
-        super::files::CodecBytes {
-            file: super::files::stream_codec_bytes(self.compression),
-            encoder: 0,
-        }
+    fn codec_bytes(&self) -> usize {
+        super::files::stream_codec_bytes(self.compression)
     }
 }
 
@@ -105,8 +102,8 @@ impl FileEncoder for LineEncoder {
         self.row_bytes_since_take
     }
 
-    fn codec_bytes(&self) -> usize {
-        self.codec_bytes
+    fn memory_bytes(&self) -> usize {
+        self.in_progress_bytes() + self.codec_bytes
     }
 
     fn take(&mut self) -> Vec<u8> {
@@ -360,14 +357,14 @@ mod tests {
             };
             let grew = crate::core::buffer::thread_allocated_bytes() - before;
             let held = usize::try_from(grew).expect("the encoder holds what it allocated") - output;
-            let said = encoder.codec_bytes();
+            let said = encoder.memory_bytes();
             assert!(
                 (said / 2..=said).contains(&held),
                 "{codec:?} holds {held} bytes, said {said}"
             );
         }
-        assert_eq!(LineEncoder::open(Joiner::Lines, Compression::None).codec_bytes(), 0);
-        let zstd = |level| LineEncoder::open(Joiner::Lines, Compression::Zstd(level)).codec_bytes();
+        assert_eq!(LineEncoder::open(Joiner::Lines, Compression::None).memory_bytes(), 0);
+        let zstd = |level| LineEncoder::open(Joiner::Lines, Compression::Zstd(level)).memory_bytes();
         assert_eq!(zstd(3), crate::io::files::zstd_bytes(3, None));
         assert!(
             zstd(3) > 1 << 20 && zstd(19) > 16 * zstd(3),

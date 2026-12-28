@@ -47,7 +47,7 @@
     type FramingSettings,
   } from './api';
   import { brokersWarning, SECTION_PROPS } from './kafka';
-  import { fromLocalInput, toLocalInput } from './time';
+  import TimePicker from './TimePicker.svelte';
   import { exactBytes } from './bytes';
   import {
     DEFAULT_LEVEL,
@@ -962,15 +962,14 @@
       </select>
     </Field>
     {#if source.stop?.type === 'timestamp'}
-      <Field required label="until" help="Reading stops just before this time.">
-        <input
-          type="datetime-local"
-          value={toLocalInput(source.stop.millis)}
-          oninput={(e) => {
-            const millis = fromLocalInput(e.currentTarget.value);
-            if (millis !== undefined && isStream(source))
-              source.stop = { type: 'timestamp', millis };
-          }}
+      <Field
+        required
+        label="until"
+        help="Each partition stops before its first record whose Kafka timestamp is this time or later. A time written in the record's data is not used."
+      >
+        <TimePicker
+          value={source.stop.millis}
+          onchange={(millis) => (source.stop = { type: 'timestamp', millis })}
         />
       </Field>
     {/if}

@@ -138,9 +138,9 @@ const MOST_SHREDDED_COLUMNS: usize = 600;
 
 impl Shredding {
     /// Shredding by the first `rows` rows of each file written with `props`. Each column that shredding adds needs
-    /// memory for a codec. A file gains only as many columns as have codecs that fit in an eighth of `memory`.
+    /// memory for a codec and a dictionary. A file gains only as many columns as fit those in an eighth of `memory`.
     pub(crate) fn within(rows: usize, props: &WriterProperties, memory: &MemoryAccount) -> Shredding {
-        let codec = columns_codec_bytes(1, props).max(1);
+        let codec = columns_codec_bytes(1, props);
         Shredding {
             rows,
             columns: (memory.most() / 8 / codec).min(MOST_SHREDDED_COLUMNS),
@@ -1409,7 +1409,8 @@ pub(crate) struct FileWriter {
     away: Option<Away>,
     /// What the file had when it was last `open`.
     encoded: EncodedBytes,
-    /// Rows not yet written: all of them until the file is open, and a sorted file's until its row group ends.
+    /// Rows not yet encoded: a sorted file's until its row group ends, and any other file's until they use as much memory
+    /// as its columns would.
     held: Vec<RecordBatch>,
     held_bytes: usize,
     rows: u64,
@@ -1445,7 +1446,12 @@ struct EncodedBytes {
     row_group: usize,
     /// The row groups before it.
     file: usize,
-    codecs: usize,
+    /// The memory that the row group's columns use before its first row: their codecs, bloom filters and dictionaries.
+    least: usize,
+    /// All the memory that the columns of the row group in progress use. They use none before its first row is encoded.
+    memory: usize,
+    /// The memory to plan for the columns' dictionaries, fully grown.
+    grown: usize,
 }
 
 /// What a file is opened with.
@@ -1474,9 +1480,8 @@ pub(crate) struct Open {
     sink: Sink,
     /// For each variant column it names, the type that column is shredded into (`parquet_variant::shape`).
     shapes: Vec<(usize, Arrow)>,
-    /// The memory its columns' codecs and bloom filters use while a row group is in progress. Each row group has its
-    /// own.
-    codec_bytes: usize,
+    /// The memory its columns use before a row group's first row. Each row group has its own.
+    least: usize,
 }
 
 /// A finished file's footer metadata, from which a format derives its statistics, and its columns' sketches.
@@ -1643,8 +1648,8 @@ fn columns_of(file: &ArrowSchema, props: &WriterProperties) -> SchemaDescriptor 
         .expect("a writable schema")
 }
 
-/// The memory that a file of `schema` uses for its column codecs and bloom filters while a row group is in progress,
-/// and for its sketches while the file is open.
+/// The memory that a file of `schema` uses for its columns' codecs, dictionaries and bloom filters from a row group's
+/// first encoded row, and for its sketches while the file is open.
 pub(crate) fn codec_bytes(schema: &Schema, props: &WriterProperties) -> usize {
     let file = file_schema(schema);
     let spreading = schema.sort_order().and_then(|order| Spreading::new(order, None));
@@ -1658,8 +1663,8 @@ fn variant_columns(file: &ArrowSchema) -> impl Iterator<Item = usize> {
     (0..file.fields().len()).filter(move |&c| *file.field(c).data_type() == group)
 }
 
-/// The memory that the codecs and bloom filters of `file`'s columns, written with `props`, use while a row group is in
-/// progress. The writer allocates each filter whole when the row group starts.
+/// The memory that `file`'s columns, written with `props`, use from a row group's first encoded row: their codecs,
+/// dictionaries and bloom filters. The writer allocates each filter whole when the row group starts.
 fn columns_bytes(file: &SchemaDescriptor, props: &WriterProperties) -> usize {
     let filters = (file.columns().iter())
         .filter_map(|column| props.bloom_filter_properties(column.path()))
@@ -1668,13 +1673,19 @@ fn columns_bytes(file: &SchemaDescriptor, props: &WriterProperties) -> usize {
     columns_codec_bytes(file.num_columns(), props) + filters.sum::<usize>()
 }
 
-/// What the codecs of `columns`, written with `props`, hold while a row group is in progress. Each column compresses its
-/// pages and its dictionary with a codec of its own, and a zstd codec keeps its context between pages.
+/// The memory that `columns` columns, written with `props`, use before a row group's first row besides their bloom
+/// filters: a codec and a dictionary each.
 pub(crate) fn columns_codec_bytes(columns: usize, props: &WriterProperties) -> usize {
+    columns * (column_codec_bytes(props) + DICTIONARY_BYTES)
+}
+
+/// What the codec of a column written with `props` holds while a row group is in progress. It compresses the column's
+/// pages and its dictionary, and a zstd codec keeps its context between pages.
+fn column_codec_bytes(props: &WriterProperties) -> usize {
     match props.compression(&ColumnPath::new(Vec::new())) {
         Codec::ZSTD(level) => {
             let page = props.data_page_size_limit().max(props.dictionary_page_size_limit());
-            columns * crate::io::files::zstd_bytes(level.compression_level(), Some(page))
+            crate::io::files::zstd_bytes(level.compression_level(), Some(page))
         }
         _ => 0,
     }
@@ -1700,7 +1711,7 @@ impl Opening {
         let sink = Sink::default();
         let mut options = ArrowWriterOptions::new();
         let converted = columns_of(&file, &self.props);
-        let codec_bytes = columns_bytes(&converted, &self.props);
+        let least = columns_bytes(&converted, &self.props);
         if !self.annotations.is_empty() || self.variants {
             let root = annotate(&converted.root_schema_ptr(), &self.annotations, self.variants);
             options = options.with_parquet_schema(SchemaDescriptor::new(root));
@@ -1716,7 +1727,7 @@ impl Opening {
             columns: Vec::new(),
             sink,
             shapes,
-            codec_bytes,
+            least,
         }
     }
 }
@@ -1787,14 +1798,33 @@ impl Open {
     }
 
     fn encoded(&self) -> EncodedBytes {
+        let codec = column_codec_bytes(self.writer.properties());
         EncodedBytes {
             row_group: self.columns.iter().map(|writers| encoded_bytes(writers)).sum(),
             // The writer counts every byte it has encoded, taken or still buffered on its way to the sink.
             file: self.writer.bytes_written(),
-            codecs: self.codec_bytes,
+            least: self.least,
+            // A column counts its own bloom filter.
+            memory: (self.columns.iter().flatten())
+                .map(|column| column.memory_size() + codec)
+                .sum(),
+            // A table can set sizes as large as it likes.
+            grown: (self.writer.schema_descr().num_columns() * DICTIONARY_GROWTH)
+                .saturating_mul(self.writer.properties().dictionary_page_size_limit()),
         }
     }
 }
+
+/// The memory that a numeric column's dictionary uses from its first row (`parquet`'s `DEFAULT_DEDUP_CAPACITY`).
+const DICTIONARY_BYTES: usize = 72 << 10;
+
+/// The memory to plan for a column's dictionary and its rows' places in it, beyond the column's encoded bytes, for each
+/// byte of the dictionary page size. Numbers of 4 bytes, every one different, use 4.9. Some decimals use up to 6.5.
+const DICTIONARY_GROWTH: usize = 5;
+
+/// The memory to plan for a column's dictionary for each byte of rows encoded into it, until it is fully grown. Numbers
+/// of 8 bytes, every one different, used 3.4 bytes for each byte of rows when measured.
+const DICTIONARY_GROWTH_FROM_ROWS: usize = 4;
 
 /// The name of a thread that encodes a block of rows.
 const BLOCK_ENCODER: &str = "smeltr-block-encoder";
@@ -1997,9 +2027,14 @@ impl FileWriter {
             return;
         }
         match threads.checked_sub(1) {
-            None => {
+            // Rows wait while they use less memory than their columns would, so that many small files do not each open
+            // columns.
+            None if self.encoded.memory > 0
+                || self.held_bytes >= self.encoded.least.min(self.opening.row_groups.bytes / 8) =>
+            {
                 self.opened();
             }
+            None => {}
             Some(more) if self.held_bytes >= self.blocks_bytes() / 2 => self.encode_beside(more),
             Some(_) => {}
         }
@@ -2079,6 +2114,13 @@ impl FileWriter {
         self.held_bytes + self.away.as_ref().map_or(0, |away| away.bytes) + self.encoded.row_group
     }
 
+    /// The memory that the row group in progress uses beyond what its columns use before its first row. Rows
+    /// still in `held` count at their size in Arrow.
+    pub(crate) fn in_progress_memory(&self) -> usize {
+        let encoded = self.encoded.memory.saturating_sub(self.encoded.least);
+        self.in_progress_bytes() - self.encoded.row_group + encoded + self.growth()
+    }
+
     /// How many more bytes the row group in progress takes before it ends.
     pub(crate) fn row_group_room(&self) -> usize {
         let RowGroups { bytes, uncompressed } = self.opening.row_groups;
@@ -2088,19 +2130,34 @@ impl FileWriter {
         })
     }
 
-    /// The memory this file uses besides the bytes it has encoded: its columns' codecs and bloom filters until the row
-    /// group in progress is taken, and its sketches until the file is finished.
+    /// The least memory this file uses once it encodes its rows: its columns' codecs, dictionaries and bloom filters, and
+    /// its sketches.
     pub fn codec_bytes(&self) -> usize {
-        let codecs = if self.in_progress_bytes() > 0 {
-            self.encoded.codecs
-        } else {
-            0
-        };
-        codecs + self.sketch_bytes()
+        self.encoded.least + self.sketch_bytes()
+    }
+
+    /// The most that the dictionaries grow by when the rows in `held` are encoded.
+    fn growth(&self) -> usize {
+        self.encoded.grown.min(DICTIONARY_GROWTH_FROM_ROWS * self.held_bytes)
     }
 
     fn sketch_bytes(&self) -> usize {
         self.sketching.bytes() + self.spreading.as_ref().map_or(0, Spreading::bytes)
+    }
+
+    /// The memory this file uses now.
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.in_progress_bytes() - self.encoded.row_group + self.encoded.memory + self.sketch_bytes()
+    }
+
+    /// The most memory that ending the row group in progress adds: a copy of its bytes, and what encoding the rows in
+    /// `held` takes.
+    pub(crate) fn take_bytes(&self) -> usize {
+        let opens = match self.held_bytes > 0 && self.encoded.memory == 0 {
+            true => self.encoded.least,
+            false => 0,
+        };
+        self.in_progress_bytes() + opens + self.growth()
     }
 
     /// The most that [`FileWriter::codec_bytes`] returns for this file: what it returns when its variants are shredded into
@@ -2976,7 +3033,6 @@ pub(crate) mod tests {
     fn a_row_groups_zstd_contexts_count_until_it_is_taken() {
         let schema = raw_schema();
         let mut w = FileWriter::open(&schema, &Compression::Zstd(19).into());
-        assert_eq!(w.codec_bytes(), 0, "no row group in progress");
         w.write(&rows(&schema, &["a", "b"]));
         let page = WriterProperties::default().data_page_size_limit();
         let of = |page_bytes, dictionary_bytes| {
@@ -2995,15 +3051,22 @@ pub(crate) mod tests {
             .convert(&w.opening.file)
             .unwrap()
             .num_columns();
-        assert_eq!(w.codec_bytes(), columns * crate::io::files::zstd_bytes(19, Some(page)));
+        let least = columns * (crate::io::files::zstd_bytes(19, Some(page)) + DICTIONARY_BYTES);
+        assert_eq!(w.codec_bytes(), least);
+        w.opened();
+        assert!(w.memory_bytes() > columns * crate::io::files::zstd_bytes(19, Some(page)));
         w.take_row_group();
-        assert_eq!(w.codec_bytes(), 0);
+        assert_eq!(w.memory_bytes(), 0);
         let mut gzip = FileWriter::open(
             &schema,
             &Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)).into(),
         );
         gzip.write(&rows(&schema, &["a"]));
-        assert_eq!(gzip.codec_bytes(), 0, "gzip keeps nothing between pages");
+        assert_eq!(
+            gzip.codec_bytes(),
+            columns * DICTIONARY_BYTES,
+            "gzip keeps nothing between pages"
+        );
     }
 
     /// Each bloom filter is held whole while a row group is in progress, and given up when it is taken.
@@ -3019,16 +3082,19 @@ pub(crate) mod tests {
         let mut w = FileWriter::open(&schema, &options);
         w.write(&rows(&schema, &["a"]));
         let filter = 1 << 20;
-        assert_eq!(w.codec_bytes(), filter);
-        assert_eq!(w.most_codec_bytes(), filter);
-        assert_eq!(codec_bytes(&schema, &options), filter, "counted before a file opens");
+        let least = filter + column.num_columns() * DICTIONARY_BYTES;
+        assert_eq!(w.codec_bytes(), least);
+        assert_eq!(w.most_codec_bytes(), least);
+        assert_eq!(codec_bytes(&schema, &options), least, "counted before a file opens");
+        w.opened();
         let held: usize = (w.open.as_ref().unwrap().columns.iter().flatten())
             .map(|column| column.memory_size())
             .sum();
         assert!(held >= filter, "the writer holds {held}");
         assert!(w.in_progress_bytes() < filter, "and leaves it out of the encoded size");
+        assert_eq!(w.memory_bytes(), held, "it counts once");
         w.take_row_group();
-        assert_eq!(w.codec_bytes(), 0);
+        assert_eq!(w.memory_bytes(), 0);
     }
 
     #[test]
@@ -5248,6 +5314,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_files_memory_counts_its_columns_dictionaries() {
+        const COLUMNS: usize = 20;
+        let fields: Vec<Field> = (0..COLUMNS)
+            .map(|c| Field::new(format!("c{c}"), Arrow::Int64, false))
+            .collect();
+        let schema = Arc::new(ArrowSchema::new(fields));
+        let codec = Compression::Zstd(3).into();
+        let mut writer = FileWriter::of_table(schema.clone(), &codec, &[], None, crate::io::table::ROW_GROUPS);
+        assert_eq!(writer.memory_bytes(), 0, "not open yet");
+        let least = columns_codec_bytes(COLUMNS, &codec);
+        assert_eq!(writer.most_codec_bytes(), least);
+        let batch = |rows: i64| {
+            let column = Arc::new(arrow_array::Int64Array::from_iter_values(0..rows)) as ArrayRef;
+            RecordBatch::try_new(schema.clone(), vec![column; COLUMNS]).unwrap()
+        };
+
+        writer.write_batch(batch(1));
+        let rows = batch(1).get_array_memory_size();
+        assert_eq!(writer.memory_bytes(), rows, "few rows wait as they are");
+        assert_eq!(writer.take_bytes(), rows + least + DICTIONARY_GROWTH_FROM_ROWS * rows);
+        writer.opened();
+        let first = writer.memory_bytes();
+        assert!((least..least + least / 10).contains(&first), "{first}, planned {least}");
+        writer.write_batch(batch(10_000));
+        let grown = writer.memory_bytes() - first;
+        assert!(grown > COLUMNS * DICTIONARY_BYTES, "the dictionaries grew: {grown}");
+        assert_eq!(
+            writer.take_bytes(),
+            writer.in_progress_bytes(),
+            "a copy of what is encoded"
+        );
+        writer.take_row_group();
+        assert_eq!((writer.memory_bytes(), writer.take_bytes()), (0, 0));
+    }
+
+    /// What a file says it holds, against what the allocator counts, while its rows wait and once they are encoded.
+    #[test]
+    fn a_file_counts_the_memory_it_really_uses() {
+        const COLUMNS: usize = 20;
+        let names: Vec<String> = (0..COLUMNS).map(|c| format!("c{c}")).collect();
+        let fields: Vec<_> = names.iter().map(|name| (name.as_str(), DataType::I64)).collect();
+        let schema = Schema::new(&st(&fields, false)).unwrap();
+        let sorted = (schema.clone())
+            .with_sorted(&crate::io::sort::tests::ascending(1, &["c0"]))
+            .unwrap();
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        for (schema, blocks) in [(&schema, 1), (&schema, 40), (&sorted, 40)] {
+            let before = crate::core::buffer::thread_allocated_bytes();
+            let mut writer = FileWriter::open(schema, &Compression::Snappy.into());
+            for _ in 0..blocks {
+                let mut column = || {
+                    let values: Vec<i64> = (0..1000).map(|_| rng.next_u64().cast_signed()).collect();
+                    Arc::new(arrow_array::Int64Array::from(values)) as ArrayRef
+                };
+                let columns = (0..COLUMNS).map(|_| column()).collect();
+                writer.write_batch(RecordBatch::try_new(file_schema(schema), columns).unwrap());
+            }
+            let encoding = blocks > 1 && !writer.is_sorted();
+            assert_eq!(writer.held.is_empty(), encoding);
+            let used = crate::core::buffer::thread_allocated_bytes() - before;
+            let used = usize::try_from(used).expect("the writer holds what it allocated");
+            let counted = writer.memory_bytes();
+            assert!(
+                (counted * 9 / 10..counted * 5 / 4).contains(&used),
+                "{blocks} blocks, sorted {}: counted {counted}, used {used}",
+                writer.is_sorted()
+            );
+        }
+    }
+
+    #[test]
     fn a_file_is_shredded_by_its_first_rows() {
         let mut writer = shredding_writer(3);
         let first = docs(&writer, &[r#"{"a":1}"#, r#"{"a":2}"#]);
@@ -5340,7 +5477,6 @@ pub(crate) mod tests {
         writer.write_batch(docs(&writer, &[r#"{"a":1}"#]));
         assert!(!writer.take_row_group().is_empty());
         writer.write_batch(docs(&writer, &[r#"{"b":1}"#]));
-        assert!(writer.held.is_empty(), "an open file holds no rows");
         let (_, Written { metadata, .. }) = writer.finish();
         assert_eq!((leaves(&metadata).len(), metadata.num_row_groups()), (4, 2));
 

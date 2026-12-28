@@ -172,10 +172,10 @@ gets it.
 A test calls every listed route on a running leader and checks what it takes and
 answers against that description.
 
-Cutting a release records the whole API reference in the repository. The
-website offers every recorded release's reference and opens on the newest, so
-script authors can check the API for the release they run. The cost is one copy
-of the reference for each release.
+Cutting a release records the whole API reference and its OpenAPI file in the
+repository. The website offers both for every recorded release and opens the
+reference on the newest, so script authors can check the API for the release
+they run. The cost is one copy of both for each release.
 
 ## Compatibility
 

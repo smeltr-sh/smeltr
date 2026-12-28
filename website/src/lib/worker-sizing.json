@@ -142,10 +142,10 @@
       "id": "checkpoints",
       "part": "Delta checkpoints",
       "kinds": ["delta"],
-      "least": "128 MiB",
+      "least": "160 MiB",
       "most": "the shared memory for table maintenance, or for destinations if no destination has maintain table on",
       "each": "worker with a Delta destination",
-      "what": "128 MiB is reserved to write checkpoints, even with maintain table off. One reserve serves every table. Memory by part shows it as table maintenance."
+      "what": "160 MiB is reserved to write checkpoints, even with maintain table off. One reserve serves every table. Memory by part shows it as table maintenance."
     },
     {
       "id": "maintenance",

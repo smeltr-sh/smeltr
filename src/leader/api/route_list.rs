@@ -44,7 +44,7 @@ pub(crate) struct Types {
 
 impl Types {
     fn new() -> Types {
-        let settings = SchemaSettings::draft2020_12().with_transform(RecursiveTransform(undescribed));
+        let settings = SchemaSettings::draft2020_12().with_transform(RecursiveTransform(simplified));
         let at = |path: String| settings.clone().with(|s| s.definitions_path = path.into());
         Types {
             requests: at(COMPONENTS.into()).for_deserialize().into_generator(),
@@ -58,15 +58,19 @@ impl Types {
     }
 }
 
-/// Drops the descriptions. They are the code's comments, written for whoever reads the code.
-fn undescribed(schema: &mut Schema) {
+/// Drops the descriptions, which are the code's comments, written for whoever reads the code. Writes a schema that
+/// takes any value as `{}`, because some client generators refuse `true`.
+fn simplified(schema: &mut Schema) {
     schema.remove("description");
+    if schema.as_bool() == Some(true) {
+        schema.ensure_object();
+    }
 }
 
 /// `T`'s own schema, the types it holds left in `types`.
 fn shape<T: JsonSchema>(types: &mut SchemaGenerator) -> Schema {
     let mut schema = T::json_schema(types);
-    RecursiveTransform(undescribed).transform(&mut schema);
+    RecursiveTransform(simplified).transform(&mut schema);
     schema
 }
 
@@ -587,11 +591,10 @@ fn type_in_short(schema: &Value, types: &Map<String, Value>) -> String {
     if schema["properties"].is_object() {
         return format!("{{ {} }}", fields_in_short(schema, "\"", types).join(", "));
     }
-    if schema["additionalProperties"].is_object() {
-        return format!(
-            "{{ [name]: {} }}",
-            type_in_short(&schema["additionalProperties"], types)
-        );
+    // An empty schema takes any value, which `object` says already.
+    let values = &schema["additionalProperties"];
+    if values.as_object().is_some_and(|schema| !schema.is_empty()) {
+        return format!("{{ [name]: {} }}", type_in_short(values, types));
     }
     // A type that may be null is written as a list of types, or as one of several schemas.
     let several: Vec<String> = match (&schema["type"], schema["anyOf"].as_array()) {
@@ -695,7 +698,11 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
         let done = match shapes.redirect {
             true => json!({ "303": { "description": "`Location` says where the browser goes next." } }),
             false => {
-                let done = json!({ "description": "Done. `errors` holds any warnings.", "content": answers(true) });
+                let description = match shapes.content_type {
+                    Some(_) => "Done.",
+                    None => "Done. `errors` holds any warnings.",
+                };
+                let done = json!({ "description": description, "content": answers(true) });
                 json!({ operation.success.to_string(): done })
             }
         };
@@ -739,6 +746,7 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
     let document = json!({
         "openapi": "3.1.0",
         "info": { "title": "Smeltr operator API", "version": "unreleased" },
+        "servers": [{ "url": "https://leader.example.com", "description": "Replace this address with your leader's." }],
         "paths": paths,
         "x-smeltr-types": named_types,
         "components": {
@@ -897,6 +905,26 @@ mod tests {
         );
         assert!(source.contains("\"start\"?: StartPosition,"), "{source}");
         assert!(!types.contains_key("KafkaSource"));
+    }
+
+    #[test]
+    fn a_field_that_takes_any_value_has_an_empty_schema() {
+        #[derive(serde::Serialize, JsonSchema)]
+        struct Any {
+            value: Value,
+            list: Vec<Value>,
+        }
+        let schema = shape::<Any>(&mut Types::new().answers);
+        let fields = &schema.as_value()["properties"];
+        assert_eq!((&fields["value"], &fields["list"]["items"]), (&json!({}), &json!({})));
+    }
+
+    #[test]
+    fn only_an_answer_that_has_errors_says_so() {
+        let document = openapi(&listed_routes());
+        let done = |path: &str| document["paths"][path]["get"]["responses"]["200"]["description"].clone();
+        assert_eq!(done("/api/metrics"), "Done.");
+        assert_eq!(done("/api/workers"), "Done. `errors` holds any warnings.");
     }
 
     #[test]

@@ -319,7 +319,7 @@
     "name": "smeltr_destination_open_bytes",
     "kind": "gauge",
     "labels": ["destination"],
-    "what": "Bytes in a destination pending an upload."
+    "what": "Memory, in bytes, that a destination uses for the files it is writing. It counts rows not yet uploaded, and each file's compression, dictionaries and Bloom filters."
   },
   {
     "group": "Destinations",
