@@ -280,7 +280,7 @@
             "prs": [2162]
           },
           {
-            "text": "Parser steps that use Grok now run up to twice as fast in our tests, and use more memory.",
+            "text": "Parser steps that use Grok now run up to twice as fast in our tests.",
             "prs": [2184]
           }
         ]
