@@ -34,7 +34,7 @@ use crate::io::{IoError, Progress};
 use crate::logs::stamp;
 use crate::memory_bank::MemoryBank;
 
-/// How long one page of a listing may take before the listing fails.
+/// How long a listing waits for its next key before it fails.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long one HEAD or delete after commit may take before it fails, to be tried again.
@@ -340,10 +340,16 @@ impl Listing {
         let connections = self.settings.connections;
         marks.sort_unstable();
         let span = (marks.len() / (connections * RANGES_PER_CONNECTION)).max(MARKS_PER_RANGE);
-        let ends: Vec<Path> = marks.into_iter().step_by(span).skip(1).collect();
-        if connections == 1 || ends.is_empty() {
+        if connections == 1 || marks.len() <= span {
             return self.store.list(self.listed_under.as_ref());
         }
+        // `object_store` drops the `/` that a key starts with. The key then looks as if it is past the end of its
+        // range, and the rest of the range is not listed. So a range ends at `0`, the character after `/`: in it, only
+        // an object named `0` comes after the keys that start with `/`. Those keys cannot be read in any case, because
+        // the source asks for them without their `/`.
+        let after_slash = self.listed_under.is_none().then(|| Path::from("0"));
+        let mut ends: Vec<Path> = marks.into_iter().step_by(span).skip(1).chain(after_slash).collect();
+        ends.sort_unstable();
         let starts = std::iter::once(None).chain(ends.iter().map(Some));
         let ranges: Vec<_> = (starts.zip(ends.iter().cloned().map(Some).chain([None])))
             .map(|(start, end)| {
@@ -386,9 +392,9 @@ impl Listing {
     }
 
     /// Walks the listing under way, or starts one, until it has found `max` objects to read. Marks each ledger key
-    /// found as seen and finds what is new or changed, so it holds at most a page ahead of what is read. A first
-    /// listing that starts from [`ListStart::New`] walks to the end. Answers whether the listing goes on; only one that
-    /// completes says what is gone. One the source's closing stops fails.
+    /// found as seen and finds what is new or changed, so at most a page for each connection, and [`MARK_EVERY`] keys,
+    /// wait to be read. A first listing that starts from [`ListStart::New`] walks to the end. Answers whether the
+    /// listing goes on; only one that completes says what is gone. One the source's closing stops fails.
     fn pull(&self, max: usize) -> Result<bool, IoError> {
         self.keep_read()?;
         {
@@ -804,8 +810,11 @@ impl Queue for Listing {
 
 #[cfg(test)]
 mod tests {
-    use object_store::PutPayload;
     use object_store::memory::InMemory;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions, PutOptions, PutPayload,
+        PutResult,
+    };
 
     use super::*;
     use crate::io::PAYLOAD_RESERVE;
@@ -1090,6 +1099,100 @@ mod tests {
         s.remove("in/20000");
         assert!(receive(&first).is_empty());
         assert_eq!(first.take_progress().unwrap().removed, ["in/20000"]);
+    }
+
+    /// The keys of a bucket, which lists them in the order of their bytes. A key's [`Path`] has no `/` at its start.
+    #[derive(Debug)]
+    struct Keys(std::collections::BTreeSet<String>);
+
+    impl Keys {
+        fn after(&self, offset: &str) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let keys: Vec<_> = (self.0.iter().filter(|key| key.as_str() > offset))
+                .map(|key| {
+                    Ok(ObjectMeta {
+                        location: Path::parse(key)?,
+                        last_modified: SystemTime::UNIX_EPOCH.into(),
+                        size: 1,
+                        e_tag: None,
+                        version: None,
+                    })
+                })
+                .collect();
+            stream::iter(keys).boxed()
+        }
+    }
+
+    impl std::fmt::Display for Keys {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Keys")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Keys {
+        fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.after("")
+        }
+
+        fn list_with_offset(
+            &self,
+            _: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.after(offset.as_ref())
+        }
+
+        async fn put_opts(&self, _: &Path, _: PutPayload, _: PutOptions) -> object_store::Result<PutResult> {
+            unreachable!("only lists")
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            _: &Path,
+            _: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            unreachable!("only lists")
+        }
+
+        async fn get_opts(&self, _: &Path, _: GetOptions) -> object_store::Result<GetResult> {
+            unreachable!("only lists")
+        }
+
+        fn delete_stream(
+            &self,
+            _: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            unreachable!("only lists")
+        }
+
+        async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+            unreachable!("only lists")
+        }
+
+        async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
+            unreachable!("only lists")
+        }
+    }
+
+    #[test]
+    fn a_listing_in_ranges_misses_no_key_after_one_that_starts_with_a_slash() {
+        let s = Setup::new();
+        let mut listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
+        listing.settings.connections = 4;
+        // `!` and `-` come before `/`; `00`, `1` and `app` come after it.
+        let mut expected: Vec<String> = ["!early", "-early", "00", "1"].map(String::from).to_vec();
+        expected.extend((0..3000).map(|at| format!("app/{at:05}")));
+        let mut keys = std::collections::BTreeSet::from_iter(expected.iter().cloned());
+        keys.extend((0..30).map(|at| format!("/old/{at}")));
+        listing.store = Arc::new(Keys(keys));
+        for marked in [&expected, &vec!["zz".to_string(); 30]] {
+            let marks = marked.iter().map(|key| Path::parse(key).unwrap()).collect();
+            let listed = listing.pages(marks).map(|meta| meta.unwrap().location.to_string());
+            let mut listed: Vec<String> = s.runtime.block_on(listed.collect());
+            listed.retain(|key| !key.starts_with("old/"));
+            listed.sort_unstable();
+            assert!(listed == expected, "{} of {} keys", listed.len(), expected.len());
+        }
     }
 
     #[test]
