@@ -1239,7 +1239,7 @@ impl Shared {
         let undelivered: Vec<_> = in_flight.chain(queued).collect();
         drop(inbox);
         if lost > 0 {
-            tracing::error!(name: "undelivered_lost", target: "sources", lost, "a receiver stopped with undelivered records that it had no copies of, and they are lost");
+            tracing::error!(name: "undelivered_lost", target: "sources", lost, "a receiver stopped before these records were delivered, and they are lost");
         }
         if let Err(e) = saved.write(&undelivered) {
             tracing::error!(name: "undelivered_not_saved", target: "sources", file = %saved.path().display(), error = %e, "a receiver could not save the records it had not delivered, and they are lost");
