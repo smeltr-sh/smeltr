@@ -854,6 +854,7 @@ fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
             start: ListStart::Everything,
             after_commit: AfterCommit::Keep,
             read_when: ReadWhen::Immediately,
+            connections: 1,
         };
         Listing::new(
             s.store.clone(),

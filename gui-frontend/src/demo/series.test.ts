@@ -9,12 +9,14 @@ const part: SeriesPart = JSON.parse(
 );
 const store = new SeriesStore(part.series);
 
-/** The newest point of each series, which was still filling when the leader answered and filled on before the
- * recorder read the points, is left out. */
+/** Only the points that end by the newest bucket stored: a later one may lack rows here that the leader had in memory
+ * as it answered. */
 const settled = (answer: SeriesAnswer) =>
   answer.series.map(({ name, points }) => ({
     name,
-    points: points.slice(0, -1).map(([at, value]) => [at, Number(value.toPrecision(9))]),
+    points: points
+      .filter(([at]) => at + answer.pointMillis <= store.newest)
+      .map(([at, value]) => [at, Number(value.toPrecision(9))]),
   }));
 
 describe("the demo's series answers", () => {

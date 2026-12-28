@@ -14,6 +14,7 @@
 -->
 <script lang="ts">
   import Ticked from './Ticked.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import Button, { BUSY } from './Button.svelte';
   import ChevronIcon from './ChevronIcon.svelte';
   import { unreported } from './errors.svelte';
@@ -891,12 +892,13 @@
   {:else}
     <div class="toolbar">
       <MapSearch bind:query items={offered} onselect={(n) => (location.hash = hashOf(n))} />
-      <select bind:value={groupFilter} aria-label="filter by worker group">
-        <option value="all">All worker groups</option>
-        {#each allGroups as g (g)}
-          <option value={g}>{groupLabel(g)}</option>
-        {/each}
-      </select>
+      <PickOrNew
+        label="filter by worker group"
+        value={groupFilter}
+        choices={['all', ...allGroups]}
+        choiceLabel={(g) => (g === 'all' ? 'All worker groups' : groupLabel(g))}
+        onpick={(g) => (groupFilter = g)}
+      />
       <span class="dim count">
         {#if result.active || (onlyPath && path)}
           {objectCount(drawnCards)} of {count(filteredNodes.length, 'object')} shown

@@ -124,8 +124,12 @@
             "prs": [1596, 1598]
           },
           {
-            "text": "You can now change a route's destination from its pill, and type to narrow the longer dropdowns, such as those for pipelines and secrets.",
-            "prs": [1570, 1572]
+            "text": "You can now change a route's destination from its pill.",
+            "prs": [1570]
+          },
+          {
+            "text": "You can now type to search lists of things you add, such as pipelines, sources and secrets.",
+            "prs": [1572, 2198]
           },
           {
             "text": "The Pipelines page now has a search.",
@@ -255,6 +259,10 @@
           {
             "text": "PostgreSQL and MySQL sources that read by an integer ID now wait 30 seconds before they read a new row, so that they no longer skip a row that commits late. If your transactions can stay open longer, raise `wait for late commits (seconds)`.",
             "prs": [2150]
+          },
+          {
+            "text": "Amazon S3 and Google Cloud Storage sources that read by listing have a new `listConnections` setting, which can list a very large bucket faster.",
+            "prs": [2197]
           },
           {
             "text": "PostgreSQL and MySQL sources now read up to 100,000 rows a poll by default. Before, it was 5,000.",
@@ -523,6 +531,10 @@
           {
             "text": "The leader now closes connections that send no request, or stop partway through one, for 30 seconds. Before, many of them could keep workers and people from reaching the leader.",
             "prs": [1721, 1729]
+          },
+          {
+            "text": "The leader now writes far less to disk. It saves its statistics once a minute, so a leader that is killed loses up to a minute of them.",
+            "prs": [2194]
           },
           {
             "text": "A worker with too much to report no longer shows as silent until it restarts.",

@@ -211,7 +211,7 @@
     white-space: pre-line;
   }
 
-  .invalid :global(:is(input, select, textarea)) {
+  .invalid :global(:is(input, select, textarea, .search-wrap > .field)) {
     border-color: var(--error);
   }
 </style>

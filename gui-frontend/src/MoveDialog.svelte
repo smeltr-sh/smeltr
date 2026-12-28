@@ -26,6 +26,7 @@
   import Button, { BUSY, SAVE_FIRST } from './Button.svelte';
   import Dialog from './Dialog.svelte';
   import Field from './Field.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import {
     PART_NAMES,
     SHARED_SCOPE,
@@ -153,11 +154,15 @@
 >
   <div class="body">
     <Field label="move to" note={startsOver}>
-      <select bind:value={to} onchange={choose}>
-        {#each elsewhere as a (a.id)}
-          <option value={a.id}>{a.name}</option>
-        {/each}
-      </select>
+      <PickOrNew
+        value={to}
+        choices={elsewhere.map((a) => a.id)}
+        choiceLabel={nameOf}
+        onpick={(area) => {
+          to = area;
+          choose();
+        }}
+      />
     </Field>
     {#if rows.length > 0}
       <table>

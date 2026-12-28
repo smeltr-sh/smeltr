@@ -12,6 +12,7 @@
   import ChipPicker from './ChipPicker.svelte';
   import LevelMark from './LevelMark.svelte';
   import GlyphMark from './GlyphMark.svelte';
+  import { finds } from './finds';
   import { ICONS } from './icons';
   import {
     SCOPE_EVENT,
@@ -28,6 +29,7 @@
 
   let scope = $state(currentScope());
   let picking = $state(false);
+  let query = $state('');
   // Seeded from the last read, so a navigation between Build pages redraws the color it already knew rather
   // than dropping it until this mount's own read lands.
   let groups = $state<WorkerGroupDto[]>(lastScopeRead().groups);
@@ -91,6 +93,8 @@
 
 <ChipPicker
   bind:open={picking}
+  bind:query
+  find="Find a worker group"
   kind="scope"
   align="left"
   title={named}
@@ -107,7 +111,7 @@
     <span class="scope-dot" aria-hidden="true"></span>
   {/snippet}
 
-  {#if administrator || levelIn(SHARED_SCOPE)}
+  {#if (administrator || levelIn(SHARED_SCOPE)) && finds(query, 'Shared configuration')}
     {@const level = levelIn(SHARED_SCOPE)}
     <button
       type="button"
@@ -123,7 +127,7 @@
       >
     </button>
   {/if}
-  {#each offered as g (g.id)}
+  {#each offered.filter((g) => finds(query, `${g.id} ${g.name}`)) as g (g.id)}
     {@const level = levelIn(g.id)}
     <button type="button" class="pick" class:on={scope === g.id} onclick={() => switchScope(g.id)}>
       <span class="mono">{g.id}</span>

@@ -63,10 +63,10 @@
   >
 {:else if !readOnly}
   <PickOrNew
-    class="schema-add"
+    class="adds"
     label={adding}
     value=""
-    placeholder="+ add schema"
+    placeholder="+ Add schema"
     choices={offered.map((d) => d.id)}
     newLabel="+ New schema…"
     onnew={() => (making = true)}
@@ -87,14 +87,5 @@
   .add {
     color: var(--accent);
     font-size: var(--text-note);
-  }
-
-  :global(.schema-add .field) {
-    border-color: transparent;
-    background: none;
-    font-size: var(--text-note);
-  }
-  :global(.schema-add input::placeholder) {
-    color: var(--accent);
   }
 </style>

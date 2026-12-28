@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mount, tick, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import PipelineEditor from './PipelineEditor.svelte';
 import { setBranch, setScope, SHARED_SCOPE, type ApiError, type PipelineDto } from './api';
 import { dropAll, hold, listHeld } from './edits';
@@ -8,6 +8,10 @@ import { editorAnswer } from './editorAnswers';
 import { mintPipelineId } from './ids';
 import { load, signedOut } from './session';
 import { bareError, errors } from './errors.svelte';
+
+// happy-dom has no popovers; these empty stand-ins let the suggestion list open.
+HTMLElement.prototype.showPopover ??= function () {};
+HTMLElement.prototype.hidePopover ??= function () {};
 
 let editor: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
@@ -264,9 +268,14 @@ describe('a group pipeline drawing on shared', () => {
     } as PipelineDto);
     await open('audit');
     target.querySelector<HTMLButtonElement>('#step-call-enrich .expander')!.click();
+    const picker = () =>
+      target.querySelector<HTMLInputElement>('#step-call-enrich [role="combobox"]');
+    await vi.waitFor(() => expect(picker()?.value).toBe('Enrich \u2014 shared'));
+    picker()!.click();
+    flushSync();
     const offered = () =>
-      [...target.querySelectorAll('select option')].map((o) => o.textContent?.trim());
-    await vi.waitFor(() => expect(offered()).toContain('Enrich \u2014 shared'));
+      [...target.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim());
+    expect(offered()).toContain('Enrich \u2014 shared');
     expect(offered()).toContain('Local');
   });
 });

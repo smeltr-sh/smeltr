@@ -52,7 +52,7 @@ impl Granted {
 impl ResumePoint {
     /// Resumes `source` from here. After an error, a source opened afresh can be resumed from here again.
     fn resume(&self, source: &mut dyn Source) -> Result<(), IoError> {
-        let unreadable = |e: std::io::Error| IoError::transient(format!("its ledger: {e}"));
+        let unreadable = |e: std::io::Error| IoError::transient(format!("failed to read ledger: {e}"));
         let ledger = self
             .ledger
             .as_ref()

@@ -308,7 +308,7 @@ test("A1: a capture from smeltr's own metrics source, read by a worker, is saved
   const dialog = admin.getByRole('dialog');
   await dialog.getByRole('button', { name: 'Capture' }).click();
   await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue(
-    'source:own-metrics',
+    'own-metrics',
   );
   await expect(dialog.getByRole('combobox', { name: /^Worker group/ })).toHaveValue('default');
   await captureThree(admin, 'worker counters', true);
@@ -809,9 +809,7 @@ test('A1: a viewer runs a pipeline over a capture without saving it', async ({
   await viewer.getByRole('button', { name: 'Add sample' }).click();
   const form = viewer.getByRole('dialog');
   await form.getByRole('button', { name: 'Capture' }).click();
-  await expect(form.getByRole('combobox', { name: /^Capture target/ })).toHaveValue(
-    'source:own-metrics',
-  );
+  await expect(form.getByRole('combobox', { name: /^Capture target/ })).toHaveValue('own-metrics');
   await form.getByRole('spinbutton', { name: 'records' }).fill('3');
   await form.getByRole('button', { name: 'Start' }).click();
   const use = viewer.getByRole('button', { name: 'Use these records' });
@@ -883,9 +881,7 @@ test('A1: an editor runs a pipeline over a capture without saving it, then saves
   await admin.getByRole('button', { name: 'Add sample' }).click();
   const form = admin.getByRole('dialog');
   await form.getByRole('button', { name: 'Capture' }).click();
-  await expect(form.getByRole('combobox', { name: /^Capture target/ })).toHaveValue(
-    'source:own-metrics',
-  );
+  await expect(form.getByRole('combobox', { name: /^Capture target/ })).toHaveValue('own-metrics');
   await form.getByRole('spinbutton', { name: 'records' }).fill('3');
   await form.getByRole('button', { name: 'Start' }).click();
   const use = admin.getByRole('button', { name: 'Use these records' });
@@ -953,7 +949,7 @@ test('A1: a route card turns at a second destination, takes conditions on its li
   const card = admin.locator('.flow[data-source="own-metrics"]');
   await pick(card.getByRole('combobox', { name: 'pipeline' }), 'p');
   await card.getByRole('button', { name: 'add a destination' }).click();
-  await admin.locator('.menu').getByRole('button', { name: 'es-a' }).click();
+  await pick(admin.locator('.menu').getByRole('combobox'), 'es-a');
   await expect(card).toHaveClass(/\bline\b/);
   const plus = card.getByRole('button', { name: 'add a condition' });
   // One on the line into the pipeline, one on the line out of it.
@@ -964,7 +960,7 @@ test('A1: a route card turns at a second destination, takes conditions on its li
   await expect(card).toHaveClass(/\bline\b/);
 
   await card.getByRole('button', { name: 'add a destination' }).click();
-  await admin.locator('.menu').getByRole('button', { name: 'es-b' }).click();
+  await pick(admin.locator('.menu').getByRole('combobox'), 'es-b');
   await expect(card).toHaveClass(/\btree\b/);
   await expect(card.locator('.pill')).toHaveCount(2);
 
@@ -1223,7 +1219,7 @@ test('A1: one route of a card moves to another source and opens on its card', as
     .locator('.menu')
     .getByRole('button', { name: /move to another source/ })
     .click();
-  await admin.locator('.menu').getByRole('button', { name: 'm2' }).click();
+  await pick(admin.locator('.menu').getByRole('combobox'), 'm2');
 
   // The route is on its own card, open, and the one it left is a line again.
   await expect(admin.locator('.flow[data-source="m2"]')).toBeVisible();
@@ -1572,7 +1568,7 @@ test('A1: a source with no route is routed from the map, its pipeline made from 
   // The editor opens on a capture of the source.
   const dialog = admin.getByRole('dialog');
   await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue(
-    'source:own-metrics',
+    'own-metrics',
   );
   await expect(dialog.getByRole('combobox', { name: /^Worker group/ })).toHaveValue('default');
   await captureThree(admin, 'own metrics');
@@ -1718,9 +1714,7 @@ test('A1: a capture of a Kafka source starts where it is asked to', async ({
   await admin.getByRole('button', { name: 'Add sample' }).click();
   const dialog = admin.getByRole('dialog');
   await dialog.getByRole('button', { name: 'Capture' }).click();
-  await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue(
-    'source:orders',
-  );
+  await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue('orders');
   await expect(dialog.getByRole('combobox', { name: /^Worker group/ })).toHaveValue('default');
   await expect(dialog.getByText('defaults', { exact: true })).toBeVisible();
   await dialog.getByRole('button', { name: /Advanced/ }).click();
@@ -1761,9 +1755,7 @@ test('A1: a receiver is captured as sent, warned of, and downloaded', async ({
   await admin.getByRole('button', { name: 'Add sample' }).click();
   const dialog = admin.getByRole('dialog');
   await dialog.getByRole('button', { name: 'Capture' }).click();
-  await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue(
-    'source:firewall',
-  );
+  await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue('firewall');
   await dialog.getByRole('button', { name: /Advanced/ }).click();
   await dialog.getByRole('switch', { name: 'Capture as sent' }).check();
   await expect(dialog.getByLabel(/^Keep records where/)).toBeHidden();
@@ -1831,7 +1823,7 @@ test('A1: a capture filter at a destination suggests what follows a dot and says
   await admin.getByRole('button', { name: 'Add sample' }).click();
   await admin.getByRole('dialog').getByRole('button', { name: 'Capture' }).click();
   const dialog = admin.getByRole('dialog', { name: /capture/i });
-  await dialog.getByRole('combobox', { name: /^Capture target/ }).selectOption({ label: 'es-web' });
+  await pick(dialog.getByRole('combobox', { name: /^Capture target/ }), { label: 'es-web' });
   const filter = dialog.getByRole('textbox', { name: /Keep records where/ });
   await filter.click();
   await filter.pressSequentially('id.');
@@ -1864,8 +1856,8 @@ test('A1: a capture from the pipeline page can target a destination', async ({
   const dialog = admin.getByRole('dialog');
   await dialog.getByRole('button', { name: 'Capture' }).click();
   const target = dialog.getByRole('combobox', { name: /^Capture target/ });
-  await expect(target).toHaveValue('source:storefront');
-  await target.selectOption({ label: 'es-web' });
+  await expect(target).toHaveValue('storefront');
+  await pick(target, { label: 'es-web' });
   await expect(admin.getByRole('dialog', { name: /capture at es-web/ })).toBeVisible();
   await admin.screenshot({ path: test.info().outputPath('capture-target-destination.png') });
 
@@ -2840,7 +2832,7 @@ test('A1: a new route on a source renamed and not yet saved makes its pipeline f
     label: '+ New pipeline\u2026',
   });
   const dialog = admin.getByRole('dialog');
-  await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue('source:m9');
+  await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue('m9');
   await expect(admin.getByRole('alert')).toHaveCount(0);
   const { config } = await api.get(`/api/areas/shared${ON}`);
   expect(config.sources.map((s: { id: string }) => s.id)).toEqual(['m1']);
@@ -2901,7 +2893,7 @@ test('A4: a route preview shows each output row, the route it matched and the de
   await admin.getByRole('button', { name: 'Choose a sample' }).click();
   await admin.getByRole('option', { name: /^pasted errors/ }).click();
   await expect(admin.getByRole('button', { name: 'Run' })).toBeDisabled();
-  await admin.getByLabel('Source it stands for').selectOption('storefront');
+  await pick(admin.getByLabel('Source it stands for'), 'storefront');
   await admin.getByRole('button', { name: 'Run' }).click();
   await expect(admin.getByRole('button', { name: '1 kafka-alerts' })).toBeVisible();
   await expect(admin.getByRole('button', { name: 'Lock this as a test' })).toBeDisabled();
@@ -3042,7 +3034,7 @@ test('A4: pasted records are held unsaved and route from the source chosen for t
     'Your records',
   );
   await expect(admin.getByRole('button', { name: 'Run' })).toBeDisabled();
-  await admin.getByLabel('Source it stands for').selectOption('storefront');
+  await pick(admin.getByLabel('Source it stands for'), 'storefront');
   await admin.getByRole('button', { name: 'Run' }).click();
   await expect(admin.getByRole('button', { name: '1 kafka-alerts' })).toBeVisible();
   await expect(admin.getByRole('button', { name: 'Lock this as a test' })).toBeDisabled();
@@ -3931,7 +3923,7 @@ test('A8: a route sends its unparseable rows where the analyst says, and the pre
   // A route that answers nothing itself shows its own Exceptions once asked, open.
   await showExceptions(admin, admin.locator('.box.pipe'));
   await admin.getByRole('radio', { name: 'parse: deliver' }).click();
-  await admin.getByRole('combobox', { name: 'parse: add destination' }).selectOption('es-dlq');
+  await pick(admin.getByRole('combobox', { name: 'parse: add destination' }), 'es-dlq');
   await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -4142,12 +4134,7 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   await openLookupStep(admin);
   const key = admin.getByRole('combobox', { name: 'key / match column' });
   await expect(key).toHaveValue('store');
-  await expect(key.getByRole('option')).toHaveText([
-    '(choose a column)',
-    'store',
-    'region',
-    'floor',
-  ]);
+  expect(await choicesOf(key)).toEqual(['store', 'region', 'floor']);
 
   // A group's pipeline may name the shared table, whose file is read from `shared/`.
   await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
@@ -4179,12 +4166,8 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   await goto(admin, leader, '#/build/pipelines/west-stores');
   await admin.reload();
   await openLookupStep(admin);
-  await expect(key.getByRole('option')).toHaveText([
-    '(choose a column)',
-    'store',
-    'region',
-    'floor',
-  ]);
+  await expect(key).toHaveValue('store');
+  expect(await choicesOf(key)).toEqual(['store', 'region', 'floor']);
 });
 
 /** Opens the pipeline's lookup step, on the page the pipeline is open on. */
@@ -4506,6 +4489,7 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await expect(dialog.getByRole('combobox', { name: /^read when/ })).toHaveValue('immediately');
   await dialog.getByRole('combobox', { name: /^read when/ }).selectOption('settled');
+  await dialog.getByRole('spinbutton', { name: /^list connections/ }).fill('16');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await saveAndWait(admin);
@@ -4520,6 +4504,7 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
       afterCommit: 'move',
       movePrefix: 'done/',
       readWhen: 'settled',
+      listConnections: 16,
     },
   ]);
 

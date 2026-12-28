@@ -25,6 +25,7 @@ import {
   switchToLeaderIssued,
   switchToUploaded,
 } from '../moves/certificates';
+import { pick } from '../pick';
 
 /** A leader running a worker of its own, which reaches it by a name no certificate may drop, and `name` beside
  * it, with the administrator signed in on `page` and both workers heartbeating. `heard` checks they still are,
@@ -97,7 +98,7 @@ test('a certificate this leader issued is served at once, and so is the way back
   // Under the root the fleet holds already, so nothing is published first.
   let served = await openCertificates(page);
   await source(served, 'Uploaded').click();
-  await served.getByRole('combobox', { name: 'Certificate' }).selectOption('same-root');
+  await pick(served.getByRole('combobox', { name: 'Certificate' }), 'same-root');
   await served.getByRole('button', { name: 'Serve this certificate' }).click();
   await inForce(served, 'Uploaded');
   await heard();

@@ -1,10 +1,10 @@
 //! Live heartbeat state: what each worker thread last reported. Every read (`snapshot`, `workers_in`) and every
 //! write serves the in-memory maps directly, so a lookup never waits on disk. `Registry::default` keeps nothing
 //! beyond that, rebuilt from the next round of heartbeats like before. `Registry::open` additionally mirrors writes
-//! into its own database (`series::RegistryStore`) and loads it back at construction, so a restart no longer loses
-//! what a heartbeat already said -- the two durable shapes: `latest_state`, one row per (worker, thread) replaced
-//! by every beat; and the series, `report.metrics` aggregated by subject into fixed buckets, rolled up and expired
-//! (`series::Tier`).
+//! into its own database (`series::RegistryStore`) and loads it back at construction, so a restart loses
+//! at most the last minute of what heartbeats said -- the two durable shapes: `latest_state`, one row per (worker,
+//! thread) replaced once a minute; and the series, `report.metrics` aggregated by subject into fixed buckets, rolled
+//! up and expired (`series::Tier`).
 //!
 //! [`Registry`] also times the warning catalog (`leader::warnings`, design doc, Control plane): a fact read fresh
 //! from a heartbeat has no memory of when it began, so [`FactKey`] and [`Registry::observe_facts`] are the leader's
@@ -371,7 +371,7 @@ impl Registry {
         worker_id: &str,
         reports: Vec<ThreadHeartbeat>,
         worker: WorkerFacts,
-        window: super::series::Window<'_>,
+        window: super::series::Window,
         now_ms: i64,
     ) -> Result<(), StoreError> {
         let stopping = worker.stopped_at_ms.is_some();
@@ -676,9 +676,11 @@ impl Registry {
 /// `last_seen_ms` (epoch milliseconds, from a durable row) as an `Instant`, backdated by how long ago that was.
 /// `snapshot`/`workers_in` read `last_seen.elapsed()`, so this is what lets a reopened registry report the same
 /// "how long ago" a live one would have -- a worker that was heartbeating before the restart reads as recently
-/// seen, not as never seen.
+/// seen, not as never seen. The row stands for every heartbeat in the [`super::series::WRITE_EVERY`] after it, so it is
+/// read as the latest of those. Then a restart does not report as silent a worker that may have sent a heartbeat since
+/// the row was written.
 fn recovered_instant(last_seen_ms: i64, now_ms: i64) -> Instant {
-    let ago_ms = (now_ms - last_seen_ms).max(0) as u64;
+    let ago_ms = (now_ms - last_seen_ms - millis(super::series::WRITE_EVERY)).max(0) as u64;
     Instant::now()
         .checked_sub(Duration::from_millis(ago_ms))
         .unwrap_or_else(Instant::now)
@@ -726,11 +728,11 @@ fn about_the_worker(report: &ThreadHeartbeat) -> bool {
     report.kind == Some(ThreadKind::Worker)
 }
 
-/// Write-through to the durable registry: every thread's `latest_state` row, and every subject-scoped sample into
-/// the bucket `now_ms` falls in, in one transaction. Best-effort -- a heartbeat must not fail because its durable
-/// mirror did, so a write that errors is reported and dropped rather than propagated. A stopping heartbeat's rows
-/// are only those about the worker itself, as [`Registry::record_heartbeat`] keeps them; its samples are all of
-/// them.
+/// Hands a heartbeat to the durable registry, in one transaction: every thread's `latest_state` row where it is due,
+/// and every subject-scoped sample, kept in memory until the next write (`series`, What one heartbeat costs).
+/// Best-effort -- a heartbeat must not fail because its durable mirror did, so a write that errors is reported and
+/// dropped rather than propagated. A stopping heartbeat's rows are only those about the worker itself, as
+/// [`Registry::record_heartbeat`] keeps them; its samples are all of them.
 ///
 /// The encoding and the subject keys are assembled here because the wire types are this module's; `series` owns
 /// the transaction and stores both opaquely.
@@ -740,7 +742,7 @@ fn persist_heartbeat(
     worker_id: &str,
     reports: &[ThreadHeartbeat],
     worker: &WorkerFacts,
-    window: super::series::Window<'_>,
+    window: super::series::Window,
     now_ms: i64,
 ) -> Result<(), StoreError> {
     let threads: Vec<LatestRow<'_>> = reports
@@ -768,7 +770,7 @@ fn persist_heartbeat(
 
     let points = series_points(worker_id, reports);
 
-    let recorded = store.record_heartbeat(&HeartbeatRows {
+    let recorded = store.record_heartbeat(HeartbeatRows {
         worker_id,
         threads: &threads,
         points: &points,
@@ -840,11 +842,13 @@ fn series_points<'a>(worker_id: &str, reports: &'a [ThreadHeartbeat]) -> Vec<Ser
         .collect()
 }
 
-/// Whether `next_ms` has come at `now_ms`, and if so, moves it `every` later. True for one caller per `every`.
-fn due(next_ms: &std::sync::atomic::AtomicI64, now_ms: i64, every: Duration) -> bool {
+/// Whether `next_ms` has come at `now_ms`, or the clock was set back, and if so, moves it `every` later. True for one
+/// caller per `every`.
+pub(super) fn due(next_ms: &std::sync::atomic::AtomicI64, now_ms: i64, every: Duration) -> bool {
     use std::sync::atomic::Ordering;
     let due = next_ms.load(Ordering::Relaxed);
-    now_ms >= due
+    // Further ahead than `every` only once the clock was set back, which must not put the work off until it catches up.
+    !(due - millis(every)..due).contains(&now_ms)
         && next_ms
             .compare_exchange(due, now_ms + millis(every), Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
@@ -1452,6 +1456,7 @@ mod tests {
             beat(&r, vec![reading, itself.clone()], false, started_at);
             beat(&r, vec![itself.clone(), counted_last], true, started_at + 1);
             assert_eq!(rows(&r), stopped);
+            r.series().unwrap().maintain(started_at + 20_000).unwrap();
         }
 
         let r = Registry::open(&path).unwrap();
@@ -1552,6 +1557,28 @@ mod tests {
             "the fact's start is when it was first observed, not when the registry reopened"
         );
         cleanup_registry_db(&path);
+    }
+
+    /// A worker's row is written once a minute. So a restart treats a worker whose row is from the last minute as still
+    /// sending heartbeats, and only one with an older row as silent.
+    #[test]
+    fn a_restart_reports_silent_only_a_worker_whose_row_was_due() {
+        for (row_age_ms, silent) in [(50_000, false), (600_000, true)] {
+            let path = temp_registry_path("silent-reopen");
+            let (threads, at) = (vec![report("t0", "pool")], now_millis() - row_age_ms);
+            let r = Registry::open(&path).unwrap();
+            r.record_heartbeat("w1", threads, WorkerFacts::default(), Window::default(), at)
+                .unwrap();
+            drop(r);
+            let seen_ago = Registry::open(&path).unwrap().snapshot()[0].last_seen_millis_ago;
+            let threshold = millis(crate::startup_config::leader_heartbeat_interval() * 3) as u64;
+            assert_eq!(
+                seen_ago > threshold,
+                silent,
+                "a row {row_age_ms} ms old read as {seen_ago} ms"
+            );
+            cleanup_registry_db(&path);
+        }
     }
 
     /// A worker behind its desired commit stays behind across a leader restart. The
@@ -1681,7 +1708,7 @@ mod tests {
             authority_expires_millis: Some(started_at + 9000),
             ..Default::default()
         };
-        beat("w1", vec![itself], idle, started_at + 1);
+        beat("w1", vec![itself], idle, started_at + 60_000);
 
         let holds = |r: &Registry| {
             let mut snapshot = r.snapshot();
