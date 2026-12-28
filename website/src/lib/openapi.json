@@ -4458,6 +4458,25 @@
                   },
                   "type": "array"
                 },
+                "column_descriptions": {
+                  "items": {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  "type": "array"
+                },
                 "dictionary": {
                   "anyOf": [
                     {
@@ -13284,6 +13303,13 @@
             ]
           },
           "assignedWorkerHeardMillis": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "behindMillis": {
             "format": "int64",
             "type": [
               "integer",
@@ -33700,6 +33726,25 @@
                     "bloom_filters": {
                       "items": {
                         "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "column_descriptions": {
+                      "items": {
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "prefixItems": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ],
+                        "type": "array"
                       },
                       "type": "array"
                     },

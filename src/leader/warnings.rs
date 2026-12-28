@@ -1036,6 +1036,15 @@ fn subject_labels(subject_key: &str) -> Option<Vec<(String, String)>> {
     serde_json::from_str(subject_key).ok()
 }
 
+/// The (group, source) a series subject key names.
+pub(super) fn source_of(subject_key: &str) -> Option<(String, String)> {
+    let labels = subject_labels(subject_key)?;
+    Some((
+        label(&labels, "group")?.to_string(),
+        label(&labels, "source")?.to_string(),
+    ))
+}
+
 /// A fact-clock subject naming both the group and the object within it, so two groups' facts about equally-named
 /// objects (design doc, Control plane: "a group is the addressing unit") are tracked -- and timed -- independently.
 /// Opaque:
@@ -1657,16 +1666,6 @@ fn group_not_deployed(snapshot: &[ThreadHealth], deployed_groups: &HashSet<Strin
         .collect()
 }
 
-/// The longest run of strictly rising values at the end of `points` (oldest first): its length, and the bucket it
-/// starts at. A flat or falling last step is a run of one -- just the last point, nothing before it agrees with.
-fn trailing_climb(points: &[(i64, f64)]) -> (usize, i64) {
-    let mut start = points.len() - 1;
-    while start > 0 && points[start].1 > points[start - 1].1 {
-        start -= 1;
-    }
-    (points.len() - start, points[start].0)
-}
-
 /// How long a reading must hold before [`destinations_memory_bound`] or [`workers_cpu_high`] says so: long enough that
 /// a burst is not the reason.
 const SUSTAINED_FOR: Duration = Duration::from_secs(5 * 60);
@@ -1782,20 +1781,48 @@ fn humanize_secs(secs: u64) -> String {
     }
 }
 
-/// `metric`, a count each source reports, per ten-second bucket from `since_ms`, keyed by (group, source). A store
-/// that cannot answer reads as nothing counted, which leaves a climbing partition to warn rather than go quiet.
-fn per_source(store: &RegistryStore, metric: &str, since_ms: i64) -> HashMap<(String, String), Vec<(i64, f64)>> {
-    let mut out: HashMap<(String, String), Vec<(i64, f64)>> = HashMap::new();
-    for (key, points) in store
-        .series_since(metric, Tier::TenSeconds, since_ms)
-        .unwrap_or_default()
-    {
-        let Some(labels) = subject_labels(&key) else { continue };
-        if let (Some(group), Some(source)) = (label(&labels, "group"), label(&labels, "source")) {
-            out.entry((group.to_string(), source.to_string()))
-                .or_default()
-                .extend(points);
+/// How fast a source drained its lag over the window [`drains`] measures.
+pub(super) struct Drain {
+    /// Whether the lag counts a queue's messages, which the source counts as finished, rather than records.
+    messages: bool,
+    per_second: f64,
+}
+
+impl Drain {
+    /// How long the source takes to read `lag` of one of its `partitions` at this pace: how far behind it is. `None`
+    /// when it read nothing: with no pace, there is no time to give. What was read is counted per source and lag per
+    /// partition, so a partition's share of the reading is taken as even.
+    pub(super) fn behind(&self, lag: f64, partitions: usize) -> Option<Duration> {
+        if lag == 0.0 {
+            return Some(Duration::ZERO);
         }
+        Duration::try_from_secs_f64(lag * partitions as f64 / self.per_second).ok()
+    }
+}
+
+/// How fast each source drained its lag over the [`throughput::WINDOW`] before `until_ms`, or since it first reported
+/// within it, keyed by (group, source). A store that cannot answer reads as no source draining, which leaves a climbing
+/// partition to warn rather than go quiet.
+pub(super) fn drains(store: &RegistryStore, until_ms: i64) -> HashMap<(String, String), Drain> {
+    let mut out = HashMap::new();
+    // A queue reports both counts, and its lag drains at the messages, so they replace the rows.
+    for (metric, messages) in [(super::ROWS_IN_METRIC, false), (MESSAGES_FINISHED, true)] {
+        let mut counted: HashMap<(String, String), (i64, f64)> = HashMap::new();
+        for (key, points) in store
+            .series_since(metric, Tier::TenSeconds, until_ms - millis(throughput::WINDOW))
+            .unwrap_or_default()
+        {
+            let Some(source) = source_of(&key) else { continue };
+            let (from, sum) = counted.entry(source).or_insert((until_ms, 0.0));
+            for (at, n) in points.into_iter().filter(|(at, _)| *at < until_ms) {
+                *from = at.min(*from);
+                *sum += n;
+            }
+        }
+        out.extend(counted.into_iter().map(|(source, (from, sum))| {
+            let per_second = sum * 1000.0 / (until_ms - from) as f64;
+            (source, Drain { messages, per_second })
+        }));
     }
     out
 }
@@ -2210,29 +2237,17 @@ fn lag_climbing(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
     };
 
     let mut out: Vec<Warning> = Vec::new();
-    // Lag is drained at the rate of what it counts: a queue's messages, which it counts as finished, else records,
-    // which are rows read.
-    let read = per_source(store, super::ROWS_IN_METRIC, since);
-    let finished = per_source(store, MESSAGES_FINISHED, since);
-    // Rows read are counted per source, lag per partition, so a partition's share of the reading is taken as even.
+    let drains = drains(store, open);
     let mut partitions: HashMap<(String, String), usize> = HashMap::new();
-    for labels in series.iter().filter_map(|(key, _)| subject_labels(key)) {
-        if let (Some(group), Some(source)) = (label(&labels, "group"), label(&labels, "source")) {
-            *partitions.entry((group.to_string(), source.to_string())).or_default() += 1;
-        }
+    for source in series.iter().filter_map(|(key, _)| source_of(key)) {
+        *partitions.entry(source).or_default() += 1;
     }
     for (subject_key, mut points) in series {
         // The open bucket's peak is only the highest so far, which would read as a dip.
         points.retain(|(bucket, _)| *bucket < open);
-        if points
-            .last()
-            .is_none_or(|(bucket, _)| *bucket != open - LAG_TIER.bucket_ms())
-        {
-            continue; // not reporting now
-        }
-        let (run_len, since_millis) = trailing_climb(&points);
-        if run_len < LAG_CLIMB_PEAKS {
-            continue; // rose, but not for long enough in a row
+        // A partition that missed a bucket or did not rise into one is not climbing, or not reporting now.
+        if points.len() < LAG_CLIMB_PEAKS || !points.is_sorted_by(|(_, a), (_, b)| a < b) {
+            continue;
         }
         let Some(labels) = subject_labels(&subject_key) else {
             continue;
@@ -2245,43 +2260,26 @@ fn lag_climbing(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
         ) else {
             continue;
         };
-        let first_lag = points[points.len() - run_len].1 as i64;
-        let last_lag = points[points.len() - 1].1 as i64;
+        let (first_lag, last_lag) = (points[0].1, points[points.len() - 1].1);
         let key = (group.to_string(), source_id.to_string());
-        let span_ms = points[points.len() - 1].0 + LAG_TIER.bucket_ms() - since_millis;
-        let queue = finished.contains_key(&key);
-        let drained = (if queue { &finished } else { &read })
-            .get(&key)
-            .map_or(0.0, |buckets| {
-                buckets
-                    .iter()
-                    .filter(|(at, _)| (since_millis..open).contains(at))
-                    .map(|(_, n)| n)
-                    .sum()
-            });
-        let per_second = drained / (span_ms as f64 / 1000.0) / partitions.get(&key).copied().unwrap_or(1) as f64;
-        // Nothing read while lag climbs is a reader that has stopped, as far behind as it gets.
-        let behind = if per_second > 0.0 {
-            last_lag as f64 / per_second
-        } else {
-            f64::INFINITY
-        };
-        if behind < LAG_WARN_BEHIND.as_secs_f64() {
+        let drain = drains.get(&key);
+        let queue = drain.is_some_and(|d| d.messages);
+        let behind = drain.and_then(|d| d.behind(last_lag, partitions[&key]));
+        if behind.is_some_and(|b| b < LAG_WARN_BEHIND) {
             continue; // climbing, but by less than a minute of what this source reads
         }
-        out.push(Warning::new(Condition::LagClimbing, SubjectKind::Source, source_id.to_string(), Some(group.to_string()), Severity::Warning, Some(since_millis), format!(
-                "source {source_id}{} in worker group {group:?} has lag climbing, {first_lag} to {last_lag} over the last \
+        out.push(Warning::new(Condition::LagClimbing, SubjectKind::Source, source_id.to_string(), Some(group.to_string()), Severity::Warning, Some(since), format!(
+                "source {source_id}{} in worker group {group:?} has rising lag from {first_lag} to {last_lag} over the last \
                  {}, {}; add workers if every worker reads this source, or reduce what is written to it",
                 if queue {
                     String::new()
                 } else {
                     format!(" partition {partition} of topic {topic}")
                 },
-                humanize_secs((span_ms / 1000) as u64),
-                if behind.is_finite() {
-                    format!("about {} behind", humanize_secs(behind as u64))
-                } else {
-                    format!("with nothing {} meanwhile", if queue { "finished" } else { "read" })
+                humanize_secs(throughput::WINDOW.as_secs()),
+                match behind {
+                    Some(behind) => format!("about {} behind", humanize_secs(behind.as_secs())),
+                    None => format!("with nothing {} meanwhile", if queue { "finished" } else { "read" }),
                 }
             )));
     }

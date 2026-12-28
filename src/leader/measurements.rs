@@ -21,7 +21,7 @@ use super::store::AssignedSource;
 use super::throughput;
 use super::warnings::{self, SubjectKind};
 use super::{ROWS_DELIVERED_METRIC, ROWS_IN_METRIC, ROWS_UNMATCHED_METRIC, SOURCE_LAG_METRIC, subject_label};
-use crate::core::time::now_millis;
+use crate::core::time::{millis, now_millis};
 use crate::heartbeat::SourceKey;
 
 /// How many closed buckets back a rate still counts as current. One poll can land just after a bucket closes, before
@@ -104,6 +104,11 @@ pub struct NodeReading {
     /// A source's lag, in what its system counts, summed over its partitions' current readings.
     #[serde(skip_serializing_if = "Option::is_none")]
     lag: Option<f64>,
+    /// An estimate of how long a source needs to read the lag of its furthest-behind partition, at its pace over the
+    /// last 30 minutes, or since it started if that is shorter. Absent with `lag` present: the source finished
+    /// nothing in that time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    behind_millis: Option<i64>,
     /// The worker a single-worker source is assigned to at the place it reads now.
     #[serde(skip_serializing_if = "Option::is_none")]
     assigned_worker: Option<String>,
@@ -226,8 +231,13 @@ pub fn build(
                 r.unmatched = Some(count * 1000.0 / tier.bucket_ms() as f64);
             }
         }
+        let drains = warnings::drains(store, tier.align(now_ms));
         for ((group, id), lag) in current_lag(store, now_ms) {
-            node(&mut nodes, &group, NodeKind::Source, &id).lag = Some(lag);
+            let reading = node(&mut nodes, &group, NodeKind::Source, &id);
+            reading.lag = Some(lag.iter().sum());
+            let furthest = lag.iter().copied().fold(0.0, f64::max);
+            let drain = drains.get(&(group, id));
+            reading.behind_millis = drain.and_then(|d| d.behind(furthest, lag.len())).map(millis);
         }
     }
 
@@ -286,6 +296,7 @@ fn node<'a>(nodes: &'a mut Nodes, group: &str, kind: NodeKind, id: &str) -> &'a 
             last_seen_millis: None,
             queue: None,
             lag: None,
+            behind_millis: None,
             assigned_worker: None,
             assigned_worker_heard_millis: None,
             ledger_entries: None,
@@ -321,22 +332,18 @@ fn newest_closed(
         .collect()
 }
 
-/// Each source's lag now: every partition's newest reading in the open bucket or the [`CURRENT_BUCKETS`] closed ones
-/// before it, summed. Lag is a level, so the open bucket's reading is the newest one rather than a partial count. A
+/// Each partition's lag now, by source: its newest reading in the open bucket or the [`CURRENT_BUCKETS`] closed ones
+/// before it. Lag is a level, so the open bucket's reading is the newest one rather than a partial count. A
 /// partition gone quiet longer than that is left out rather than counted at a level nobody is reporting.
-fn current_lag(store: &RegistryStore, now_ms: i64) -> BTreeMap<(String, String), f64> {
+fn current_lag(store: &RegistryStore, now_ms: i64) -> BTreeMap<(String, String), Vec<f64>> {
     let tier = Tier::TenSeconds;
     let since = tier.align(now_ms) - CURRENT_BUCKETS * tier.bucket_ms();
-    let mut lag: BTreeMap<(String, String), f64> = BTreeMap::new();
+    let mut lag: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
     for (subject_key, points) in read(store, SOURCE_LAG_METRIC, since) {
-        let (Some(group), Some(source), Some(&(_, value))) = (
-            subject_label(&subject_key, "group"),
-            subject_label(&subject_key, "source"),
-            points.last(),
-        ) else {
+        let (Some(source), Some(&(_, value))) = (warnings::source_of(&subject_key), points.last()) else {
             continue;
         };
-        *lag.entry((group, source)).or_default() += value;
+        lag.entry(source).or_default().push(value);
     }
     lag
 }
@@ -593,6 +600,59 @@ mod tests {
 
         let answer = build(&[], Some(&store), no_assignments(), live(&[]), now);
         assert_eq!(reading(&answer, NodeKind::Source, "orders").lag, Some(150.0));
+    }
+
+    /// A source is as far behind as its furthest-behind partition, at that partition's even share of what the source read
+    /// since it started: here 4 records a second for two minutes, half of them each partition's.
+    #[test]
+    fn a_source_is_behind_by_its_furthest_behind_partition() {
+        let store = store();
+        let now = now_millis();
+        let open = Tier::TenSeconds.align(now);
+        for (partition, lag) in [("0", 1_200.0), ("1", 10.0)] {
+            let key = format!(r#"[["group","g"],["partition","{partition}"],["source","orders"],["topic","t"]]"#);
+            store.record_gauge_max(SOURCE_LAG_METRIC, &key, open, lag).unwrap();
+        }
+        for i in 1..=12 {
+            store
+                .record_delta(
+                    ROWS_IN_METRIC,
+                    r#"[["group","g"],["source","orders"]]"#,
+                    open - i * 10_000,
+                    40.0,
+                )
+                .unwrap();
+        }
+
+        let answer = build(&[], Some(&store), no_assignments(), live(&[]), now);
+        assert_eq!(
+            reading(&answer, NodeKind::Source, "orders").behind_millis,
+            Some(600_000)
+        );
+    }
+
+    /// Lag that nothing drains has no time, and no lag is no time behind, whether or not anything was read.
+    #[test]
+    fn a_source_that_read_nothing_is_behind_by_an_unknown_time_unless_it_has_no_lag() {
+        let now = now_millis();
+        let open = Tier::TenSeconds.align(now);
+        for (lag, behind) in [(500.0, None), (0.0, Some(0))] {
+            let store = store();
+            let lag_key = r#"[["group","g"],["partition","0"],["source","orders"],["topic","t"]]"#;
+            store.record_gauge_max(SOURCE_LAG_METRIC, lag_key, open, lag).unwrap();
+            store
+                .record_delta(
+                    ROWS_IN_METRIC,
+                    r#"[["group","g"],["source","orders"]]"#,
+                    open - 10_000,
+                    0.0,
+                )
+                .unwrap();
+
+            let answer = build(&[], Some(&store), no_assignments(), live(&[]), now);
+            let orders = reading(&answer, NodeKind::Source, "orders");
+            assert_eq!((orders.lag, orders.behind_millis), (Some(lag), behind));
+        }
     }
 
     /// The busiest current worker is what a card shows, so one full worker is never averaged away. A stale worker

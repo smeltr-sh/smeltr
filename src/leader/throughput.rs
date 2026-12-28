@@ -69,7 +69,7 @@ use std::time::Duration;
 use super::marks::Marks;
 use super::senders::{self, Pick, Sender, SenderKey};
 use super::series::{RegistryStore, Silence, SubjectPoints, Swing, Tier, Watch, YEAR_MS};
-use super::warnings::{self, Condition, SubjectKind, label};
+use super::warnings::{self, Condition, SubjectKind};
 use super::{AppState, ROWS_IN_METRIC, run_store};
 
 mod week;
@@ -1422,13 +1422,10 @@ fn history(
 fn summed(series: impl Iterator<Item = (String, SubjectPoints)>, into: Tier) -> History {
     let mut buckets = History::new();
     for (key, points) in series {
-        let Ok(labels) = serde_json::from_str::<Vec<(String, String)>>(&key) else {
+        let Some(source) = warnings::source_of(&key) else {
             continue;
         };
-        let (Some(group), Some(source)) = (label(&labels, "group"), label(&labels, "source")) else {
-            continue;
-        };
-        let of = buckets.entry((group.to_string(), source.to_string())).or_default();
+        let of = buckets.entry(source).or_default();
         for (at, rows) in points {
             *of.entry(into.align(at)).or_default() += rows;
         }

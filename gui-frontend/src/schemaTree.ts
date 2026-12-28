@@ -84,7 +84,13 @@ export class SchemaTree {
         const had = fields.get(f.field);
         fields.set(
           f.field,
-          had ? { ...had, requirement: stronger(had.requirement, f.requirement) } : f,
+          had
+            ? {
+                ...had,
+                description: had.description?.trim() ? had.description : f.description,
+                requirement: stronger(had.requirement, f.requirement),
+              }
+            : f,
         );
       }
     this.total = fields.size;
@@ -124,6 +130,11 @@ export class SchemaTree {
   requirement(path: string): Requirement | undefined {
     const f = this.#fields.get(path);
     return f && (f.requirement ?? 'optional');
+  }
+
+  /** What the first schema to describe the field at `path` says of it. */
+  description(path: string): string | undefined {
+    return this.#fields.get(path)?.description;
   }
 
   /** How many fields of each requirement the schemas declare, and how many of those `held` has. */
