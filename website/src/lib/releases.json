@@ -493,6 +493,10 @@
             "prs": [1898, 2088]
           },
           {
+            "text": "Iceberg and Delta tables can now show what each column means. If the pipeline that writes a table produces a schema, Smeltr adds the schema's field descriptions to the table as column comments. It does this when it opens the table, if evolve schema is on, which is the default. So tables that you already have get comments after the upgrade too. Smeltr never changes a comment that a column already has.",
+            "prs": [2057]
+          },
+          {
             "text": "A receiver can now admit a sender by the sender's own certificate, such as a self-signed one. Paste the certificate into trusted authorities.",
             "prs": [2103]
           },

@@ -1044,7 +1044,7 @@ pub(crate) fn table_destination(
     table: &str,
     plan: &smeltr::plan::compile::Plan,
 ) -> Box<dyn Destination> {
-    let records = Records::from([(RecordOf::Route(0), harness::record(plan))]);
+    let records = Records::from([(RecordOf::Route(0), harness::record(plan).into())]);
     destination_of(host, port, user, table, Some(&records))
 }
 

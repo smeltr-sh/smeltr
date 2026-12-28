@@ -116,9 +116,10 @@
   {#snippet help()}
     Adds a column to the table for each field of the record that the table lacks. It also sets the
     sort order on a Delta table that has none, or on an Iceberg table that never had one. For
-    Iceberg, it also adds the bloom filters that your pipelines name. When off, an existing table
-    gets no new columns, bloom filters or sort order, and the destination refuses to start while the
-    record has a field the table lacks.
+    Iceberg, it also adds the bloom filters that your pipelines name. A column without a comment
+    gets its field's description from the schemas your pipelines produce. When off, no table gets
+    column comments, an existing table gets no new columns, bloom filters or sort order, and the
+    destination refuses to start while the record has a field the table lacks.
   {/snippet}
   <Toggle
     bind:checked={() => d.evolveSchema !== false, (on) => (d.evolveSchema = on ? undefined : false)}
