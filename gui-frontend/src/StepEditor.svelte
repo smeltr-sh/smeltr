@@ -1863,14 +1863,15 @@
     flex: 0 1 var(--width-type);
   }
 
-  /* Every expression starts at one place. A target too long for the room before it takes a line of its own. */
+  /* Every expression starts at one place. A target too long for the room before it takes a line of its own, and so does
+     every target in a card too narrow for both boxes. */
   .assignment {
     flex-wrap: wrap;
   }
 
   .target-field {
     display: flex;
-    min-width: 220px;
+    min-width: min(220px, 100%);
     max-width: 100%;
   }
 
@@ -1881,6 +1882,7 @@
   .assigned {
     display: flex;
     flex: 0 0 calc(100% - 220px - 0.4rem);
+    min-width: min(100%, 14rem);
     align-items: center;
     gap: 0.4rem;
     margin-left: auto;

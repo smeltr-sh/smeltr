@@ -1568,6 +1568,54 @@ test('the expressions of a step line up, under a target too long to stand beside
   await expect(step.locator('.wrapview .tok-string').first()).toHaveText(/^"(word\s+)+"$/);
 });
 
+test("an assignment stays in its card, at the top and in an If step's branches, however long its expression", async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  const set = (id: string) => ({
+    type: 'eval',
+    id,
+    disabled: false,
+    filter: 'true',
+    assignments: [
+      { target: 'severity', expr: '3' },
+      // It has no space to break at.
+      { target: 'url', expr: `"https://example.com/${'a'.repeat(90)}"` },
+    ],
+  });
+  await api.put(`${SHARED}/pipelines/branched${ON}`, {
+    id: 'branched',
+    name: 'Branched',
+    steps: [
+      set('top'),
+      {
+        type: 'if',
+        id: 'fork',
+        condition: '_raw == "a"',
+        then: [set('left')],
+        else: [set('right')],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/branched');
+  for (const id of ['top', 'left', 'right']) {
+    const step = admin.locator(`#step-${id}`);
+    if ((await step.getByPlaceholder('expression').count()) === 0)
+      await step.getByRole('button').first().press('Enter');
+    await expect(step.getByPlaceholder('expression')).toHaveCount(2);
+    const card = (await step.boundingBox())!;
+    for (const row of [0, 1]) {
+      const cross = step.getByRole('button', { name: 'Remove assignment' }).nth(row);
+      const { x, width } = (await cross.boundingBox())!;
+      expect(x + width, `${id} ${row}`).toBeLessThanOrEqual(card.x + card.width);
+      const expr = (await step.getByPlaceholder('expression').nth(row).boundingBox())!;
+      expect(expr.width, `${id} ${row}`).toBeGreaterThan(150);
+    }
+  }
+});
+
 test('descriptions show once the pipeline reaches a table that takes them', async ({
   admin,
   leader,
