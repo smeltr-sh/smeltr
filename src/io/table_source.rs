@@ -596,11 +596,11 @@ impl<L: TableLog> Queue for TableQueue<L> {
         let mut state = self.state();
         state.id = id;
         state.next = Some(read);
+        state.read.to_keep = (from.added.into_iter()).map(|kept| (kept.item, kept.entry)).collect();
         // What a finished read left behind is of an earlier version than the cursor's.
         state.read.draining = Some(generation(read.version()));
         drop(state);
-        let kept = (from.added.iter()).map(|kept| (kept.item.as_str(), kept.entry.as_str()));
-        (self.ledger.lock().keep(kept, |name| generation(file_of(name).0))).map_err(|why| self.failed(&why))
+        self.settle().map_err(|why| self.failed(&why))
     }
 
     /// How many commits the source has not finished. A table being read whole counts as one.
@@ -905,6 +905,28 @@ pub(crate) mod tests {
                 })
                 .unwrap();
         }
+        let mut removed = Vec::new();
+        for _ in 0..4 {
+            receive(&queue, 1, HOUR);
+            let batch = queue.take_progress().map_or_else(Vec::new, |progress| progress.removed);
+            assert!(batch.len() <= GONE_AT_ONCE, "{} at once", batch.len());
+            removed.extend(batch);
+        }
+        assert_eq!(removed.len(), 3 * GONE_AT_ONCE);
+    }
+
+    #[test]
+    fn commits_without_files_remove_one_batch_of_finished_files_at_a_time() {
+        let queue = queue(0, &commits(&[0, 0, 0, 1]));
+        let added = (0..3 * GONE_AT_ONCE).map(|at| LedgerEntry {
+            item: format!("0/part/{at}"),
+            entry: String::new(),
+        });
+        let from = Progress {
+            added: added.collect(),
+            ..at_commit(1)
+        };
+        queue.resume(from).unwrap();
         let mut removed = Vec::new();
         for _ in 0..4 {
             receive(&queue, 1, HOUR);
