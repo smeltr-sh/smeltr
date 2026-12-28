@@ -244,7 +244,7 @@
         A source on it lists objects or files and has <code>afterCommit</code> set to
         <code>keep</code>.
       </strong>
-      The worker keeps an entry for each one. Add 2 GiB for every 10 million objects or files.
+      The worker keeps an entry for each one. Add 4 GiB for every 10 million objects or files.
     </li>
   </ul>
   <p>
