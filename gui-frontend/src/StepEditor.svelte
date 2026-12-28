@@ -805,7 +805,7 @@
                 {@const assignmentError = rowErrors.find((e) => e.field !== 'target')}
                 <!-- The demo's guide points at an assignment that does not compile. -->
                 <div
-                  class="row-pair"
+                  class="row-pair assignment"
                   data-guide={assignmentError ? 'assignment-error' : undefined}
                   onfocusout={(e) => leave(step.assignments[i], e.target)}
                 >
@@ -821,26 +821,29 @@
                       />
                     </Locked>
                   </span>
-                  <span class="eq">=</span>
-                  <Locked>
-                    <ValidatedField
-                      placeholder="expression"
-                      bind:value={step.assignments[i].expr}
-                      errors={stepErrorMessages}
-                      warnings={warningsFor('expr', i)}
-                      forced={assignmentError?.message ?? null}
-                      at={assignmentError?.span ?? null}
-                      autocomplete="assignment"
-                      ask={askAt?.({ step: step.id })}
-                    />
-                  </Locked>
-                  {#if !readOnly}
-                    <CrossButton
-                      removes
-                      label="Remove assignment"
-                      onclick={() => removeAssignment(i)}
-                    />
-                  {/if}
+                  <span class="assigned">
+                    <span class="eq">=</span>
+                    <Locked>
+                      <ValidatedField
+                        wrap
+                        placeholder="expression"
+                        bind:value={step.assignments[i].expr}
+                        errors={stepErrorMessages}
+                        warnings={warningsFor('expr', i)}
+                        forced={assignmentError?.message ?? null}
+                        at={assignmentError?.span ?? null}
+                        autocomplete="assignment"
+                        ask={askAt?.({ step: step.id })}
+                      />
+                    </Locked>
+                    {#if !readOnly}
+                      <CrossButton
+                        removes
+                        label="Remove assignment"
+                        onclick={() => removeAssignment(i)}
+                      />
+                    {/if}
+                  </span>
                 </div>
               {/each}
               {#if !readOnly}
@@ -1860,15 +1863,27 @@
     flex: 0 1 var(--width-type);
   }
 
-  /* An assignment's target is almost always shorter than its expression, so
-     it stops growing at 26rem of a wide row and the expression (flex: 1 via
-     ValidatedField's .field-wrap) takes the rest. A narrow row splits evenly:
-     a 26rem basis would leave the expression nothing. */
-  .row-pair .target-field {
+  /* Every expression starts at one place. A target too long for the room before it takes a line of its own. */
+  .assignment {
+    flex-wrap: wrap;
+  }
+
+  .target-field {
     display: flex;
-    flex: 1 1 0;
-    max-width: 26rem;
-    min-width: 0;
+    min-width: 220px;
+    max-width: 100%;
+  }
+
+  .target-field :global(input) {
+    field-sizing: content;
+  }
+
+  .assigned {
+    display: flex;
+    flex: 0 0 calc(100% - 220px - 0.4rem);
+    align-items: center;
+    gap: 0.4rem;
+    margin-left: auto;
   }
 
   /* A grok field's name follows the pattern, so it is shown rather than typed. */

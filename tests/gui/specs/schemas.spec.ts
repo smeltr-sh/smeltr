@@ -1520,6 +1520,54 @@ __destination.columnDescriptions.extra = "Anything else";`,
   await expect(labels).toHaveAttribute('aria-expanded', 'false');
 });
 
+test('the expressions of a step line up, under a target too long to stand beside one, and grow with their text', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const long = '__destination.columnDescriptions["source.geo.location.name"]';
+  await api.put(`${SHARED}/pipelines/sized${ON}`, {
+    id: 'sized',
+    name: 'Sized',
+    steps: [
+      {
+        type: 'eval',
+        id: 'set',
+        disabled: false,
+        filter: 'true',
+        assignments: [
+          { target: 'severity', expr: '3' },
+          { target: long, expr: '"Where it is"' },
+        ],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/sized');
+  const step = admin.locator('#step-set');
+  await step.getByRole('button').first().click();
+  const targets = step.getByPlaceholder('target field');
+  const exprs = step.getByPlaceholder('expression');
+  await expect(targets).toHaveCount(2);
+  const boxes = async (row: number) => ({
+    target: (await targets.nth(row).boundingBox())!,
+    expr: (await exprs.nth(row).boundingBox())!,
+  });
+  const [short, under] = [await boxes(0), await boxes(1)];
+  expect(under.expr.x).toBeCloseTo(short.expr.x, 0);
+  expect(short.expr.x).toBeGreaterThan(short.target.x + short.target.width);
+  expect(under.expr.y).toBeGreaterThan(under.target.y + under.target.height);
+  // The whole target shows.
+  expect(await targets.nth(1).evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
+
+  await exprs.nth(0).fill(`"${'word '.repeat(15)}"`);
+  await targets.nth(0).focus();
+  // Left, it shows its lines colored, the string that goes on from one to the next included.
+  await expect
+    .poll(async () => (await boxes(0)).expr.height)
+    .toBeGreaterThan(short.expr.height * 1.5);
+  await expect(step.locator('.wrapview .tok-string').first()).toHaveText(/^"(word\s+)+"$/);
+});
+
 test('descriptions show once the pipeline reaches a table that takes them', async ({
   admin,
   leader,
