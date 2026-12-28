@@ -78,7 +78,8 @@
   import RemovableChip from './RemovableChip.svelte';
   import FieldsMenu from './FieldsMenu.svelte';
   import ChipPicker from './ChipPicker.svelte';
-  import GearIcon from './GearIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import Toggle from './Toggle.svelte';
   import SortButton from './SortButton.svelte';
   import FoldAllButton from './FoldAllButton.svelte';
@@ -680,7 +681,7 @@
 
 {#snippet viewMenu()}
   <ChipPicker kind="columns" bind:open={viewOpen} title="View" ariaLabel="View">
-    {#snippet face()}<GearIcon />{/snippet}
+    {#snippet face()}<GlyphMark glyph={ICONS.view} />{/snippet}
     {#snippet children()}
       <div class="view-menu">
         <label class="inline-checkbox"

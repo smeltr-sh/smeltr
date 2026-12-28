@@ -11,6 +11,7 @@
 -->
 <script lang="ts">
   import { Busy } from './busy.svelte';
+  import { Load } from './load.svelte';
   import Button, { BUSY } from './Button.svelte';
   import { untrack } from 'svelte';
   import SectionShell from './SectionShell.svelte';
@@ -42,21 +43,18 @@
   let { section }: { section: SecretsSection } = $props();
 
   let secrets: SecretDto[] = $state([]);
-  let loading = $state(true);
+  const pageLoad = new Load();
   // Read beside the list: a broken key is the reason every row says unusable, and the row cannot say so.
   let key = $state<EncryptionKeyDto | null>(null);
 
   async function load() {
-    loading = true;
     const before = key;
-    try {
+    await pageLoad.run(async () => {
       const [listed, read] = await Promise.all([listSecrets(), getEncryptionKey()]);
       secrets = listed;
       // A regeneration that answered while this was loading is newer than what this read.
       if (key === before) key = read;
-    } finally {
-      loading = false;
-    }
+    });
   }
   // Again on each tab: regenerating the key on the other one changes what every row here says.
   $effect(() => {
@@ -190,7 +188,7 @@
   {#if section === 'key'}
     {#if key}
       <div class="key"><EncryptionKeySettings bind:key /></div>
-    {:else if loading}
+    {:else if pageLoad.loading}
       <p class="dim">Loading…</p>
     {/if}
   {:else}
@@ -221,8 +219,10 @@
 
     {#if rowNote}<p class="note-line">{rowNote}</p>{/if}
 
-    {#if loading}
+    {#if pageLoad.loading}
       <p class="dim">Loading…</p>
+    {:else if pageLoad.loadFailed}
+      <!-- The error bar says why. -->
     {:else if secrets.length === 0}
       <p class="dim">No secrets declared yet.</p>
     {:else}

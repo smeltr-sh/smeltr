@@ -736,7 +736,7 @@ const REGEX_CACHE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 
 /// The most one thread's cache for a regex table is counted at: [`REGEX_CACHE_BYTES`] and the spare room the crate does
 /// not count.
-pub const MOST_REGEX_CACHE_BYTES: usize = 2 * REGEX_CACHE_BYTES;
+const MOST_REGEX_CACHE_BYTES: usize = 2 * REGEX_CACHE_BYTES;
 
 /// The most one thread's cache for a regex table is counted at, for each byte of the table's compiled patterns. Measured
 /// at up to 7 on six kinds of pattern, in tables of 1 to 1,000 patterns.

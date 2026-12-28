@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
   import Button, { BUSY } from './Button.svelte';
-  import { reported } from './errors.svelte';
+  import { Load } from './load.svelte';
   import Locked from './Locked.svelte';
   import { history, deployCommit, type CommitDto, type HeldDto } from './api';
   import { ago, shortCommit, pathParts } from './time';
@@ -35,8 +35,7 @@
   });
   /** Where the commits older than those listed begin, while there are any. */
   let nextBefore = $state<string>();
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const pageLoad = new Load();
 
   // The commit a rollback is in flight for, or null. Every rollback button
   // disables while any one of them is running, so two can't race.
@@ -45,9 +44,7 @@
   const allFiles = new SvelteSet<string>();
 
   async function load(before?: string) {
-    loading = true;
-    loadFailed = false;
-    try {
+    await pageLoad.run(async () => {
       const res = await history(PAGE, before);
       commits.push(...res.commits);
       nextBefore = res.nextBefore;
@@ -57,12 +54,7 @@
         deployed = res.deployed ?? null;
         held = res.held ?? null;
       }
-    } catch (e) {
-      loadFailed = true;
-      reported(e);
-    } finally {
-      loading = false;
-    }
+    });
   }
   load();
 
@@ -124,9 +116,9 @@
     </div>
   {/if}
 
-  {#if loading && !commits.length}
+  {#if pageLoad.loading && !commits.length}
     <p class="dim">Loading&hellip;</p>
-  {:else if loadFailed && !commits.length}
+  {:else if pageLoad.loadFailed && !commits.length}
     <!-- The error bar says why. -->
   {:else}
     <div class="card">
@@ -204,7 +196,7 @@
           <Button
             class="compact"
             onclick={() => load(nextBefore)}
-            disabled={loading || rollingBack !== null ? BUSY : ''}>Show more</Button
+            disabled={pageLoad.loading || rollingBack !== null ? BUSY : ''}>Show more</Button
           >
         </div>
       {/if}

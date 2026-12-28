@@ -6,12 +6,12 @@
 -->
 <script lang="ts">
   import Ticked from './Ticked.svelte';
+  import { Load } from './load.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, SAVE_FIRST } from './Button.svelte';
   import RowMenu from './RowMenu.svelte';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
-  import { reported } from './errors.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import SecondaryTabs from './SecondaryTabs.svelte';
@@ -39,8 +39,7 @@
   const readOnly = !editable();
 
   let samples: SampleSummary[] = $state([]);
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const pageLoad = new Load();
   // A file under `samples/` that did not parse; the rest still list.
   let loadWarnings = $state<string[]>([]);
 
@@ -73,19 +72,12 @@
   loadTests();
 
   async function load() {
-    loading = true;
-    loadFailed = false;
     loadWarnings = [];
-    try {
+    await pageLoad.run(async () => {
       const res = await listSamples();
       samples = res.samples;
       if (!res.ok) loadWarnings = res.errors.map((e) => e.message);
-    } catch (e) {
-      loadFailed = true;
-      reported(e);
-    } finally {
-      loading = false;
-    }
+    });
   }
   load();
 
@@ -159,9 +151,9 @@
     {/snippet}
   </UnreadableFiles>
 
-  {#if loading}
+  {#if pageLoad.loading}
     <p class="dim">Loading…</p>
-  {:else if loadFailed}
+  {:else if pageLoad.loadFailed}
     <!-- The error bar says why. -->
   {:else if samples.length === 0}
     <p class="dim">

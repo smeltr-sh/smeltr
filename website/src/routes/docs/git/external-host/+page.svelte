@@ -77,7 +77,7 @@
   <ProductScreenshot
     source="git-remote-settings"
     height={1800}
-    crop={{ x: 731, y: 479, width: 1666, height: 914 }}
+    crop={{ x: 471, y: 492, width: 1666, height: 938 }}
     alt="The Git remote tab under Admin, System: URL, User, Token, Fetch every minutes, and Approve: pushes to main."
     caption="The Git remote settings, with a GitHub repository's clone URL."
   />

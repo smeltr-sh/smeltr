@@ -26,16 +26,18 @@
 
 <script lang="ts">
   import Ticked from './Ticked.svelte';
-  import type { Component, Snippet } from 'svelte';
+  import type { Snippet } from 'svelte';
+  import GlyphMark from './GlyphMark.svelte';
   import Help from './Help.svelte';
   import Locked from './Locked.svelte';
   import OverrideIcon from './OverrideIcon.svelte';
   import StateMark from './StateMark.svelte';
+  import type { Glyph } from './stepGlyphs';
   import { validationContext } from './validation.svelte';
 
   let {
     label,
-    icon: Icon,
+    icon,
     help,
     note,
     error = null,
@@ -49,7 +51,7 @@
     children,
   }: {
     label: string;
-    icon?: Component;
+    icon?: Glyph;
     help?: Snippet | string;
     note?: Snippet | string;
     error?: string | null;
@@ -107,8 +109,8 @@
 
 {#snippet name()}
   <span class="name" class:bare class:required
-    >{#if Icon}<Icon />{/if}<span id={nameId}>{label}</span>{#if overriddenBy}<OverrideIcon
-      />{/if}{#if help || overriddenBy}<Help {label} {field}
+    >{#if icon}<GlyphMark glyph={icon} />{/if}<span id={nameId}>{label}</span
+    >{#if overriddenBy}<OverrideIcon />{/if}{#if help || overriddenBy}<Help {label} {field}
         >{#if required}<strong>Required.</strong>{' '}{:else if optional}<strong>Optional.</strong
           >{' '}{/if}{#if overriddenBy}A pipeline that sets <code>{overriddenBy}</code> on a row
           overrides this setting for that row.{' '}{/if}{#if typeof help === 'string'}{help}{:else if help}{@render help()}{/if}</Help

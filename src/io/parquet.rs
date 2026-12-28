@@ -609,6 +609,16 @@ impl Chunk {
         Some(&self.unfit[at].1)
     }
 
+    /// `rows` of it, in that order, in a chunk of their own, which keeps none of its other rows in memory.
+    pub(crate) fn take(&self, rows: &[u32]) -> Chunk {
+        let at = arrow_array::UInt32Array::from(rows.to_vec());
+        let taken = |batch| arrow_select::take::take_record_batch(batch, &at).expect("rows of this chunk");
+        let unfit = (0..)
+            .zip(rows)
+            .filter_map(|(i, &row)| Some((i, self.unfit(row)?.to_string())));
+        Chunk::new(taken(&self.batch), self.variants.as_ref().map(taken), unfit.collect())
+    }
+
     /// Row `row`'s own bytes of this chunk.
     pub fn row_bytes(&self, row: u32) -> usize {
         self.sizes[row as usize] as usize
@@ -623,22 +633,8 @@ impl Chunk {
 impl Columns {
     /// This row in a chunk of its own, so that holding it holds none of its batch's other rows.
     pub fn alone(&self) -> Columns {
-        let one = |batch: &RecordBatch| {
-            arrow_select::interleave::interleave_record_batch(&[batch], &[(0, self.row as usize)])
-                .expect("a row of its own chunk")
-        };
-        let unfit = self
-            .chunk
-            .unfit(self.row)
-            .map(|said| (0, said.to_string()))
-            .into_iter()
-            .collect();
         Columns {
-            chunk: Arc::new(Chunk::new(
-                one(&self.chunk.batch),
-                self.chunk.variants.as_ref().map(one),
-                unfit,
-            )),
+            chunk: Arc::new(self.chunk.take(&[self.row])),
             row: 0,
         }
     }

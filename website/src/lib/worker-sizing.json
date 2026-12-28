@@ -32,12 +32,11 @@
       "what": "One batch waiting for a transform thread. A batch is 4 MiB, cut smaller only when the lanes and queues would take more than half the memory."
     },
     {
-      "id": "regexTables",
-      "part": "Regex tables",
-      "least": "the compiled patterns, plus a reserve per transform thread: up to 4 MiB, or what matching one value needs if that is more",
-      "most": "32 MiB per transform thread, plus the compiled patterns. The caches get less when all the tables together would pass an eighth of the worker's memory",
-      "each": "lookup that matches by `regex`, and again for each source type or format that runs it",
-      "what": "The compiled patterns, and a cache in which each transform thread remembers how to match them faster. A thread with no room to remember more forgets what it remembered and starts again, so it matches more slowly. The caches can pass their limit by what matching one value adds on each thread."
+      "id": "regexes",
+      "part": "Regexes",
+      "least": "less than 1 MiB",
+      "each": "worker",
+      "what": "The compiled regexes in pipelines, routes and lookup tables, and a cache in which each transform thread remembers how to match them faster. Calling `parseUserAgent` needs 64 MiB, plus 32 MiB per transform thread. A large lookup table that matches by `regex` needs its compiled patterns, plus up to 32 MiB per transform thread. When the worker has too little memory for that, the lookup matches more slowly. A small regex can use more per transform thread than the worker sets aside for it: up to 5 MiB in tests."
     },
     {
       "id": "kafka",
