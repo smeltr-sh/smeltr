@@ -9,8 +9,8 @@
 -->
 <script lang="ts">
   import { Busy } from './busy.svelte';
+  import { Load } from './load.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
-  import { reported } from './errors.svelte';
   import Field from './Field.svelte';
   import CrossButton from './CrossButton.svelte';
   import Clamped from './Clamped.svelte';
@@ -54,7 +54,7 @@
   type Row = { key: number; row: CapturedRowDto; changed: boolean };
 
   let sample: SampleDto | null = $state(null);
-  let loadFailed = $state(false);
+  const pageLoad = new Load();
   let name = $state('');
   let source = $state('');
   let rows: Row[] = $state([]);
@@ -73,12 +73,9 @@
   const saving = new Busy();
 
   async function load() {
-    try {
+    await pageLoad.run(async () => {
       const got = await getSample(id);
-      if (!got.ok || !got.sample) {
-        loadFailed = true;
-        return;
-      }
+      if (!got.ok || !got.sample) return false;
       sample = got.sample;
       name = got.sample.name;
       source = got.sample.source ?? '';
@@ -87,10 +84,7 @@
       columns = held.shown;
       rows = held.rows.map((row, key) => ({ key, row, changed: false }));
       saved = rows.length;
-    } catch (e) {
-      loadFailed = true;
-      reported(e);
-    }
+    });
   }
   load();
 
@@ -170,7 +164,7 @@
   let canSave = $derived(name.trim() !== '' && total > 0 && pasteError === '' && !saving.on);
 </script>
 
-{#if loadFailed}
+{#if pageLoad.loadFailed}
   <!-- The error bar says why. -->
 {:else if !sample}
   <p class="dim">Loading…</p>
