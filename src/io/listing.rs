@@ -1120,9 +1120,17 @@ mod tests {
     fn a_resumed_ledger_is_kept_however_large() {
         let s = Setup::new();
         let listing = kept_in(&s, &ledgers());
-        listing.resume(resumed(MANY)).unwrap();
+        let mut first = resumed(MANY);
+        let rest = Progress {
+            added: first.added.split_off(MANY / 2),
+            ..Progress::default()
+        };
+        listing.resume(first).unwrap();
+        listing.resume(rest).unwrap();
         assert!(listing.state().read.to_keep.is_empty());
-        assert!(listing.ledger.lock().holds("k0000", "{}").unwrap());
+        for key in ["k0000", "k1999"] {
+            assert!(listing.ledger.lock().holds(key, "{}").unwrap(), "{key}");
+        }
     }
 
     /// A source switched from `keep` to deleting reads again what its old ledger held, and keeps no ledger.
