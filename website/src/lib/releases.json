@@ -401,6 +401,10 @@
           {
             "text": "Pressing Tab or Enter inside quoted text in an expression no longer replaces the text with a function.",
             "prs": [2168]
+          },
+          {
+            "text": "Some Code steps that write to the same object during and after a loop no longer fail to compile.",
+            "prs": [2195]
           }
         ]
       },
