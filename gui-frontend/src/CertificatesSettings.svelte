@@ -378,6 +378,8 @@
     acme?.ordering ? `${STEPS[acme.ordering.step]} ${orderWait}` : orderWait,
   );
 
+  const note = $derived(ordering && source === 'acme' ? orderStatus : message);
+
   /** Begins an order with what the form says. The page follows it from there. */
   async function order() {
     starting = true;
@@ -948,8 +950,8 @@
         </div>
       {/if}
 
-      {#if ordering || message}
-        <p class="message" role="status">{ordering ? orderStatus : message}</p>
+      {#if note}
+        <p class="message" role="status">{note}</p>
       {/if}
     </Panel>
   {/if}

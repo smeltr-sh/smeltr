@@ -181,8 +181,21 @@ describe('what the page says of a change', () => {
     ask.mockResolvedValueOnce(true);
     button('Abandon rotation')!.click();
     await vi.waitFor(() => expect(target.textContent).toContain('rotation abandoned'));
-    const said = [...target.querySelectorAll('[role="status"]')].map((p) => p.textContent);
-    expect(said).toEqual(['rotation abandoned']);
+    const said = [...target.querySelectorAll('[role="status"]')];
+    expect(said.map((p) => p.textContent)).toEqual(['rotation abandoned']);
+    const last = [...target.querySelectorAll('button')].at(-1)!;
+    expect(last.compareDocumentPosition(said[0])).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  it('says how an order is going only under ACME', async () => {
+    const ordering = { step: 'account' };
+    await show({ ...CERTIFICATES, rotation: null }, 'Rotate authority', { ...ACME, ordering });
+    expect(target.querySelector('[role="status"]')).toBeNull();
+    option('ACME')!.click();
+    flushSync();
+    expect(target.querySelector('[role="status"]')?.textContent).toContain(
+      'Reaching the certificate authority.',
+    );
   });
 
   it('puts a failure in the error bar and says nothing went through', async () => {
