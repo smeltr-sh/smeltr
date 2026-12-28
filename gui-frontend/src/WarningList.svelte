@@ -8,6 +8,12 @@
   import { ask } from './Confirm.svelte';
   import { dateTime } from './time';
 
+  /** The answers an editor can give about what a warning was. */
+  export const WAS: { value: 'normal' | 'outage'; label: string }[] = [
+    { value: 'normal', label: 'Normal' },
+    { value: 'outage', label: 'Outage' },
+  ];
+
   /** Asks before a warning is marked: the mark decides whether its rows are learned, so one click must not set it
    * unseen. Resolves to whether to mark it. */
   export async function askMark(
@@ -62,10 +68,6 @@
     changed: (errors: ApiError[]) => Promise<void>;
   } = $props();
 
-  const WAS: { value: 'normal' | 'outage'; label: string }[] = [
-    { value: 'normal', label: 'Normal' },
-    { value: 'outage', label: 'Outage' },
-  ];
   const HOUR = 60 * 60_000;
   let open = $state<number | null>(null);
   let label = $derived(sender ? 'Sender below normal' : 'Rows below normal');

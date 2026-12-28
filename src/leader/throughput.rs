@@ -800,21 +800,25 @@ fn compute(store: &RegistryStore, ended_ms: i64, learning: &Marks, learned: &Lea
         .filter(|r| r.outside == Some(Outside::Below))
         .map(|r| (r.group.clone(), r.source.clone()))
         .collect();
-    out.extend(sender_readings(store, ended_ms, oldest, learning, learned, &below));
+    out.extend(sender_readings(
+        store, ended_ms, oldest, learning, learned, &buckets, &below,
+    ));
     out.sort_by(|a, b| (&a.group, &a.source, &a.sender).cmp(&(&b.group, &b.source, &b.sender)));
     out
 }
 
-/// Each watched sender's reading at `ended_ms`, from its rows since `oldest` where its field was counted. Only below
-/// normal is judged: a sender above it reads more of its source's rows, which its source is judged by. It is read
-/// through a stop, so the Senders tab shows which sender fell when its source warns, but it warns only where no window
-/// contains a stop and its source is not `below`.
+/// Each watched sender's reading at `ended_ms`, from its rows since `oldest` where its field was counted, and from the
+/// buckets its source read no rows in, by `sources`, while its source is `below` or stopped. Only below normal is
+/// judged: a sender above it reads more of its source's rows, which its source is judged by. It is read through a stop,
+/// so the Senders tab shows which sender fell when its source warns, but it warns only where no window contains a stop
+/// and its source is not `below`.
 fn sender_readings(
     store: &RegistryStore,
     ended_ms: i64,
     oldest: i64,
     learning: &Marks,
     learned: &Learned,
+    sources: &History,
     below: &HashSet<SourceKey>,
 ) -> Vec<Reading> {
     let watched: Vec<SenderKey> = learned.senders.keys().cloned().collect();
@@ -825,9 +829,19 @@ fn sender_readings(
     let warned = Warned::of_senders(store, buckets.keys(), oldest, learning);
     buckets
         .into_iter()
-        .filter_map(|(key, of)| {
-            let rows = Rows::of(&of, oldest, ended_ms);
+        .filter_map(|(key, mut of)| {
             let warned = &warned[&key];
+            let source = (key.0.clone(), key.1.clone());
+            // Workers count no field while a source delivers nothing. A sender's normal is learned only where its field
+            // was counted, so a quiet source's senders read no rows only while a warning says the quiet is a drop.
+            if below.contains(&source) || warned.stops.iter().any(|(_, ended)| ended.is_none()) {
+                for (&at, &rows) in sources.get(&source).into_iter().flatten() {
+                    if rows == 0.0 {
+                        of.entry(at).or_insert(0.0);
+                    }
+                }
+            }
+            let rows = Rows::of(&of, oldest, ended_ms);
             let preset = learning.presets_of(&key.0, &key.1).senders;
             let read = |stops: &Spans| {
                 let normals = learned.senders[&key].iter();
@@ -838,9 +852,7 @@ fn sender_readings(
                 (judged, outside.filter(|o| *o == Outside::Below && preset.warns()))
             };
             let (judged, outside) = read(&Spans::new());
-            let own = read(&warned.stops)
-                .1
-                .filter(|_| !below.contains(&(key.0.clone(), key.1.clone())));
+            let own = read(&warned.stops).1.filter(|_| !below.contains(&source));
             let (group, source, sender) = key;
             (!judged.is_empty() || own.is_some()).then_some(Reading {
                 group,
@@ -2332,6 +2344,54 @@ mod tests {
         assert_eq!((web1.rows, read["web-1"].outside), (300.0, None));
         assert_eq!((web2.rows, read["web-2"].outside), (0.0, Some(Outside::Below)));
         assert!(!read["web-2"].warns, "the source's warning covers it");
+    }
+
+    /// A source that stops counts no field, so each of its senders reads no rows, marked below without a warning of its
+    /// own. While nothing says the source is below normal or stopped, its senders are not judged.
+    #[test]
+    fn a_stopped_sources_senders_read_no_rows() {
+        let stopped = END - Presets::default().senders.wait() * FIVE;
+        let senders = |rows: Preset, warning: Option<&str>| {
+            let store = store_with(7, |at| Some(if at >= stopped { 0.0 } else { 100.0 }));
+            for value in ["web-1", "web-2"] {
+                send(&store, 7, value, |at| (at < stopped).then_some(50));
+            }
+            if let Some(entry) = warning {
+                warned(&store, entry, stopped, None);
+            }
+            let learning = at_preset(rows, false);
+            let learned = learn(&store, END, &learning, None);
+            compute(&store, END, &learning, &learned)
+                .into_iter()
+                .filter(|r| r.sender.is_some())
+                .map(|r| (r.shown().unwrap().rows, r.outside, r.warns))
+                .collect::<Vec<_>>()
+        };
+        let none = [(0.0, Some(Outside::Below), false); 2];
+        assert_eq!(
+            senders(Preset::Balanced, None),
+            none,
+            "the source crosses on this reading"
+        );
+        assert_eq!(senders(Preset::Balanced, Some("sourceRowsBelow")), none);
+        assert_eq!(senders(Preset::Off, Some("sourceUnreachable")), none);
+        assert_eq!(
+            senders(Preset::Off, None),
+            [],
+            "nothing says the source is not just quiet"
+        );
+    }
+
+    /// A source with no point kept, as when its worker has been down for days, leaves its senders not judged.
+    #[test]
+    fn senders_of_a_source_with_no_points_are_not_judged() {
+        let down = END - 3 * DAY_MS;
+        let store = store_with(9, |at| (at < down).then_some(100.0));
+        for value in ["web-1", "web-2"] {
+            send(&store, 9, value, |at| (at < down).then_some(50));
+        }
+        warned(&store, "sourceUnreachable", down, None);
+        assert_eq!(sender_readings_at_end(&store, &Marks::default()), BTreeMap::new());
     }
 
     /// A sender's own warning stays up through a stop of its source, though the sender reads inside its range: a

@@ -15,7 +15,7 @@
   import Segmented from './Segmented.svelte';
   import Sparkline from './Sparkline.svelte';
   import StateMark from './StateMark.svelte';
-  import WarningList, { askMark } from './WarningList.svelte';
+  import WarningList, { WAS, askMark } from './WarningList.svelte';
   import { holds } from './access';
   import {
     errorMessage,
@@ -60,10 +60,6 @@
     'Fields whose values name who sends this source its rows. Each value that sent steadily for a week is watched, and warns when it sends below its normal.';
   const WARNINGS_HELP =
     'Below normal warnings about this sender in the past year. Until it is marked, the one that is up stays a warning. Mark it Outage to turn it into info until it ends, or Normal to turn it into info and learn the level the sender sends now. A warning is learned only if it is marked Normal.';
-  const WAS: { value: 'normal' | 'outage'; label: string }[] = [
-    { value: 'normal', label: 'Normal' },
-    { value: 'outage', label: 'Outage' },
-  ];
 
   let fields = $state<FieldNowDto[] | null>(null);
   let watchesNew = $state(true);
@@ -139,13 +135,19 @@
     if (errors.length > 0) problem = errorText(errors);
   }
 
-  async function mark(sender: Sender, sinceMillis: number, was: 'normal' | 'outage', now: string) {
-    if (busy.on || was === now || !(await askMark(was, sinceMillis, true))) return;
+  /** Makes one change at a time, then reads the tab again, saying what the leader refused. */
+  function save(change: () => Promise<{ ok: boolean; errors: ApiError[] }>) {
+    if (busy.on) return;
     void busy.run(async () => {
-      const answer = await markWarning(group, source, sinceMillis, was, sender);
+      const answer = await change();
       problem = answer.ok ? '' : errorText(answer.errors);
       await read();
     });
+  }
+
+  async function mark(sender: Sender, sinceMillis: number, was: 'normal' | 'outage', now: string) {
+    if (busy.on || was === now || !(await askMark(was, sinceMillis, true))) return;
+    save(() => markWarning(group, source, sinceMillis, was, sender));
   }
 
   type Edited = Pick<FieldNowDto, 'field' | 'checked' | 'added' | 'new'>;
@@ -169,11 +171,7 @@
         ? null
         : edited.filter((f) => f.checked && !f.added).map((f) => f.field),
     };
-    void busy.run(async () => {
-      const answer = await putSenderFields(group, source, edits);
-      problem = answer.ok ? '' : errorText(answer.errors);
-      await read();
-    });
+    save(() => putSenderFields(group, source, edits));
   }
 
   function watch(field: string, on: boolean) {
@@ -207,12 +205,7 @@
   }
 
   function pickPreset(picked: Preset) {
-    if (busy.on) return;
-    void busy.run(async () => {
-      const answer = await putSourcePreset(group, source, { senders: picked });
-      problem = answer.ok ? '' : errorText(answer.errors);
-      await read();
-    });
+    save(() => putSourcePreset(group, source, { senders: picked }));
   }
 
   function below(f: FieldNowDto): number {
