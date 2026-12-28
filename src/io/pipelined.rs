@@ -57,9 +57,9 @@ struct Jobs<J>(Mutex<JobsState<J>>);
 
 struct JobsState<J> {
     waiting: VecDeque<(BatchId, J)>,
-    /// Senders waiting for a job, in the order they began to wait. The last one takes the next job, so senders that the
-    /// traffic does not need stay idle.
-    idle: Vec<Thread>,
+    /// Senders waiting for a job and whether each is an extra one: the extra ones first, each kind in the order they
+    /// began to wait. The last one takes the next job, so extra senders that the traffic does not need stay idle.
+    idle: Vec<(Thread, bool)>,
     /// Senders spawned that have not ended.
     senders: usize,
     closed: bool,
@@ -70,7 +70,7 @@ impl<J> Jobs<J> {
     fn push(&self, job: (BatchId, J)) -> usize {
         let mut state = self.0.lock();
         state.waiting.push_back(job);
-        if let Some(sender) = state.idle.pop() {
+        if let Some((sender, _)) = state.idle.pop() {
             sender.unpark();
         }
         state.senders
@@ -79,7 +79,7 @@ impl<J> Jobs<J> {
     fn close(&self) {
         let mut state = self.0.lock();
         state.closed = true;
-        state.idle.drain(..).for_each(|sender| sender.unpark());
+        state.idle.drain(..).for_each(|(sender, _)| sender.unpark());
     }
 
     /// The next job, or `None` when the sender is to end: once closed, or once an `extra` sender has been idle for
@@ -91,14 +91,15 @@ impl<J> Jobs<J> {
             let idle = since.elapsed();
             let mut state = self.0.lock();
             if !state.waiting.is_empty() || state.closed || (extra && idle >= EXTRA_IDLE) {
-                state.idle.retain(|sender| sender.id() != me.id());
+                state.idle.retain(|(sender, _)| sender.id() != me.id());
                 let job = state.waiting.pop_front();
                 state.senders -= usize::from(job.is_none());
                 return job;
             }
             // A sender that wakes without a job keeps its place.
-            if !state.idle.iter().any(|sender| sender.id() == me.id()) {
-                state.idle.push(me.clone());
+            if !state.idle.iter().any(|(sender, _)| sender.id() == me.id()) {
+                state.idle.push((me.clone(), extra));
+                state.idle.sort_by_key(|&(_, extra)| !extra);
             }
             drop(state);
             if idle >= IDLE && !released {

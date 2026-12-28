@@ -356,8 +356,8 @@ fn an_idle_sender_past_the_start_ends_and_gives_its_memory_back() {
     }
 }
 
-/// Light, steady traffic keeps the one sender it needs, which may be an extra one. The others of a burst end, even
-/// while requests keep coming.
+/// Light, steady traffic goes to the sender the pool started with, so every extra sender of a burst ends, even while
+/// requests keep coming.
 #[test]
 fn steady_traffic_keeps_no_sender_it_does_not_need() {
     const BETWEEN: Duration = Duration::from_millis(50);
@@ -377,7 +377,7 @@ fn steady_traffic_keeps_no_sender_it_does_not_need() {
         b += 1;
         std::thread::sleep(BETWEEN);
         pool.poll().unwrap();
-        pool.senders_held() <= 1
+        pool.senders_held() == 0
     });
 }
 
