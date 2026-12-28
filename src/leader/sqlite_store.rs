@@ -547,7 +547,7 @@ pub(super) struct SetAside {
 /// Opens the store at `path`, one that can be made again: a damaged file is set aside and an empty one opened in its
 /// place. Returns what it set aside, for the caller to say.
 pub(super) fn open_or_set_aside(path: &Path) -> Result<(Connection, Option<SetAside>), StoreError> {
-    let conn = Connection::open(path)?;
+    let conn = open_read_through(path)?;
     let Some(found) = damage(&conn, Check::Quick)? else {
         return Ok((conn, None));
     };
@@ -579,6 +579,15 @@ fn set_aside(path: &Path) -> Result<std::path::PathBuf, StoreError> {
         }
     }
     Ok(kept)
+}
+
+/// Opens the store at `path` for [`damage`] to check, after reading its file from start to end. The check reads pages
+/// in the order of its tables, which takes several times as long on a large file that is not in memory.
+fn open_read_through(path: &Path) -> rusqlite::Result<Connection> {
+    // Read before SQLite opens the file: closing our handle later would release the locks SQLite has on it. SQLite
+    // reports a file that cannot be read.
+    let _ = std::fs::File::open(path).and_then(|mut file| std::io::copy(&mut file, &mut std::io::sink()));
+    Connection::open(path)
 }
 
 /// How thoroughly [`damage`] reads a file.
@@ -699,7 +708,7 @@ impl Store {
     /// `secret_key` is where the key that seals stored values lives, written the first time one is stored.
     /// A damaged file is refused: nothing else holds what it holds.
     pub fn open(path: &Path, secret_key: &Path) -> Result<Store, StoreError> {
-        let mut conn = Connection::open(path)?;
+        let mut conn = open_read_through(path)?;
         super::steps::say_statements(&mut conn, super::steps::Store::Leader)?;
         // First, so the leader never acts on what a damaged file says.
         if let Some(found) = damage(&conn, check_for(&conn))? {

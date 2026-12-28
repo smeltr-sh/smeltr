@@ -27,7 +27,7 @@ use smeltr::io::files::{
 use smeltr::io::parquet::{Chunk, Columns, RowGroups, Schema};
 use smeltr::io::settings::{Compression, RecordOf};
 use smeltr::io::{BatchCompletion, Destination, IoError, ListedColumns, OwnedRecord, Rejection, Unsent, held_bytes};
-use smeltr::memory_bank::MemoryBank;
+use smeltr::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 use smeltr::plan::config::Payload;
 
 const INTERVAL: Duration = Duration::from_millis(300);
@@ -289,6 +289,9 @@ impl ObjectStore for Unsteady {
 
 struct Table {
     d: FileDestination,
+    account: Arc<MemoryAccount>,
+    /// What each batch in flight holds of `account`, as its egress queue takes it.
+    grants: HashMap<u64, Option<MemoryGrant>>,
     store: Arc<Unsteady>,
     runtime: Arc<tokio::runtime::Runtime>,
     record: Record,
@@ -389,16 +392,12 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
             })
         }
     };
-    let d = FileDestination::new(
-        "table",
-        "d",
-        files,
-        writes,
-        runtime.clone(),
-        MemoryBank::new(share).open(share),
-    );
+    let account = MemoryBank::new(share).open(share);
+    let d = FileDestination::new("table", "d", files, writes, runtime.clone(), account.clone());
     Table {
         d,
+        account,
+        grants: HashMap::new(),
         store,
         runtime,
         record,
@@ -406,19 +405,26 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
 }
 
 impl Table {
-    /// Opens the tables `rows` write and hands them over as `batch`, which the destination takes in flight.
+    /// Opens the tables `rows` write and hands them over as `batch`, which the destination takes in flight. The batch
+    /// holds what its rows and their files do, unless that is more than the destination's share.
     fn deliver(&mut self, batch: u64, rows: &[OwnedRecord]) -> Vec<Rejection> {
+        let room = self.account.try_take(2 * held_bytes(rows));
+        self.grants.insert(batch, room.ok().flatten());
         self.d.prepare(rows).unwrap();
         self.d.send(batch, rows).unwrap()
     }
 
     /// Polls, as egress does, until a completion comes or `within` passes: what came.
     fn completions_within(&mut self, within: Duration) -> Result<Vec<BatchCompletion>, IoError> {
-        crate::harness::wait_for("a batch to finish", within, || match self.d.poll_completions() {
+        let done = crate::harness::wait_for("a batch to finish", within, || match self.d.poll_completions() {
             Ok(got) if got.is_empty() => None,
             answer => Some(answer),
         })
-        .unwrap_or(Ok(Vec::new()))
+        .unwrap_or(Ok(Vec::new()))?;
+        for completion in &done {
+            self.grants.remove(&completion.batch);
+        }
+        Ok(done)
     }
 
     /// Polls until `poll_completions` errs or `within` passes.
@@ -601,9 +607,9 @@ fn the_interval_fires_with_no_new_batch() {
     assert_eq!(t.commits().len(), 1);
 }
 
-/// Delivers a batch, then one that holds twice as much, to a destination whose interval never comes, given a share of
-/// three times what the first batch holds as the egress queue's account counts it: its rows and as much again for their
-/// files. A share that small is committed at half of it, so the first waits and the second forces the one commit.
+/// Delivers a batch, then one that holds half as much again, to a destination whose interval never comes, given a share
+/// of three times what the first batch holds as the egress queue's account counts it: its rows and as much again for
+/// their files. A share that small is committed at half of it, so the first waits and the second forces the one commit.
 fn the_second_batch_forces_the_commit(mut c: Config) {
     let schema = raw_schema();
     let small = rows(&schema, &["a"]);
@@ -613,7 +619,7 @@ fn the_second_batch_forces_the_commit(mut c: Config) {
     assert!(t.completions_within(Duration::from_millis(500)).unwrap().is_empty());
     assert!(t.commits().is_empty());
 
-    let big: String = "x".repeat(held_bytes(&small) * 2);
+    let big: String = "x".repeat(held_bytes(&small) / 2);
     let large = rows(&schema, &[big.as_str()]);
     assert!(t.deliver(2, &large).is_empty());
     assert_eq!(t.completed(2), vec![1, 2]);

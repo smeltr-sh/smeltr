@@ -258,6 +258,7 @@ pub fn open(
             start,
             after_commit,
             read_when,
+            connections,
         } => {
             let (store, bucket) = match place {
                 ListPlace::S3 { bucket, access } => {
@@ -290,6 +291,7 @@ pub fn open(
                 start: *start,
                 after_commit: after_commit.clone(),
                 read_when: *read_when,
+                connections: *connections,
             };
             let queue = crate::io::listing::Listing::new(
                 store.clone(),
@@ -746,7 +748,7 @@ impl ObjectSource {
             match fetch {
                 Ok(Fetch::Rows(chunk, size)) => {
                     fetched.shared.take_queued(size as u64);
-                    self.rows = Some((read, ChunkRows::new(chunk)));
+                    self.rows = Some((read, ChunkRows::new(Arc::new(chunk))));
                     return true;
                 }
                 Ok(Fetch::End) => {

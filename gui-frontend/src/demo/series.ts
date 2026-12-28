@@ -93,8 +93,9 @@ const valueOf = (labels: [string, string][], name: string) => labels.find(([k]) 
 export class SeriesStore {
   private readonly byMetric = new Map<string, StoredSeries[]>();
 
-  /** The newest ten-second bucket stored, which was still filling when the points were read. */
-  private readonly newest: number = 0;
+  /** The newest ten-second bucket stored. The leader stores one within a minute of its end, so an answer it gave as
+   * the points were read can reach further. */
+  readonly newest: number = 0;
 
   constructor(series: StoredSeries[]) {
     for (const s of series) {
@@ -135,7 +136,7 @@ export class SeriesStore {
     });
   }
 
-  /** How far to move every point so the newest bucket stored, which was still filling, is the one filling at
+  /** How far to move every point so the newest bucket stored is the one filling at
    * `nowMs`: the last bucket a chart draws, the one before it, is then whole. */
   shiftTo(nowMs: number): number {
     return floorTo(nowMs, TIERS[0].bucket) - this.newest;

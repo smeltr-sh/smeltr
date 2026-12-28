@@ -640,6 +640,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::heartbeat::LedgerEntry;
     use crate::io::ledger::GONE_AT_ONCE;
 
     const HOUR: Duration = Duration::from_secs(3600);
@@ -889,6 +890,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_resume_in_parts_removes_one_batch_of_finished_files_at_a_time() {
+        let queue = queue(0, &commits(&[1]));
+        for part in 0..3 {
+            let files = part * GONE_AT_ONCE..(part + 1) * GONE_AT_ONCE;
+            let added = files.map(|at| LedgerEntry {
+                item: format!("0/part/{at}"),
+                entry: String::new(),
+            });
+            queue
+                .resume(Progress {
+                    added: added.collect(),
+                    ..at_commit(1)
+                })
+                .unwrap();
+        }
+        let mut removed = Vec::new();
+        for _ in 0..4 {
+            receive(&queue, 1, HOUR);
+            let batch = queue.take_progress().map_or_else(Vec::new, |progress| progress.removed);
+            assert!(batch.len() <= GONE_AT_ONCE, "{} at once", batch.len());
+            removed.extend(batch);
+        }
+        assert_eq!(removed.len(), 3 * GONE_AT_ONCE);
+    }
+
+    #[test]
+    fn commits_without_files_remove_one_batch_of_finished_files_at_a_time() {
+        let queue = queue(0, &commits(&[0, 0, 0, 1]));
+        let added = (0..3 * GONE_AT_ONCE).map(|at| LedgerEntry {
+            item: format!("0/part/{at}"),
+            entry: String::new(),
+        });
+        let from = Progress {
+            added: added.collect(),
+            ..at_commit(1)
+        };
+        queue.resume(from).unwrap();
+        let mut removed = Vec::new();
+        for _ in 0..4 {
+            receive(&queue, 1, HOUR);
+            let batch = queue.take_progress().map_or_else(Vec::new, |progress| progress.removed);
+            assert!(batch.len() <= GONE_AT_ONCE, "{} at once", batch.len());
+            removed.extend(batch);
+        }
+        assert_eq!(removed.len(), 3 * GONE_AT_ONCE);
+    }
+
+    #[test]
     fn a_read_of_more_files_than_are_held_at_once_is_read_whole() {
         let files = 2 * FILES_AT_ONCE + 7;
         let commits = commits(&[1]);
@@ -907,8 +956,8 @@ pub(crate) mod tests {
         assert_eq!(read.len(), files + 1);
         for _ in 0..files / GONE_AT_ONCE + 2 {
             assert!(receive(&queue, 10, HOUR).is_empty());
+            keep(&mut leader, queue.take_progress());
         }
-        keep(&mut leader, queue.take_progress());
         assert_eq!(leader, at_commit(2));
     }
 

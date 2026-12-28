@@ -47,12 +47,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::core::id::DestId;
-use crate::io::{BatchCompletion, BatchId, Destination, IoError, Opener, OwnedRecord, Rejection, Unsent};
+use crate::io::{BatchCompletion, BatchId, Destination, IoError, Opener, OwnedRecord, Rejection, SourceRecord, Unsent};
 use crate::memory_bank::{Claim, MemoryAccount, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::runtime::handoff::{BlockCause, Ready, Report, Reports, Returned};
 use crate::runtime::refusals::{RefusalRing, report_rejections};
-use crate::worker::capture::session::{Captures, HeldAt};
+use crate::worker::capture::session::{Captures, HeldAt, Holding};
 use pacing::{Completion, Pacer};
 
 /// A batch sent and not yet acknowledged: refusals seen so far, and the rows, kept for a re-send.
@@ -90,8 +90,11 @@ struct Held {
     backoff: Duration,
     /// Why the destination refused each of the delivery unit's rows, in row order.
     why: Vec<String>,
-    /// The capture admissions the rows have been shown to: a capture at this destination sees them once.
+    /// The capture admissions the rows have been shown to: a capture at this destination, or of their source, sees them
+    /// once.
     shown: HashSet<u64>,
+    /// Tells the captures that rows of their source are kept here, so a capture of it waits for them.
+    hold: Option<Holding>,
 }
 
 /// The first wait before refused rows are sent again, and the longest. A refusal is fixed by a person, so this is paced
@@ -400,7 +403,7 @@ impl Queue {
 /// The longest the egress thread waits between polls. `poll_completions` is what drives an out-of-band acknowledgment
 /// (librdkafka's delivery callbacks fire from `producer.poll()`), so an idle destination still has to be polled or its
 /// last batches never commit.
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// A destination that is not taking records.
 struct Stall {
@@ -834,9 +837,25 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
 
 /// Hand `delivery_unit` to the destination on the calling thread, without waiting on the network: a hand-over that
 /// would wait is left for the egress thread to prepare, and one that failed for it to hand over again.
-fn hand_over(queue: &Queue, destination: &dyn Destination, delivery_unit: DeliveryUnit) {
+fn hand_over(queue: &Queue, destination: &dyn Destination, mut delivery_unit: DeliveryUnit) {
     let local = queue.ledger.lock().begin(delivery_unit.grant.bytes());
-    let sent = destination.send(local, &delivery_unit.rows);
+    let mut sent = destination.send(local, &delivery_unit.rows);
+    // A destination that writes files refuses a row only in `send`, and keeps the rows until it commits their files. Only
+    // the rows it refused still need their source records.
+    if let Ok(rejections) = &mut sent
+        && destination.open_bytes().is_some()
+        && crate::io::drop_sources(&mut delivery_unit.rows)
+    {
+        let mut rows = std::mem::take(&mut delivery_unit.rows);
+        // Each refused row goes back whole, so that the grant counts it.
+        for rejection in rejections {
+            if let Some(row) = rejection.record.take() {
+                rows[rejection.doc] = row;
+            }
+        }
+        queue.release(&mut delivery_unit, &rows);
+        delivery_unit.rows = rows;
+    }
     let mut ledger = queue.ledger.lock();
     if ledger.stopped {
         ledger.unsent(queue, local);
@@ -883,9 +902,9 @@ fn finish(
     }
     // Refused by an earlier send of the batch, beside rows that did not land.
     rejections.append(&mut delivery_unit.carried);
-    let (since, backoff, shown) = match delivery_unit.held.take() {
-        Some(h) => (h.since, (h.backoff * 2).min(HELD_RETRY_MAX), h.shown),
-        None => (Instant::now(), HELD_RETRY_MIN, HashSet::new()),
+    let (since, backoff, shown, hold) = match delivery_unit.held.take() {
+        Some(h) => (h.since, (h.backoff * 2).min(HELD_RETRY_MAX), h.shown, h.hold),
+        None => (Instant::now(), HELD_RETRY_MIN, HashSet::new(), None),
     };
     let holds = queue.holds_refusals.load(Ordering::Relaxed);
     tracing::trace!(
@@ -921,6 +940,8 @@ fn finish(
         rows.extend(r.record.take());
         refused.push((r.doc, r.reason));
     }
+    crate::io::own_sources(&mut rows);
+    let hold = hold.or_else(|| delivery_unit.to.facts.as_ref()?.holding(queue.captures.get()?));
     // The rest of the batch was delivered; what is kept still counts against the queue until it does too.
     queue.release(&mut delivery_unit, &rows);
     // Counted each time, as each is a refusal.
@@ -939,6 +960,7 @@ fn finish(
                 backoff,
                 why,
                 shown,
+                hold,
             })),
             carried: passed,
             retry: None,
@@ -947,14 +969,40 @@ fn finish(
     ));
 }
 
-/// Show each capture at this destination the rows it refused and keeps, once per capture: waiting to be sent again, or
-/// sent.
+/// Show each capture at this destination the rows it refused and keeps, and each capture of their source the source
+/// records they were made from. Each capture sees them once, whether they are waiting to be sent again or were sent.
 fn show_held<'a>(captures: &Captures, name: &str, delivery_units: impl Iterator<Item = &'a mut DeliveryUnit>) {
     for delivery_unit in delivery_units {
         if let Some(held) = &mut delivery_unit.held {
             captures.offer_held_at(name, &mut held.shown, &delivery_unit.rows, &held.why);
+            if let Some(facts) = &delivery_unit.to.facts {
+                facts.show_held(captures, &mut held.shown, || {
+                    let (records, refused) = refused_sources(&delivery_unit.rows, &held.why);
+                    (records, move |payload, nth| refused.get(&(payload, nth)).cloned())
+                });
+            }
         }
     }
+}
+
+/// The source records `rows` were made from, each once, and why each record of their payloads was refused, by
+/// [`DecodedBatch::place`](crate::io::DecodedBatch::place): the `why` of the first of `rows` made from it.
+fn refused_sources(rows: &[OwnedRecord], why: &[String]) -> (Vec<SourceRecord>, HashMap<(usize, usize), String>) {
+    let (mut records, mut refused, mut seen) = (Vec::new(), HashMap::new(), HashMap::new());
+    for (row, why) in rows.iter().zip(why) {
+        for source in std::iter::once(row)
+            .chain(&row.riders)
+            .filter_map(|r| r.source.as_ref())
+        {
+            let at = (Arc::as_ptr(&source.record.chunk), source.record.row);
+            let payload = *seen.entry(at).or_insert_with(|| {
+                records.push(source.record.clone());
+                records.len() - 1
+            });
+            refused.entry((payload, source.nth)).or_insert_with(|| why.clone());
+        }
+    }
+    (records, refused)
 }
 
 /// What of `delivery_unit` was not delivered, as a delivery unit of its own to send again: the rows `undelivered`
@@ -987,6 +1035,9 @@ fn remainder(
         .filter_map(|&i| delivery_unit.rows.get_mut(i).map(std::mem::take))
         .collect();
     rows.shrink_to_fit();
+    // In one call, so that the records of a batch stay in one chunk.
+    let carried = delivery_unit.carried.iter_mut().flat_map(|r| &mut r.record);
+    crate::io::own_sources(rows.iter_mut().chain(carried));
     if let Some(held) = &mut delivery_unit.held {
         held.why = kept.iter().filter_map(|&i| held.why.get(i).cloned()).collect();
     }
@@ -1327,7 +1378,7 @@ mod tests {
     use crate::memory_bank::MemoryBank;
     use crate::plan::fields::SourceMeta;
     use crate::runtime::handoff::Handoff;
-    use crate::runtime::{Lane, Outcomes, ParkedTake, Processed, Waiting};
+    use crate::runtime::{Lane, Outcomes, ParkedTake, Processed, SourceFacts, Waiting};
 
     const STALL_AFTER: Duration = Duration::from_secs(30);
 
@@ -1579,6 +1630,91 @@ mod tests {
         }
     }
 
+    /// A destination that writes files, which refuses a row only as it is handed over.
+    struct Files;
+
+    impl Destination for Files {
+        fn send(&self, _: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
+            let mut refused = Rejection::of(rows, 0, "no such column");
+            crate::io::own_sources(&mut refused.record);
+            Ok(vec![refused])
+        }
+
+        fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+            Ok(Vec::new())
+        }
+
+        fn open_bytes(&self) -> Option<usize> {
+            Some(0)
+        }
+    }
+
+    /// `count` rows made from `count` source records of 4 KiB each, and the poll those records share.
+    fn polled(count: usize) -> (Vec<OwnedRecord>, std::sync::Weak<crate::io::RecordChunk>) {
+        let mut made = rows(count);
+        let mut poll = crate::io::RecordChunkBuilder::new(&[], count * 4096);
+        for _ in 0..count {
+            poll.push(&[&[b'x'; 4096]], &[]);
+        }
+        let chunk = Arc::new(poll.into_chunk());
+        for (at, row) in (0..).zip(made.iter_mut()) {
+            let record = SourceRecord {
+                chunk: chunk.clone(),
+                row: at,
+            };
+            row.source = Some(crate::io::SourceRow { record, nth: 0 });
+        }
+        (made, Arc::downgrade(&chunk))
+    }
+
+    /// Rows that did not land are sent again with their own source records and not their whole poll, so the rest of
+    /// the batch counts as delivered. A refusal carried with them keeps its own too, in the same chunk.
+    #[test]
+    fn rows_sent_again_keep_only_their_own_source_records() {
+        let (made, poll) = polled(100);
+        let queue = queue(1_000_000, &MemoryBank::new(1_000_000), 0);
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test");
+        let mut unit = delivery_unit(&queue, 0);
+        unit.grant = queue.try_take(&made, &mut None).unwrap().expect("there is room");
+        unit.rows = made;
+        let refused = Rejection {
+            record: None,
+            ..Rejection::of(&[], 7, "no such column")
+        };
+        let rest = remainder(&queue, &metrics, DestId::new(0), unit, vec![refused], &[40]);
+        assert!(poll.upgrade().is_none(), "one row keeps the whole poll");
+        let held = rest.grant.bytes();
+        assert!((2 * 4096..6 * 4096).contains(&held), "{held} counted");
+        let chunk = |row: &OwnedRecord| row.source.as_ref().unwrap().record.chunk.clone();
+        let carried = rest.carried[0].record.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&chunk(&rest.rows[0]), &chunk(carried)));
+    }
+
+    /// Rows wait for their file to be committed without the source records they were made from. The row refused as they
+    /// were handed over keeps its own, copied out of its poll and counted.
+    #[test]
+    fn rows_waiting_for_a_file_keep_only_refused_source_records() {
+        let (made, poll) = polled(100);
+        let queue = opened(1_000_000, MemoryBank::new(1_000_000).open(0), Box::new(Files));
+        let mut unit = delivery_unit(&queue, 0);
+        unit.grant = queue.try_take(&made, &mut None).unwrap().expect("there is room");
+        assert!(unit.grant.bytes() > 100 * 4096);
+        unit.rows = made;
+        hand_over(&queue, &Files, unit);
+
+        let ledger = queue.ledger.lock();
+        let owed = ledger.owed.values().next().expect("the destination owes an answer");
+        let unit = &owed.delivery_unit;
+        let keeps: Vec<bool> = unit.rows.iter().map(|row| row.source.is_some()).collect();
+        assert_eq!(keeps, (0..100).map(|i| i == 0).collect::<Vec<_>>());
+        let held = unit.grant.bytes();
+        assert!(
+            (100 * ROW + 4096..100 * ROW + 3 * 4096).contains(&held),
+            "{held} counted"
+        );
+        assert!(poll.upgrade().is_none(), "the refusal keeps the whole poll");
+    }
+
     #[test]
     fn a_phase_that_came_since_it_was_read_ends_a_sleep_at_once() {
         const SLEEP: Duration = Duration::from_secs(10);
@@ -1751,9 +1887,11 @@ mod tests {
         let ready = Arc::new(Ready::new());
         Lane::new(
             SourceId::new(0),
-            None,
-            SourceMeta::KAFKA,
-            None,
+            Arc::new(SourceFacts {
+                name: None,
+                meta: SourceMeta::KAFKA,
+                writers: None,
+            }),
             Handoff::watched(ready.lane(), 1),
             Vec::new(),
             crate::runtime::handoff::reports(SourceId::new(0), ready.lane()).0,
@@ -2004,6 +2142,7 @@ mod tests {
                 backoff: HELD_RETRY_MIN,
                 why: Vec::new(),
                 shown: HashSet::new(),
+                hold: None,
             }));
             (Instant::now(), unit)
         };

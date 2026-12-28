@@ -37,8 +37,9 @@ changes over captured data and shows the fleet. It holds:
 - a git repository;
 - a small store for what is not configuration (worker credentials, grants,
   sealed secrets);
-- a registry assembled from heartbeats, held in memory and mirrored to
-  `registry.db`, so a restart keeps what workers last said;
+- a registry assembled from heartbeats, kept in memory and written to
+  `registry.db` once a minute, so a restart keeps what workers said up to a
+  minute before;
 - the GUI.
 
 **One leader owns a data directory.** A second leader started on it is refused.
@@ -279,7 +280,9 @@ Ending a deployment is one drain, bounded like every other step. Every
 destination finishes what it holds at once rather than at its own interval, a
 receiver answers new requests busy and hands over what it already took, and
 each reader commits what lands. What has not landed when the drain ends is
-read again by the next deployment, or sent again by its sender.
+read again by the next deployment, or sent again by its sender. What only the
+worker has is saved for the next deployment ([What a receiver
+saves](runtime-stages.md#what-a-receiver-saves)).
 
 The notice comes last so that no beat lands after it to say the worker is
 back, and so that it carries what the deployment counted and said to its end.

@@ -379,6 +379,15 @@ impl DecodedBatch {
         self.payload.len()
     }
 
+    /// The payload of `record`, and `record`'s place among the records of that payload.
+    pub(crate) fn place(&self, record: usize) -> (usize, usize) {
+        let payload = self.payload[record];
+        (
+            payload as usize,
+            record - self.payload.partition_point(|&p| p < payload),
+        )
+    }
+
     /// The payloads of `records`, ascending, each once.
     pub fn payloads_of(&self, records: impl Iterator<Item = usize>) -> impl Iterator<Item = usize> {
         let mut last = None;
@@ -1059,7 +1068,7 @@ mod tests {
         assert_eq!(read.values[1], 1_700_000_000_250_000);
         time.reclaim(&mut pool);
 
-        crate::io::own_rows(&mut records[1..]);
+        crate::io::own_rows(records[1..].iter_mut());
         assert_eq!(records[1].int("__source.time"), Some(1_700_000_000_250_000));
 
         let objects = meta.objects(&records[1..], None);

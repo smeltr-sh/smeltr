@@ -1044,6 +1044,13 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "listConnections",
+            "type": "integer",
+            "default": 1,
+            "examples": [16],
+            "what": "Raise this if listing takes longer than the poll interval, which can happen with hundreds of thousands of objects under `prefix`. The source then lists using this many connections at once, from 1 to 32. Its first listing uses one. Listings that finish sooner can run more often, so you may pay for more list requests."
+          },
+          {
             "name": "readWhen",
             "type": "string",
             "absent": "`immediately`",
@@ -1224,6 +1231,7 @@
             "settings": [
               "start",
               "pollIntervalSecs",
+              "listConnections",
               "readWhen",
               "region",
               "endpoint",
@@ -1407,6 +1415,13 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "listConnections",
+            "type": "integer",
+            "default": 1,
+            "examples": [16],
+            "what": "Raise this if listing takes longer than the poll interval, which can happen with hundreds of thousands of objects under `prefix`. The source then lists using this many connections at once, from 1 to 32. Its first listing uses one. Listings that finish sooner can run more often, so you may pay for more list requests."
+          },
+          {
             "name": "readWhen",
             "type": "string",
             "absent": "`immediately`",
@@ -1516,7 +1531,14 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "readWhen", "endpoint", "encoding"]
+            "settings": [
+              "start",
+              "pollIntervalSecs",
+              "listConnections",
+              "readWhen",
+              "endpoint",
+              "encoding"
+            ]
           }
         ]
       },
@@ -4834,7 +4856,7 @@
       {
         "type": "socketReceiver",
         "name": "Socket receiver",
-        "summary": "Takes what senders send to its port over TCP or UDP: syslog, or a protocol of their own such as lines, length-prefixed binary messages, or messages of a fixed size. Over TCP `framing` says where each message ends. Delivery is best-effort: what a connection carries when it is cut, and what a worker holds when it stops, is lost.",
+        "summary": "Takes what senders send to its port over TCP or UDP: syslog, or a protocol of their own such as lines, length-prefixed binary messages, or messages of a fixed size. Over TCP `framing` says where each message ends. Delivery is best-effort: what a connection carries when it is cut is lost. A worker that restarts or deploys a new configuration saves the records it has not delivered to its state directory, and delivers them afterward.",
         "settings": [
           {
             "name": "port",

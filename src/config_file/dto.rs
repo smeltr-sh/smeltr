@@ -1078,6 +1078,22 @@ impl Default for PollIntervalSecs {
     }
 }
 
+/// How many ranges of a bucket's keys a source lists at once, each over a connection of its own.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(transparent)]
+pub(crate) struct ListConnections(pub(crate) usize);
+
+impl ListConnections {
+    pub(crate) const DEFAULT: usize = 1;
+    pub(crate) const MAX: usize = 32;
+}
+
+impl Default for ListConnections {
+    fn default() -> Self {
+        ListConnections(Self::DEFAULT)
+    }
+}
+
 /// What an SQL source names, whichever database it reads: where it connects, as whom, and what it reads.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::harness::fake::{AsyncDestination, FakeSource};
+use crate::harness::fake::{AsyncDestination, FakeDestination, FakeSource};
 use crate::harness::tick::{Built, Target, TickDriver};
 use smeltr::config_file::KafkaSourceDto;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{ById, DestId, FunctionId, SourceId};
 use smeltr::io::{SourceRecord, TopicPartition};
-use smeltr::metrics::{Metrics, MetricsHandle};
+use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
 use smeltr::runtime::egress::Egress;
 use smeltr::runtime::handoff::{Handed, Ready, Report};
@@ -1017,4 +1017,220 @@ fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
         [serde_json::json!("matched no route")]
     );
     assert_eq!(held_column(&report, "__source.offset"), [serde_json::json!(1)]);
+}
+
+/// What `registry` reads of destination `id`'s metric `name`, a gauge or a counter.
+fn of_destination(registry: &Metrics, name: &str, id: u32) -> f64 {
+    let id = id.to_string();
+    let is_of = |labels: &[(&'static str, String)]| labels.iter().any(|(k, v)| *k == "destination" && *v == id);
+    (registry.snapshot().into_iter())
+        .filter(|s| s.key.name == name && is_of(&s.key.labels))
+        .map(|s| match s.value {
+            MetricValue::Gauge(v) => v,
+            MetricValue::Counter(v) => v as f64,
+            other => panic!("{name} is {other:?}"),
+        })
+        .sum()
+}
+
+/// A capture opened on a source whose destination, or that destination's DLQ, refuses its records and holds them for a
+/// block is shown those records as they arrived, each once however many rows it became, with why the first was refused.
+#[test]
+fn a_capture_of_a_source_blocked_by_refusals_is_shown_the_records_refused() {
+    for dlq_blocks in [false, true] {
+        let captures = crate::harness::captures();
+        let (main, dlq) = (FakeDestination::new(), FakeDestination::new());
+        let (refusing, refusing_id) = if dlq_blocks { (&dlq, 1) } else { (&main, 0) };
+        let registry = Arc::new(Metrics::new());
+        let egress = |id: u32, dest: &FakeDestination, holds: bool| {
+            let started = Egress::start(
+                DestId::new(id),
+                &format!("dest-{id}"),
+                Box::new(dest.clone()),
+                Duration::from_secs(5),
+                1_000_000,
+                crate::harness::account(1_000_000),
+                MetricsHandle::new(registry.clone(), format!("egress-{id}")),
+            )
+            .with_captures(captures.clone());
+            if holds { started.holding_refusals() } else { started }
+        };
+        let mut targets = [
+            Target::of(DestId::new(0), egress(0, &main, !dlq_blocks)),
+            Target::of(DestId::new(1), egress(1, &dlq, dlq_blocks)),
+        ];
+        if dlq_blocks {
+            targets[0].on_reject = Answer::Deliver(vec![DestId::new(1)]);
+            main.reject_next_sends(2);
+        }
+
+        let route = RouteConfig {
+            id: "orders".to_string(),
+            name: "orders".to_string(),
+            source: SourceId::new(0),
+            cond: None,
+            pipeline: 0,
+            deliver: deliver_to(&[DestId::new(0)]),
+            on_exception: Default::default(),
+        };
+        let mut split = pipeline(0, "tags: array<i64>; Object.assign($, json(_raw));");
+        split.body.push(code(1, "unroll(tags);"));
+        let mut topology = compile_topology(&[route], &[split]).unwrap();
+        topology
+            .dlq_of
+            .extend(dlq_blocks.then(|| (DestId::new(0), vec![DestId::new(1)])));
+        let topology = Arc::new(topology);
+        let ready = Arc::new(Ready::new());
+        let (lane, _acks) = crate::harness::tick::lane(&topology, SourceId::new(0), Some("source-0"), ready.clone());
+        let mut transform = Transform::new(
+            vec![lane.clone()],
+            ready,
+            topology,
+            targets.iter_mut().map(Target::handle).collect(),
+            MemoryBudget::unlimited(),
+            MetricsHandle::new(Arc::new(Metrics::new()), "transform-0"),
+        )
+        .with_captures(captures.clone());
+
+        let metric = |name: &str| of_destination(&registry, name, refusing_id);
+
+        // The two rows of the first record are refused, and refused again for as long as the test runs.
+        refusing.reject_next_sends(2);
+        push_each(&lane, 1, &[br#"{"tags":[1,2]}"#, br#"{"tags":[3]}"#]);
+        transform.step(Duration::ZERO).unwrap();
+        crate::harness::wait_until("the refused rows to be held", Duration::from_secs(5), || {
+            let _ = transform.step(Duration::ZERO);
+            metric("smeltr_destination_held_rows") == 2.0
+        });
+        refusing.reject_next_sends(usize::MAX);
+
+        captures.admit(&[at_source()]);
+        let mut shown = Vec::new();
+        crate::harness::wait_until("the refused record to be shown", Duration::from_secs(5), || {
+            shown.extend(captures.reports("w1"));
+            shown.iter().any(|r| !r.batches.is_empty())
+        });
+        crate::harness::wait_until("the rows to be refused again", Duration::from_secs(10), || {
+            metric("smeltr_rows_rejected_total") >= 4.0
+        });
+        shown.extend(captures.reports("w1"));
+        let column = |name| shown.iter().flat_map(|r| held_column(r, name)).collect::<Vec<_>>();
+        assert_eq!(column("_raw"), [serde_json::json!(r#"{"tags":[1,2]}"#)], "{dlq_blocks}");
+        assert_eq!(column("__source.offset"), [serde_json::json!(0)]);
+        assert_eq!(
+            column(smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
+            [serde_json::json!("fake destination: record refused")]
+        );
+    }
+}
+
+/// A payload that decodes into several records, as an OTLP export does, shows only those of them that were refused, each
+/// with its own reason.
+#[test]
+fn a_capture_of_a_source_shows_only_the_refused_records_of_an_export() {
+    use smeltr::io::settings::{Receiver, ReceiverConfig, SourceKind};
+    use smeltr::plan::fields::Signal;
+    use std::io::{Read, Write};
+
+    let listen = crate::harness::port::free_loopback();
+    let receiver = ReceiverConfig {
+        receiver: Receiver::Otlp(Signal::Logs),
+        listen,
+        tokens: Vec::new(),
+        max_request_bytes: 1 << 16,
+        answer_after_delivery: false,
+        connections: Default::default(),
+    };
+    let mut source = crate::harness::open_source(
+        &crate::harness::source(SourceKind::Receiver(receiver)),
+        &Default::default(),
+        smeltr::io::receiver::INBOX_BYTES,
+    )
+    .expect("opens");
+    let logs = ["paid", "declined", "shipped"].map(|body| format!(r#"{{"body":{{"stringValue":"{body}"}}}}"#));
+    let export = format!(
+        r#"{{"resourceLogs":[{{"scopeLogs":[{{"logRecords":[{}]}}]}}]}}"#,
+        logs.join(",")
+    );
+    let mut sender = std::net::TcpStream::connect(listen).unwrap();
+    write!(
+        sender,
+        "POST /v1/logs HTTP/1.1\r\nHost: receiver\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{export}",
+        export.len()
+    )
+    .unwrap();
+    let request = crate::harness::receiver::poll_until(&mut source, 1);
+    let mut answer = String::new();
+    sender.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+    let captures = crate::harness::captures();
+    let registry = Arc::new(Metrics::new());
+    let dest = FakeDestination::new();
+    dest.reject_when_acknowledged(&[1]);
+    let egress = Egress::start(
+        DestId::new(0),
+        "dest-0",
+        Box::new(dest.clone()),
+        Duration::from_secs(5),
+        1_000_000,
+        crate::harness::account(1_000_000),
+        MetricsHandle::new(registry.clone(), "egress-0"),
+    )
+    .with_captures(captures.clone())
+    .holding_refusals();
+    let route = RouteConfig {
+        id: "orders".to_string(),
+        name: "orders".to_string(),
+        source: SourceId::new(0),
+        cond: None,
+        pipeline: 0,
+        deliver: deliver_to(&[DestId::new(0)]),
+        on_exception: Default::default(),
+    };
+    let metas = [(SourceId::new(0), smeltr::plan::fields::SourceMeta::OTLP_LOGS)].into();
+    let topology =
+        smeltr::topology::compile_topology_with(&[route], &[pipeline(0, "seen = true;")], Default::default(), &metas);
+    let topology = Arc::new(topology.unwrap());
+    let ready = Arc::new(Ready::new());
+    let (lane, _acks) = crate::harness::tick::lane(&topology, SourceId::new(0), Some("source-0"), ready.clone());
+    let mut target = Target::of(DestId::new(0), egress);
+    let mut transform = Transform::new(
+        vec![lane.clone()],
+        ready,
+        topology,
+        vec![target.handle()],
+        MemoryBudget::unlimited(),
+        MetricsHandle::new(Arc::new(Metrics::new()), "transform-0"),
+    )
+    .with_captures(captures.clone());
+    let records = request.iter().cloned().collect();
+    lane.batches
+        .push(Handed { batch: 1, records }, Duration::from_secs(1))
+        .unwrap();
+    transform.step(Duration::ZERO).unwrap();
+    crate::harness::wait_until("the refused record to be held", Duration::from_secs(5), || {
+        of_destination(&registry, "smeltr_destination_held_rows", 0) == 1.0
+    });
+    dest.reject_next_sends(usize::MAX);
+
+    let declared = serde_json::json!({
+        "id": "source-0", "type": "otlpReceiver", "port": listen.port(), "signal": "logs",
+    });
+    captures.admit(&[smeltr::heartbeat::CaptureInvitation {
+        source: Some(serde_json::from_value(declared).unwrap()),
+        ..at_source()
+    }]);
+    let mut shown = Vec::new();
+    crate::harness::wait_until("the refused record to be shown", Duration::from_secs(5), || {
+        shown.extend(captures.reports("w1"));
+        shown.iter().any(|r| !r.batches.is_empty())
+    });
+    let column = |name| shown.iter().flat_map(|r| held_column(r, name)).collect::<Vec<_>>();
+    assert_eq!(column("body"), [serde_json::json!("declined")], "{shown:?}");
+    assert_eq!(
+        column(smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
+        [serde_json::json!("fake refusal")]
+    );
 }

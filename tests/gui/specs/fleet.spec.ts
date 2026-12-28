@@ -1,6 +1,7 @@
 // The data engineer's view of a running fleet, and the groups it is split into. Rows flow from each worker's own
 // `metrics` source into a fake Elasticsearch the test stands up (`sinks.ts`), which accepts, refuses or is down.
 import type { Locator, Page } from '@playwright/test';
+import { once } from 'node:events';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +10,7 @@ import { test as base, expect, goto, type Api } from '../fleet';
 import { freePort } from '../ports';
 import { FakeElasticsearch, type SinkMode } from '../sinks';
 import { described, workerDetail } from '../moves/admin';
+import { pick } from '../pick';
 
 type Pipeline = { id: string; name: string; steps: unknown[] };
 type Bundle = {
@@ -692,7 +694,7 @@ test('the Metrics page charts any stored metric, split by a label, as a rate or 
   // Narrowed to one group, the other's row goes, and the view is in the address to hand on.
   await panel.getByRole('button', { name: '+ Filter' }).click();
   await panel.getByRole('combobox', { name: 'Filter by' }).selectOption('group');
-  await panel.getByRole('combobox', { name: 'Filter value' }).selectOption('east');
+  await pick(panel.getByRole('combobox', { name: 'Filter value' }), 'east');
   await expect(table.getByRole('row', { name: /^west\b/ })).toHaveCount(0);
   await expect(admin).toHaveURL(/filter=group%3Aeast/);
 
@@ -708,19 +710,13 @@ test('the Metrics page charts any stored metric, split by a label, as a rate or 
   await shoot(admin, panel, 'metrics-totals');
 
   // Another metric, picked by what it counts; a gauge has no totals.
-  await panel.getByRole('button', { name: /smeltr_rows_polled_total/ }).click();
-  await panel.getByPlaceholder('Search metrics').fill('bytes of those');
+  await panel.getByRole('combobox', { name: 'Metric', exact: true }).fill('bytes of those');
   await panel.getByRole('option', { name: /smeltr_bytes_polled_total/ }).click();
   await expect(admin).toHaveURL(/metric=smeltr_bytes_polled_total/);
   await expect(panel.getByText(/^(B|KiB|MiB) per minute$/)).toBeVisible();
 
   // A second metric in another unit is drawn per second against an axis of its own, and leaves as it came.
-  await panel.getByRole('button', { name: '+ Metric' }).click();
-  await expect(panel.getByRole('button', { name: '+ Metric' })).toHaveAttribute(
-    'aria-expanded',
-    'true',
-  );
-  await panel.getByPlaceholder('Search metrics').fill('smeltr_rows_polled_total');
+  await panel.getByRole('combobox', { name: '+ Metric' }).fill('smeltr_rows_polled_total');
   await panel.getByRole('option', { name: /smeltr_rows_polled_total/ }).click();
   await expect(admin).toHaveURL(/metric=smeltr_bytes_polled_total&metric=smeltr_rows_polled_total/);
   await expect(panel.getByLabel('Right-hand axis').first()).toBeVisible({ timeout: 30_000 });
@@ -880,7 +876,8 @@ test('the unrouted streams of a bucket are its directories, and a route from one
       .click();
     const panel = focus(admin, 'landing');
     const streams = panel.getByRole('listitem').filter({ hasText: /^landing\// });
-    await expect(streams).toHaveCount(3, { timeout: 40_000 });
+    // The leader writes what workers saw of their streams once a minute.
+    await expect(streams).toHaveCount(3, { timeout: 90_000 });
     for (const stream of ['AWSLogs/*/CloudTrail/', 'AWSLogs/*/vpcflowlogs/', 'logs/*/app/'])
       await expect(streams.filter({ hasText: `landing/${stream}` })).toBeVisible();
     await shoot(admin, admin.locator('body'), 'unrouted-bucket-streams');
@@ -928,7 +925,7 @@ test('a capture of a blocked source shows the records that blocked it, and why',
   await admin.getByRole('button', { name: 'Capture', exact: true }).click();
   const dialog = admin.getByRole('dialog');
   await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue(
-    'source:own-metrics',
+    'own-metrics',
   );
   await expect(dialog.getByRole('combobox', { name: /^Worker group/ })).toHaveValue('west');
   await dialog.getByRole('spinbutton', { name: 'records' }).fill('1');
@@ -1000,6 +997,81 @@ test('a capture at a destination set to block shows the rows it refused, and why
   await expect(saving).toBeVisible({ timeout: 60_000 });
   await expect(saving).toContainText('mapper_parsing_exception');
   await admin.screenshot({ path: 'results/refused-destination-capture.png' });
+});
+
+test('a capture of a source blocked by refusals shows the records as they arrived, and why', async ({
+  admin,
+  api,
+  fleet,
+  leader,
+  sink,
+}) => {
+  const refusing = await sink('refuse');
+  const port = await freePort();
+  // The pipeline leaves out what arrived, so only the source record still holds it.
+  await deploy(api, 'refused-original', [], {
+    default: {
+      destinations: [
+        {
+          id: 'search',
+          type: 'elasticsearch',
+          url: refusing.url,
+          defaultIndex: 'logs',
+          exceptions: { kinds: { Refused: 'block' } },
+        },
+      ],
+      pipelines: [
+        {
+          id: 'parse',
+          name: 'parse',
+          steps: [
+            { id: 'parse', type: 'code', body: 'text = _raw.split("app: ")[1]; _raw = null;' },
+          ],
+        },
+      ],
+      sources: [
+        {
+          id: 'firewalls',
+          type: 'socketReceiver',
+          framing: 'syslog',
+          port,
+          transport: 'tcp',
+          allowFrom: ['127.0.0.0/8'],
+        },
+      ],
+      routes: [
+        { id: 'all', source: 'firewalls', pipeline: 'parse', deliver: [{ to: ['search'] }] },
+      ],
+    },
+  });
+  await fleet.startWorker(leader, api, 'default', 'w1');
+  const sent = '<13>Oct 11 22:14:15 fw1 app: denied 10.0.0.7';
+  await expect(async () => {
+    const socket = net.connect(port, '127.0.0.1');
+    await once(socket, 'connect');
+    socket.end(`${sent}\n`);
+  }).toPass({ timeout: 30_000 });
+  await goto(admin, leader, '#/status/issues');
+  await expect(issue(admin, 'Blocked by destination refusals', 'firewalls', 'default')).toBeVisible(
+    {
+      timeout: 30_000,
+    },
+  );
+
+  await admin.getByRole('link', { name: 'Map' }).click();
+  await band(admin, 'default')
+    .getByRole('link', { name: /firewalls/ })
+    .click();
+  await admin.getByRole('button', { name: 'Capture', exact: true }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('spinbutton', { name: 'records' }).fill('1');
+  await dialog.getByRole('button', { name: 'Start' }).click();
+
+  const saving = admin.getByRole('dialog', { name: /^Captured (from|at) / });
+  await expect(saving).toBeVisible({ timeout: 60_000 });
+  await expect(saving).toContainText(sent);
+  await expect(saving).toContainText('mapper_parsing_exception');
+  await admin.screenshot({ path: 'results/refused-source-capture.png' });
 });
 
 test('a destination refusing rows and one that cannot be reached are each their own condition', async ({
@@ -1179,12 +1251,12 @@ test('the whole fleet is one view, grouped by group, and a group only filters it
     await expect(band(admin, g).getByRole('link', { name: /own-metrics/ })).toBeVisible();
 
   const filter = admin.getByLabel('filter by worker group');
-  await filter.selectOption({ label: 'west' });
+  await pick(filter, { label: 'west' });
   await expect(admin.getByRole('heading', { name: 'west', exact: true })).toBeVisible();
   await expect(admin.getByRole('heading', { name: 'east', exact: true })).toHaveCount(0);
   await expect(admin.getByRole('heading', { name: 'north', exact: true })).toHaveCount(0);
 
-  await filter.selectOption({ label: 'All worker groups' });
+  await pick(filter, { label: 'All worker groups' });
   for (const g of groups)
     await expect(admin.getByRole('heading', { name: g, exact: true })).toBeVisible();
 });
@@ -1356,7 +1428,10 @@ test('a capture at a destination shows each row its pipeline finished for it, an
     .click();
   // The same form as a source's capture, with the destination fixed.
   const dialog = admin.getByRole('dialog', { name: /search/ });
-  await dialog.getByRole('textbox', { name: /Keep records where/ }).fill('_raw != ""');
+  const filter = dialog.getByRole('textbox', { name: /Keep records where/ });
+  // Room to read an expression in: it is as wide as the form.
+  expect((await filter.boundingBox())!.width).toBeGreaterThan(300);
+  await filter.fill('_raw != ""');
   await dialog.getByRole('spinbutton', { name: 'records' }).fill('3');
   await admin.screenshot({ path: 'results/destination-capture-form.png' });
   await dialog.getByRole('button', { name: 'Start' }).click();

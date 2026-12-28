@@ -343,6 +343,12 @@ impl Unkept {
     /// Takes a batch of the keys last stamped before `generation` out of `ledger`, to hand to the leader as removed.
     /// Err says why the ledger could not be read, and changes nothing.
     pub(crate) fn take_gone(&mut self, ledger: &mut Ledger, generation: Generation) -> Result<(), String> {
+        // One batch of removed keys in memory at a time: the next stays in the ledger until `take_progress` has handed
+        // this one on.
+        if !self.removed.is_empty() {
+            self.draining = Some(generation);
+            return Ok(());
+        }
         let gone = ledger.gone(generation)?;
         self.draining = (gone.len() == GONE_AT_ONCE).then_some(generation);
         for key in gone {

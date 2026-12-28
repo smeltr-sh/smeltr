@@ -404,6 +404,13 @@ check named. Over UDP there is no certificate to check, and a datagram's source
 address can be forged, so a UDP receiver's networks admit whoever can send from
 inside them or claim to.
 
+### What a receiver leaves on disk
+
+A receiver that stops [saves](runtime-stages.md#what-a-receiver-saves) the
+records it has not delivered to the worker's state folder, unencrypted. On Unix
+only the account the worker runs as can read the file. On Windows whoever can
+read the folder can. The next start deletes the file before it reads it back.
+
 ### Connection limits
 
 Every receiver bounds the connections it holds open over TCP, so that

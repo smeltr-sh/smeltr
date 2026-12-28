@@ -5,6 +5,7 @@ use crate::config_file::LoadedSystem;
 use crate::core::buffer::MemoryBudget;
 use crate::core::id::{DestId, SourceId};
 use crate::heartbeat::{self, PartitionRef};
+use crate::io::settings::SourceKind;
 use crate::io::{IoError, Opener};
 use crate::memory_bank::{MemoryAccount, MemoryBank};
 use crate::metrics::{Metrics, MetricsHandle};
@@ -285,7 +286,7 @@ fn run_reader_loop(
             break;
         }
         // A source blocked by a route or a refusal commits nothing more until a new config or the destination takes the
-        // rows, so waiting out the drain would only delay the deployment. What is left is read again.
+        // rows, so waiting out the drain would only delay the deployment. What is left is read again, or saved.
         if matches!(reader.block_cause, Some(BlockCause::Held | BlockCause::Refused)) {
             break;
         }
@@ -353,8 +354,8 @@ struct Shared {
     assigned: Arc<assigned::Assigned>,
     /// What the deployment's sources borrow from above their reserves (`memory::fit`).
     sources: Arc<MemoryBank>,
-    /// The folder the deployment's sources keep their ledgers in.
-    ledgers: std::path::PathBuf,
+    /// The worker's state folder, which the deployment's sources keep files under.
+    state: std::path::PathBuf,
     /// Every destination's egress queue.
     queues: Vec<(DestId, EgressHandle)>,
     /// The Kafka clients the deployment's Kafka sources share: one for each client configuration.
@@ -379,7 +380,7 @@ fn spawn_reader(
         let open = move || {
             crate::io::check_refused(&config.refused)?;
             let mut source: Box<dyn crate::io::Source> = match &config.kind {
-                crate::io::settings::SourceKind::Kafka(kafka) => {
+                SourceKind::Kafka(kafka) => {
                     let tls = config.tls.as_ref();
                     Box::new(crate::io::kafka::KafkaSource::open(
                         kafka,
@@ -394,14 +395,14 @@ fn spawn_reader(
                     &shared.subjects,
                     &secrets,
                     &shared.sources,
-                    &shared.ledgers,
+                    &shared.state,
                 )?,
             };
             source.tap_raw(shared.captures.raw_tap(&config.name));
             Ok(source)
         };
         let receiver = match kind {
-            crate::io::settings::SourceKind::Receiver(receiver) => Some(receiver.clone()),
+            SourceKind::Receiver(receiver) => Some(receiver.clone()),
             _ => None,
         };
         Box::new(move || {
@@ -418,7 +419,7 @@ fn spawn_reader(
         ),
         None => assigned::DeployedSource::unassigned(open),
     };
-    let stops_last = matches!(kind, crate::io::settings::SourceKind::Metrics(_));
+    let stops_last = matches!(kind, SourceKind::Metrics(_));
     let stop = Arc::new(Stop::default());
     let thread_id = format!("reader-{source_id}");
     let report = Arc::new(Mutex::new(child::ReaderReport {
@@ -486,7 +487,7 @@ pub(crate) fn deploy(
         registry,
         assigned,
         sender_fields,
-        ledgers,
+        state,
     } = runtime;
     let registry = registry.clone();
     let refusals = Arc::new(crate::runtime::refusals::RefusalRing::default());
@@ -624,7 +625,7 @@ pub(crate) fn deploy(
         subjects: subjects.clone(),
         assigned: assigned.clone(),
         sources: source_bank.clone(),
-        ledgers: ledgers.clone(),
+        state: state.clone(),
         queues: egress.iter().map(|e| (e.id(), e.handle())).collect(),
         // Each Kafka source has a fill queue for each transform thread that fills its batches.
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
@@ -763,6 +764,16 @@ pub(crate) fn deploy(
         ceilings.push(memory::Part::worker("columnar budget", "columnar", limit));
     }
     record_memory_parts(registry, &ceilings);
+    // Runs once nothing can refuse the deployment. Until then, the deployment before it may start again and need these
+    // files. A source whose settings a check refused may be a receiver, and takes its records back once the settings
+    // are fixed.
+    let receivers: Vec<&str> = (system.topology.sources.iter())
+        .filter(|s| matches!(s.kind, SourceKind::Receiver(_) | SourceKind::Refused))
+        .map(|s| s.name.as_str())
+        .collect();
+    if let Err(e) = crate::io::receiver::delete_others(state, &receivers, registry) {
+        tracing::warn!(name: "undelivered_not_deleted", target: "sources", error = %e, "the undelivered records of removed receivers could not be deleted, so they stay on the disk");
+    }
     deployment.memory_warning = memory::check(ceilings, crate::resources::memory_limit_bytes());
     Ok(deployment)
 }

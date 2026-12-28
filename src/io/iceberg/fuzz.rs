@@ -2836,13 +2836,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 }));
             }
             if rng.chance(3) {
-                let table = name.as_deref().unwrap_or(&config.table.name);
-                let described = rng.pick(&["", "Rows of one kind", "Rows of another"]).to_string();
-                // Only the first batch and `two`'s second open a table.
-                if !described.is_empty() && (batch == 1 || table == "two") {
-                    comments.entry(table.to_string()).or_insert_with(|| described.clone());
-                }
-                row.table_description = Some(described);
+                row.table_description = Some(rng.pick(&["", "Rows of one kind", "Rows of another"]).to_string());
             }
             row.placement = name;
             row.record_of = Some(RecordOf::Route(0));
@@ -2854,8 +2848,20 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 default_order.clone()
             });
         }
+        let opened_before = asked.lock().len();
         let now =
             crate::fake::hand_over(&dest, batch, &rows).map_err(|e| format!("batch {batch} not delivered: {e:?}"))?;
+        // A table takes its comment from the batch that opens it. Any batch can open one, because a commit closes a table
+        // that had no rows since the last commit.
+        for row in &rows {
+            let table = row.placement.as_ref().unwrap_or(&config.table.name);
+            let described = row.table_description.as_ref().filter(|text| !text.is_empty());
+            if let Some(described) = described
+                && asked.lock()[opened_before..].contains(table)
+            {
+                comments.entry(table.clone()).or_insert_with(|| described.clone());
+            }
+        }
         let got: Vec<usize> = now.iter().map(|r| r.doc).collect();
         if got != refused {
             return Err(format!("batch {batch}: refused rows {got:?}, not {refused:?}"));
