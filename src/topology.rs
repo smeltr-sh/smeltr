@@ -398,6 +398,8 @@ pub fn compile_topology(
 /// The compiler's entry point: every production path reaches it through `LoadedSystem::compile_topology`, with the
 /// group's answers and the metadata each source declares. `compile_topology` is the two-argument form for a
 /// caller with neither to pass.
+///
+/// A pipeline that no route names is not compiled: only a source says which fields the pipeline can read.
 pub fn compile_topology_with(
     routes: &[RouteConfig],
     pipelines: &[PipelineConfig],
@@ -429,18 +431,9 @@ pub fn compile_topology_with(
             Ok(plan) => {
                 compiled_pipelines.insert((meta, pipeline), plan);
             }
-            // A save compiles every pipeline in one call, so a bare `function` id needs `p.id` alongside it to
+            // A save compiles every routed pipeline in one call, so a bare `function` id needs `p.id` alongside it to
             // say which pipeline it came from.
             Err(e) => errors.extend(e.into_iter().map(|err| err.in_pipeline(p.id))),
-        }
-    }
-
-    // An unrouted pipeline is checked against `SourceMeta::KAFKA` -- see its doc for why.
-    for p in pipelines {
-        if !routes.iter().any(|r| r.pipeline == p.id)
-            && let Err(e) = compile(p, &SourceMeta::KAFKA)
-        {
-            errors.extend(e.into_iter().map(|err| err.in_pipeline(p.id)));
         }
     }
 

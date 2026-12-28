@@ -10,15 +10,9 @@
 
 use std::path::Path;
 
-/// The lock, for as long as it is held. Dropping it releases the file and lets another leader start, so the leader
-/// keeps it for the life of the process.
-pub struct DataDirLock {
-    // Held for its side effect: closing the file is what releases the lock. Nothing reads or writes it.
-    _file: std::fs::File,
-}
-
 /// An advisory lock on one file, held until dropped.
-pub(crate) struct Held {
+pub struct Held {
+    // Held for its side effect: closing the file is what releases the lock. Nothing reads or writes it.
     _file: std::fs::File,
 }
 
@@ -46,14 +40,15 @@ pub(crate) fn hold(path: &Path) -> std::io::Result<Option<Held>> {
 /// The file inside the data directory whose lock stands for the directory. Its contents are never read.
 const LOCK_FILE: &str = "leader.lock";
 
-/// Take the lock, or say who has it.
+/// Take the lock, or say who has it. The leader keeps it for the life of the process: dropping it lets another leader
+/// start.
 ///
 /// `Err` carries a sentence for an operator rather than an error to match on: there is one thing to do about a
 /// held lock, and it is to stop the other leader.
-pub fn acquire(data_dir: &Path) -> Result<DataDirLock, String> {
+pub fn acquire(data_dir: &Path) -> Result<Held, String> {
     let path = data_dir.join(LOCK_FILE);
     match hold(&path).map_err(|e| format!("{}: {e}", path.display()))? {
-        Some(Held { _file }) => Ok(DataDirLock { _file }),
+        Some(held) => Ok(held),
         None => Err(format!(
             "another smeltr leader is already using {}. One leader owns a data directory: two share a database \
              and a git repository and corrupt both. Stop the running one, or point this process at its own \

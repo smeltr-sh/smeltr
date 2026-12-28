@@ -435,8 +435,7 @@ impl SourceMeta {
         }
     }
 
-    /// What a Kafka record carries. Also what a pipeline no route reaches is checked against, so an unrouted pipeline
-    /// is never rejected for a field the source a future route names would have supplied.
+    /// What a Kafka record carries.
     pub const KAFKA: SourceMeta = SourceMeta::new("kafka", PAYLOAD_RECORD, KAFKA_FIELDS);
 
     /// What an Event Hubs record carries: a Kafka record's fields, with the event hub as its topic.
