@@ -253,6 +253,10 @@ pub enum Op {
 /// the next trip's `read_slot` and holding the row's final value.
 type Accumulator = (Option<SlotId>, SlotId);
 
+/// A loop's accumulators: the name of each, and, in the same order, its slot before the loop (where it had one) and its
+/// slot after a trip.
+type Accumulators = (Vec<String>, Vec<Accumulator>);
+
 #[derive(Clone, Debug)]
 pub struct Loop {
     /// The array a `for` walks and its element's slot. A `while` has none: its body leaves at its condition.
@@ -503,10 +507,6 @@ struct Compiler<'p> {
     /// Each name in `__destination.columnDescriptions` given text so far, with the step that gave it last and the text.
     column_descriptions: BTreeMap<String, (FunctionId, String)>,
 }
-
-/// A loop's accumulators: the name of each, and, in the same order, its slot before the loop (where it had one) and its
-/// slot after a trip.
-type Accumulators = (Vec<String>, Vec<(Option<SlotId>, SlotId)>);
 
 /// A vectorized loop being compiled: its accumulators, each one's write with the type it binds once compiled, and
 /// whether a value had no fold kernel.

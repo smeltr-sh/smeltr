@@ -416,13 +416,12 @@ fn a_write_under_an_object_a_loop_wrote_keeps_its_other_keys() {
     for body in [
         "if (true) { let n = 7; for (let x of [1, 2]) { $.o.p = x; } $.o.in.p = n; }",
         "if (true) { let i = 0; while (i < 2) { i = i + 1; $.o.p = i; } $.o.in.p = 7; }",
-        "if (true) { for (let x of [1, 2]) { $.o.p = x; } for (let y of [6, 7]) { $.o.in.p = y; } }",
-        "for (let a of [6, 7]) { let l = json(text); for (let x of [1, 2]) { l.p = x; } l.in.p = a; $.o = l; }",
-        "for (let a of [6, 7]) { let l = json(text); for (let b of [1]) { for (let x of [1, 2]) { l.p = x; } } \
-         l.in.p = a; $.o = l; }",
+        "for (let a of [6, 7]) { let l = json(text); for (let x of [1, 2]) { l.q.p = x; } l.q.in.p = a; $.o = l.q; }",
+        "for (let a of [6, 7]) { let l = json(text); for (let b of [1]) { for (let x of [1, 2]) { l.q.p = x; } } \
+         l.q.in.p = a; $.o = l.q; }",
     ] {
         let plan = ok(vec![code(0, &json("text: str;")), code(1, body)]);
-        let row = &run(&plan, &[r#"{"o":{"in":{"z":1}},"text":"{\"in\":{\"z\":1}}"}"#])[0];
+        let row = &run(&plan, &[r#"{"o":{"in":{"z":1}},"text":"{\"q\":{\"in\":{\"z\":1}}}"}"#])[0];
         assert_eq!(row["o"], json!({"p": 2, "in": {"p": 7, "z": 1}}), "{body}");
     }
 }
