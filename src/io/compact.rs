@@ -1142,7 +1142,7 @@ impl Rewrite<'_> {
         let (given, held) = (inputs.len(), memory.held());
         // The row group in progress and what its columns use. In the upload, also the row group before it and a part that
         // is not full yet.
-        let file_holds = |most| writer.planned_bytes(most) + writer.row_group_room().min(most) + PART_BYTES;
+        let file_holds = |most| most + writer.most_codec_bytes() + writer.row_group_room().min(most) + PART_BYTES;
         let room = || memory.largest().saturating_sub(memory.held());
         let mut needed = file_holds(most_of_row_group(memory));
         let mut clusters: Vec<MergedCluster<K>> = Vec::new();
@@ -1187,10 +1187,12 @@ impl Rewrite<'_> {
         while clusters.len() > 2 && needed > room() {
             needed -= clusters.pop().map_or(0, |cluster| cluster.most_bytes);
         }
-        let read = held + ROOMY_MERGE * most_of_one.unwrap_or(0);
+        let rest = held + ROOMY_MERGE * most_of_one.unwrap_or(0) + file_holds(0);
+        // Each of the new file's two row groups takes a quarter of the merge's memory, but the second takes no more than
+        // the size at which a row group ends.
+        let row_group = (rest / 2).min(rest.saturating_add(writer.row_group_room()) / 3);
         let short = (too_many && clusters.len() < given.min(ROOMY_MERGE)).then(|| ShortMemory {
-            // Of the memory a merge needs, its two row groups use at most half, a quarter each.
-            needs: read + file_holds((read + file_holds(0)) / 2),
+            needs: rest + row_group + writer.row_group_room().min(row_group),
             has: memory.largest(),
         });
         // Without the inputs left out, the merge may no longer double its largest one.
@@ -2834,9 +2836,7 @@ mod tests {
         let schema = Arc::new(ArrowSchema::new(vec![longs("v"), longs("row_id")]));
         let order = crate::io::sort::tests::ascending(1, &["v"]);
         let files = sorted_files(&ample, &schema, 5_000);
-        // The plan is the same with any memory here, because the dictionaries hardly grow.
-        let codec: parquet::file::properties::WriterProperties = crate::io::settings::Compression::Snappy.into();
-        let codec = &codec.into_builder().set_dictionary_page_size_limit(1).build();
+        let codec = &crate::io::settings::Compression::Snappy.into();
         let row_groups = RowGroups {
             bytes: 1 << 20,
             uncompressed: false,
@@ -2900,12 +2900,18 @@ mod tests {
         // Row groups of 2,000, 2,000 and 1,000 rows are read in 2, 2 and 1 batches. Each row group but a
         // cluster's last is read after the fetch of the next one has started.
         assert_eq!(early, [9, 4]);
+        // The plan is a quarter of the memory and a fixed part, so the least memory is four thirds of the fixed part.
+        let fixed = planned - (1 << 30) / 4;
+        let least = |fixed: usize| (fixed * 4).div_ceil(3);
         for (bytes, why) in [
-            (planned + most, "too little memory is free"),
-            (planned - 1, "no memory is left for rows that wait to be encoded"),
-            (planned - writer().blocks_bytes() - 1, "the merge has no plan"),
+            (least(fixed) + most, "too little memory is free"),
+            (
+                least(fixed - 1) - 1,
+                "no memory is left for rows that wait to be encoded",
+            ),
+            (least(fixed - writer().blocks_bytes() - 1) - 1, "the merge has no plan"),
         ] {
-            let (same, early, ..) = read(bytes, planned);
+            let (same, early, ..) = read(bytes, least(fixed));
             assert_eq!(early, [0, 0], "{why}");
             assert_eq!(same, rows);
         }

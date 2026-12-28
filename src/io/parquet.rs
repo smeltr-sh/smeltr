@@ -1809,7 +1809,9 @@ impl Open {
             memory: (self.columns.iter().flatten())
                 .map(|column| column.memory_size() + codec)
                 .sum(),
-            grown: grown_bytes(self.writer.schema_descr().num_columns(), self.writer.properties()),
+            // A table can set sizes as large as it likes.
+            grown: (self.writer.schema_descr().num_columns() * DICTIONARY_GROWTH)
+                .saturating_mul(self.writer.properties().dictionary_page_size_limit()),
         }
     }
 }
@@ -1824,12 +1826,6 @@ const DICTIONARY_GROWTH: usize = 5;
 /// The memory to plan for a column's dictionary for each byte of rows encoded into it, until it is fully grown. Numbers
 /// of 8 bytes, every one different, used 3.4 bytes for each byte of rows when measured.
 const DICTIONARY_GROWTH_FROM_ROWS: usize = 4;
-
-/// The memory to plan for the dictionaries of `columns` columns written with `props`, fully grown.
-fn grown_bytes(columns: usize, props: &WriterProperties) -> usize {
-    // A table can set sizes as large as it likes.
-    (columns * DICTIONARY_GROWTH).saturating_mul(props.dictionary_page_size_limit())
-}
 
 /// The name of a thread that encodes a block of rows.
 const BLOCK_ENCODER: &str = "smeltr-block-encoder";
@@ -2165,18 +2161,12 @@ impl FileWriter {
         self.in_progress_bytes() + opens + self.growth()
     }
 
-    /// The memory to plan for a row group of this file, which ends once [`FileWriter::in_progress_memory`] reaches
-    /// `most_in_progress`: its bytes, its dictionaries fully grown, and what its codecs, bloom filters and sketches use
-    /// when its variants are shredded into the most columns allowed.
-    pub(crate) fn planned_bytes(&self, most_in_progress: usize) -> usize {
+    /// The most that [`FileWriter::codec_bytes`] returns for this file: what it returns when its variants are shredded into
+    /// the most columns allowed.
+    pub(crate) fn most_codec_bytes(&self) -> usize {
         let Opening { file, props, .. } = &self.opening;
         let shredded = self.opening.shredding.map_or(0, |shredding| shredding.columns);
-        let file = columns_of(file, props);
-        let columns = file.num_columns() + shredded;
-        (self.row_group_room().saturating_add(grown_bytes(columns, props))).min(most_in_progress)
-            + columns_bytes(&file, props)
-            + columns_codec_bytes(shredded, props)
-            + self.sketch_bytes()
+        columns_bytes(&columns_of(file, props), props) + columns_codec_bytes(shredded, props) + self.sketch_bytes()
     }
 
     /// Ends the row group in progress and hands back every byte written so far and not yet taken. Empty if nothing is
@@ -3095,7 +3085,7 @@ pub(crate) mod tests {
         let filter = 1 << 20;
         let least = filter + column.num_columns() * DICTIONARY_BYTES;
         assert_eq!(w.codec_bytes(), least);
-        assert_eq!(w.planned_bytes(0), least);
+        assert_eq!(w.most_codec_bytes(), least);
         assert_eq!(codec_bytes(&schema, &options), least, "counted before a file opens");
         w.opened();
         let held: usize = (w.open.as_ref().unwrap().columns.iter().flatten())
@@ -5335,13 +5325,7 @@ pub(crate) mod tests {
         let mut writer = FileWriter::of_table(schema.clone(), &codec, &[], None, crate::io::table::ROW_GROUPS);
         assert_eq!(writer.memory_bytes(), 0, "not open yet");
         let least = columns_codec_bytes(COLUMNS, &codec);
-        assert_eq!(writer.planned_bytes(0), least);
-        let endless = RowGroups {
-            bytes: usize::MAX,
-            uncompressed: false,
-        };
-        let planned = FileWriter::of_table(schema.clone(), &codec, &[], None, endless).planned_bytes(1 << 20);
-        assert_eq!(planned, least + (1 << 20), "no row group is planned past the most");
+        assert_eq!(writer.most_codec_bytes(), least);
         let batch = |rows: i64| {
             let column = Arc::new(arrow_array::Int64Array::from_iter_values(0..rows)) as ArrayRef;
             RecordBatch::try_new(schema.clone(), vec![column; COLUMNS]).unwrap()
@@ -5448,7 +5432,7 @@ pub(crate) mod tests {
         writer.write_batch(batch(&[3], &[r#"{"a":"three"}"#]));
         assert_eq!(writer.codec_bytes(), 0, "its columns are not chosen yet");
         let most = columns_codec_bytes(3 + 10, &Compression::Zstd(3).into());
-        assert_eq!(writer.planned_bytes(0), most);
+        assert_eq!(writer.most_codec_bytes(), most);
         writer.write_batch(batch(&[1], &[r#"{"a":"one"}"#]));
         let codecs = columns_codec_bytes(5, &Compression::Zstd(3).into());
         assert_eq!(
