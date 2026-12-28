@@ -649,7 +649,7 @@
             "prs": [2110]
           },
           {
-            "text": "When a source is below normal, open its Senders tab to see which senders stopped or slowed. The tab now shows each sender's rows per second and expected range at that time, and marks senders below normal. Before, it showed no numbers until the source was back to normal.",
+            "text": "When a source is below normal but still receives records, open its Senders tab to see which senders stopped or slowed. The tab now shows each sender's rows per second and expected range at that time, and marks senders below normal. Before, it showed no numbers until the source was back to normal.",
             "prs": [2154]
           },
           {

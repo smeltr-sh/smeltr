@@ -162,11 +162,6 @@ that its records are below normal or that it is blocked, refused, waiting or
 unreachable, nor on the reading its source crosses: one drop raises one warning,
 the source's. The Senders tab still shows the sender's rate against its range
 then, and marks it if it is below, so it shows which senders the drop came from.
-Workers count no fields while a source delivers nothing. While the source is
-below normal or stopped, any bucket with no rows counts as 0 for each sender,
-provided the source's range for that bucket starts above 0. A source that reads
-a file an hour has no such range between two files, so its senders are not
-judged there.
 
 Senders of one source that cross on one reading raise one warning that names
 them, and a sender that crosses later raises another. The warning says which of

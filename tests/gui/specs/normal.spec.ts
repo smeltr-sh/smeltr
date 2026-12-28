@@ -6,7 +6,6 @@ import type { Page } from '@playwright/test';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { test as base, expect, goto, type Api, type Leader } from '../fleet';
-import { freePort } from '../ports';
 import { FakeElasticsearch } from '../sinks';
 
 const test = base.extend<{ es: FakeElasticsearch }>({
@@ -30,23 +29,8 @@ const FIVE_MINUTE_TIER = 2;
 const SHOTS = process.env.SMELTR_SHOTS;
 
 /** The group's sources, each its worker's own metrics once a minute, delivered to `url`: a row or two a second,
- * which the history written below dwarfs. `idle` is a syslog receiver nothing sends to, where one is named. */
-async function deploy(api: Api, url: string, metrics: string[], idle?: string) {
-  const sources: Record<string, unknown>[] = metrics.map((id) => ({
-    id,
-    type: 'metrics',
-    bucketSeconds: 60,
-  }));
-  if (idle) {
-    const port = await freePort();
-    sources.push({
-      id: idle,
-      type: 'socketReceiver',
-      framing: 'syslog',
-      port,
-      allowFrom: ['127.0.0.1'],
-    });
-  }
+ * which the history written below dwarfs. */
+async function deploy(api: Api, url: string, sources: string[]) {
   const q = new URLSearchParams({ branch: 'normal' }).toString();
   await api.post(`/api/worker-groups?${q}`, { id: 'edge', name: 'edge', hue: null });
   const at = '/api/areas/edge';
@@ -55,10 +39,10 @@ async function deploy(api: Api, url: string, metrics: string[], idle?: string) {
   ]);
   await api.put(`${at}/pipelines/pass?${q}`, { id: 'pass', name: 'pass', steps: [] });
   await api.put(`${at}/sources-and-routes?${q}`, {
-    sources,
+    sources: sources.map((id) => ({ id, type: 'metrics', bucketSeconds: 60 })),
   });
   await api.put(`${at}/sources-and-routes?${q}`, {
-    routes: sources.map(({ id }) => ({
+    routes: sources.map((id) => ({
       id,
       source: id,
       pipeline: 'pass',
@@ -108,12 +92,12 @@ function history(
 
 /** Writes `days` days of what each of `values` of `source`'s `field` sent, as the leader writes a bucket once it ends
  * (`leader::senders`): a day row of the five-minute buckets the field was counted in, and for each value a day row of
- * the buckets it held a row in and the rows it held in each. The field is not counted where a value has no rate. */
+ * the buckets it held a row in and the rows it held in each. */
 function sent(
   leader: Leader,
   source: string,
   field: string,
-  values: Record<string, (at: number) => number | null>,
+  values: Record<string, (at: number) => number>,
   days: number = 8,
 ) {
   const db = new DatabaseSync(path.join(leader.proc.dir, 'smeltr-leader-data', 'registry.db'));
@@ -149,9 +133,7 @@ function sent(
     const held = new Map<number, Uint8Array>();
     const kept = new Map<number, number[]>();
     for (let at = now - days * DAY; at < now + 2 * FIVE; at += FIVE) {
-      const rate = perSecond(at);
-      if (rate === null) continue;
-      const rows = Math.round(rate * 300 * (1 + 0.05 * noise(at / FIVE + value.length)));
+      const rows = Math.round(perSecond(at) * 300 * (1 + 0.05 * noise(at / FIVE + value.length)));
       if (rows > 0) {
         mark(held, at);
         const day = Math.floor(at / DAY) * DAY;
@@ -457,7 +439,7 @@ test('senders that stop while their source stays within its normal are warned of
 }) => {
   test.setTimeout(900_000);
   await admin.setViewportSize({ width: 1920, height: 1080 });
-  await deploy(api, es.url, ['fortigate-firewalls'], 'meraki-syslog');
+  await deploy(api, es.url, ['fortigate-firewalls']);
   await fleet.startWorker(leader, api, 'edge', 'edge-1');
   await expect
     .poll(
@@ -468,7 +450,7 @@ test('senders that stop while their source stays within its normal are warned of
         timeout: 60_000,
       },
     )
-    .toBe(2);
+    .toBe(1);
 
   // Ten firewalls of about 3 rows a second each for a week, then two of them stop for the last 45 minutes, longer
   // than the senders' Quiet preset waits: the source reads a fifth less, still within its normal.
@@ -483,10 +465,6 @@ test('senders that stop while their source stays within its normal are warned of
   history(leader, 'fortigate-firewalls', (at) => (at >= stopped ? 24 : 30));
   sent(leader, 'fortigate-firewalls', 'devname', firewalls);
   sent(leader, 'fortigate-firewalls', 'action', { deny: () => 30 });
-  // Another source stops altogether, so no worker counts its senders any more.
-  history(leader, 'meraki-syslog', (at) => (at >= stopped ? 0 : 10));
-  const meraki = (at: number) => (at >= stopped ? null : 5);
-  sent(leader, 'meraki-syslog', 'host', { 'mx-01': meraki, 'mx-02': meraki });
 
   await goto(admin, leader, '#/status/issues');
   const row = admin
@@ -498,18 +476,6 @@ test('senders that stop while their source stays within its normal are warned of
     timeout: 420_000,
   });
   await shoot(admin, '9-senders-issue');
-
-  // Each sender of the source that stopped shows 0 rows against its range, and only the source warns.
-  await goto(admin, leader, '#/map?group=edge&kind=source&id=meraki-syslog&panel=senders');
-  const meraki1 = admin
-    .getByRole('complementary', { name: 'meraki-syslog', exact: true })
-    .getByRole('row')
-    .filter({ hasText: 'mx-01' });
-  await expect(meraki1.getByRole('img', { name: 'below normal' })).toBeVisible();
-  await expect(meraki1.getByRole('cell').nth(1)).toHaveText('0');
-  await expect(meraki1.getByRole('cell').nth(2)).toHaveText(/\d to \d/);
-  await expect(meraki1).not.toContainText('in 30 days');
-  await shoot(admin, '9a-senders-of-a-stopped-source');
 
   await goto(admin, leader, '#/map');
   await admin
