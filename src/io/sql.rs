@@ -8,7 +8,7 @@
 //!     the query, :last.<column> bound
 //!   ) AS q
 //!   WHERE position > the last row sent    ◄── only where a position was chosen and a row was sent
-//!     AND position <= now - settle        ◄── only for a time position
+//!     AND position <= now - settle        ◄── a time position; an integer one: <= the value noted a wait ago
 //!   ORDER BY position
 //!   LIMIT n
 //! ```
@@ -20,6 +20,7 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::time::Duration;
 
 use crate::core::column::DataType;
 
@@ -178,12 +179,22 @@ pub struct Poll<'a> {
     pub position: &'a [String],
     /// Where in the position the poll reads from.
     pub from: ReadFrom,
-    /// How long to wait for late commits. Only for a position whose first column is a time.
-    pub settle_secs: Option<u32>,
+    /// How the position's first column waits for late commits.
+    pub settle: Option<Settle>,
     /// The most rows the poll returns.
     pub batch: u32,
     /// The record's fields, each with its declared type: a `:last.<column>` takes its field's type.
     pub fields: &'a [(String, DataType)],
+}
+
+/// How a position waits for late commits: a row whose transaction commits after a later row's has is still read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// A time: a poll reads the rows at least this many seconds behind the database's clock.
+    Clock(u32),
+    /// An integer: a poll notes the largest value, waits this long, and reads up to it. The database gives a row its
+    /// value before the row commits, so a smaller value that commits later was already given when the poll noted.
+    Noted(Duration),
 }
 
 /// Where in [`Poll::position`] a poll reads from.
@@ -207,6 +218,8 @@ pub enum Bind {
     Last(String),
     /// The value the source starts from, in the position's first column.
     Start,
+    /// The value a poll noted before its wait ([`Settle::Noted`]), in the position's first column.
+    Noted,
 }
 
 /// A statement to run, and what fills each placeholder, in order: `binds[n]` fills the placeholder numbered `n + 1`.
@@ -224,6 +237,17 @@ pub struct Statement {
 ///
 /// SQL Server has no session time zone, so a position without one is compared against the database's clock in UTC.
 pub fn statement(query: &Query, poll: &Poll<'_>) -> Statement {
+    select(query, poll, false)
+}
+
+/// The statement that finds the largest value of the position's first column among the rows `poll` would read if
+/// no value had been noted: one row of that column, or none. It reads backward through an index even where the query
+/// joins, where `max()` would read every row.
+pub(crate) fn newest(query: &Query, poll: Poll<'_>) -> Statement {
+    select(query, &Poll { batch: 1, ..poll }, true)
+}
+
+fn select(query: &Query, poll: &Poll<'_>, newest: bool) -> Statement {
     let dialect = query.dialect;
     let mut binds = Binder {
         dialect,
@@ -232,9 +256,13 @@ pub fn statement(query: &Query, poll: &Poll<'_>) -> Statement {
     let inner = bound(query, &mut binds, poll.fields);
 
     let column = |name: &str| format!("q.{}", quote(dialect, name));
+    let columns = match newest {
+        true => column(&poll.position[0]),
+        false => "*".to_string(),
+    };
     let mut sql = match dialect {
-        Dialect::SqlServer => format!("SELECT TOP ({}) * FROM (\n", poll.batch),
-        Dialect::Postgres | Dialect::MySql => "SELECT * FROM (\n".to_string(),
+        Dialect::SqlServer => format!("SELECT TOP ({}) {columns} FROM (\n", poll.batch),
+        Dialect::Postgres | Dialect::MySql => format!("SELECT {columns} FROM (\n"),
     };
     sql.push_str(&inner);
     // On a line of its own, so a comment ending the query cannot swallow it.
@@ -250,15 +278,24 @@ pub fn statement(query: &Query, poll: &Poll<'_>) -> Statement {
             }
             ReadFrom::LastRow => conditions.push(past_position(dialect, poll.position, &column, &mut binds)),
         }
-        if let Some(secs) = poll.settle_secs {
-            conditions.push(settled(dialect, &column(&poll.position[0]), secs));
+        let first = column(&poll.position[0]);
+        match poll.settle {
+            Some(Settle::Clock(secs)) => conditions.push(settled(dialect, &first, secs)),
+            Some(Settle::Noted(_)) if !newest => conditions.push(format!("{first} <= {}", binds.bind(Bind::Noted))),
+            Some(Settle::Noted(_)) | None => {}
+        }
+        if newest {
+            // PostgreSQL orders a null first here.
+            conditions.push(format!("{first} IS NOT NULL"));
         }
     }
     if !conditions.is_empty() {
         sql.push_str("\nWHERE ");
         sql.push_str(&conditions.join("\n  AND "));
     }
-    if !poll.position.is_empty() {
+    if newest {
+        sql.push_str(&format!("\nORDER BY {} DESC", column(&poll.position[0])));
+    } else if !poll.position.is_empty() {
         let order: Vec<String> = poll.position.iter().map(|c| column(c)).collect();
         sql.push_str("\nORDER BY ");
         sql.push_str(&order.join(", "));
@@ -278,33 +315,6 @@ fn settled(dialect: Dialect, first: &str, secs: u32) -> String {
         Dialect::Postgres => format!("{first} <= now() - interval '{secs} seconds'"),
         Dialect::MySql => format!("{first} <= NOW(6) - INTERVAL {secs} SECOND"),
         Dialect::SqlServer => format!("{first} <= DATEADD(second, -{secs}, SYSUTCDATETIME())"),
-    }
-}
-
-/// The largest value `column` holds in `query`'s result: where a source that starts now starts. A `:last.<column>`
-/// in the query binds as it would before the first row. With `settle_secs`, only settled rows count, so a late commit
-/// behind the newest row is still read.
-pub(crate) fn maximum(
-    query: &Query,
-    column: &str,
-    settle_secs: Option<u32>,
-    fields: &[(String, DataType)],
-) -> Statement {
-    let dialect = query.dialect;
-    let mut binds = Binder {
-        dialect,
-        binds: Vec::new(),
-    };
-    let mut sql = format!("SELECT max(q.{}) FROM (\n", quote(dialect, column));
-    sql.push_str(&bound(query, &mut binds, fields));
-    sql.push_str("\n) AS q");
-    if let Some(secs) = settle_secs {
-        sql.push_str("\nWHERE ");
-        sql.push_str(&settled(dialect, &format!("q.{}", quote(dialect, column)), secs));
-    }
-    Statement {
-        sql,
-        binds: binds.binds,
     }
 }
 
@@ -705,15 +715,17 @@ mod tests {
 
     const EVENTS: &str = "SELECT event_id, occurred_at, user_name FROM auth.events";
 
+    const NOTED: Option<Settle> = Some(Settle::Noted(Duration::from_secs(30)));
+
     fn position(columns: &[&str]) -> Vec<String> {
         columns.iter().map(|c| c.to_string()).collect()
     }
 
-    fn poll(position: &[String], from: ReadFrom, settle_secs: Option<u32>) -> Poll<'_> {
+    fn poll(position: &[String], from: ReadFrom, settle: Option<Settle>) -> Poll<'_> {
         Poll {
             position,
             from,
-            settle_secs,
+            settle,
             batch: 5000,
             fields: &[],
         }
@@ -729,7 +741,7 @@ mod tests {
         let run = Poll {
             position: &none,
             from: ReadFrom::Beginning,
-            settle_secs: None,
+            settle: None,
             batch: 20,
             fields: &[],
         };
@@ -751,7 +763,11 @@ mod tests {
     #[test]
     fn the_first_poll_from_the_beginning_orders_and_waits_but_tests_no_position() {
         let p = position(&["occurred_at", "event_id"]);
-        let s = sql(Dialect::Postgres, EVENTS, &poll(&p, ReadFrom::Beginning, Some(30)));
+        let s = sql(
+            Dialect::Postgres,
+            EVENTS,
+            &poll(&p, ReadFrom::Beginning, Some(Settle::Clock(30))),
+        );
         assert_eq!(
             s.sql,
             format!(
@@ -765,7 +781,7 @@ mod tests {
     #[test]
     fn the_first_poll_from_a_start_reads_the_first_column_at_or_past_it() {
         let p = position(&["occurred_at", "event_id"]);
-        let mut from = poll(&p, ReadFrom::Start, Some(30));
+        let mut from = poll(&p, ReadFrom::Start, Some(Settle::Clock(30)));
         let s = sql(Dialect::Postgres, EVENTS, &from);
         assert_eq!(
             s.sql,
@@ -787,30 +803,53 @@ mod tests {
     }
 
     #[test]
-    fn the_maximum_reads_one_column_of_the_query_s_result() {
+    fn the_newest_is_the_position_s_first_column_in_the_last_row_a_poll_would_read() {
+        let p = position(&["occurred_at", "event_id"]);
         let q = Query::parse(EVENTS, Dialect::Postgres).unwrap();
         assert_eq!(
-            maximum(&q, "occurred_at", None, &[]).sql,
-            format!("SELECT max(q.\"occurred_at\") FROM (\n{EVENTS}\n) AS q")
-        );
-        assert_eq!(
-            maximum(&q, "occurred_at", Some(30), &[]).sql,
+            newest(&q, poll(&p, ReadFrom::Beginning, Some(Settle::Clock(30)))).sql,
             format!(
-                "SELECT max(q.\"occurred_at\") FROM (\n{EVENTS}\n) AS q\n\
-                 WHERE q.\"occurred_at\" <= now() - interval '30 seconds'"
+                "SELECT q.\"occurred_at\" FROM (\n{EVENTS}\n) AS q\n\
+                 WHERE q.\"occurred_at\" <= now() - interval '30 seconds'\n  AND q.\"occurred_at\" IS NOT NULL\n\
+                 ORDER BY q.\"occurred_at\" DESC\nLIMIT 1"
             ),
             "a row a late commit may still join does not move the start"
         );
+        let p = position(&["x"]);
         let q = Query::parse("SELECT * FROM t WHERE x > :last.x", Dialect::MySql).unwrap();
-        let s = maximum(&q, "x", None, &[]);
-        assert_eq!(s.sql, "SELECT max(q.`x`) FROM (\nSELECT * FROM t WHERE x > ?\n) AS q");
-        assert_eq!(s.binds, [Bind::Last("x".into())]);
+        let s = newest(&q, poll(&p, ReadFrom::LastRow, NOTED));
+        assert_eq!(
+            s.sql,
+            "SELECT q.`x` FROM (\nSELECT * FROM t WHERE x > ?\n) AS q\n\
+             WHERE q.`x` > ?\n  AND q.`x` IS NOT NULL\nORDER BY q.`x` DESC\nLIMIT 1"
+        );
+        assert_eq!(s.binds, [Bind::Last("x".into()), Bind::Position(0)]);
+        let q = Query::parse(EVENTS, Dialect::SqlServer).unwrap();
+        let s = newest(&q, poll(&p, ReadFrom::Beginning, NOTED));
+        assert!(s.sql.starts_with("SELECT TOP (1) q.[x] FROM (\n"), "{}", s.sql);
+    }
+
+    #[test]
+    fn a_poll_reads_up_to_the_value_it_noted() {
+        let p = position(&["id"]);
+        let s = sql(Dialect::Postgres, EVENTS, &poll(&p, ReadFrom::LastRow, NOTED));
+        assert!(
+            s.sql
+                .ends_with("WHERE q.\"id\" > $1\n  AND q.\"id\" <= $2\nORDER BY q.\"id\"\nLIMIT 5000"),
+            "{}",
+            s.sql
+        );
+        assert_eq!(s.binds, [Bind::Position(0), Bind::Noted]);
     }
 
     #[test]
     fn postgres_compares_the_position_as_a_row() {
         let p = position(&["occurred_at", "event_id"]);
-        let s = sql(Dialect::Postgres, EVENTS, &poll(&p, ReadFrom::LastRow, Some(30)));
+        let s = sql(
+            Dialect::Postgres,
+            EVENTS,
+            &poll(&p, ReadFrom::LastRow, Some(Settle::Clock(30))),
+        );
         assert_eq!(
             s.sql,
             format!(
@@ -825,7 +864,11 @@ mod tests {
     #[test]
     fn sql_server_spells_the_position_out_and_numbers_each_value_once() {
         let p = position(&["occurred_at", "event_id"]);
-        let s = sql(Dialect::SqlServer, EVENTS, &poll(&p, ReadFrom::LastRow, Some(30)));
+        let s = sql(
+            Dialect::SqlServer,
+            EVENTS,
+            &poll(&p, ReadFrom::LastRow, Some(Settle::Clock(30))),
+        );
         assert_eq!(
             s.sql,
             format!(
@@ -894,7 +937,11 @@ mod tests {
         let query = "SELECT date_trunc('hour', occurred_at) AS hour, count(*) AS n FROM auth.events\n\
                      WHERE occurred_at >= :last.hour + interval '1 hour' AND batch > :last.batch GROUP BY 1";
         let p = position(&["hour"]);
-        let s = sql(Dialect::Postgres, query, &poll(&p, ReadFrom::LastRow, Some(3600)));
+        let s = sql(
+            Dialect::Postgres,
+            query,
+            &poll(&p, ReadFrom::LastRow, Some(Settle::Clock(3600))),
+        );
         assert_eq!(
             s.sql,
             "SELECT * FROM (\nSELECT date_trunc('hour', occurred_at) AS hour, count(*) AS n FROM auth.events\n\
@@ -947,9 +994,15 @@ mod tests {
         assert!(sql(Dialect::MySql, query, &run).sql.contains("(? IS NULL OR at >= ?)"));
         let q = Query::parse(query, Dialect::Postgres).unwrap();
         assert!(
-            maximum(&q, "at", None, &fields)
-                .sql
-                .contains("CAST($1 AS timestamptz) IS NULL")
+            newest(
+                &q,
+                Poll {
+                    position: &position(&["at"]),
+                    ..run
+                }
+            )
+            .sql
+            .contains("CAST($1 AS timestamptz) IS NULL")
         );
     }
 

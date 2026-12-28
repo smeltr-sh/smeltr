@@ -72,14 +72,14 @@ describe('a position', () => {
     expect(tieBreak(events, 'occurred_at')).toBe('event_id');
   });
 
-  it('drops the wait for late commits when its column is not a time', () => {
+  it('keeps the wait for late commits on an integer', () => {
     const mode: SqlMode = {
       type: 'updatedAt',
       position: ['occurred_at', 'event_id'],
       settleSecs: 60,
     };
     setPosition(mode, events, 'event_id');
-    expect(mode).toEqual({ type: 'updatedAt', position: ['event_id'] });
+    expect(mode).toEqual({ type: 'updatedAt', position: ['event_id'], settleSecs: 60 });
   });
 
   it('keeps the wait for late commits on another time', () => {
@@ -186,23 +186,32 @@ describe('after Run', () => {
 
 describe('a placeholder', () => {
   const statement = { sql: '', binds: [{ last: 'occurred_at' }, 'start' as const] };
+  const mode: SqlMode = { type: 'incrementing', position: ['event_id'] };
 
   it('is named by what fills it', () => {
-    expect(bindNotes(statement)).toEqual([
+    expect(bindNotes(statement, mode)).toEqual([
       '$1 = occurred_at in the last row sent',
       '$2 = where the source starts (start from)',
     ]);
   });
 
   it('shows the value from the last row sent and where the source starts', () => {
-    expect(bindNotes(statement, { occurred_at: '2026-10-10T02:31:08Z' }, 'now')).toEqual([
-      '$1 = 2026-10-10T02:31:08Z (occurred_at)',
+    expect(bindNotes(statement, mode, { occurred_at: '2026-10-10T02:31:08Z' }, 'now')).toEqual([
+      '$1 = 2026-10-10T02:31:08Z (occurred_at in the last row sent)',
       '$2 = now (start from)',
     ]);
   });
 
+  it('names the value a poll noted, and how long before', () => {
+    const noted = { sql: '', binds: ['noted' as const] };
+    expect(bindNotes(noted, mode)).toEqual(['$1 = the highest event_id, noted 30 seconds earlier']);
+    expect(bindNotes(noted, { ...mode, settleSecs: 1 })).toEqual([
+      '$1 = the highest event_id, noted 1 second earlier',
+    ]);
+  });
+
   it('is counted in MySQL, whose placeholders are each a bare ?', () => {
-    expect(bindNotes(statement, undefined, 'now', 'mysql')).toEqual([
+    expect(bindNotes(statement, mode, undefined, 'now', 'mysql')).toEqual([
       '?1 = occurred_at in the last row sent',
       '?2 = now (start from)',
     ]);

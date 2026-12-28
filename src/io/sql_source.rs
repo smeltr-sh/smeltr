@@ -40,7 +40,7 @@ use super::PAYLOAD_RESERVE;
 use super::ledger::{Generation, Ledger, Seen};
 use super::pacer::Pacer;
 use super::reads::Reads;
-use super::sql::{Bind, Dialect, Poll, Query, ReadFrom, Statement, quote};
+use super::sql::{Bind, Dialect, Poll, Query, ReadFrom, Settle, Statement, quote};
 use super::sql_connection::Failure;
 use super::values::{Value, chunk, stored, unbuilt};
 use super::{BatchId, IoError, Meta, Progress, Source, SourceRecord};
@@ -420,6 +420,20 @@ impl Mode {
     pub(crate) fn keeps_ledger(&self) -> bool {
         matches!(self, Mode::Comparing { .. })
     }
+
+    /// The mode Run reads by: its position from the beginning, noting no value to wait for. One with no position reads
+    /// the query's first rows, unordered.
+    pub(crate) fn for_run(&self) -> Mode {
+        let (columns, settle) = match self {
+            Mode::Incrementing(p) | Mode::UpdatedAt(p) => (p.columns.clone(), p.settle),
+            Mode::Comparing { .. } | Mode::EveryPoll => (Vec::new(), None),
+        };
+        Mode::Incrementing(Position {
+            columns,
+            settle: settle.filter(|settle| matches!(settle, Settle::Clock(_))),
+            start: Start::Beginning,
+        })
+    }
 }
 
 /// The columns that put the result in a fixed order, how long to wait for late commits, and where to begin.
@@ -427,8 +441,7 @@ impl Mode {
 pub struct Position {
     /// The ordering column, then the columns that tell apart rows with the same value in it.
     pub columns: Vec<String>,
-    /// Only for a position whose first column is a time.
-    pub settle_secs: Option<u32>,
+    pub settle: Option<Settle>,
     /// Where a source with no progress begins. A source with progress resumes from it whatever this says.
     pub start: Start,
 }
@@ -466,27 +479,24 @@ pub struct SqlSourceConfig {
 impl SqlSourceConfig {
     /// The statement a poll reading `from` runs. Only a position mode reads from anywhere but the beginning.
     pub fn statement(&self, from: ReadFrom) -> Statement {
-        self.statement_reading(from, false)
+        super::sql::statement(&self.query, &self.poll(from, false))
     }
 
-    /// [`Self::statement`], reading twice the batch when `wide`.
-    fn statement_reading(&self, from: ReadFrom, wide: bool) -> Statement {
-        let (settle_secs, batch) = match &self.mode {
-            Mode::Incrementing(p) | Mode::UpdatedAt(p) => (p.settle_secs, self.batch * if wide { 2 } else { 1 }),
+    /// What a poll reading `from` reads, twice the batch when `wide`.
+    fn poll(&self, from: ReadFrom, wide: bool) -> Poll<'_> {
+        let (settle, batch) = match &self.mode {
+            Mode::Incrementing(p) | Mode::UpdatedAt(p) => (p.settle, self.batch * if wide { 2 } else { 1 }),
             // One more than the most a poll may read, so a result over the limit is seen to be.
             Mode::Comparing { .. } => (None, MAX_COMPARED_ROWS + 1),
             Mode::EveryPoll => (None, self.batch + 1),
         };
-        super::sql::statement(
-            &self.query,
-            &Poll {
-                position: self.position(),
-                from,
-                settle_secs,
-                batch,
-                fields: &self.fields,
-            },
-        )
+        Poll {
+            position: self.position(),
+            from,
+            settle,
+            batch,
+            fields: &self.fields,
+        }
     }
 
     /// The columns that order the result, empty for a mode with no position.
@@ -620,8 +630,10 @@ pub struct SqlSource<D: Driver> {
     from: Option<Value>,
     /// Whether `from` is known.
     from_known: bool,
-    /// The running statement finds where the source begins.
-    finding_from: bool,
+    /// The running statement finds the position's largest value.
+    finding_newest: bool,
+    /// The value the poll under way noted and reads up to ([`Settle::Noted`]), and when the poll after it is due.
+    noted: Option<(Value, Instant)>,
     /// What comparing values last saw: each key, and the hash of its row.
     ledger: Ledger,
     /// The last poll that compared values.
@@ -673,7 +685,8 @@ impl<D: Driver + 'static> SqlSource<D> {
             cursor: None,
             from,
             from_known,
-            finding_from: false,
+            finding_newest: false,
+            noted: None,
             pending: None,
             reads: Reads::in_order(),
             progress: None,
@@ -698,65 +711,64 @@ impl<D: Driver + 'static> SqlSource<D> {
         self.reads_ahead = false;
     }
 
-    /// The statement this source's next poll runs, and the values it binds. Run shows exactly this.
-    fn next_statement(&self) -> (Statement, Vec<Value>) {
+    /// Whether the next statement finds the position's largest value: where a source starting now begins, or what a
+    /// poll notes before it waits.
+    fn needs_newest(&self) -> bool {
+        let notes = matches!(&self.config.mode, Mode::Incrementing(p) | Mode::UpdatedAt(p)
+            if matches!(p.settle, Some(Settle::Noted(_))));
+        (notes && self.noted.is_none()) || (!self.from_known && self.cursor.is_none())
+    }
+
+    /// The statement this source runs next, and the values it binds: one that finds the position's largest value when
+    /// `newest`, else the poll's rows. Run shows exactly the latter.
+    fn next_statement(&self, newest: bool) -> (Statement, Vec<Value>) {
         let from = match (&self.cursor, &self.from) {
             (Some(_), _) => ReadFrom::LastRow,
             (None, Some(_)) => ReadFrom::Start,
             (None, None) => ReadFrom::Beginning,
         };
-        let statement = self.config.statement_reading(from, self.wide);
-        let values = self.values(&statement.binds, self.config.position().first());
+        let poll = self.config.poll(from, self.wide);
+        let statement = match newest {
+            true => super::sql::newest(&self.config.query, poll),
+            false => super::sql::statement(&self.config.query, &poll),
+        };
+        let values = self.values(&statement.binds);
         (statement, values)
     }
 
     /// What the database plans for the next poll, judged. `None` while a statement is running, since the driver is
     /// on its thread.
     pub(crate) fn plan(&mut self) -> Option<Result<Verdict, String>> {
-        let (statement, values) = self.next_statement();
+        let (statement, values) = self.next_statement(false);
         self.driver.as_mut().map(|driver| driver.plan(&statement, &values))
     }
 
     /// The value each of `binds` takes. Before the first row, a `:last` of the position's first column is where the
     /// source begins.
-    fn values(&self, binds: &[Bind], first: Option<&String>) -> Vec<Value> {
-        let position = match &self.config.mode {
-            Mode::Incrementing(p) | Mode::UpdatedAt(p) => &p.columns[..],
-            Mode::Comparing { .. } | Mode::EveryPoll => &[],
-        };
+    fn values(&self, binds: &[Bind]) -> Vec<Value> {
+        let position = self.config.position();
         binds
             .iter()
             .map(|bind| {
                 let name = match bind {
                     Bind::Start => return self.from.clone().unwrap_or(Value::Null),
+                    Bind::Noted => return self.noted.as_ref().map_or(Value::Null, |(noted, _)| noted.clone()),
                     Bind::Position(n) => &position[*n],
                     Bind::Last(name) => name,
                 };
                 match &self.cursor {
                     Some(cursor) => cursor.get(name).cloned().unwrap_or(Value::Null),
-                    None if Some(name) == first => self.from.clone().unwrap_or(Value::Null),
+                    None if Some(name) == position.first() => self.from.clone().unwrap_or(Value::Null),
                     None => Value::Null,
                 }
             })
             .collect()
     }
 
-    /// The statement that finds where a source starting now begins: the largest value of its position's first
-    /// column. `None` once that is known, or once a row was sent.
-    fn finding_statement(&self) -> Option<(Statement, Vec<Value>)> {
-        if self.from_known || self.cursor.is_some() {
-            return None;
-        }
-        let (Mode::Incrementing(p) | Mode::UpdatedAt(p)) = &self.config.mode else {
-            return None;
-        };
-        let statement = super::sql::maximum(&self.config.query, &p.columns[0], p.settle_secs, &self.config.fields);
-        let values = self.values(&statement.binds, None);
-        Some((statement, values))
-    }
-
-    /// Keeps where the source begins, from the largest value `result` holds, and keeps it as progress at once.
-    fn found_from(&mut self, result: Result<Rows, String>) -> Result<(), String> {
+    /// Takes the position's largest value, which `result` holds, or none where the poll has nothing to read. A source
+    /// starting now begins there, which is kept as progress at once. A poll that notes it reads up to it once it has
+    /// waited.
+    fn found_newest(&mut self, result: Result<Rows, String>) -> Result<(), String> {
         let result = result?;
         if !result.as_text.is_empty() {
             return Err(
@@ -765,11 +777,21 @@ impl<D: Driver + 'static> SqlSource<D> {
                     .into(),
             );
         }
-        let value = (result.rows.first().and_then(|row| row.first()).cloned()).unwrap_or(Value::Null);
-        let cursor = stored_cursor([(FROM, &value)]);
-        self.from = (value != Value::Null).then_some(value);
-        self.from_known = true;
-        self.progress.get_or_insert_with(Progress::default).cursor = Some(cursor);
+        let newest = (result.rows.into_iter().flatten().next()).filter(|value| *value != Value::Null);
+        if !self.from_known && self.cursor.is_none() {
+            let cursor = stored_cursor([(FROM, newest.as_ref().unwrap_or(&Value::Null))]);
+            self.from = newest.clone();
+            self.from_known = true;
+            self.progress.get_or_insert_with(Progress::default).cursor = Some(cursor);
+        }
+        if let Mode::Incrementing(p) | Mode::UpdatedAt(p) = &self.config.mode
+            && let Some(Settle::Noted(wait)) = p.settle
+        {
+            let now = Instant::now();
+            let next = now + self.config.poll_interval;
+            self.next_poll = if newest.is_some() { now + wait } else { next };
+            self.noted = newest.map(|value| (value, next));
+        }
         Ok(())
     }
 
@@ -790,14 +812,13 @@ impl<D: Driver + 'static> SqlSource<D> {
     /// Runs the next poll on a thread of its own; the rows it reads are held in a grant of their own until it hands
     /// them over.
     fn start(&mut self) {
-        let found = self.finding_statement();
-        self.finding_from = found.is_some();
-        let (statement, values) = found.unwrap_or_else(|| self.next_statement());
+        self.finding_newest = self.needs_newest();
+        let (statement, values) = self.next_statement(self.finding_newest);
         let mut driver = self.driver.take().expect(NOT_RUNNING);
         let (tell, ran) = mpsc::channel();
         let (to, pieces) = mpsc::channel();
         // Only a position says where a statement that ends early goes on; any other result counts only whole.
-        let handing = (!self.finding_from && !self.config.position().is_empty()).then(|| Pieces {
+        let handing = (!self.finding_newest && !self.config.position().is_empty()).then(|| Pieces {
             position: self.config.position().to_vec(),
             room: Arc::new(Semaphore::new(1)),
             to,
@@ -1009,7 +1030,8 @@ impl<D: Driver + 'static> SqlSource<D> {
         }
         // A position mode whose poll came back full has more waiting, and reads it at once.
         if !full {
-            self.next_poll = Instant::now() + self.config.poll_interval;
+            let next = Instant::now() + self.config.poll_interval;
+            self.next_poll = self.noted.take().map_or(next, |(_, next)| next);
         }
         if pending.rows.is_empty() {
             // Nothing to hand out: a deletion found is delivered as soon as everything before it is.
@@ -1226,11 +1248,11 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
             let Some(result) = self.answer(timeout) else {
                 return Ok(Vec::new());
             };
-            let finding = std::mem::take(&mut self.finding_from);
+            let finding = std::mem::take(&mut self.finding_newest);
             let polled = match result {
                 Err(stopped @ (Failed::NoRoom { .. } | Failed::Stopped)) => Err(stopped),
                 result if finding => {
-                    (self.found_from(result.map_err(|e| e.said())).map(|()| false)).map_err(Failed::Said)
+                    (self.found_newest(result.map_err(|e| e.said())).map(|()| false)).map_err(Failed::Said)
                 }
                 result => self.poll(result),
             };
@@ -1239,7 +1261,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
                 Ok(full) => {
                     // Its rows are held: what the claim was granted past them goes back.
                     self.claim = None;
-                    // A poll that only asks for a wider read, or finds where the source begins, has read nothing yet.
+                    // A poll that only asks for a wider read, or finds the largest value, has read nothing yet.
                     if !finding && !self.wide && self.running.is_none() {
                         self.answered += 1;
                     }
@@ -1548,7 +1570,7 @@ mod tests {
     fn by_id() -> Mode {
         Mode::Incrementing(Position {
             columns: vec!["id".into()],
-            settle_secs: None,
+            settle: None,
             start: Start::Beginning,
         })
     }
@@ -1557,7 +1579,7 @@ mod tests {
     fn by_id_and_name() -> Mode {
         Mode::Incrementing(Position {
             columns: vec!["id".into(), "name".into()],
-            settle_secs: None,
+            settle: None,
             start: Start::Beginning,
         })
     }
@@ -1865,7 +1887,7 @@ mod tests {
             driver.answer(COLUMNS, rows());
             let position = Position {
                 columns: columns.iter().map(|c| c.to_string()).collect(),
-                settle_secs: None,
+                settle: None,
                 start: Start::Beginning,
             };
             let mut s = source(&driver, Mode::Incrementing(position), 100);
@@ -1979,9 +2001,9 @@ mod tests {
     fn a_source_read_at_most_some_rows_plans_its_own_batch_first() {
         let driver = Scripted::default();
         let mut s = source(&driver, by_id(), 5000);
-        assert!(s.next_statement().0.sql.ends_with("LIMIT 5000"));
+        assert!(s.next_statement(false).0.sql.ends_with("LIMIT 5000"));
         s.read_at_most(20);
-        assert!(s.next_statement().0.sql.ends_with("LIMIT 20"));
+        assert!(s.next_statement(false).0.sql.ends_with("LIMIT 20"));
     }
 
     #[test]
@@ -2158,7 +2180,7 @@ mod tests {
             &driver,
             Mode::Incrementing(Position {
                 columns: vec!["id".into()],
-                settle_secs: None,
+                settle: None,
                 start: Start::Beginning,
             }),
             100,
@@ -2719,7 +2741,7 @@ mod tests {
     fn by_id_from(start: Start) -> Mode {
         Mode::Incrementing(Position {
             columns: vec!["id".into()],
-            settle_secs: None,
+            settle: None,
             start,
         })
     }
@@ -2727,11 +2749,11 @@ mod tests {
     #[test]
     fn a_source_starting_now_begins_at_the_largest_position_and_keeps_it_at_once() {
         let driver = Scripted::default();
-        driver.answer(&["max"], vec![vec![Value::Int(41)]]);
+        driver.answer(&["id"], vec![vec![Value::Int(41)]]);
         let mut s = source(&driver, by_id_from(Start::Now), 100);
         assert!(poll(&mut s, 10).is_empty());
         let (found, values) = driver.last_asked();
-        assert!(found.sql.starts_with("SELECT max(q.\"id\")"), "{}", found.sql);
+        assert!(found.sql.starts_with("SELECT q.\"id\" FROM"), "{}", found.sql);
         assert!(values.is_empty());
         assert_eq!(
             s.take_progress().unwrap().cursor.as_deref(),
@@ -2747,7 +2769,7 @@ mod tests {
     #[test]
     fn a_source_starting_now_on_an_empty_result_begins_at_the_beginning() {
         let driver = Scripted::default();
-        driver.answer(&["max"], vec![vec![Value::Null]]);
+        driver.answer(&["id"], Vec::new());
         let mut s = source(&driver, by_id_from(Start::Now), 100);
         poll(&mut s, 10);
         assert_eq!(
@@ -2803,5 +2825,114 @@ mod tests {
             [Value::Int(7), Value::Int(7)],
             "in the query, and as the start outside it"
         );
+    }
+
+    /// A source by an ID that waits `wait` for late commits, and polls an hour apart.
+    fn noting(driver: &Scripted, wait: Duration, start: Start, batch: u32) -> SqlSource<Scripted> {
+        let mode = Mode::Incrementing(Position {
+            columns: vec!["id".into()],
+            settle: Some(Settle::Noted(wait)),
+            start,
+        });
+        let mut s = source(driver, mode, batch);
+        s.config.poll_interval = Duration::from_secs(3600);
+        s
+    }
+
+    #[test]
+    fn a_poll_by_an_id_notes_the_largest_waits_and_reads_up_to_it() {
+        let wait = Duration::from_secs(30);
+        let driver = Scripted::default();
+        driver.answer(&["id"], vec![vec![Value::Int(3)]]);
+        let mut s = noting(&driver, wait, Start::Beginning, 3);
+        let noted = Instant::now();
+        assert!(poll(&mut s, 10).is_empty());
+        assert!(s.next_poll >= noted + wait, "it waits from when it noted");
+        assert!(poll(&mut s, 10).is_empty());
+        assert_eq!(driver.asked.lock().len(), 1, "nothing is read while it waits");
+
+        s.next_poll = Instant::now();
+        driver.answer(COLUMNS, vec![row(1, "a"), row(2, "late"), row(3, "c")]);
+        driver.answer(COLUMNS, vec![row(3, "c")]);
+        assert_eq!(ids(&poll(&mut s, 10)), [1, 2]);
+        assert_eq!(
+            ids(&poll(&mut s, 10)),
+            [3],
+            "a full batch is followed by the next, up to the same value"
+        );
+        let (read, values) = driver.last_asked();
+        assert!(read.sql.contains("q.\"id\" > $1\n  AND q.\"id\" <= $2"), "{}", read.sql);
+        assert_eq!(values, [Value::Int(2), Value::Int(3)]);
+        let due = s.next_poll - noted;
+        assert!(
+            due >= s.config.poll_interval && due < s.config.poll_interval + wait,
+            "the next poll is an interval after this one noted: {due:?}"
+        );
+
+        s.next_poll = Instant::now();
+        assert!(poll(&mut s, 10).is_empty());
+        let (found, values) = driver.last_asked();
+        assert!(found.sql.ends_with("ORDER BY q.\"id\" DESC\nLIMIT 1"), "{}", found.sql);
+        assert_eq!(values, [Value::Int(3)], "past the last row sent");
+        assert!(
+            s.next_poll > Instant::now() + wait,
+            "with nothing new there is nothing to wait for"
+        );
+        assert_eq!(driver.asked.lock().len(), 4);
+    }
+
+    #[test]
+    fn a_source_starting_now_by_an_id_finds_where_it_begins_and_what_it_reads_up_to_at_once() {
+        let driver = Scripted::default();
+        driver.answer(&["id"], vec![vec![Value::Int(41)]]);
+        let mut s = noting(&driver, Duration::ZERO, Start::Now, 100);
+        assert!(poll(&mut s, 10).is_empty());
+        assert_eq!(
+            s.take_progress().unwrap().cursor.as_deref(),
+            Some(r#"{"__from":{"int":41}}"#)
+        );
+        poll(&mut s, 10);
+        let (read, values) = driver.last_asked();
+        assert!(
+            read.sql.contains("q.\"id\" >= $1\n  AND q.\"id\" <= $2"),
+            "{}",
+            read.sql
+        );
+        assert_eq!(values, [Value::Int(41), Value::Int(41)]);
+    }
+
+    #[test]
+    fn a_read_that_fails_is_retried_up_to_the_value_already_noted() {
+        let driver = Scripted::default();
+        driver.answer(&["id"], vec![vec![Value::Int(3)]]);
+        driver.fail("connection reset");
+        let mut s = noting(&driver, Duration::ZERO, Start::Beginning, 100);
+        poll(&mut s, 10);
+        poll(&mut s, 10);
+        assert!(s.connection_error().is_some());
+        s.pacer.retry_now();
+        driver.answer(COLUMNS, vec![row(3, "c")]);
+        assert_eq!(ids(&poll(&mut s, 10)), [3]);
+        assert_eq!(driver.last_asked().1, [Value::Int(3)]);
+    }
+
+    #[test]
+    fn run_reads_an_id_without_waiting() {
+        let mode = |settle| {
+            Mode::UpdatedAt(Position {
+                columns: vec!["at".into()],
+                settle: Some(settle),
+                start: Start::Now,
+            })
+        };
+        let settle = |mode: Mode| match mode.for_run() {
+            Mode::Incrementing(p) => (p.columns.len(), p.settle, p.start),
+            other => panic!("Run reads by a position, not {other:?}"),
+        };
+        let clock = Settle::Clock(30);
+        assert_eq!(settle(mode(clock)), (1, Some(clock), Start::Beginning));
+        let noted = Settle::Noted(Duration::from_secs(30));
+        assert_eq!(settle(mode(noted)), (1, None, Start::Beginning));
+        assert_eq!(settle(Mode::EveryPoll), (0, None, Start::Beginning));
     }
 }
