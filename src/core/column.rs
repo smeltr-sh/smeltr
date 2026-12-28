@@ -26,6 +26,8 @@ pub use str_builder::StrBuilder;
 pub use types::{DataType, FixedType, TypeError, VarType};
 pub use validity::Validity;
 
+use std::sync::Arc;
+
 use crate::core::{
     bits,
     buffer::{Buffer, BufferPool},
@@ -801,6 +803,22 @@ impl Column {
         self.reclaim_in_place(pool);
     }
 
+    /// Drops one reference to a column that slots may share. The last drop gives its buffers back.
+    pub(crate) fn release(shared: Arc<Column>, pool: &mut BufferPool) {
+        if let Some(col) = Arc::into_inner(shared) {
+            col.reclaim(pool);
+        }
+    }
+
+    /// The column itself where nothing else refers to it, else a copy.
+    pub(crate) fn owned(shared: Arc<Column>, pool: &mut BufferPool) -> Column {
+        Arc::try_unwrap(shared).unwrap_or_else(|shared| {
+            let copy = shared.deep_copy(pool);
+            Column::release(shared, pool);
+            copy
+        })
+    }
+
     /// Give buffers back and leave `Empty` of the same type. Idempotent.
     fn reclaim_in_place(&mut self, pool: &mut BufferPool) {
         let ty = self.data_type();
@@ -864,8 +882,7 @@ impl Drop for Column {
 }
 
 impl Column {
-    /// Deep copy into pool-backed buffers. What `x = y` needs: an owned column to `put` where the evaluator only has a
-    /// borrow.
+    /// Deep copy into pool-backed buffers: an owned column where the caller only has a borrow.
     pub(crate) fn deep_copy(&self, pool: &mut BufferPool) -> Column {
         match &self.storage {
             Storage::Empty(t) => Column::empty(t.clone(), self.len),

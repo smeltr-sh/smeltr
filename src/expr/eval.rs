@@ -1,11 +1,14 @@
 //! The expression evaluator: a tree walk over whole columns.
 //!
 //! Each node returns a column and its children are reclaimed as the recursion unwinds, so the pool's high-water mark is
-//! bounded by tree depth. A bare `Field` borrows the batch's column (`Val::Ref`); only the top-level `eval`
-//! materializes.
+//! bounded by tree depth. A bare `Field` borrows the batch's column (`Val::Ref`), and so does a blend or a merge that
+//! changes none of its rows. The slot the value lands in then shares that column (`eval_for_slot`); only `eval` copies
+//! it.
 //!
 //! Binary operators dispatch on the children's *runtime* types, not the `Ir` type: an I64 kernel that overflowed
 //! returns F64 and the parent must pick the F64 kernel.
+
+use std::sync::Arc;
 
 use crate::core::batch::Batch;
 use crate::core::bits;
@@ -14,14 +17,14 @@ use crate::core::ctx::Ctx;
 use crate::core::error::Read;
 use crate::expr::ast::Value;
 use crate::expr::ir::{Ir, IrKind, Layer};
-use crate::ops::logic::take_met;
+use crate::ops::logic;
 use crate::ops::objectops::ObjectOp;
 use crate::ops::pieces::{Piece, build_from_pieces};
 use crate::ops::{BinOp, OpKernel, UnOp, convert, table};
 
 /// A borrow of a batch column or an owned intermediate.
 enum Val<'a> {
-    Ref(&'a Column),
+    Ref(&'a Arc<Column>),
     Owned(Column),
 }
 
@@ -50,23 +53,25 @@ impl<'a> Val<'a> {
 
 /// Evaluate `ir` over `batch`, producing an owned column with rows.
 pub fn eval(ir: &Ir, batch: &Batch, ctx: &mut Ctx) -> Column {
-    eval_for_slot(ir, batch, ctx, false)
+    eval_val(ir, batch, ctx).into_owned(ctx)
 }
 
-/// `eval`, for a caller that knows the serializer is the only reader of the slot this lands in. A bare literal then
-/// stays a constant column, because the serializer writes the value and never asks for rows. `null` is not one: an
-/// all-null column is `Empty`.
+/// `eval` for a slot of `batch`. A value that another slot already has comes back as that slot's column, shared.
 ///
-/// `keep_constant` is `Instr::constant_ok`. False is always correct, and costs what a literal has always cost.
-pub fn eval_for_slot(ir: &Ir, batch: &Batch, ctx: &mut Ctx, keep_constant: bool) -> Column {
+/// `keep_constant` is `Instr::constant_ok`: the serializer is the only reader of the slot this lands in. A bare literal
+/// then stays a constant column, because the serializer writes the value and never asks for rows. `null` is not one: an
+/// all-null column is `Empty`. False is always correct, and costs what a literal has always cost.
+pub fn eval_for_slot(ir: &Ir, batch: &Batch, ctx: &mut Ctx, keep_constant: bool) -> Arc<Column> {
     if keep_constant
         && let IrKind::Literal(v) = &ir.kind
         && let Some(scalar) = scalar_of(v)
     {
-        return Column::constant(scalar, batch.rows());
+        return Column::constant(scalar, batch.rows()).into();
     }
-    let v = eval_val(ir, batch, ctx);
-    v.into_owned(ctx)
+    match eval_val(ir, batch, ctx) {
+        Val::Ref(shared) => shared.clone(),
+        Val::Owned(c) => c.into(),
+    }
 }
 
 /// `ir`'s value. Wherever the compiler typed it a variant, it is a variant column, whatever its node built: a
@@ -94,7 +99,7 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
             col if col.constant_value().is_some() => {
                 Val::Owned(Column::filled(ctx.pool, col.constant_value().expect("checked"), rows))
             }
-            col => Val::Ref(col),
+            _ => Val::Ref(batch.share(*slot)),
         },
 
         IrKind::Literal(v) => Val::Owned(broadcast(v, &ir.ty, rows, ctx)),
@@ -143,15 +148,20 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
                 }
             }))
         }
-        IrKind::AndN(items) => Val::Owned(eval_short(items, batch, ctx, ShortCircuit::And, |ctx, cols| {
-            crate::ops::logic::and_n(ctx, cols)
-        })),
-        IrKind::OrN(items) => Val::Owned(eval_short(items, batch, ctx, ShortCircuit::Or, |ctx, cols| {
-            crate::ops::logic::or_n(ctx, cols)
-        })),
-        IrKind::CoalesceN(items) => Val::Owned(eval_short(items, batch, ctx, ShortCircuit::Coalesce, |ctx, cols| {
-            crate::ops::logic::coalesce_n(ctx, cols)
-        })),
+        IrKind::AndN(items) => {
+            let vals = eval_short(items, batch, ctx, ShortCircuit::And);
+            Val::Owned(combine(vals, ctx, logic::and_n))
+        }
+        IrKind::OrN(items) => {
+            let vals = eval_short(items, batch, ctx, ShortCircuit::Or);
+            Val::Owned(combine(vals, ctx, logic::or_n))
+        }
+        IrKind::CoalesceN(items) => {
+            let vals = eval_short(items, batch, ctx, ShortCircuit::Coalesce);
+            let cols: Vec<&Column> = vals.iter().map(Val::as_col).collect();
+            let takes = logic::winners(&cols, rows);
+            blend(vals, &takes, &ir.ty, rows, ctx)
+        }
 
         // Both branches evaluate over the whole batch and the result is selected per row, unless no row takes one:
         // that one is not evaluated, since nothing of it would be selected. A branch's exceptions stay only on the
@@ -183,11 +193,11 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
                 ctx.errors
                     .retract_range(then_start, else_start, |row| bits::get_row(&taken, row as usize));
             }
-            let out = select(c.as_col(), t.as_col(), e.as_col(), rows, ctx);
             c.release(ctx);
-            t.release(ctx);
-            e.release(ctx);
-            Val::Owned(out)
+            // A null condition takes `else_`.
+            let mut not_taken: Vec<u64> = taken.iter().map(|t| !t).collect();
+            bits::mask_tail(&mut not_taken, rows);
+            blend(vec![t, e], &[taken, not_taken], &ir.ty, rows, ctx)
         }
 
         // A column already of the type passes through, untouched and uncopied.
@@ -243,7 +253,7 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
             v.release(ctx);
             Val::Owned(out)
         }
-        IrKind::Merge(layers) => Val::Owned(eval_merge(layers, batch, ctx, rows)),
+        IrKind::Merge(layers) => eval_merge(layers, batch, ctx, rows),
         IrKind::Regex(_) => {
             unreachable!("a bare regex literal is a compile error (plan::resolve)")
         }
@@ -298,48 +308,79 @@ fn unclaimed_of(col: &Column, rows: usize, ctx: &mut Ctx) -> Column {
 /// everything under it, and a null there removes it; a key the row gives as null lays nothing. A spread lays each key
 /// of the object the row holds. An object is laid over the object of the same name. A row whose object ends up empty is
 /// null.
-fn eval_merge(layers: &[Layer], batch: &Batch, ctx: &mut Ctx, rows: usize) -> Column {
+fn eval_merge<'a>(layers: &[Layer], batch: &'a Batch, ctx: &mut Ctx, rows: usize) -> Val<'a> {
+    use crate::core::variant::{Encoded, Laid};
     use crate::format::tag::{self, Tag};
     // Each key only the row knows, and each layer's value.
-    let cols: Vec<(Option<Column>, Column)> = layers
-        .iter()
+    let mut cols: Vec<(Option<Column>, Val)> = (layers.iter())
         .map(|l| match l {
-            Layer::Key(key, ir) => (l.name().is_none().then(|| eval(key, batch, ctx)), eval(ir, batch, ctx)),
-            Layer::Spread(ir) => (None, eval(ir, batch, ctx)),
+            Layer::Key(key, ir) => (
+                l.name().is_none().then(|| eval(key, batch, ctx)),
+                eval_val(ir, batch, ctx),
+            ),
+            Layer::Spread(ir) => (None, eval_val(ir, batch, ctx)),
         })
         .collect();
-    let values: Vec<Option<Tag<'_>>> = (0..rows)
-        .map(|row| {
-            let mut fields = Vec::new();
-            for (layer, (key, col)) in layers.iter().zip(&cols) {
-                match (layer, tag::row_tag(col, row)) {
-                    (Layer::Key(..), value) => {
-                        let name = match (layer.name(), key.as_ref().and_then(|k| tag::row_tag(k, row))) {
-                            (Some(name), _) => std::borrow::Cow::Borrowed(name),
-                            (None, Some(Tag::Str(name))) => name,
-                            (None, _) => continue,
-                        };
-                        fields.retain(|(k, _)| *k != name);
-                        if let Some(value) = value {
-                            fields.push((std::borrow::Cow::Owned(name.into_owned()), value));
+    let out = match merged_whole(layers, &cols, rows) {
+        Some(at) => cols.swap_remove(at).1,
+        None => {
+            let mut b = StrBuilder::new(ctx.pool, VarType::Variant, rows);
+            let (mut laid, mut buf) = (Laid::default(), Vec::new());
+            for row in 0..rows {
+                for (layer, (key, col)) in layers.iter().zip(&cols) {
+                    let col = col.as_col();
+                    if let Layer::Spread(_) = layer {
+                        if let Some(value) = tag::row_encoded(col, row) {
+                            laid.spread(value);
                         }
+                        continue;
                     }
-                    (Layer::Spread(_), Some(Tag::Object(entries))) if fields.is_empty() => fields = entries,
-                    (Layer::Spread(_), Some(Tag::Object(entries))) => {
-                        tag::lay(&mut fields, entries);
-                    }
-                    (Layer::Spread(_), _) => {}
+                    let name = match (layer.name(), key.as_ref().and_then(|k| tag::row_tag(k, row))) {
+                        (Some(name), _) => name.into(),
+                        (None, Some(Tag::Str(name))) => name,
+                        (None, _) => continue,
+                    };
+                    laid.put(name, tag::row_tag(col, row).map(|value| tag::encoded(&value)));
+                }
+                match laid.write(&mut buf) {
+                    0 => b.push_null(),
+                    // SAFETY: `write` copies whole keys and values, each a `str` or an `Encoded`.
+                    _ => b.push_encoded(ctx.pool, unsafe { Encoded::unchecked(&buf) }),
                 }
             }
-            (!fields.is_empty()).then_some(Tag::Object(fields))
-        })
-        .collect();
-    let out = tag::encode_column(&values, ctx.pool);
-    drop(values);
-    for c in cols.into_iter().flat_map(|(k, v)| k.into_iter().chain([v])) {
-        c.reclaim(ctx.pool);
+            Val::Owned(b.finish())
+        }
+    };
+    for (key, value) in cols {
+        key.into_iter().for_each(|k| k.reclaim(ctx.pool));
+        value.release(ctx);
     }
     out
+}
+
+/// The layer that alone gives the merge's result: the only spread with a value on any row. Each of its values is an
+/// object with a key, and every other layer removes a key that none of its rows has.
+fn merged_whole(layers: &[Layer], cols: &[(Option<Column>, Val)], rows: usize) -> Option<usize> {
+    use crate::core::variant::{self, Value};
+    let holds = |at: usize| (0..rows).any(|row| cols[at].1.as_col().is_valid(row));
+    let mut spreads = (0..layers.len()).filter(|&at| matches!(layers[at], Layer::Spread(_)) && holds(at));
+    let (at, None) = (spreads.next()?, spreads.next()) else {
+        return None;
+    };
+    let mut taken_out = Vec::new();
+    for (layer, (_, value)) in layers.iter().zip(cols) {
+        if let Layer::Key(..) = layer {
+            taken_out.push(layer.name().filter(|_| value.as_col().is_unbound())?);
+        }
+    }
+    let objects = cols[at].1.as_col().variant().ok()?;
+    let unchanged = |row: usize| match variant::read(objects.get(row)) {
+        Value::Object(mut entries) => entries.len() > 0 && !entries.any(|(key, _)| taken_out.contains(&key)),
+        _ => false,
+    };
+    (0..rows)
+        .all(|row| !objects.validity.is_valid(row) || unchanged(row))
+        .then_some(at)
 }
 
 /// `IrKind::ObjectOp`. `ty` is the call's own type, which gives `entries` its values' type.
@@ -596,7 +637,12 @@ fn run_kernel(ctx: &mut Ctx, k: OpKernel, ins: &[&Column]) -> Column {
 /// A literal operand stays one value: the text, `&&`, `||` and `??` kernels read it as one, and an array chain has
 /// none.
 fn eval_nary(items: &[Ir], batch: &Batch, ctx: &mut Ctx, k: impl Fn(&mut Ctx, &[&Column]) -> Column) -> Column {
-    let vals: Vec<Val> = items.iter().map(|i| eval_operand(i, batch, ctx)).collect();
+    let vals = items.iter().map(|i| eval_operand(i, batch, ctx)).collect();
+    combine(vals, ctx, k)
+}
+
+/// Calls `k` on `vals`, releases `vals`, and returns what `k` returned.
+fn combine(vals: Vec<Val>, ctx: &mut Ctx, k: impl Fn(&mut Ctx, &[&Column]) -> Column) -> Column {
     let cols: Vec<&Column> = vals.iter().map(|v| v.as_col()).collect();
     let out = k(ctx, &cols);
     for v in vals {
@@ -615,16 +661,10 @@ enum ShortCircuit {
     Coalesce,
 }
 
-/// `eval_nary` for an operator JavaScript short-circuits. Every operand still runs on every row; an operand's
+/// The operands of an operator JavaScript short-circuits. Every operand still runs on every row; an operand's
 /// exceptions are then kept only on the rows an earlier operand had not already decided. The open rows are computed
 /// only when an operand marked, so a clean batch pays nothing.
-fn eval_short(
-    items: &[Ir],
-    batch: &Batch,
-    ctx: &mut Ctx,
-    op: ShortCircuit,
-    k: impl Fn(&mut Ctx, &[&Column]) -> Column,
-) -> Column {
+fn eval_short<'a>(items: &[Ir], batch: &'a Batch, ctx: &mut Ctx, op: ShortCircuit) -> Vec<Val<'a>> {
     let rows = batch.rows();
     let mut vals: Vec<Val> = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
@@ -635,12 +675,7 @@ fn eval_short(
             ctx.errors.retract_from(start, |row| bits::get_row(&open, row as usize));
         }
     }
-    let cols: Vec<&Column> = vals.iter().map(|v| v.as_col()).collect();
-    let out = k(ctx, &cols);
-    for v in vals {
-        v.release(ctx);
-    }
-    out
+    vals
 }
 
 /// Rows none of `prefix` decided, as a bitmask.
@@ -782,16 +817,206 @@ fn broadcast(v: &Value, ty: &DataType, rows: usize, ctx: &mut Ctx) -> Column {
     }
 }
 
-/// Per-row blend `cond ? then : else_`; guarded assignment compiles to this. A null condition takes `else_`. The rows
-/// are `take_met`'s, under the masks `cond` and `!cond`, at the type the two branches meet at.
-fn select(cond: &Column, then: &Column, else_: &Column, rows: usize, ctx: &mut Ctx) -> Column {
-    let words = bits::words_for(rows);
-    let mut take_then = vec![0u64; words];
-    if let Ok(c) = cond.bool() {
-        bits::and_into(&mut take_then, c.validity.bits(), c.values, rows);
+/// Each row of a value of type `ty`, from the one of `vals` whose mask in `takes` has the row. A guarded assignment and
+/// a merged field both compile to this. Where one of `vals` is the result already, it is returned as it is.
+fn blend<'a>(mut vals: Vec<Val<'a>>, takes: &[Vec<u64>], ty: &DataType, rows: usize, ctx: &mut Ctx) -> Val<'a> {
+    let cols: Vec<&Column> = vals.iter().map(Val::as_col).collect();
+    let takes: Vec<&[u64]> = takes.iter().map(Vec::as_slice).collect();
+    let out = match logic::whole(&cols, &takes, ty, rows) {
+        Some(at) => vals.swap_remove(at),
+        None => Val::Owned(logic::take_met(ctx, &cols, &takes, rows)),
+    };
+    for v in vals {
+        v.release(ctx);
     }
-    let mut take_else: Vec<u64> = take_then.iter().map(|t| !t).collect();
-    bits::mask_tail(&mut take_then, rows);
-    bits::mask_tail(&mut take_else, rows);
-    take_met(ctx, &[then, else_], &[&take_then, &take_else], rows)
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::batch::raw_layout;
+    use crate::core::buffer::BufferPool;
+    use crate::core::error::ErrorSink;
+    use crate::core::id::SlotId;
+    use crate::expr::ast::Span;
+    use crate::format::row_value::variants_of;
+    use crate::format::tag;
+
+    const NULL: &str = "null";
+
+    fn texts(col: &Column) -> Vec<String> {
+        (0..col.len())
+            .map(|row| tag::row_encoded(col, row).map_or(NULL.to_string(), tag::json_text))
+            .collect()
+    }
+
+    fn ir(ty: DataType, kind: IrKind) -> Ir {
+        Ir::new(ty, Span::default(), kind)
+    }
+
+    fn slot(at: usize) -> SlotId {
+        SlotId::new((raw_layout().len() + at) as u32)
+    }
+
+    fn spread(at: usize) -> Layer {
+        Layer::Spread(ir(DataType::Variant, IrKind::Field(slot(at))))
+    }
+
+    fn key(name: &str, value: Ir) -> Layer {
+        Layer::Key(ir(DataType::Str, IrKind::Literal(Value::Str(name.into()))), value)
+    }
+
+    fn removed(name: &str) -> Layer {
+        key(name, ir(DataType::Null, IrKind::Literal(Value::Null)))
+    }
+
+    /// The result of merging `layers` over `cols`, and the slot whose column it is, if it is a slot's.
+    fn merge(layers: Vec<Layer>, cols: &[&[&str]]) -> (Vec<String>, Option<usize>) {
+        let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
+        let mut layout = raw_layout();
+        layout.extend(vec![DataType::Variant; cols.len()]);
+        let mut batch = Batch::new(&layout, cols[0].len(), 0);
+        for (at, rows) in cols.iter().enumerate() {
+            let col = variants_of(rows, &mut pool);
+            batch.put(slot(at), col, &mut pool);
+        }
+        let merged = ir(DataType::Variant, IrKind::Merge(layers));
+        let out = eval_for_slot(&merged, &batch, &mut Ctx::new(&mut pool, &mut errors), false);
+        let shares = (0..cols.len()).find(|&at| Arc::ptr_eq(batch.share(slot(at)), &out));
+        let got = texts(&out);
+        Column::release(out, &mut pool);
+        batch.reclaim(&mut pool);
+        (got, shares)
+    }
+
+    #[test]
+    fn a_merge_only_one_spread_adds_to_is_that_spreads_column() {
+        let held: &[&str] = &[r#"{"a":1,"b":{"c":2}}"#, NULL, r#"{"d":3}"#];
+        let nothing: &[&str] = &[NULL; 3];
+        let rows: Vec<String> = held.iter().map(|r| r.to_string()).collect();
+        assert_eq!(
+            merge(vec![spread(0), spread(1)], &[nothing, held]),
+            (rows.clone(), Some(1))
+        );
+        assert_eq!(
+            merge(vec![spread(0), spread(1)], &[held, nothing]),
+            (rows.clone(), Some(0))
+        );
+        // Only a key at the top is taken out: `c` is under `b`.
+        assert_eq!(merge(vec![spread(0), removed("c")], &[held]), (rows, Some(0)));
+    }
+
+    #[test]
+    fn a_merge_that_changes_a_row_is_a_new_column() {
+        let cols: &[&[&str]] = &[&[r#"{"a":1,"b":2}"#, r#"{"b":2}"#, r#"{"a":1}"#, NULL]];
+        let (rows, shares) = merge(vec![spread(0), removed("a")], cols);
+        assert_eq!(rows, [r#"{"b":2}"#, r#"{"b":2}"#, NULL, NULL]);
+        assert_eq!(shares, None);
+
+        // An object with no key, and a value that is no object, both merge to null.
+        let (rows, shares) = merge(vec![spread(0)], &[&["{}", "7", r#"{"a":1}"#]]);
+        assert_eq!(rows, [NULL, NULL, r#"{"a":1}"#]);
+        assert_eq!(shares, None);
+
+        let one = ir(DataType::I64, IrKind::Literal(Value::I64(1)));
+        let (rows, _) = merge(vec![spread(0), key("a", one)], &[&[r#"{"a":5,"b":2}"#, NULL]]);
+        assert_eq!(rows, [r#"{"b":2,"a":1}"#, r#"{"a":1}"#]);
+    }
+
+    #[test]
+    fn spreads_merge_key_by_key() {
+        let under: &[&str] = &[
+            r#"{"a":{"x":1,"y":{"p":1}},"b":1}"#,
+            r#"{"a":1}"#,
+            NULL,
+            r#"{"a":{"x":1}}"#,
+        ];
+        let over: &[&str] = &[
+            r#"{"a":{"y":{"q":2},"z":3},"c":4}"#,
+            r#"{"a":{"x":2}}"#,
+            r#"{"b":3}"#,
+            r#"{"a":9}"#,
+        ];
+        let (rows, _) = merge(vec![spread(0), spread(1)], &[under, over]);
+        let want = [
+            r#"{"a":{"x":1,"y":{"p":1,"q":2},"z":3},"b":1,"c":4}"#,
+            r#"{"a":{"x":2}}"#,
+            r#"{"b":3}"#,
+            r#"{"a":9}"#,
+        ];
+        assert_eq!(rows, want);
+    }
+
+    /// A key taken out between two spreads is taken out of the first alone.
+    #[test]
+    fn layers_apply_in_order() {
+        let cols: &[&[&str]] = &[&[r#"{"a":{"x":1},"b":1}"#], &[r#"{"a":{"y":2}}"#]];
+        let (rows, _) = merge(vec![spread(0), removed("a"), spread(1)], cols);
+        assert_eq!(rows, [r#"{"b":1,"a":{"y":2}}"#]);
+    }
+
+    /// `a ?? b` and `c ? a : b` give the operand's own column where the other changes no row of it.
+    #[test]
+    fn a_blend_that_changes_no_row_of_an_operand_is_that_operand() {
+        let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
+        let mut layout = raw_layout();
+        layout.extend([vec![DataType::Variant; 4], vec![DataType::Bool]].concat());
+        let mut batch = Batch::new(&layout, 3, 0);
+        let rows: [&[&str]; 4] = [&["1", "2", "3"], &["1", NULL, "3"], &[NULL, "2", NULL], &[NULL; 3]];
+        for (at, rows) in rows.iter().enumerate() {
+            let col = variants_of(rows, &mut pool);
+            batch.put(slot(at), col, &mut pool);
+        }
+        let mut taken = Column::alloc(&mut pool, &DataType::Bool, 3);
+        taken.bool_mut().unwrap().values[0] = 0b101;
+        batch.put(slot(4), taken, &mut pool);
+
+        let field = |at| ir(DataType::Variant, IrKind::Field(slot(at)));
+        let or = |a, b| ir(DataType::Variant, IrKind::CoalesceN(vec![field(a), field(b)]));
+        let pick = |a, b| {
+            let cond = Box::new(ir(DataType::Bool, IrKind::Field(slot(4))));
+            let (then, else_) = (Box::new(field(a)), Box::new(field(b)));
+            ir(DataType::Variant, IrKind::Ternary { cond, then, else_ })
+        };
+        let cases = [
+            (or(0, 1), rows[0], Some(0)),
+            (or(3, 1), rows[1], Some(1)),
+            (or(1, 3), rows[1], Some(1)),
+            (or(1, 2), rows[0], None),
+            (or(1, 0), rows[0], None),
+            (pick(0, 0), rows[0], Some(0)),
+            (pick(1, 3), rows[1], Some(1)),
+            (pick(3, 2), rows[2], Some(2)),
+            (pick(0, 3), rows[1], None),
+            (pick(3, 0), rows[2], None),
+        ];
+        for (at, (blend, want, shared)) in cases.into_iter().enumerate() {
+            let out = eval_for_slot(&blend, &batch, &mut Ctx::new(&mut pool, &mut errors), false);
+            assert_eq!(texts(&out), want, "case {at}");
+            let shares = (0..4).find(|&slot_at| Arc::ptr_eq(batch.share(slot(slot_at)), &out));
+            assert_eq!(shares, shared, "case {at}");
+            Column::release(out, &mut pool);
+        }
+        batch.reclaim(&mut pool);
+    }
+
+    /// A value of another type than the blend's is converted, even when no other operand has a row.
+    #[test]
+    fn a_blend_of_another_type_is_not_shared() {
+        let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
+        let mut layout = raw_layout();
+        layout.extend([DataType::I64, DataType::Variant]);
+        let mut batch = Batch::new(&layout, 2, 0);
+        batch.put(slot(0), Column::alloc(&mut pool, &DataType::I64, 2), &mut pool);
+        let operands = vec![
+            ir(DataType::I64, IrKind::Field(slot(0))),
+            ir(DataType::Variant, IrKind::Field(slot(1))),
+        ];
+        let blend = ir(DataType::Variant, IrKind::CoalesceN(operands));
+        let out = eval_for_slot(&blend, &batch, &mut Ctx::new(&mut pool, &mut errors), false);
+        assert_eq!(out.data_type(), DataType::Variant);
+        Column::release(out, &mut pool);
+        batch.reclaim(&mut pool);
+    }
 }

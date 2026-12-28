@@ -56,6 +56,8 @@ name to it.
 - A name resolves to one slot for every row. A write under a guard goes to a
   fresh slot and is blended into the name's prior value. A guarded parser
   parses into fresh slots and blends each the same way.
+- Slots with the same values may share one column. A blend that changes no row
+  copies nothing.
 - Every field that holds a value when the pipeline ends is output, under the
   name it ends with.
 

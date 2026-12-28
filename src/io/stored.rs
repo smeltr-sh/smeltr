@@ -342,11 +342,13 @@ fn put_variant(out: &mut Vec<u8>, v: &serde_json::Value) {
         }
         Value::Object(members) => {
             let open = variant::begin_object(out);
-            for (key, member) in members {
+            let mut count = 0;
+            for (key, member) in members.iter().filter(|(_, member)| !member.is_null()) {
                 variant::put_key(out, key);
                 put_variant(out, member);
+                count += 1;
             }
-            variant::end(out, open, members.len());
+            variant::end(out, open, count);
         }
     }
 }

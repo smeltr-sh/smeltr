@@ -106,7 +106,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
     ctx.function = instr.function;
     ctx.field = Some(instr.out);
     if let Some(dead) = instr.reuse {
-        batch.take_dead(dead).reclaim(ctx.pool);
+        Column::release(batch.take_dead(dead), ctx.pool);
     }
     if let Some(written) = skipped(instr, batch) {
         // Every reader takes the prior on every row: a null of the slot's type is all it needs.
@@ -254,7 +254,10 @@ fn leave(batch: &mut Batch, ctx: &mut Ctx, rows: &[u32], to: Option<Region>) {
         _ => target,
     };
     for open in ctx.regions[from..].iter().flatten() {
-        let b = batch.get_mut(open.mask).bool_mut().expect("a region's mask is Bool");
+        let b = batch
+            .get_mut(open.mask, ctx.pool)
+            .bool_mut()
+            .expect("a region's mask is Bool");
         for &row in rows {
             bits::set_row(b.values, row as usize, false);
         }
@@ -608,8 +611,9 @@ fn run_loop(
 
         // Read before the accumulators are taken.
         let stayed = spec.stay.map(|s| spread::selected(&wave, Some(s), None));
-        cur = spec.accumulators.iter().map(|(_, w)| wave.take_dead(*w)).collect();
+        let results: Vec<_> = spec.accumulators.iter().map(|(_, w)| wave.take_dead(*w)).collect();
         wave.reclaim(ctx.pool);
+        cur = results.into_iter().map(|c| Column::owned(c, ctx.pool)).collect();
         trips += 1;
 
         let (keep, stopping): (Vec<u32>, Vec<u32>) = (0..n as u32)
@@ -930,7 +934,7 @@ fn run_array_fold(
         ctx.field = Some(fold.out);
         let kept = fold.ran.map(|r| selected(exploded.peek(r)));
         let keep = |i: usize| kept.as_ref().is_none_or(|k| k[i]);
-        let mapped = exploded.take_dead(fold.value);
+        let mapped = Column::owned(exploded.take_dead(fold.value), ctx.pool);
         let seed_col = batch.peek(fold.seed);
         let result = match fold.op {
             FoldOp::Push => fold_push(seed_col, mapped, kept.as_deref(), &offsets, rows, ctx),

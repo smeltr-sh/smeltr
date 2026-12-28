@@ -104,9 +104,33 @@ pub fn coalesce_n(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     take_met(ctx, ins, &takes, len)
 }
 
+/// The source that already is the column `take_met` would make: a column of `ty` whose every value is on a row it wins,
+/// and no other source has a value on a row that source wins. The caller uses it as it is and copies nothing. The same
+/// column may be two of the sources.
+pub(crate) fn whole(ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: usize) -> Option<usize> {
+    let held = |c: &Column, w: usize| match c.validity() {
+        Some(v) => v.bits()[w],
+        None if c.is_unbound() => 0,
+        None => !0,
+    };
+    ins.iter().position(|&c| {
+        let unchanged = |w: usize| {
+            let (mut won, mut others) = (0, 0);
+            for (&source, take) in ins.iter().zip(takes) {
+                match std::ptr::eq(source, c) {
+                    true => won |= take[w],
+                    false => others |= take[w] & held(source, w),
+                }
+            }
+            others == 0 && held(c, w) & !won == 0
+        };
+        c.validity().is_some() && c.data_type() == *ty && (0..bits::words_for(len)).all(unchanged)
+    })
+}
+
 /// Which operand takes each row: the first, in order, that holds a value there. One mask per operand; a row is in at
 /// most one. Operands after the one that takes the last open row are not read.
-fn winners(ins: &[&Column], len: usize) -> Vec<Vec<u64>> {
+pub(crate) fn winners(ins: &[&Column], len: usize) -> Vec<Vec<u64>> {
     let words = bits::words_for(len);
     let mut resolved = vec![0u64; words];
     let mut takes = vec![vec![0u64; words]; ins.len()];
@@ -501,6 +525,63 @@ mod tests {
             );
         }
         for c in [a, b, out] {
+            c.reclaim(ctx.pool);
+        }
+    }
+
+    /// `whole` names an operand only where `take_met` would make that operand's column, whichever of the 64-row words
+    /// has the row that differs.
+    #[test]
+    fn whole_names_the_operand_take_met_would_copy() {
+        const ROWS: usize = 150;
+        let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
+        let ints = |pool: &mut BufferPool, held: &dyn Fn(usize) -> bool| {
+            let mut col = Column::alloc(pool, &DataType::I64, ROWS);
+            let c = col.i64_mut().unwrap();
+            for row in 0..ROWS {
+                c.values[row] = row as i64;
+                c.validity.set_valid(row, held(row));
+            }
+            col
+        };
+        let mut ctx = Ctx::new(&mut pool, &mut errors);
+        let full = ints(ctx.pool, &|_| true);
+        let none = ints(ctx.pool, &|_| false);
+        let unbound = Column::empty(DataType::I64, ROWS);
+        let text = Column::constant(Scalar::I64(7), ROWS);
+        for lone in [0, 63, 64, 127, 128, 149] {
+            let but = ints(ctx.pool, &|row| row != lone);
+            let only = ints(ctx.pool, &|row| row == lone);
+            let cases: [(&[&Column], Option<usize>); 9] = [
+                (&[&full, &only], Some(0)),
+                (&[&but, &only], None),
+                (&[&but, &none], Some(0)),
+                (&[&none, &but], Some(1)),
+                (&[&unbound, &but], Some(1)),
+                (&[&but, &unbound, &none], Some(0)),
+                (&[&but, &but], Some(0)),
+                (&[&full, &text], Some(0)),
+                (&[&but, &text], None),
+            ];
+            for (at, (ins, want)) in cases.into_iter().enumerate() {
+                let takes = winners(ins, ROWS);
+                let takes: Vec<&[u64]> = takes.iter().map(Vec::as_slice).collect();
+                let got = whole(ins, &takes, &DataType::I64, ROWS);
+                assert_eq!(got, want, "case {at}, row {lone}");
+                if let Some(at) = got {
+                    let made = take_met(&mut ctx, ins, &takes, ROWS);
+                    for row in 0..ROWS {
+                        let value = |c: &Column| c.is_valid(row).then(|| c.i64().unwrap().values[row]);
+                        assert_eq!(value(&made), value(ins[at]), "row {row}");
+                    }
+                    made.reclaim(ctx.pool);
+                }
+            }
+            for c in [but, only] {
+                c.reclaim(ctx.pool);
+            }
+        }
+        for c in [full, none, unbound, text] {
             c.reclaim(ctx.pool);
         }
     }

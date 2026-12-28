@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use crate::core::buffer;
 use crate::core::column::{Column, DataType, Scalar, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
-use crate::core::variant;
+use crate::core::variant::{self, Encoded};
 use crate::format::row_value::{Read, RowValue};
 use crate::format::tag::{self, Tag};
 use crate::plan::tree;
@@ -189,16 +189,22 @@ pub(crate) fn from_entries(ctx: &mut Ctx, pairs: &Column) -> Column {
 
 /// `ObjectOp::Lay`: `over` laid over `beneath` on every row, a variant column.
 pub(crate) fn lay(ctx: &mut Ctx, beneath: &Column, over: &Column) -> Column {
-    let laid: Vec<Option<Tag<'_>>> = (0..beneath.len())
-        .map(|row| match (tag::row_tag(beneath, row), tag::row_tag(over, row)) {
-            (Some(Tag::Object(mut fields)), Some(Tag::Object(over))) => {
-                tag::lay(&mut fields, over);
-                Some(Tag::Object(fields))
+    let mut b = StrBuilder::new(ctx.pool, VarType::Variant, beneath.len());
+    let mut buf = Vec::new();
+    for row in 0..beneath.len() {
+        match (tag::row_encoded(beneath, row), tag::row_encoded(over, row)) {
+            (Some(beneath), Some(over)) if variant::is_object(beneath) && variant::is_object(over) => {
+                variant::lay(beneath, over, &mut buf);
+                // SAFETY: `lay` copies whole keys and values out of two `Encoded` objects.
+                b.push_encoded(ctx.pool, unsafe { Encoded::unchecked(&buf) });
             }
-            (beneath, over) => over.or(beneath),
-        })
-        .collect();
-    tag::encode_column(&laid, ctx.pool)
+            (beneath, over) => match over.or(beneath) {
+                Some(value) => b.push_encoded(ctx.pool, value),
+                None => b.push_null(),
+            },
+        }
+    }
+    b.finish()
 }
 
 /// The value at `key` in `objects`, unclaimed fields, on every row: a variant column.
@@ -314,6 +320,7 @@ mod tests {
     use super::*;
     use crate::core::buffer::{BufferPool, MemoryBudget, Scratch};
     use crate::core::error::ErrorSink;
+    use crate::format::row_value::variants_of;
 
     /// Listing nested values checks the memory budget as it reads, so an object whose paths take far more than the
     /// budget is refused before they are all made.
@@ -331,6 +338,26 @@ mod tests {
         });
         assert!(refused.is_err(), "{refused:?}");
         object.reclaim(&mut pool);
+    }
+
+    /// Two objects merge key by key, and any other pair is the value on top, else the one beneath.
+    #[test]
+    fn a_value_laid_over_another_merges_only_objects() {
+        let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
+        let object = r#"{"a":{"x":1},"b":2}"#;
+        let beneath = variants_of(&[object, object, object, "5", "null", "{}"], &mut pool);
+        let over = variants_of(&[r#"{"a":{"y":3}}"#, "7", "null", object, "null", "{}"], &mut pool);
+        let mut ctx = Ctx::new(&mut pool, &mut errors);
+        let out = lay(&mut ctx, &beneath, &over);
+        let got: Vec<_> = (0..6)
+            .map(|row| tag::row_encoded(&out, row).map(tag::json_text))
+            .collect();
+        let merged = r#"{"a":{"x":1,"y":3},"b":2}"#;
+        let want = [Some(merged), Some("7"), Some(object), Some(object), None, Some("{}")];
+        assert_eq!(got, want.map(|w| w.map(str::to_string)));
+        for c in [beneath, over, out] {
+            c.reclaim(ctx.pool);
+        }
     }
 
     /// A key named in the step reads the same members as the same key given as a value on every row, and a null
