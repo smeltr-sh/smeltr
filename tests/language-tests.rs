@@ -628,6 +628,22 @@ cases! {
         [r#"{"p": 6}"#, r#"{"p": 47}"#], Rows(&[(r#"{"p": 6, "t": "tcp"}"#, None), (r#"{"p": 47, "t": "other"}"#, None)]);
     undeclared_is_the_unclaimed_fields: "a: i64; Object.assign($, kv(_raw)) r = undeclared($);",
         ["a=1 b=2 c=3"], Rows(&[(r#"{"a": 1, "b": "2", "c": "3", "r": {"b": "2", "c": "3"}}"#, None)]);
+    undeclared_lacks_a_key_a_write_made_a_field: "Object.assign($, json(_raw)) k = 5; r = undeclared($);",
+        [r#"{"k": 1, "z": 2}"#], Rows(&[(r#"{"k": 5, "z": 2, "r": {"z": 2}}"#, None)]);
+    undeclared_lacks_a_key_given_a_type: "Object.assign($, json(_raw)) k: str = k; r = undeclared($);",
+        [r#"{"k": 1, "z": 2}"#], Rows(&[(r#"{"k": "1", "z": 2, "r": {"z": 2}}"#, None)]);
+    undeclared_lacks_a_field_that_is_null: "Object.assign($, json(_raw)) k = null; r = undeclared($);",
+        [r#"{"k": 1, "z": 2}"#], Rows(&[(r#"{"z": 2, "r": {"z": 2}}"#, None)]);
+    undeclared_lacks_a_field_written_on_other_rows: "f: bool; Object.assign($, json(_raw)) if (f) { k = 5; } r = undeclared($);",
+        [r#"{"f": true, "k": 1, "z": 2}"#, r#"{"f": false, "k": 1, "z": 2}"#],
+        Rows(&[(r#"{"f": true, "k": 5, "z": 2, "r": {"z": 2}}"#, None), (r#"{"f": false, "k": 1, "z": 2, "r": {"z": 2}}"#, None)]);
+    undeclared_lacks_an_object_a_write_made: "Object.assign($, json(_raw)) o.a = 5; r = undeclared($); q = undeclared(o);",
+        [r#"{"o": {"a": 1, "b": 2}, "z": 2}"#],
+        Rows(&[(r#"{"o": {"a": 5, "b": 2}, "z": 2, "r": {"z": 2}, "q": {"b": 2}}"#, None)]);
+    undeclared_of_an_element_lacks_its_fields: "Object.assign($, json(_raw)) o.a = 5; let xs = [o]; r = undeclared(xs[0]);",
+        [r#"{"o": {"a": 1, "b": 2}}"#], Rows(&[(r#"{"o": {"a": 5, "b": 2}, "r": {"b": 2}}"#, None)]);
+    declared_and_undeclared_together_are_the_object: "Object.assign($, json(_raw)) o.a = 5; let d = declared(o); let u = undeclared(o); o = {...d, ...u};",
+        [r#"{"o": {"a": 1, "b": 2}}"#], Rows(&[(r#"{"o": {"a": 5, "b": 2}}"#, None)]);
     a_closed_object_has_no_undeclared: "o = {a: 1}; r = undeclared(o);",
         ["{}"], Error(&["`o`"]);
     declared_is_the_fields: "a: i64; Object.assign($, kv(_raw)) d = declared($);",
