@@ -517,6 +517,10 @@
             "prs": [2194]
           },
           {
+            "text": "The leader now needs much less memory to start and to draw a 30-day chart when you have many workers.",
+            "prs": [2201]
+          },
+          {
             "text": "A worker with too much to report no longer shows as silent until it restarts.",
             "prs": [1700]
           },
