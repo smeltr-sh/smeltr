@@ -27,9 +27,9 @@
 //! again. A batch delivered twice is its rows twice in the table, as for every at-least-once destination.
 //!
 //! Every open file closes at the commit, so the batches a commit completes are exactly the ones delivered before it
-//! began. The commit happens when the interval has passed since the last one, when the bytes held since the last one
-//! reach [`commit_at`] of the egress budget, or once the destination is told to finish. The first interval is shorter
-//! by [`FileConfig::head_start`].
+//! began. The commit happens when the interval has passed since the last one, when the egress queue's account reaches
+//! [`commit_at`], or once the destination is told to finish. The first interval is shorter by
+//! [`FileConfig::head_start`].
 
 use crate::io::ListedColumns;
 use crate::io::settings::{Compression, DestinationConfig, GzipLevel};
@@ -746,10 +746,6 @@ struct Group {
 struct Job {
     batch: BatchId,
     groups: Vec<Group>,
-    /// What the egress queue's account counts for the batch while it is in flight: its rows, the refused rows and the
-    /// whole chunk included, since the queue lets none of it go before the batch completes, as much again for the files
-    /// that encode them (`sending_cost`), and the refused rows' source records.
-    bytes: usize,
     /// The destination's generation when the job was handed over. A failure ends a generation: egress hands every
     /// batch of it over again, so a job of that generation still in the inbox is one the writer must not write.
     generation: u64,
@@ -823,7 +819,6 @@ impl FileDestination {
                 home: HashMap::new(),
                 closed: Vec::new(),
                 pending: Vec::new(),
-                held: 0,
                 next_commit: Instant::now(),
                 reset_said: crate::logs::Repeat::new(),
                 seen: 0,
@@ -955,7 +950,6 @@ impl Destination for FileDestination {
         jobs.send(Job {
             batch,
             groups,
-            bytes: 2 * encoded(rows) + super::source_bytes(refused.iter().flat_map(|r| &r.record)),
             generation,
             unfit,
         })
@@ -1202,8 +1196,6 @@ struct Writer {
     closed: Vec<DataFile>,
     /// Batches handed over since the last commit; they complete together.
     pending: Vec<BatchId>,
-    /// Bytes of the egress budget those batches hold.
-    held: usize,
     /// When the interval next commits what is pending.
     next_commit: Instant,
     /// The newest generation a job carried, and the generation the last failure ended: a job of that one or an older
@@ -1252,19 +1244,17 @@ impl Writer {
                     break;
                 }
             }
-            let bound = self.shared.bound();
-            let full = self.held >= commit_at(bound);
-            if full && !finishing && Instant::now() < self.next_commit && !self.holds_nothing() {
-                tracing::debug!(name: "committed_for_room", target: "destinations", destination = %self.shared.subject, held = self.held, bound, "the records held reached the commit point, below what the destination may hold, so its files were committed before the interval");
-            }
+            let (held, bound) = (self.shared.account.held(), self.shared.bound());
+            let full = held >= commit_at(bound) && !self.holds_nothing();
             let mut due = full || finishing || Instant::now() >= self.next_commit;
-            if due && !full && finishing {
-                // A finishing writer takes what is queued before it commits, so the queue lands as one commit rather
-                // than one per batch.
-                if let Ok(job) = inbox.try_recv() {
-                    next = Some(job);
-                    due = false;
-                }
+            // What is already queued is counted in the account, so the writer takes it before the commit, and it lands
+            // with this commit rather than in one of its own.
+            if due && let Ok(job) = inbox.try_recv() {
+                next = Some(job);
+                due = false;
+            }
+            if due && full && !finishing && Instant::now() < self.next_commit {
+                tracing::debug!(name: "committed_for_room", target: "destinations", destination = %self.shared.subject, held, bound, "the records held reached the commit point, below what the destination may hold, so its files were committed before the interval");
             }
             if due {
                 if self.holds_nothing() {
@@ -1311,7 +1301,6 @@ impl Writer {
             self.dispatch(group.target, group.partition, group.rows)?;
         }
         self.pending.push(job.batch);
-        self.held += job.bytes;
         Ok(())
     }
 
@@ -1378,7 +1367,6 @@ impl Writer {
     fn commit(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
         match self.try_commit() {
             Ok(()) => {
-                self.held = 0;
                 self.next_interval();
                 Ok(self
                     .pending
@@ -1570,7 +1558,6 @@ impl Writer {
         self.shared.fault.lock().take();
         self.ended = Some(self.seen);
         self.pending.clear();
-        self.held = 0;
         self.next_commit = Instant::now() + self.shared.config.commit_interval;
         IoError::transient(format!("{}: {why}", self.shared.name))
     }
@@ -2386,10 +2373,10 @@ mod tests {
         }
     }
 
-    /// A refused row keeps its source record until its batch completes, so the source records of refused rows bring on
-    /// a commit as the rows do. Each is copied out of its poll, which the other rows let go of.
+    /// Rows the destination refused and egress keeps count against its queue's account after their batch commits, so
+    /// they bring on a commit as rows in flight do. Each keeps its source record, copied out of its poll.
     #[test]
-    fn the_source_records_of_refused_rows_force_a_commit_before_the_interval() {
+    fn refused_rows_that_egress_keeps_force_a_commit_before_the_interval() {
         const SOURCE: usize = 4096;
         let mut poll = crate::io::RecordChunkBuilder::new(&[], 10 * SOURCE);
         for _ in 0..10 {
@@ -2419,8 +2406,10 @@ mod tests {
             partitioner: Arc::new(Unpartitioned),
         };
         let store = Arc::new(object_store::memory::InMemory::new());
-        // Committed at half the share: the size of the rows, and half of one source record.
-        let share = 2 * (2 * encoded(&rows) + SOURCE / 2);
+        let share = 1 << 20;
+        let account = crate::memory_bank::MemoryBank::new(share).open(share);
+        // What egress keeps of batches refused before this one.
+        let _kept = account.try_take(commit_at(share)).unwrap().expect("there is room");
         let destination = FileDestination::new(
             "files",
             "d",
@@ -2434,7 +2423,7 @@ mod tests {
             },
             Writes::One(Target::new(layout, None, store, Box::new(Anything), 1 << 20)),
             crate::io::objects::runtime().unwrap(),
-            crate::memory_bank::MemoryBank::new(share).open(share),
+            account,
         );
         let refused = destination.send(1, &rows).unwrap();
         assert_eq!(refused.len(), 1);

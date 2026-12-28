@@ -992,10 +992,10 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
 }
 
 /// The part of [`held_bytes`] that is the source records of `rows`: their chunks, each counted once.
-pub(crate) fn source_bytes<'a>(rows: impl IntoIterator<Item = &'a OwnedRecord>) -> usize {
+pub(crate) fn source_bytes(rows: &[OwnedRecord]) -> usize {
     let mut chunks: FoldHashMap<*const chunk::RecordChunk, usize> = FoldHashMap::default();
     for source in rows
-        .into_iter()
+        .iter()
         .flat_map(|r| std::iter::once(r).chain(&r.riders))
         .filter_map(|r| r.source.as_ref())
     {

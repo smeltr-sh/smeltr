@@ -1012,6 +1012,9 @@ fn remainder(
         .filter_map(|&i| delivery_unit.rows.get_mut(i).map(std::mem::take))
         .collect();
     rows.shrink_to_fit();
+    // In one call, so that the records of a batch stay in one chunk.
+    let carried = delivery_unit.carried.iter_mut().flat_map(|r| &mut r.record);
+    crate::io::own_sources(rows.iter_mut().chain(carried));
     if let Some(held) = &mut delivery_unit.held {
         held.why = kept.iter().filter_map(|&i| held.why.get(i).cloned()).collect();
     }
@@ -1593,17 +1596,14 @@ mod tests {
         }
     }
 
-    /// Rows wait for their file to be committed without the source records they were made from. The row refused as they
-    /// were handed over keeps its own, copied out of its poll and counted.
-    #[test]
-    fn rows_waiting_for_a_file_keep_only_refused_source_records() {
-        let mut made = rows(100);
-        let mut poll = crate::io::RecordChunkBuilder::new(&[], 100 * 4096);
-        for _ in 0..100 {
+    /// `count` rows made from `count` source records of 4 KiB each, and the poll those records share.
+    fn polled(count: usize) -> (Vec<OwnedRecord>, std::sync::Weak<crate::io::RecordChunk>) {
+        let mut made = rows(count);
+        let mut poll = crate::io::RecordChunkBuilder::new(&[], count * 4096);
+        for _ in 0..count {
             poll.push(&[&[b'x'; 4096]], &[]);
         }
         let chunk = Arc::new(poll.into_chunk());
-        let poll = Arc::downgrade(&chunk);
         for (at, row) in (0..).zip(made.iter_mut()) {
             let record = SourceRecord {
                 chunk: chunk.clone(),
@@ -1611,7 +1611,37 @@ mod tests {
             };
             row.source = Some(crate::io::SourceRow { record, nth: 0 });
         }
-        drop(chunk);
+        (made, Arc::downgrade(&chunk))
+    }
+
+    /// Rows that did not land are sent again with their own source records and not their whole poll, so the rest of
+    /// the batch counts as delivered. A refusal carried with them keeps its own too, in the same chunk.
+    #[test]
+    fn rows_sent_again_keep_only_their_own_source_records() {
+        let (made, poll) = polled(100);
+        let queue = queue(1_000_000, &MemoryBank::new(1_000_000), 0);
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test");
+        let mut unit = delivery_unit(&queue, 0);
+        unit.grant = queue.try_take(&made).unwrap().expect("there is room");
+        unit.rows = made;
+        let refused = Rejection {
+            record: None,
+            ..Rejection::of(&[], 7, "no such column")
+        };
+        let rest = remainder(&queue, &metrics, DestId::new(0), unit, vec![refused], &[40]);
+        assert!(poll.upgrade().is_none(), "one row keeps the whole poll");
+        let held = rest.grant.bytes();
+        assert!((2 * 4096..6 * 4096).contains(&held), "{held} counted");
+        let chunk = |row: &OwnedRecord| row.source.as_ref().unwrap().record.chunk.clone();
+        let carried = rest.carried[0].record.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&chunk(&rest.rows[0]), &chunk(carried)));
+    }
+
+    /// Rows wait for their file to be committed without the source records they were made from. The row refused as they
+    /// were handed over keeps its own, copied out of its poll and counted.
+    #[test]
+    fn rows_waiting_for_a_file_keep_only_refused_source_records() {
+        let (made, poll) = polled(100);
         let queue = opened(1_000_000, MemoryBank::new(1_000_000).open(0), Box::new(Files));
         let mut unit = delivery_unit(&queue, 0);
         unit.grant = queue.try_take(&made).unwrap().expect("there is room");
