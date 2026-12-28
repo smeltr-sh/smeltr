@@ -43,7 +43,7 @@
             "prs": [2103]
           },
           {
-            "text": "If a pipeline first writes a field inside an `if` or a loop, add a line after it that states the field's type, such as `n: i64 = n;`. Otherwise the pipeline may not compile, or its Iceberg, Delta or PostgreSQL destination may not open. The field no longer takes the type of that write, because records that skip the write keep their own value.",
+            "text": "In each `if`, loop or step with a filter that is the first to write a field, state the field's type: `n: i64 = 5;`. Without it, the pipeline may not compile, its destination may not open, or the field may arrive as text, because records that skip the write now keep a value of any type.",
             "prs": [2209]
           },
           {
