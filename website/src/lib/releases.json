@@ -262,7 +262,7 @@
           },
           {
             "text": "Smeltr now warns you when listing an S3, GCS, Azure Blob or SFTP source takes longer than its poll interval.",
-            "prs": []
+            "prs": [2202]
           },
           {
             "text": "PostgreSQL and MySQL sources now read up to 100,000 rows a poll by default. Before, it was 5,000.",
