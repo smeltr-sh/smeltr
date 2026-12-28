@@ -1446,6 +1446,8 @@ struct EncodedBytes {
     /// The row groups before it.
     file: usize,
     codecs: usize,
+    /// All the memory that the columns of the row group in progress use.
+    memory: usize,
 }
 
 /// What a file is opened with.
@@ -1787,11 +1789,16 @@ impl Open {
     }
 
     fn encoded(&self) -> EncodedBytes {
+        let codec = columns_codec_bytes(1, self.writer.properties());
         EncodedBytes {
             row_group: self.columns.iter().map(|writers| encoded_bytes(writers)).sum(),
             // The writer counts every byte it has encoded, taken or still buffered on its way to the sink.
             file: self.writer.bytes_written(),
             codecs: self.codec_bytes,
+            // A column counts its own bloom filter.
+            memory: (self.columns.iter().flatten())
+                .map(|column| column.memory_size() + codec)
+                .sum(),
         }
     }
 }
@@ -2101,6 +2108,11 @@ impl FileWriter {
 
     fn sketch_bytes(&self) -> usize {
         self.sketching.bytes() + self.spreading.as_ref().map_or(0, Spreading::bytes)
+    }
+
+    /// The memory this file uses now.
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.in_progress_bytes() - self.encoded.row_group + self.encoded.memory + self.sketch_bytes()
     }
 
     /// The most that [`FileWriter::codec_bytes`] returns for this file: what it returns when its variants are shredded into
