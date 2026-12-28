@@ -26,6 +26,7 @@
 </script>
 
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import Ticked from './Ticked.svelte';
   import LogsIcon from './LogsIcon.svelte';
   import { toHash as logsHash } from './logs';
@@ -33,7 +34,6 @@
   import { chartRange, type SourceGap } from './map';
   import {
     conditionLabel,
-    errorMessage,
     errorText,
     getSourceChart,
     getSourcePast,
@@ -157,33 +157,18 @@
   let workersPerPage = $derived(wide ? 24 : 8);
 
   let answer = $state<StatsResponse | null>(null);
-  let loadError = $state('');
-  let loading = $state(true);
+  const stats = new Latest();
 
   $effect(() => {
-    const asked = { group: node.group, kind: node.kind, id: node.authorId, minutes: chart.minutes };
-    loading = true;
-    loadError = '';
+    const { minutes } = chart;
     // Another range's answer drawn under this range's axis would misstate when it was read.
     untrack(() => {
-      if (answer && answer.windowMillis !== asked.minutes * 60_000) answer = null;
+      if (answer && answer.windowMillis !== minutes * 60_000) answer = null;
     });
-    // An answer for a subject this view has moved off is not this view's answer.
-    const current = () =>
-      asked.group === node.group &&
-      asked.kind === node.kind &&
-      asked.id === node.authorId &&
-      asked.minutes === chart.minutes;
-    getStats(asked.group, asked.kind, asked.id, asked.minutes)
-      .then((r) => {
-        if (current()) answer = r;
-      })
-      .catch((e) => {
-        if (current()) loadError = e instanceof Error ? e.message : String(e);
-      })
-      .finally(() => {
-        if (current()) loading = false;
-      });
+    void stats.ask(
+      () => getStats(node.group, node.kind, node.authorId, minutes),
+      (r) => (answer = r),
+    );
   });
 
   let source = $derived(answer?.ok ? (answer.source ?? null) : null);
@@ -209,7 +194,7 @@
 
   /** What a source did over the past year that its normal learns from, or not: the History tab. */
   let past = $state<SourcePastResponse | null>(null);
-  let pastError = $state('');
+  const pastRead = new Latest();
   const marking = new Busy();
   /** What a label leaves out, behind its `?`: one text wherever the label appears. */
   const HELP = {
@@ -238,17 +223,13 @@
     "The source's longest quiet spells of the past year. The longest one learned sets how long the source may go without a row before it warns.";
 
   function readPast() {
-    const asked = { group: node.group, id: node.authorId };
-    const current = () => asked.group === node.group && asked.id === node.authorId;
-    return getSourcePast(asked.group, asked.id)
-      .then((answer) => {
-        if (!current()) return;
+    return pastRead.ask(
+      () => getSourcePast(node.group, node.authorId),
+      (answer) => {
         past = answer.ok ? answer : null;
-        pastError = answer.ok ? '' : errorText(answer.errors);
-      })
-      .catch((e) => {
-        if (current()) pastError = errorMessage(e);
-      });
+        if (!answer.ok) pastRead.error = errorText(answer.errors);
+      },
+    );
   }
 
   /** In the wide History tab, the strip covers the past year and ends at the leader's now. */
@@ -273,7 +254,7 @@
     if (shown !== 'history') return;
     untrack(() => {
       past = null;
-      pastError = '';
+      pastRead.error = '';
     });
     readPast();
   });
@@ -281,14 +262,14 @@
   /** Reads History again after a change its warnings made, saying what the leader refused. */
   async function pastChanged(errors: ApiError[]) {
     await readPast();
-    if (errors.length > 0) pastError = errorText(errors);
+    if (errors.length > 0) pastRead.error = errorText(errors);
   }
 
   function pickPreset(preset: Preset) {
     if (marking.on) return;
     void marking.run(async () => {
       const answer = await putSourcePreset(node.group, node.authorId, { rows: preset });
-      pastError = answer.ok ? '' : errorText(answer.errors);
+      pastRead.error = answer.ok ? '' : errorText(answer.errors);
       await readPast();
     });
   }
@@ -336,31 +317,25 @@
    * range over the chart, to draw over it. */
   let warnedWidth = $state<number | null>(null);
   let overlay = $state<SourceChartResponse | null>(null);
+  const overlaid = new Latest();
   $effect(() => {
     const window = warnedWidth;
     const [from, to] = [rateTimes[0], rateTimes[rateTimes.length - 1]];
-    if (window === null || node.kind !== 'source' || from === undefined) {
-      overlay = null;
-      return;
-    }
-    let current = true;
-    getSourceChart(
-      node.group,
-      node.authorId,
-      from,
-      to + (answer?.bucketMillis ?? 0),
-      undefined,
-      window,
-    )
-      .then((got) => {
-        if (current) overlay = got.ok ? got : null;
-      })
-      .catch(() => {
-        if (current) overlay = null;
-      });
-    return () => {
-      current = false;
-    };
+    void overlaid.ask(
+      async () =>
+        window === null || node.kind !== 'source' || from === undefined
+          ? null
+          : getSourceChart(
+              node.group,
+              node.authorId,
+              from,
+              to + (answer?.bucketMillis ?? 0),
+              undefined,
+              window,
+            ),
+      (got) => (overlay = got?.ok ? got : null),
+      () => (overlay = null),
+    );
   });
 
   /** The overview's figure. A pipeline has no reading of its own, so its figure is the last
@@ -448,11 +423,6 @@
 
   function rate(perSecond: number | undefined): string {
     return perSecond === undefined ? 'no reading' : `${perSecondText(perSecond)} rows/s`;
-  }
-
-  function lagTrend(): string {
-    if (lagClimbing) return 'growing';
-    return reading?.lag === undefined ? '—' : 'not growing';
   }
 
   function intake(): string {
@@ -556,10 +526,10 @@
     />
   </div>
 
-  {#if loading && !answer}
+  {#if stats.running && !answer}
     <p class="dim">Reading&hellip;</p>
-  {:else if loadError}
-    <p class="problem">{loadError}</p>
+  {:else if stats.error}
+    <p class="problem">{stats.error}</p>
   {:else if answer && !answer.ok}
     <ul class="problems">
       {#each answer.errors as e}
@@ -741,8 +711,8 @@
       </section>
     {/if}
   {:else if shown === 'history'}
-    {#if pastError}
-      <p class="problem">{pastError}</p>
+    {#if pastRead.error}
+      <p class="problem">{pastRead.error}</p>
     {:else if !past}
       <p class="dim">Reading&hellip;</p>
     {:else}
@@ -894,7 +864,7 @@
   <Figure
     label="Lag"
     help="{counts.help} {HELP.lag}"
-    note={lagTrend()}
+    note={lagClimbing ? 'growing' : undefined}
     tone={lagClimbing ? 'warn' : undefined}
     >{reading?.lag === undefined ? '—' : count(reading.lag, counts.unit)}</Figure
   >

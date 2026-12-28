@@ -762,12 +762,13 @@ fn resolve_object_op(
         )),
         ObjectOp::Undeclared => {
             let (_, unclaimed) = object_parts(ir);
+            let names: Vec<String> = fields.into_iter().map(|(name, _)| name).collect();
             Ok(Ir::new(
                 DataType::Struct(Vec::new(), true),
                 span,
                 IrKind::Object {
                     fields: Vec::new(),
-                    unclaimed: unclaimed.map(Box::new),
+                    unclaimed: unclaimed.map(|u| Box::new(unclaimed_less(u, &names, span))),
                 },
             ))
         }
@@ -1637,24 +1638,10 @@ fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<I
     }
     // Taking keys out of the unclaimed fields changes no other key, so the column is read as it is.
     let ir = match o.unclaimed {
-        Some(u) if !o.removed.iter().any(|k| *k == *key) => {
-            unclaimed_member(field_ir(u, span, syms), str_ir(&key, span), span)
-        }
+        Some(u) if !o.removed.iter().any(|k| *k == *key) => get_ir(field_ir(u, span, syms), str_ir(&key, span), span),
         _ => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),
     };
     path_under(ir, &tree::child(at, &key), keys, span).map(Some)
-}
-
-/// The value at `key` in `unclaimed`, an open object's unclaimed fields: a variant.
-fn unclaimed_member(unclaimed: Ir, key: Ir, span: Span) -> Ir {
-    Ir::new(
-        DataType::Variant,
-        span,
-        IrKind::ObjectOp {
-            op: ObjectOp::Get,
-            args: vec![unclaimed, key],
-        },
-    )
 }
 
 /// An object's value as its fields, each with what reads it, and its unclaimed fields if it is open.
@@ -1765,18 +1752,17 @@ fn object_ir(
 
 /// The unclaimed fields in `slot`, less the keys `removed` takes out of them (`tree::Object::removed`).
 pub(crate) fn unclaimed_ir(slot: SlotId, removed: &[String], span: Span) -> Ir {
-    let column = Ir::new(DataType::Variant, span, IrKind::Field(slot));
-    if removed.is_empty() {
-        return column;
-    }
-    unclaimed_less(column, removed.iter().map(|k| str_ir(k, span)), span)
+    unclaimed_less(Ir::new(DataType::Variant, span, IrKind::Field(slot)), removed, span)
 }
 
 /// Unclaimed fields `unclaimed` with each of `keys` laid over them as null, which takes it out.
-fn unclaimed_less(unclaimed: Ir, keys: impl Iterator<Item = Ir>, span: Span) -> Ir {
+fn unclaimed_less(unclaimed: Ir, keys: &[String], span: Span) -> Ir {
+    if keys.is_empty() {
+        return unclaimed;
+    }
     let null = Ir::new(DataType::Null, span, IrKind::Literal(Value::Null));
     let layers = std::iter::once(Layer::Spread(unclaimed))
-        .chain(keys.map(|k| Layer::Key(k, null.clone())))
+        .chain(keys.iter().map(|k| Layer::Key(str_ir(k, span), null.clone())))
         .collect();
     Ir::new(DataType::Variant, span, IrKind::Merge(layers))
 }
@@ -1839,7 +1825,7 @@ pub(crate) fn path_under<'k>(
                 ),
                 (None, true) => {
                     let unclaimed = Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(ir)));
-                    unclaimed_member(unclaimed, index, span)
+                    get_ir(unclaimed, index, span)
                 }
                 (None, false) => {
                     let name = tree::child(&receiver, key);

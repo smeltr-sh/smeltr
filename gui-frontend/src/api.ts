@@ -87,15 +87,15 @@ export type TlsDto = {
   /** The certificate it presents, from the list on Admin -> Certificates, by name. A worker presents the newest
    * version. A receiver serves TLS only with one. */
   certificate?: string;
-  /** PEM. What the far end's certificate must chain to; several may follow one another. A receiver admits a sender
-   * by these alone. */
+  /** PEM. What the far end's certificate must chain to; several may follow one another. A receiver also admits a
+   * sender whose own certificate is one of these. */
   trustedAuthorities?: string;
   /** Absent is true: a client trusts the public roots and `trustedAuthorities` both. False trusts `trustedAuthorities` alone. */
   trustPublic?: boolean;
   /** A receiver's: senders it admits by their own certificate, whoever issued it, as RFC 5425 writes a fingerprint,
    * `sha-256:AB:CD:…`. Mirrors `config_file::dto::ServedTlsDto`. */
   senderFingerprints?: string[];
-  /** A receiver's: of the senders `trustedAuthorities` vouch for, only those issued to one of these hosts. */
+  /** A receiver's: it admits only senders whose certificate is issued to one of these hosts. */
   senderNames?: string[];
 };
 
@@ -459,8 +459,8 @@ export interface SqlColumn {
   unique: boolean;
 }
 
-/** What the database plans for a poll: through `indexes`, or a scan of all of `relation`. `rows` is what it
- * expects to read. */
+/** What the database plans for a poll: through `indexes`, or a scan of all of `relation`. `indexes` is empty when the
+ * database reads small tables without an index. `rows` is what it expects to read. */
 export type SqlVerdict =
   | { type: 'indexed'; indexes: string[]; rows: number }
   | { type: 'fullScan'; relation: string; rows: number };
@@ -4508,9 +4508,9 @@ export type WarningReason =
 /** One value of one field of a source's records that sends it rows (`senders::Sender`). */
 export type Sender = { field: string; value: string };
 
-/** The path under a source for it, or for one of its `sender`s, and the query naming the sender. */
+/** The path under a source for it, or for one of its `sender`s, with `query`. */
 function subjectPath(source: string, sender: Sender | undefined, path: string, query = {}): string {
-  const q = new URLSearchParams({ ...(sender ?? {}), ...query });
+  const q = new URLSearchParams(query);
   const at = `/sources/${encodeURIComponent(source)}${sender ? '/senders' : ''}/${path}`;
   return q.size > 0 ? `${at}?${q}` : at;
 }
@@ -4541,7 +4541,7 @@ export function getSourcePast(
   source: string,
   sender?: Sender,
 ): Promise<SourcePastResponse> {
-  return apiJson(inArea(subjectPath(source, sender, 'past'), group));
+  return apiJson(inArea(subjectPath(source, sender, 'past', sender), group));
 }
 
 /** Answers the below normal warning of `group`'s `source`, or of its `sender`, that began at
@@ -4580,12 +4580,13 @@ export function getSourceChart(
   sender?: Sender,
   windowMillis?: number,
 ): Promise<SourceChartResponse> {
-  const span = {
+  const query = {
+    ...sender,
     fromMillis: String(fromMillis),
     toMillis: String(toMillis),
     ...(windowMillis ? { windowMillis: String(windowMillis) } : {}),
   };
-  return apiJson(inArea(subjectPath(source, sender, 'chart', span), group));
+  return apiJson(inArea(subjectPath(source, sender, 'chart', query), group));
 }
 
 /** Picks the preset `group`'s `source` is judged at (`rows`), the one its senders are, or both. */

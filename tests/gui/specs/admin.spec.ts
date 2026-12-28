@@ -445,7 +445,7 @@ test('a receiver names a certificate from the list, and replacing the certificat
   await admin.getByRole('button', { name: /^TLS\b/ }).click();
   const certificate = admin.getByRole('combobox', { name: /^server certificate/ });
   await expect(
-    admin.getByText('With none, traffic is received unencrypted.', { exact: false }),
+    admin.getByText('Without a certificate, traffic is unencrypted.', { exact: false }),
   ).toBeVisible();
   await certificate.selectOption('receiver-tls');
   await expect(admin.getByText(/localhost, 127\.0\.0\.1 · expires/)).toBeVisible();
@@ -696,6 +696,17 @@ test('a webhook added under System → Alerts takes a test, the issues ticked fo
     await expect(admin.getByText(/^Muted until /)).toBeVisible();
     await admin.getByRole('button', { name: 'Unmute' }).click();
     await expect(admin.getByText(/^Muted until /)).toHaveCount(0);
+
+    await admin.getByRole('button', { name: 'Mute…' }).click();
+    const at = new Date(Date.now() + 3 * 86_400_000);
+    at.setHours(9, 0, 0, 0);
+    const local = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}T09:00`;
+    await mute.getByLabel('Mute until').fill(local);
+    await mute.getByRole('button', { name: 'Mute', exact: true }).click();
+    await expect(mute).toBeHidden();
+    expect((await api.get('/api/settings/alerts')).settings.channels[0].mutedUntil).toBe(
+      at.getTime(),
+    );
   } finally {
     await hook.stop();
   }

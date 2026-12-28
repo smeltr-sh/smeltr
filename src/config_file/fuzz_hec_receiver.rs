@@ -257,9 +257,9 @@ fn known(rng: &mut Rng) -> Case {
             fields.insert(key.into(), Value::Array(listed.into_iter().map(|(v, _)| v).collect()));
             pinned |= key == "senderFingerprints";
         }
-        // Hosts narrow what trusted authorities vouch for, so with no authorities the loader refuses them, and a
-        // clean case leaves them out.
-        if fields.contains_key("senderNames") && !vouches {
+        // Hosts narrow whom trusted authorities and fingerprints admit, so with neither the loader refuses them, and
+        // a clean case leaves them out.
+        if fields.contains_key("senderNames") && !vouches && !pinned {
             if clean {
                 fields.remove("senderNames");
             } else {

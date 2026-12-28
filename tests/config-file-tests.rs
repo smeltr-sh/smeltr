@@ -5619,9 +5619,7 @@ fn otlp_receivers_of_different_signals_share_a_port() {
         otlp("b", r#","signal":"traces""#, r#","certificate":"elsewhere""#),
     ]));
     assert!(
-        e.contains(
-            r#"source "b" shares port 4318 with source "a", which serves it; give both the same certificate and trusted authorities"#
-        ),
+        e.contains(r#"source "b" shares port 4318 with source "a", which serves it; give both the same TLS settings"#),
         "{e}"
     );
     let e = refusal(&sources(&[
@@ -6912,7 +6910,7 @@ fn a_receiver_admits_senders_by_fingerprint_and_by_name() {
         r#","senderNames":["host.example.com"],"allowFrom":["10.0.0.0/8"]"#,
     ));
     assert!(
-        e.contains("trusts no authority, so no certificate can match those names"),
+        e.contains("trusts no authority or fingerprint, so it would admit none of them"),
         "{e}"
     );
     let e = refusal(&syslog_tls_config(""));

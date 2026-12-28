@@ -616,7 +616,7 @@ fn gather_or_null(child: &Column, indices: &[u32], missing: &[bool], ctx: &mut C
 }
 
 /// The value an element is compared against: one row of a column, or the one value a constant holds.
-enum Elem<'a> {
+pub(crate) enum Elem<'a> {
     Text(&'a [u8]),
     Bool(bool),
     F64(f64),
@@ -624,7 +624,7 @@ enum Elem<'a> {
 }
 
 /// Row `row` of `value`, or its one value. `None` for a null row, and for a type no element has.
-fn elem_at(value: &Column, row: usize) -> Option<Elem<'_>> {
+pub(crate) fn elem_at(value: &Column, row: usize) -> Option<Elem<'_>> {
     if let Some(s) = value.constant_value() {
         return Some(match s {
             Scalar::Str(t) => Elem::Text(t.as_bytes()),
@@ -732,7 +732,7 @@ pub(crate) fn array_sort(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 
 /// How two elements of one array order. Elements of one array share a type, but for `I64` beside `F64`, which meet
 /// by value.
-fn elem_cmp(a: &Elem<'_>, b: &Elem<'_>) -> std::cmp::Ordering {
+pub(crate) fn elem_cmp(a: &Elem<'_>, b: &Elem<'_>) -> std::cmp::Ordering {
     match (a, b) {
         (Elem::Text(x), Elem::Text(y)) => x.cmp(y),
         (Elem::Bool(x), Elem::Bool(y)) => x.cmp(y),

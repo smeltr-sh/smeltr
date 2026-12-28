@@ -13,7 +13,7 @@
 //! Point it at `POSTGRES_TEST_HOST`. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
 
 use crate::harness::fuzz::{self, Coverage, Rng};
-use crate::harness::{self};
+use crate::harness::{self, fake};
 use crate::live;
 use crate::postgres_live_tests::{COMMITTED, Owner, READER, rows, table_destination, unique};
 
@@ -398,15 +398,12 @@ fn deliver(d: &dyn Destination, batches: &[(u64, &[OwnedRecord])]) -> Result<Vec
     let mut waiting: BTreeMap<u64, &[OwnedRecord]> = BTreeMap::new();
     let mut tries = 0;
     let send = |batch: u64, rows: &[OwnedRecord], refused: &mut Vec<Refusal>| {
-        d.prepare(rows).map_err(|e| e.to_string())?;
-        match d.send(batch, rows) {
-            Ok(at_once) => refused.extend(at_once.into_iter().map(|r| Refusal {
-                batch,
-                doc: r.doc,
-                why: r.reason,
-            })),
-            Err(e) => return Err(format!("batch {batch} was not handed over: {e:?}")),
-        }
+        let at_once = fake::hand_over(d, batch, rows).map_err(|e| format!("batch {batch} was not handed over: {e}"))?;
+        refused.extend(at_once.into_iter().map(|r| Refusal {
+            batch,
+            doc: r.doc,
+            why: r.reason,
+        }));
         Ok::<(), String>(())
     };
     for (batch, rows) in batches {

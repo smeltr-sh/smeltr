@@ -2549,6 +2549,44 @@ fn a_misspelled_preset_field_is_refused() {
     assert_eq!(kept["preset"], "balanced", "{kept}");
 }
 
+/// A script that misspells a query parameter hears of it, rather than being answered as if it had left it out.
+#[test]
+fn a_misspelled_query_parameter_is_refused() {
+    let leader = start("misspelled-query");
+    let op = operator(&leader);
+    for (path, takes) in [
+        ("/api/worker-groups?brunch=main", "It takes `branch`, `deployed`"),
+        (
+            "/api/worker-groups?branch=main&brunch=main",
+            "It takes `branch`, `deployed`",
+        ),
+        ("/api/main/history?brunch=main", "It takes `before`, `limit`"),
+        // Its handler reads the query as two types.
+        (
+            "/api/areas/default/lookups/upload?brunch=main",
+            "It takes `branch`, `delimiter`",
+        ),
+        ("/api/secrets?brunch=main", "It takes no query parameters"),
+    ] {
+        let (status, answer) = match path.contains("upload") {
+            true => leader.post_as(&op, path, serde_json::json!({})),
+            false => leader.get_as(&op.session, path),
+        };
+        assert_eq!(status, 400, "{path}: {answer}");
+        let message = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(
+            message.contains("`brunch`") && message.contains(takes),
+            "{path}: {message}"
+        );
+    }
+    let known = "/api/areas/default/lookups/file?branch=main&path=lookups/none.csv";
+    assert_eq!(leader.get_as(&op.session, known).0, 404);
+    // What a health check or an identity provider adds is its own.
+    assert_eq!(anonymous_get(&leader.base, "/api/health?from=balancer"), 200);
+    // A caller who is not signed in is told that first.
+    assert_eq!(anonymous_get(&leader.base, "/api/worker-groups?brunch=main"), 401);
+}
+
 /// An origin carrying a path or a query can never equal what a browser sends, so accepting it would leave every
 /// login refused with nothing saying why.
 #[test]
@@ -6416,6 +6454,7 @@ fn the_references_examples_are_what_a_leader_answers() {
         id
     };
     let elsewhere = [tls_examples(), git_examples(), fleet_examples()].concat();
+    let document = smeltr::leader::api::openapi();
     let mut answers = std::collections::BTreeMap::new();
     let mut refused = Vec::new();
     for operation in operations {
@@ -6467,7 +6506,7 @@ fn the_references_examples_are_what_a_leader_answers() {
             let session = if method == "DELETE" { captured() } else { running() };
             at = at.replace("{session}", &session);
         }
-        let query = operation["query"].as_str().unwrap_or("branch=rename-logs");
+        let query = operation["query"].as_str().unwrap_or_default();
         let mut body = (!operation["body"].is_null()).then(|| filled(path, &operation["body"]));
         if let Some(capture) = body.as_mut().and_then(|body| body.get_mut("capture")) {
             *capture = captured().into();
@@ -6487,10 +6526,12 @@ fn the_references_examples_are_what_a_leader_answers() {
             _ => query.replace("https%3A%2F%2Fdocs.example.com", &site),
         };
         // An example that names no branch reads main, where the others have saved nothing.
-        let on = if query.contains("branch=") || !path.starts_with("/api/areas/") {
-            ""
-        } else {
+        let takes = document["paths"][path][method.to_lowercase()]["parameters"].as_array();
+        let takes_branch = takes.is_some_and(|takes| takes.iter().any(|one| one["name"] == "branch"));
+        let on = if takes_branch && !query.contains("branch=") {
             "&branch=rename-logs"
+        } else {
+            ""
         };
         let at = format!("{at}?{query}{on}");
         let answers_part = "--cut\r\nContent-Disposition: form-data; name=\"answers\"\r\n\r\n{}\r\n";

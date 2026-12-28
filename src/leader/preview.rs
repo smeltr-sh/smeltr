@@ -8,9 +8,8 @@ use std::sync::Arc;
 
 use crate::config_file::{self, Verdict};
 use crate::core::batch::Batch;
-use crate::core::bits;
 use crate::core::buffer::{self, BufferPool};
-use crate::core::column::{Column, DataType, Validity};
+use crate::core::column::DataType;
 use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::{DestId, FunctionId, Id, SlotId};
@@ -18,6 +17,7 @@ use crate::core::time::DateTime;
 use crate::format::record::RecordView;
 use crate::io::delta::schema;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::ops::arrayops::{elem_at, elem_cmp};
 use crate::plan;
 use crate::plan::compile::{Plan, column_misfit, column_type};
 use crate::plan::config::CompileError;
@@ -1333,7 +1333,21 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>
                 (0..rows).map(|row| now.is_valid(row)).collect()
             }
             None => vec![true; rows],
-            Some(was) => differs(was, now).unwrap_or_else(|| {
+            Some(was)
+                if was.data_type() == now.data_type()
+                    && !matches!(
+                        now.data_type(),
+                        DataType::Null | DataType::Array(_) | DataType::Struct(..) | DataType::Variant
+                    ) =>
+            {
+                (0..rows)
+                    .map(|row| match (elem_at(was, row), elem_at(now, row)) {
+                        (Some(was), Some(now)) => elem_cmp(&was, &now).is_ne(),
+                        (was, now) => was.is_some() != now.is_some(),
+                    })
+                    .collect()
+            }
+            Some(was) => {
                 // Unclaimed fields serialize as an object's own keys, under no name.
                 let place = match name.ends_with('*') {
                     true => tree::Place::Unclaimed(String::new()),
@@ -1344,61 +1358,13 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>
                     RecordView::from_places([(place, now)]),
                 );
                 (0..rows).map(|row| was.row(row) != now.row(row)).collect()
-            }),
+            }
         };
         for (changed, _) in changed.iter_mut().zip(differs).filter(|(_, differs)| *differs) {
             changed.push((name, step));
         }
     }
     Touched { changed, dropped_by }
-}
-
-/// Per row, whether `was` and `now` hold different values, read straight from two columns of one type held row by
-/// row. `None` for any other pair, which only their JSON can compare.
-fn differs(was: &Column, now: &Column) -> Option<Vec<bool>> {
-    fn by_row(a: &Validity, b: &Validity, len: usize, same: impl Fn(usize) -> bool) -> Vec<bool> {
-        (0..len)
-            .map(|row| match (a.is_valid(row), b.is_valid(row)) {
-                (true, true) => !same(row),
-                (a, b) => a != b,
-            })
-            .collect()
-    }
-    let len = now.len();
-    if was.data_type() != now.data_type() {
-        return None;
-    }
-    Some(match now.data_type() {
-        DataType::Bool => {
-            let (a, b) = (was.bool().ok()?, now.bool().ok()?);
-            by_row(a.validity, b.validity, len, |r| {
-                bits::get_row(a.values, r) == bits::get_row(b.values, r)
-            })
-        }
-        DataType::I64 => {
-            let (a, b) = (was.i64().ok()?, now.i64().ok()?);
-            by_row(a.validity, b.validity, len, |r| a.values[r] == b.values[r])
-        }
-        DataType::DateTime => {
-            let (a, b) = (was.datetime().ok()?, now.datetime().ok()?);
-            by_row(a.validity, b.validity, len, |r| a.values[r] == b.values[r])
-        }
-        DataType::Duration => {
-            let (a, b) = (was.duration().ok()?, now.duration().ok()?);
-            by_row(a.validity, b.validity, len, |r| a.values[r] == b.values[r])
-        }
-        DataType::F64 => {
-            let (a, b) = (was.f64().ok()?, now.f64().ok()?);
-            by_row(a.validity, b.validity, len, |r| {
-                a.values[r].to_bits() == b.values[r].to_bits()
-            })
-        }
-        DataType::Str | DataType::Bytes => {
-            let (a, b) = (was.var().ok()?, now.var().ok()?);
-            by_row(a.validity, b.validity, len, |r| a.get(r) == b.get(r))
-        }
-        _ => return None,
-    })
 }
 
 /// `touched` written onto `rows`, each name spread over the leaves of the row at it as the editor names them, and each
@@ -2194,6 +2160,46 @@ mod tests {
             (&json["x"], &json["__live"]),
             (&serde_json::json!(1), &serde_json::json!(false))
         );
+    }
+
+    #[test]
+    fn a_step_marks_a_field_of_any_type_only_on_the_rows_it_changed() {
+        let fields = [
+            ("flag", "_raw == \"a\"", "!flag"),
+            ("count", "length(_raw)", "count + 1"),
+            ("ratio", "length(_raw) * 1.5", "ratio + 1.0"),
+            ("sign", "length(_raw) * 0.0", "-sign"),
+            ("text", "_raw + \"x\"", "text + \"y\""),
+            (
+                "time",
+                "parseTime(\"2026-01-0\" + toString(length(_raw)) + \"T00:00:00Z\")",
+                "time + duration(1, \"d\")",
+            ),
+            ("span", "duration(length(_raw), \"s\")", "span + duration(1, \"s\")"),
+            ("list", "[_raw]", "[_raw, _raw]"),
+        ];
+        for (name, first, other) in fields {
+            let step = |id: &str, body: String| serde_json::json!({"id": id, "type": "code", "body": body}).to_string();
+            let steps = [
+                step("made", format!("{name} = {first};")),
+                step("same", format!("{name} = _raw == \"b\" ? {name} : {name};")),
+                step("other", format!("{name} = _raw == \"b\" ? {other} : {name};")),
+            ];
+            let rows = attributed(&steps.join(","), &["a", "b"]).rows;
+            let marked = |row: usize| {
+                rows[row]
+                    .steps
+                    .as_ref()
+                    .and_then(|s| s.get(name))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            assert_eq!(
+                (marked(0), marked(1)),
+                (vec!["made".into()], vec!["made".into(), "other".into()]),
+                "{name}"
+            );
+        }
     }
 
     /// A pipeline's own `__live` is compared with what it held before, as any field is, and never with the pipeline's

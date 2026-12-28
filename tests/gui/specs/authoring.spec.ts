@@ -1617,6 +1617,40 @@ test('A1: a source with no route is routed from the map, its pipeline made from 
   expect(made.steps[0].declared ?? []).toEqual([]);
 });
 
+test('a backlog says that it is growing only while the leader warns of it', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/default/pipelines/keep${ON}`, { id: 'keep', name: 'keep', steps: [] });
+  await api.put(`/api/areas/default/sources-and-routes${ON}`, {
+    sources: [{ id: 'orders', type: 'kafka', brokers: '127.0.0.1:9', topics: ['t'], groupId: 'g' }],
+    routes: [{ id: 'r', source: 'orders', pipeline: 'keep', deliver: [] }],
+  });
+  const warnings: object[] = [];
+  await admin.route('**/api/map/measurements*', async (route) => {
+    const answer = await (await route.fetch()).json();
+    answer.nodes = [{ group: 'default', kind: 'source', id: 'orders', lag: 1200, warnings }];
+    await route.fulfill({ json: answer });
+  });
+  await goto(admin, leader, '#/map?group=default&kind=source&id=orders&panel=backlog');
+  const panel = admin.getByRole('complementary', { name: 'orders' });
+  await expect(panel.getByText('1,200 records')).toBeVisible();
+  await expect(panel.getByText('growing')).toHaveCount(0);
+
+  warnings.push({
+    condition: 'lagClimbing',
+    severity: 'warning',
+    subjectKind: 'source',
+    subjectId: 'orders',
+    group: 'default',
+    sinceMillis: null,
+    message: 'the lag climbs',
+  });
+  await admin.reload();
+  await expect(panel.getByText('growing', { exact: true })).toBeVisible();
+});
+
 test("the map lists a worker group's errors above its drawing", async ({ admin, leader, api }) => {
   await api.put(`/api/areas/default/sources-and-routes${ON}`, {
     sources: [
@@ -1665,6 +1699,7 @@ test('A1: a capture of a Kafka source starts where it is asked to', async ({
   const from = dialog.getByLabel(/^from/);
   const chosen = await from.inputValue();
   await from.fill('');
+  await from.blur();
   await expect(from, 'a cleared time shows the time still sent').toHaveValue(chosen);
   await admin.screenshot({ path: test.info().outputPath('capture-start-cleared-time.png') });
   await dialog.getByRole('combobox', { name: /^Start at/ }).selectOption('earliest');
@@ -4344,6 +4379,46 @@ test('E8: a Kafka source is moved to now by changing its start, and the page say
       'Deploying this moves the source to the new position, so records are skipped or read again.',
     ),
   ).toHaveCount(0);
+});
+
+test.describe('in New York', () => {
+  test.use({ timezoneId: 'America/New_York' });
+
+  // E8, read again a range of time. The picker is in the browser's zone, and says so.
+  test('E8: a Kafka source is given a start and a stop typed in local time, shown in UTC beside each', async ({
+    admin,
+    leader,
+    api,
+  }) => {
+    await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+      sources: [{ id: 'orders', type: 'kafka', brokers: '127.0.0.1:9', topics: ['orders'] }],
+    });
+    await goto(admin, leader, '#/build/sources');
+    await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
+    await openSettings(admin, 'orders');
+    await admin.getByRole('combobox', { name: /^start at/ }).selectOption('timestamp');
+    const from = admin.getByLabel(/^from/);
+    // Typed a key at a time, as a person does: the year passes through 0002 on its way to 2026.
+    await from.press('Home');
+    await from.pressSequentially('12012026');
+    await from.press('Tab');
+    await from.pressSequentially('0900AM');
+    await expect(from).toHaveValue('2026-12-01T09:00');
+    await expect(from).toHaveAccessibleDescription('UTC-5 · 14:00 UTC');
+    await admin.getByRole('combobox', { name: /^stop at/ }).selectOption('timestamp');
+    const until = admin.getByLabel(/^until/);
+    await until.fill('2026-12-01T21:00');
+    await expect(until).toHaveAccessibleDescription('UTC-5 · Dec 2, 02:00 UTC');
+    // Left cleared, it goes back to the time it holds.
+    await until.fill('');
+    await until.blur();
+    await expect(until).toHaveValue('2026-12-01T21:00');
+    await saveAndWait(admin);
+
+    const [source] = (await api.get(`/api/areas/shared${ON}`)).config.sources;
+    expect(source.start).toEqual({ type: 'timestamp', millis: Date.UTC(2026, 11, 1, 14) });
+    expect(source.stop).toEqual({ type: 'timestamp', millis: Date.UTC(2026, 11, 2, 2) });
+  });
 });
 
 test('A10: an S3 source that lists its bucket is added from its form and saved as the leader accepts it', async ({

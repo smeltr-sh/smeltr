@@ -6,6 +6,7 @@
   Run has answered. The statement smeltr runs is the leader's, built as a poll builds it.
 -->
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import Button, { BUSY } from './Button.svelte';
   import { unreported } from './errors.svelte';
   import Field from './Field.svelte';
@@ -62,14 +63,15 @@
   // The statement follows every edit. Asked again once typing pauses, and an answer that arrives after a later
   // question is dropped.
   let statements: SqlStatementsResult | null = $state(null);
-  let asked = 0;
+  const composing = new Latest();
   $effect(() => {
     const body = JSON.stringify(source);
-    const at = ++asked;
     const timer = setTimeout(() => {
-      sqlStatement(JSON.parse(body) as SourceDto)
-        .then((res) => at === asked && (statements = res))
-        .catch(() => at === asked && (statements = null));
+      void composing.ask(
+        () => sqlStatement(JSON.parse(body) as SourceDto),
+        (res) => (statements = res),
+        () => (statements = null),
+      );
     }, 300);
     return () => clearTimeout(timer);
   });
@@ -516,6 +518,11 @@
     {#if !checked || !ran?.verdict}
       <p class="banner">
         This poll is not checked yet. Run again checks its plan and shows what it would read.
+      </p>
+    {:else if ran.verdict.type === 'indexed' && ran.verdict.indexes.length === 0}
+      <p class="banner good">
+        Each poll reads the table in full; this is fine for small tables. If the table grows, add an
+        index.
       </p>
     {:else if ran.verdict.type === 'indexed'}
       <p class="banner good">

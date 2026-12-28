@@ -1,18 +1,17 @@
-//! Whom a receiver admits by a sender's certificate (RFC 5425, 5): one it names by its fingerprint, whoever issued
-//! it, or one that chains to its authorities and, when it names hosts, was issued to one of them. A sender it refuses
-//! is refused in the handshake, with an alert.
+//! Whom a receiver admits by a sender's certificate (RFC 5425, 5). A refused sender gets an alert in the
+//! handshake.
 //!
 //! ```mermaid
 //! flowchart TD
-//!   C[a sender's certificate] --> F{its fingerprint is named}
-//!   F -->|yes| A[admitted]
+//!   C[a sender's certificate] --> F{the receiver names it,<br/>by fingerprint or whole}
+//!   F -->|yes| D{its dates hold}
 //!   F -->|no| V{it chains to the authorities}
-//!   V -->|no| R[refused]
-//!   V -->|yes| N{the receiver names hosts}
-//!   N -->|no| A
-//!   N -->|yes| M{the certificate names one}
-//!   M -->|yes| A
-//!   M -->|no| R
+//!   D -->|no| R[refused]
+//!   V -->|no| R
+//!   D -->|yes| N{it is issued to a sender name,<br/>if the receiver has any}
+//!   V -->|yes| N
+//!   N -->|yes| A[admitted]
+//!   N -->|no| R
 //! ```
 
 use std::fmt;
@@ -160,38 +159,50 @@ fn hosts(der: &[u8]) -> Vec<String> {
 /// What checks a sender's certificate: `authorities` for one that chains to them, and `senders` for the rest. `Err`
 /// says why it cannot be built.
 pub(crate) fn verifier(
-    authorities: Option<RootCertStore>,
+    authorities: &[CertificateDer<'static>],
     senders: &Senders,
     provider: Arc<CryptoProvider>,
 ) -> Result<Arc<dyn ClientCertVerifier>, String> {
-    let chained = authorities
-        .map(|roots| {
-            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .transpose()?;
-    if senders.fingerprints.is_empty()
-        && senders.names.is_empty()
-        && let Some(chained) = chained
-    {
-        return Ok(chained);
+    let mut roots = RootCertStore::empty();
+    for authority in authorities {
+        roots.add(authority.clone()).map_err(|e| e.to_string())?;
     }
+    let chained = (!roots.is_empty())
+        .then(|| rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build())
+        .transpose()
+        .map_err(|e| e.to_string())?;
     Ok(Arc::new(SenderVerifier {
-        fingerprints: senders.fingerprints.clone(),
-        names: senders.names.clone(),
+        senders: senders.clone(),
         chained,
         algorithms: provider.signature_verification_algorithms,
     }))
 }
 
-/// A sender's certificate checked as the module says.
+/// A sender's certificate checked as the module says, `chained` checking one that is not named.
 #[derive(Debug)]
 struct SenderVerifier {
-    fingerprints: Vec<Fingerprint>,
-    names: Vec<String>,
+    senders: Senders,
     chained: Option<Arc<dyn ClientCertVerifier>>,
     algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl SenderVerifier {
+    /// Whether the receiver names `der` itself. `Err` when it does and `now` is outside its dates.
+    fn is_named(&self, der: &CertificateDer<'_>, now: UnixTime) -> Result<bool, Error> {
+        if !self.senders.fingerprints.iter().any(|f| f.is_of(der)) {
+            return Ok(false);
+        }
+        let (_, certificate) =
+            x509_parser::parse_x509_certificate(der).map_err(|_| Error::from(CertificateError::BadEncoding))?;
+        let (now, validity) = (i128::from(now.as_secs()), certificate.validity());
+        if now < i128::from(validity.not_before.timestamp()) {
+            return Err(CertificateError::NotValidYet.into());
+        }
+        if now > i128::from(validity.not_after.timestamp()) {
+            return Err(CertificateError::Expired.into());
+        }
+        Ok(true)
+    }
 }
 
 /// The alert a refused sender is sent: access_denied.
@@ -201,11 +212,8 @@ fn refused() -> Error {
 
 impl ClientCertVerifier for SenderVerifier {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        // A sender named by its fingerprint may be issued by anyone, so the authorities are no hint to it.
-        match (&self.chained, self.fingerprints.is_empty()) {
-            (Some(chained), true) => chained.root_hint_subjects(),
-            _ => &[],
-        }
+        // A certificate the receiver names may have any issuer, so the authorities are no hint to a sender.
+        &[]
     }
 
     fn verify_client_cert(
@@ -214,18 +222,13 @@ impl ClientCertVerifier for SenderVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        if self.fingerprints.iter().any(|f| f.is_of(end_entity)) {
-            return Ok(ClientCertVerified::assertion());
+        if !self.is_named(end_entity, now)? {
+            let chained = self.chained.as_ref().ok_or_else(refused)?;
+            chained.verify_client_cert(end_entity, intermediates, now)?;
         }
-        let chained = self.chained.as_ref().ok_or_else(refused)?;
-        let verified = chained.verify_client_cert(end_entity, intermediates, now)?;
-        let named = || {
-            hosts(end_entity)
-                .iter()
-                .any(|n| self.names.iter().any(|h| matches(h, n)))
-        };
-        match self.names.is_empty() || named() {
-            true => Ok(verified),
+        let issued_to = |name: &String| hosts(end_entity).iter().any(|host| matches(name, host));
+        match self.senders.names.is_empty() || self.senders.names.iter().any(issued_to) {
+            true => Ok(ClientCertVerified::assertion()),
             false => Err(refused()),
         }
     }
@@ -303,5 +306,81 @@ mod tests {
         for host in ["", "a..b", "-a.b", "a.*.b", "*", "a b", "a.b.", &"a".repeat(64)] {
             assert!(!is_host(host), "{host}");
         }
+    }
+
+    /// Seconds since the epoch at the first instant of `year`.
+    fn at(year: i32) -> UnixTime {
+        let secs = rcgen::date_time_ymd(year, 1, 1).unix_timestamp();
+        UnixTime::since_unix_epoch(std::time::Duration::from_secs(secs.try_into().unwrap()))
+    }
+
+    /// A certificate for `sender.test`, valid from 2020 to 2030, marked an authority or not, and issued by itself or by
+    /// `issuer`.
+    fn certificate(authority: bool, issuer: Option<&rcgen::Issuer<'_, rcgen::KeyPair>>) -> CertificateDer<'static> {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["sender.test".to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+        if authority {
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        }
+        match issuer {
+            Some(issuer) => params.signed_by(&key, issuer),
+            None => params.self_signed(&key),
+        }
+        .unwrap()
+        .der()
+        .clone()
+    }
+
+    /// Every shape a sender's own certificate takes: self-signed, self-signed and marked an authority, and issued by an
+    /// authority the receiver does not hold.
+    fn own_certificates() -> [CertificateDer<'static>; 3] {
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let issuer = rcgen::Issuer::new(params, rcgen::KeyPair::generate().unwrap());
+        [
+            certificate(false, None),
+            certificate(true, None),
+            certificate(false, Some(&issuer)),
+        ]
+    }
+
+    fn naming(der: &CertificateDer<'_>, names: &[&str]) -> Senders {
+        Senders {
+            fingerprints: vec![Fingerprint::of(Hash::Sha256, der)],
+            names: names.iter().map(|n| n.to_string()).collect(),
+        }
+    }
+
+    fn provider() -> Arc<CryptoProvider> {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
+
+    const EXPIRED: Error = Error::InvalidCertificate(CertificateError::Expired);
+    const NOT_YET: Error = Error::InvalidCertificate(CertificateError::NotValidYet);
+
+    #[test]
+    fn a_named_sender_is_admitted_within_its_dates_and_under_a_sender_name() {
+        let stranger = certificate(false, None);
+        for der in own_certificates() {
+            let verify = |names: &[&str], der_shown: &CertificateDer<'_>, year| {
+                let checks = verifier(&[], &naming(&der, names), provider()).unwrap();
+                checks.verify_client_cert(der_shown, &[], at(year)).map(|_| ())
+            };
+            assert_eq!(verify(&[], &der, 2025), Ok(()));
+            assert_eq!(verify(&["*.test"], &der, 2025), Ok(()));
+            assert_eq!(verify(&["other.test"], &der, 2025), Err(refused()));
+            assert_eq!(verify(&[], &der, 2031), Err(EXPIRED));
+            assert_eq!(verify(&[], &der, 2019), Err(NOT_YET));
+            assert_eq!(verify(&[], &stranger, 2025), Err(refused()));
+        }
+    }
+
+    #[test]
+    fn a_sender_is_told_of_no_issuer() {
+        let [_, authority, _] = own_certificates();
+        let checks = verifier(std::slice::from_ref(&authority), &Senders::default(), provider()).unwrap();
+        assert!(checks.root_hint_subjects().is_empty());
     }
 }

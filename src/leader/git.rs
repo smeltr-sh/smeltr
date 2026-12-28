@@ -2352,9 +2352,10 @@ mod tests {
         assert_eq!(read_on(&data, "work", path).unwrap(), work);
     }
 
-    /// Edits to different fields of one object that git merges as text stay merged.
+    /// Git merges these edits cleanly, but an object both sides changed is the author's choice, whichever fields they
+    /// changed.
     #[test]
-    fn edits_git_merges_are_no_conflict() {
+    fn an_object_both_sides_changed_is_the_authors_choice() {
         let data = temp_dir("fields-merge");
         let path = "shared/sources.json";
         save(
@@ -2385,11 +2386,13 @@ mod tests {
             "main",
         );
 
-        brought_current(&data, "work").unwrap();
-        assert_eq!(
-            read_on(&data, "work", path).as_deref(),
-            Some("[\n  {\n    \"id\": \"a\",\n    \"x\": 1,\n    \"pad\": 0,\n    \"y\": 2\n  }\n]")
-        );
+        let conflicts = conflicts_of(&data);
+        let asked: Vec<(&str, Option<&str>)> = conflicts
+            .conflicts
+            .iter()
+            .map(|c| (c.path.as_str(), c.id.as_deref()))
+            .collect();
+        assert_eq!(asked, [(path, Some("a"))]);
     }
 
     /// A section of a group the branch deleted is the author's choice, never rebuilt from the other side's objects.
