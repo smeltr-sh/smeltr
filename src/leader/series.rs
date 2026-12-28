@@ -689,37 +689,6 @@ const HELD_POINTS: &str = "PRAGMA temp_store = MEMORY;
      ) WITHOUT ROWID;
      CREATE TEMP VIEW points AS SELECT * FROM series_points UNION ALL SELECT * FROM held_points;";
 
-/// [`RegistryStore::series_since`] on a connection the caller holds.
-fn series_since_on(
-    conn: &Connection,
-    metric: &str,
-    tier: Tier,
-    since_ms: i64,
-) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
-    // A CROSS JOIN makes SQLite read the metric's series by index and then each one's points by primary key, which is
-    // the order wanted. A plain JOIN lets it start from the tier's points of every metric and sort what is left.
-    let mut stmt = conn.prepare(
-        "SELECT s.labels_json, p.bucket_ms, p.value FROM series s CROSS JOIN points p ON p.series_id = s.id \
-         WHERE p.tier = ?1 AND s.metric = ?2 AND p.bucket_ms >= ?3 ORDER BY s.labels_json, p.bucket_ms",
-    )?;
-    let rows: Vec<(String, i64, f64)> = stmt
-        .query_map(params![tier.code(), metric, since_ms], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-
-    // Grouping by a linear scan rather than a map: the query is already ordered by `labels_json`, so each
-    // subject's rows arrive together.
-    let mut out: Vec<(String, SubjectPoints)> = Vec::new();
-    for (subject_key, bucket_ms, value) in rows {
-        match out.last_mut() {
-            Some((key, points)) if *key == subject_key => points.push((bucket_ms, value)),
-            _ => out.push((subject_key, vec![(bucket_ms, value)])),
-        }
-    }
-    Ok(out)
-}
-
 const INSERT_LATEST: &str = "INSERT OR REPLACE INTO latest_state
      (worker_id, thread_id, report_json, stop_after_unreachable_secs, commit_sha, smeltr_version,
       supervising_json, authority_expires_ms, stopped_at_ms, last_seen_ms, release)
@@ -1155,23 +1124,49 @@ impl RegistryStore {
         tier: Tier,
         since_ms: i64,
     ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
-        let conn = self.conn.lock();
-        series_since_on(&conn, metric, tier, since_ms)
+        let mut out = Vec::new();
+        self.each_series(metric, &[tier], since_ms, |subject_key, points| {
+            out.push((subject_key, points));
+        })?;
+        Ok(out)
     }
 
-    /// [`RegistryStore::series_since`] at each of `tiers`, read together: [`RegistryStore::maintain`] cannot move a
-    /// bucket from one tier to the next between them, which would count it in both.
-    pub fn series_since_at(
+    /// Gives `each` every subject of `metric` with a point at or after `since_ms`, one at a time, with its points at
+    /// `tiers`, so only one subject's points are in memory at once. A subject's tiers are read together:
+    /// [`RegistryStore::maintain`] cannot move a bucket from one to the next between them, which would count it in both.
+    /// The store is unlocked between subjects, so a heartbeat does not wait for the whole read.
+    pub(crate) fn each_series(
         &self,
         metric: &str,
         tiers: &[Tier],
         since_ms: i64,
-    ) -> Result<Vec<Vec<(String, SubjectPoints)>>, StoreError> {
-        let conn = self.conn.lock();
-        tiers
-            .iter()
-            .map(|tier| series_since_on(&conn, metric, *tier, since_ms))
-            .collect()
+        mut each: impl FnMut(String, SubjectPoints),
+    ) -> Result<(), StoreError> {
+        let series: Vec<(i64, String)> = {
+            let conn = self.conn.lock();
+            conn.prepare_cached("SELECT id, labels_json FROM series WHERE metric = ?1 ORDER BY labels_json")?
+                .query_map([metric], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, subject_key) in series {
+            let mut points = SubjectPoints::new();
+            {
+                let conn = self.conn.lock();
+                let mut read = conn.prepare_cached(
+                    "SELECT bucket_ms, value FROM points WHERE series_id = ?1 AND tier = ?2 AND bucket_ms >= ?3 \
+                     ORDER BY bucket_ms",
+                )?;
+                for tier in tiers {
+                    for point in read.query_map(params![id, tier.code(), since_ms], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                        points.push(point?);
+                    }
+                }
+            }
+            if !points.is_empty() {
+                each(subject_key, points);
+            }
+        }
+        Ok(())
     }
 
     /// Every subject of `metric` with a point at or after `since_ms`, each point keyed by its start, `point_ms` wide,
@@ -1191,42 +1186,39 @@ impl RegistryStore {
             since_ms,
             until_ms: i64::MAX,
         };
-        self.series_at_from(metric, points)
+        self.series_at_from(metric, points, |points| points)
     }
 
     /// [`RegistryStore::series_at`] over `points`. `points`' `offset_ms` starts a day at a reader's midnight rather
     /// than UTC's. Buckets from `until_ms` on are left out before they are added into a point, so a window ending
     /// mid-day ends its last point there too.
-    fn series_at_from(&self, metric: &str, points: Points) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
+    fn series_at_from(
+        &self,
+        metric: &str,
+        points: Points,
+        merged: impl Fn(SubjectPoints) -> SubjectPoints,
+    ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
         let Points {
             point_ms,
             offset_ms,
             since_ms,
             until_ms,
         } = points;
-        let mut by_subject: BTreeMap<String, SubjectPoints> = BTreeMap::new();
-        for (subject_key, points) in self
-            .series_since_at(metric, Tier::within_from(point_ms, offset_ms).and_finer(), since_ms)?
-            .into_iter()
-            .flatten()
-        {
-            let of = by_subject.entry(subject_key).or_default();
-            of.extend(
-                points
-                    .into_iter()
-                    .filter(|(at, _)| *at < until_ms)
-                    .map(|(at, value)| ((at - offset_ms).div_euclid(point_ms) * point_ms + offset_ms, value))
-                    .filter(|(at, _)| *at >= since_ms),
-            );
-        }
-        Ok(by_subject
-            .into_iter()
-            .filter(|(_, points)| !points.is_empty())
-            .map(|(subject_key, mut points)| {
+        let mut out = Vec::new();
+        let tiers = Tier::within_from(point_ms, offset_ms).and_finer();
+        self.each_series(metric, tiers, since_ms, |subject_key, points| {
+            let mut points: SubjectPoints = points
+                .into_iter()
+                .filter(|(at, _)| *at < until_ms)
+                .map(|(at, value)| ((at - offset_ms).div_euclid(point_ms) * point_ms + offset_ms, value))
+                .filter(|(at, _)| *at >= since_ms)
+                .collect();
+            if !points.is_empty() {
                 points.sort_by_key(|(at, _)| *at);
-                (subject_key, points)
-            })
-            .collect())
+                out.push((subject_key, merged(points)));
+            }
+        })?;
+        Ok(out)
     }
 
     /// [`RegistryStore::points_from`] up to now, asked of the store at most once per ten-second bucket of `now_ms`
@@ -1291,20 +1283,16 @@ impl RegistryStore {
         points: Points,
     ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
         let merge: fn(f64, f64) -> f64 = if counter { |sum, value| sum + value } else { f64::max };
-        Ok(self
-            .series_at_from(metric, points)?
-            .into_iter()
-            .map(|(subject_key, points)| {
-                let mut merged: SubjectPoints = Vec::new();
-                for (at, value) in points {
-                    match merged.last_mut() {
-                        Some((bucket, held)) if *bucket == at => *held = merge(*held, value),
-                        _ => merged.push((at, value)),
-                    }
+        self.series_at_from(metric, points, |points| {
+            let mut merged = SubjectPoints::new();
+            for (at, value) in points {
+                match merged.last_mut() {
+                    Some((bucket, held)) if *bucket == at => *held = merge(*held, value),
+                    _ => merged.push((at, value)),
                 }
-                (subject_key, merged)
-            })
-            .collect())
+            }
+            merged
+        })
     }
 
     /// Whether `metric` is a counter, or `None` when the store holds no series of it.
@@ -2174,6 +2162,84 @@ mod tests {
         assert_eq!(
             store.points("smeltr_source_lag", "k", Tier::OneMinute).unwrap(),
             vec![(coarse_bucket, 9.0)]
+        );
+    }
+
+    /// `maintain` runs while subjects are read, and never between one subject's tiers: each subject is given once, with
+    /// each of its rows in one tier.
+    #[test]
+    fn each_series_counts_every_row_once_while_maintain_moves_its_buckets() {
+        const SUBJECTS: i64 = 20;
+        const BUCKETS: i64 = 200;
+        const READERS: usize = 3;
+        let store = memory_store();
+        let ten = Tier::TenSeconds.bucket_ms();
+        for subject in 0..SUBJECTS {
+            for bucket in 0..BUCKETS {
+                store
+                    .record_delta("smeltr_rows_polled_total", &format!("k{subject:02}"), bucket * ten, 1.0)
+                    .unwrap();
+            }
+        }
+        let expected: Vec<(String, f64)> = (0..SUBJECTS).map(|s| (format!("k{s:02}"), BUCKETS as f64)).collect();
+        let read = || {
+            let mut out = Vec::new();
+            store
+                .each_series(
+                    "smeltr_rows_polled_total",
+                    Tier::FiveMinutes.and_finer(),
+                    0,
+                    |key, points| {
+                        out.push((key, points.iter().map(|(_, rows)| rows).sum::<f64>()));
+                    },
+                )
+                .unwrap();
+            out
+        };
+        // Each step starts the reads and the move of one bucket together, so the move lands amid the reads.
+        let step = std::sync::Barrier::new(READERS + 1);
+        std::thread::scope(|scope| {
+            for _ in 0..READERS {
+                scope.spawn(|| {
+                    let wrong = (0..BUCKETS).filter(|_| {
+                        step.wait();
+                        read() != expected
+                    });
+                    assert_eq!(wrong.count(), 0, "reads that counted a row twice, or not at all");
+                });
+            }
+            for bucket in 1..=BUCKETS {
+                step.wait();
+                store.maintain(Tier::TenSeconds.retention_ms() + bucket * ten).unwrap();
+            }
+        });
+        assert_eq!(read(), expected);
+        assert_eq!(
+            store
+                .points("smeltr_rows_polled_total", "k00", Tier::TenSeconds)
+                .unwrap(),
+            vec![],
+            "every bucket moved while it was read"
+        );
+    }
+
+    /// The store is unlocked while a subject is handled, so a heartbeat does not wait for the rest of the read.
+    #[test]
+    fn each_series_leaves_the_store_unlocked_between_subjects() {
+        let store = memory_store();
+        for key in ["a", "b"] {
+            store.record_delta("smeltr_rows_polled_total", key, 0, 1.0).unwrap();
+        }
+        let mut given = Vec::new();
+        store
+            .each_series("smeltr_rows_polled_total", &[Tier::TenSeconds], 0, |key, points| {
+                store.record_delta("smeltr_rows_polled_total", "b", 0, 2.0).unwrap();
+                given.push((key, points));
+            })
+            .unwrap();
+        assert_eq!(
+            given,
+            vec![("a".to_string(), vec![(0, 1.0)]), ("b".to_string(), vec![(0, 3.0)])]
         );
     }
 
