@@ -17,6 +17,7 @@
     newLabel,
     onnew,
     onpick,
+    repicks = false,
     label,
     invalid = false,
     disabled = false,
@@ -40,6 +41,7 @@
     newLabel?: string;
     onnew?: () => void;
     onpick: (v: string) => void;
+    repicks?: boolean;
     /** The picker's name, for a screen reader, where no field label names it. */
     label?: string;
     /** Marks the picker when its value would make the save fail. */
@@ -101,7 +103,7 @@
     onpick={(c) => {
       query = shown;
       if (c.value === NEW) onnew?.();
-      else if (c.value !== value) {
+      else if (repicks || c.value !== value) {
         onpick(c.value);
         // As a select does, so the field around it drops an error the pick answers.
         root?.dispatchEvent(new Event('change', { bubbles: true }));

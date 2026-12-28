@@ -115,6 +115,7 @@
     newLabel="+ New secret…"
     onnew={isAdministrator() ? () => (adding = true) : undefined}
     onpick={choose}
+    repicks
     label="{label} source"
     empty="no secrets yet: an administrator adds them"
   />
