@@ -2119,13 +2119,15 @@ impl Unacknowledged {
     }
 }
 
-/// The numbers of the records in `bodies`, in order, each once.
-fn numbers(bodies: &smeltr::sync::Mutex<Vec<String>>) -> std::collections::BTreeSet<usize> {
+/// The numbers of the records in `bodies`, in order, each as often as it arrived.
+fn numbers(bodies: &smeltr::sync::Mutex<Vec<String>>) -> Vec<usize> {
     let bodies = bodies.lock();
-    (bodies.iter())
+    let mut numbers: Vec<usize> = (bodies.iter())
         .flat_map(|body| body.split("rec-").skip(1))
         .filter_map(|record| record.split("-end").next()?.parse().ok())
-        .collect()
+        .collect();
+    numbers.sort_unstable();
+    numbers
 }
 
 /// How long a runtime is given to read what a test sent it and find its destination takes none of it.
@@ -2133,7 +2135,7 @@ const BLOCKS_WITHIN: Duration = Duration::from_secs(5);
 
 /// Sends `most` records to a receiver whose destination `blocked` takes none, deploys one that does, and returns how
 /// many were sent and which of them arrived.
-fn sent_through_a_redeploy(name: &str, blocked: &str, most: usize) -> (usize, std::collections::BTreeSet<usize>) {
+fn sent_through_a_redeploy(name: &str, blocked: &str, most: usize) -> (usize, Vec<usize>) {
     let receiver = Unacknowledged::start(name, blocked);
     let (good, bodies) = collector("127.0.0.1");
     let mut sent = 0;

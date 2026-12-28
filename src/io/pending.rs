@@ -63,6 +63,10 @@ impl<K: Ord + Copy, C> Pending<K, C> {
         });
     }
 
+    pub fn is_open(&self, key: K) -> bool {
+        self.pieces.contains_key(&key)
+    }
+
     /// What `key` carries, while it is open.
     pub fn get_mut(&mut self, key: K) -> Option<&mut C> {
         self.pieces.get_mut(&key).map(|p| &mut p.carries)

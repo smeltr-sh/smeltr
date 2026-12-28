@@ -134,10 +134,11 @@ pub(crate) fn open(
     saved: Saved,
 ) -> Result<Box<dyn Source>, IoError> {
     let shared = Shared::opened(config, bank, saved);
-    let source = serve(config, tls, secrets, shared.clone())?;
-    // Only once it serves: a receiver whose address is taken is opened again, and reads the file then.
+    // Before it serves, so that new requests queue behind the saved ones and see that the saved ones already use their
+    // memory.
     shared.take_back();
-    Ok(source)
+    // The next try to open it reads the file again.
+    serve(config, tls, secrets, shared.clone()).inspect_err(|_| shared.save())
 }
 
 /// Serves `config`'s address, filling the inbox of `shared`.
@@ -748,8 +749,9 @@ struct Inbox {
     answers: Pending<u64, Answer>,
     /// Each request answered on receipt, until it is delivered: this worker's is the only copy.
     receipts: Pending<u64, Receipt>,
-    /// What each batch in flight has whose sender waits for no answer: this worker's are the only copy.
-    unanswered: HashMap<BatchId, Unanswered>,
+    /// For each batch in flight, the request key of each record whose sender waits for no answer. This worker has the
+    /// only copy of those records.
+    unanswered: HashMap<BatchId, Vec<u64>>,
     /// The `ackId`s a HEC receiver has given.
     acks: hec::Acks,
     blocked: bool,
@@ -777,13 +779,17 @@ impl Inbox {
     fn let_go_of_copies(&mut self, account: &MemoryAccount) {
         while account.spare_wanted()
             && let Some((key, receipt)) = self.receipts.oldest()
-            && let Some((batch, _)) = &receipt.taken
+            && receipt.taken.is_some()
         {
-            if let Some(unanswered) = self.unanswered.get_mut(batch) {
-                unanswered.unsaved += receipt.copy.len() as u64;
-            }
             self.receipts.remove(key);
         }
+    }
+
+    /// How many records in flight are lost at a stop: their senders wait for no answer, and their requests have no
+    /// copy.
+    fn uncopied(&self) -> usize {
+        let in_flight = self.unanswered.values().flatten();
+        in_flight.filter(|key| !self.receipts.is_open(**key)).count()
     }
 
     /// Queues a request. `answer` hears when it is delivered, if anyone waits for it. When whoever takes from the inbox
@@ -814,21 +820,13 @@ struct Request {
     key: u64,
 }
 
-/// The records of one batch whose sender waits for no answer.
-#[derive(Default)]
-struct Unanswered {
-    records: u64,
-    /// The records of each request that ended in this batch and whose receipt was dropped: a stop cannot save them.
-    unsaved: u64,
-}
-
 /// A request answered on receipt. When it leaves the queue and the bank has no spare room for its copy, its receipt is
 /// dropped.
 struct Receipt {
     /// Its records, to save if the receiver stops before they are delivered.
     copy: Arc<RecordChunk>,
-    /// The batch in which its last record left the queue, and the memory the copy uses from then on.
-    taken: Option<(BatchId, SpareGrant)>,
+    /// The memory the copy uses once its last record has left the queue.
+    taken: Option<SpareGrant>,
 }
 
 /// What a kept copy uses beyond its chunk: the chunk's own allocations, its receipt and its place in each
@@ -1111,7 +1109,7 @@ impl Shared {
         let mut taken = Vec::new();
         let mut bytes = 0usize;
         let mut freed = false;
-        let mut unanswered = Unanswered::default();
+        let mut unanswered = Vec::new();
         while taken.len() < max_rows.max(1) {
             let Some(front) = inbox.queued.front_mut() else { break };
             let size = front.records.next_size();
@@ -1122,17 +1120,15 @@ impl Shared {
             taken.push(front.records.take());
             if !inbox.answers.hold(batch, front.key) {
                 inbox.receipts.hold(batch, front.key);
-                unanswered.records += 1;
+                unanswered.push(front.key);
             }
             if front.records.is_done() {
                 let done = inbox.queued.pop_front().expect("the front was there");
                 inbox.queued_bytes -= done.bytes.bytes();
                 inbox.answers.end(done.key);
                 if let Some(receipt) = inbox.receipts.get_mut(done.key) {
-                    let room = self.account.take_spare(receipt.copy.held() + COPY_COST);
-                    receipt.taken = room.map(|room| (batch, room));
+                    receipt.taken = self.account.take_spare(receipt.copy.held() + COPY_COST);
                     if receipt.taken.is_none() {
-                        unanswered.unsaved += receipt.copy.len() as u64;
                         inbox.receipts.remove(done.key);
                     }
                 }
@@ -1140,7 +1136,7 @@ impl Shared {
                 freed = true;
             }
         }
-        if unanswered.records > 0 {
+        if !unanswered.is_empty() {
             inbox.unanswered.insert(batch, unanswered);
         }
         if freed {
@@ -1175,17 +1171,13 @@ impl Shared {
         for (batch, rows) in given_up {
             if let Some(unanswered) = inbox.unanswered.get_mut(batch) {
                 // At most what was given up: the rest of the batch may be delivered.
-                let of_these = unanswered.records.min(*rows);
-                unanswered.records -= of_these;
-                unanswered.unsaved = unanswered.unsaved.saturating_sub(of_these);
-                lost += of_these;
+                let of_these = unanswered.len().min(usize::try_from(*rows).unwrap_or(usize::MAX));
+                unanswered.truncate(unanswered.len() - of_these);
+                lost += of_these as u64;
             }
-            inbox.receipts.done(*batch);
             let refused = inbox.answers.give_up(*batch);
             inbox.retain_queued(|request, _, _| !refused.contains(&request.key));
         }
-        // They are counted lost, so a stop does not save them.
-        inbox.receipts.take_each();
         lost
     }
 
@@ -1230,8 +1222,8 @@ impl Shared {
         let mut inbox = self.state.lock();
         // Its connections add nothing from here on.
         inbox.closed = true;
+        let lost = inbox.uncopied();
         let receipts = std::mem::take(&mut inbox.receipts);
-        let lost: u64 = inbox.unanswered.values().map(|batch| batch.unsaved).sum();
         drop(inbox);
         let copies: Vec<_> = receipts.carried().map(|receipt| receipt.copy.clone()).collect();
         if lost > 0 {

@@ -2,7 +2,7 @@
 //!
 //! ```text
 //!   close ──► every request it answered on receipt and has not seen delivered ──► <id>.jsonl
-//!   next open ──► read back into the inbox, as if sent again ──► file deleted
+//!   next open ──► file opened and deleted ──► read back into the inbox, as if sent again
 //! ```
 //!
 //! The file is not synced: it carries memory from one runtime to the next, and a host that crashes loses it.
@@ -15,6 +15,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::{ChunkRows, Cutter, Framed, cut};
+use crate::io::roles_anywhere::sha256_hex;
 use crate::io::values::{self, Value};
 use crate::io::{RecordChunk, elastic_receiver, hec, http::percent_encode};
 use crate::metrics::Metrics;
@@ -24,6 +25,9 @@ use crate::ops::webops::percent_decode;
 const FOLDER: &str = "undelivered";
 
 const EXTENSION: &str = ".jsonl";
+
+/// The longest name, not counting its extension, that is not cut short. File systems allow 255 bytes.
+const MOST_NAME: usize = 200;
 
 /// One request, as its line holds it.
 #[derive(Serialize, Deserialize)]
@@ -47,11 +51,16 @@ impl Saved {
     /// The file of receiver `source`, under the worker's state folder.
     pub(in super::super) fn new(state: &Path, source: &str) -> Saved {
         // A file system may not tell a capital from a small letter, so capitals are encoded too.
-        let name = source.chars().map(|c| match c {
+        let encoded = source.chars().map(|c| match c {
             'A'..='Z' => format!("%{:02X}", u32::from(c)),
             _ => percent_encode(&c.to_string()),
         });
-        Saved(state.join(FOLDER).join(name.collect::<String>() + EXTENSION))
+        let mut name: String = encoded.collect();
+        if name.len() > MOST_NAME {
+            name.truncate(MOST_NAME / 2);
+            name = format!("{name}-{}", sha256_hex(source.as_bytes()));
+        }
+        Saved(state.join(FOLDER).join(name + EXTENSION))
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -74,13 +83,15 @@ impl Saved {
         out.flush()
     }
 
-    /// Gives `take` each request of the file with the bytes it uses, and deletes the file. Skips a line that is
+    /// Deletes the file, and gives `take` each request it had with the bytes it uses. Skips a line that is
     /// damaged, such as one a kill cut off, and returns the error from the last damaged line.
     pub(super) fn read(&self, mut take: impl FnMut(ChunkRows, usize)) -> std::io::Result<()> {
         let file = match std::fs::File::open(&self.0) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             file => file?,
         };
+        // First, so that a start that is killed for using this much memory does not repeat at the next start.
+        let deleted = std::fs::remove_file(&self.0);
         let mut damaged = Ok(());
         let read = BufReader::new(file).split(b'\n').try_for_each(|line| {
             match serde_json::from_slice(&line?) {
@@ -93,8 +104,7 @@ impl Saved {
             }
             Ok(())
         });
-        std::fs::remove_file(&self.0)?;
-        read.and(damaged)
+        deleted.and(read).and(damaged)
     }
 }
 
@@ -153,7 +163,7 @@ pub(crate) fn delete_others(state: &Path, sources: &[&str], metrics: &Metrics) -
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{BATCH, lines, remote, taken};
+    use super::super::tests::{BATCH, http_config, lines, remote, taken};
     use super::super::*;
     use super::*;
 
@@ -330,8 +340,11 @@ mod tests {
         let left = kept(&shared) - 1;
         assert!((1..most - 1).contains(&left), "{left} left");
         assert!(!shared.account.spare_wanted());
-        let unsaved: u64 = shared.state.lock().unanswered.values().map(|batch| batch.unsaved).sum();
-        assert_eq!(unsaved, 39 - left as u64, "each record no copy is left of");
+        assert_eq!(
+            shared.state.lock().uncopied(),
+            39 - left,
+            "each record no copy is left of"
+        );
         shared.save();
         let newest = (most - left..most).map(|n| record(n as u64).trim_end().to_string());
         assert!(after_restart(&state).into_iter().eq(newest.chain([large])));
@@ -353,10 +366,72 @@ mod tests {
         send(&shared, "a\nb\n", false);
         take(&shared, 1, 9);
         assert_eq!(shared.give_up(&[(1, 2)]), 2);
+        shared.answer_done(&[1]);
         send(&shared, "queued\n", false);
         assert_eq!(shared.give_back(), 1);
         shared.save();
         assert!(!state.join(FOLDER).exists());
+    }
+
+    /// One destination gives a batch up while another has yet to deliver it, so a stop still saves its requests.
+    #[test]
+    fn a_batch_one_destination_gave_up_is_saved_for_the_others() {
+        let state = state("given-up");
+        let shared = receiver("r", &state, INBOX_BYTES);
+        send(&shared, "a\nb\n", false);
+        take(&shared, 1, 9);
+        shared.give_up(&[(1, 1)]);
+        shared.save();
+        assert_eq!(after_restart(&state), ["a", "b"]);
+    }
+
+    /// A stop logs as lost each record in flight whose request has no copy, whichever batch has it.
+    #[test]
+    fn records_without_a_copy_are_counted_by_batch() {
+        // Room for a request, and none for a copy, which costs more.
+        let shared = receiver("r", &state("uncopied"), COPY_COST);
+        let uncopied = || shared.state.lock().uncopied();
+        send(&shared, "a\nb\nc\n", false);
+        take(&shared, 1, 2);
+        take(&shared, 2, 9);
+        assert_eq!(uncopied(), 3);
+        shared.answer_done(&[2]);
+        assert_eq!(uncopied(), 2, "the later batch is done first");
+        assert_eq!(shared.give_up(&[(1, 1)]), 1);
+        assert_eq!(uncopied(), 1, "one was counted lost already");
+        shared.answer_done(&[1]);
+
+        send(&shared, "d\ne\n", false);
+        take(&shared, 3, 1);
+        assert_eq!(uncopied(), 0, "a request still queued has its copy");
+        assert_eq!(shared.give_back(), 1);
+        assert_eq!(uncopied(), 1, "given back once partly taken");
+    }
+
+    /// A source id has no length limit, but a file name does.
+    #[test]
+    fn a_source_with_a_long_id_is_saved() {
+        let state = state("long-id");
+        for source in ["日".repeat(100), "日".repeat(101)] {
+            let shared = receiver(&source, &state, INBOX_BYTES);
+            send(&shared, "a\n", false);
+            shared.save();
+            assert_eq!(take(&receiver(&source, &state, INBOX_BYTES), BATCH, 9), ["a"]);
+        }
+    }
+
+    /// The file is gone before its records are taken, so if a start is killed while taking them, the next start does not
+    /// try again.
+    #[test]
+    fn a_file_is_deleted_before_its_records_are_taken() {
+        let state = state("deleted-first");
+        let shared = receiver("r", &state, INBOX_BYTES);
+        send(&shared, "a\n", false);
+        shared.save();
+        let file = Saved::new(&state, "r");
+        let mut there = Vec::new();
+        file.read(|_, _| there.push(file.path().exists())).unwrap();
+        assert_eq!(there, [false]);
     }
 
     /// The file outlives the build that wrote it: a line as a release wrote it reads the same, and a key this build does
@@ -386,6 +461,42 @@ mod tests {
         std::fs::write(Saved::new(&state, "r").path(), "left behind").unwrap();
         shared.save();
         assert_eq!(after_restart(&state), ["a"]);
+    }
+
+    /// A receiver whose address is taken saves what it read back, for the next try to open it. A sender that connects
+    /// while the file is read back does not get ahead of the requests in the file.
+    #[test]
+    fn a_file_is_read_back_before_the_receiver_serves() {
+        const SAVED: usize = 200_000;
+        let state = state("before-serving");
+        let shared = receiver("r", &state, INBOX_BYTES);
+        send(&shared, &"saved\n".repeat(SAVED), false);
+        shared.save();
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = taken.local_addr().unwrap();
+        let open = || {
+            let config = ReceiverConfig {
+                listen,
+                ..http_config(1024)
+            };
+            let bank = MemoryBank::new(INBOX_BYTES);
+            super::super::open(&config, None, &HeldSecrets::default(), &bank, Saved::new(&state, "r"))
+        };
+        assert!(open().is_err());
+        drop(taken);
+        let sender = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while ureq::post(format!("http://{listen}/")).send("{}").is_err() {
+                assert!(Instant::now() < deadline, "the receiver never answered");
+            }
+        });
+        let mut source = open().unwrap();
+        sender.join().unwrap();
+        let records = source
+            .poll_batch(BATCH, usize::MAX, usize::MAX, Duration::ZERO)
+            .unwrap();
+        assert_eq!(records.len(), SAVED + 1);
+        assert_eq!(records[SAVED].bytes().unwrap(), b"{}");
     }
 
     /// Only the files of receivers that are gone are deleted, and their records counted by the source they were of.

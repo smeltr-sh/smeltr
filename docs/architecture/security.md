@@ -409,7 +409,7 @@ inside them or claim to.
 A receiver that stops [saves](runtime-stages.md#what-a-receiver-saves) the
 records it has not delivered to the worker's state folder, unencrypted. On Unix
 only the account the worker runs as can read the file. On Windows whoever can
-read the folder can. The next start deletes the file once it has read it back.
+read the folder can. The next start deletes the file before it reads it back.
 
 ### Connection limits
 

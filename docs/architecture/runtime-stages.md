@@ -140,7 +140,7 @@ next start takes the records back:
 
 ```text
   stop ──► drain ──► what is not delivered ──► file
-  next start ──► read the file back into the inbox ──► delete the file
+  next start ──► open the file and delete it ──► read it back into the inbox
 ```
 
 - **A request is saved whole**, so records of it already delivered are
