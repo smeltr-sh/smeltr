@@ -130,8 +130,8 @@ state_dir = "/var/lib/smeltr-worker"</code
     ></pre>
   <p>
     Keep <code>--stop-timeout 430</code>. It gives a stopping worker time to deliver or save the
-    records its receivers have taken. Most stops take seconds, and 430 seconds allows for the
-    slowest.
+    records its receivers have taken. Most stops take only a few seconds, but 430 seconds allows
+    time for the slowest.
   </p>
   <p>
     The container needs no inbound published port unless its group runs a receiver. Docker can
