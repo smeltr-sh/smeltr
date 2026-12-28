@@ -470,6 +470,10 @@
           {
             "text": "A Kafka connector's certificate field now says when a certificate has an ML-DSA key, which Kafka connectors cannot use.",
             "prs": [1670]
+          },
+          {
+            "text": "On workers with little memory, a large batch no longer becomes hundreds of tiny Parquet, Iceberg or Delta files, and is no longer refused as too large.",
+            "prs": [2185]
           }
         ]
       },

@@ -165,11 +165,11 @@ describe('workerMemory', () => {
         part('destination shared memory', 300),
         part('source shared memory', 200),
         part('table maintenance', 100),
-        part('regex tables', 80),
+        part('regexes', 80),
         gauge('smeltr_destination_shared_memory_bytes', [], 30),
         gauge('smeltr_source_shared_memory_bytes', [], 0),
         gauge('smeltr_table_maintenance_memory_bytes', [], 60),
-        gauge('smeltr_regex_table_memory_bytes', [], 20),
+        gauge('smeltr_regex_memory_bytes', [], 20),
       ]),
       thread('transform', [gauge('smeltr_memory_peak_bytes', [], 40)], 't1'),
       thread('transform', [gauge('smeltr_memory_peak_bytes', [], 90)], 't2'),
@@ -178,7 +178,7 @@ describe('workerMemory', () => {
     // A measured zero is a reading, unlike a part nothing measures.
     expect(find(memory, 'source shared memory')?.currentBytes).toBe(0);
     expect(find(memory, 'table maintenance')?.currentBytes).toBe(60);
-    expect(find(memory, 'regex tables')?.currentBytes).toBe(20);
+    expect(find(memory, 'regexes')?.currentBytes).toBe(20);
     expect(find(memory, 'columnar')).toMatchObject({ currentBytes: 90, peak: true });
   });
 
