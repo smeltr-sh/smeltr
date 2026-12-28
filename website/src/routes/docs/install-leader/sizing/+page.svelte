@@ -17,22 +17,22 @@
   <h1>Size a leader</h1>
   <p class="lede">
     Start with 2 cores, 2 GiB of memory and 10 GiB of disk. That is enough for 100 workers that each
-    run 10 sources.
+    run 10 routes.
   </p>
 
   <h2 id="cpu">CPU</h2>
   <p>Start with 2 cores.</p>
   <p>
-    Give the leader more if your workers run more than 1,000 sources in total. Count a source once
-    for each worker that runs it, so 100 workers that each run 10 sources count as 1,000. Add 2
-    cores for each further 1,000 sources.
+    Give the leader more if your workers run more than 1,000 routes in total. Count a route once for
+    each worker that runs it, so 100 workers that each run 10 routes count as 1,000. Add 1 core for
+    each further 1,000 routes.
   </p>
 
   <h2 id="memory">Memory</h2>
   <p>Start with 2 GiB. This includes room for sample captures and pipeline previews.</p>
   <p>
-    Give the leader more if your workers run more than 1,000 sources in total, counted the same way
-    as for CPU. Add 1 GiB for each further 1,000 sources.
+    Give the leader more if your workers run more than 1,000 routes in total, counted the same way
+    as for CPU. Add 1 GiB for each further 1,000 routes.
   </p>
   <p>
     If you run the leader and a worker as one standalone service, give the service 2 GiB more than
@@ -49,19 +49,19 @@
   <p>Start with 10 GiB. Give the leader more if any of these apply:</p>
   <ul>
     <li>
-      <strong>You have more than 100 workers.</strong> Add 2 GiB for each further 100 workers.
+      <strong>You have more than 100 workers.</strong> Add 1 GiB for each further 100 workers.
     </li>
     <li>
-      <strong>Your workers run more than 1,000 sources in total.</strong> Count a source once for each
-      worker that runs it. Add 4 GiB for each further 1,000 sources.
+      <strong>Your workers run more than 1,000 routes in total.</strong> Count a route once for each worker
+      that runs it. Add 2 GiB for each further 1,000 routes.
     </li>
     <li>
-      <strong>Your Kafka sources read more than 2,500 partitions in total.</strong> Add 1 GiB for each
-      further 2,500 partitions.
+      <strong>Your Kafka sources read more than 4,000 partitions in total.</strong> Count a partition
+      once for each worker group that reads it. Add 1 GiB for each further 4,000 partitions.
     </li>
     <li>
-      <strong>Your pipelines have more than 1,000 steps in total.</strong> Count a pipeline's steps once
-      for each worker group that runs it. Add 1 GiB for each further 1,000 steps.
+      <strong>Your pipelines have more than 2,000 steps in total.</strong> Count a pipeline's steps once
+      for each worker group that runs it. Add 1 GiB for each further 2,000 steps.
     </li>
     <li>
       <strong>You use lookup tables.</strong> Add ten times their size. By default, the leader keeps five
@@ -69,8 +69,8 @@
     </li>
   </ul>
   <p>
-    For example, give the leader 20 GiB for 200 workers that each run 10 sources, with 400 MiB of
-    lookup tables: the first 10 GiB, 2 GiB for the workers, 4 GiB for the sources and 4 GiB for the
+    For example, give the leader 17 GiB for 200 workers that each run 10 routes, with 400 MiB of
+    lookup tables: the first 10 GiB, 1 GiB for the workers, 2 GiB for the routes and 4 GiB for the
     lookup tables.
   </p>
 

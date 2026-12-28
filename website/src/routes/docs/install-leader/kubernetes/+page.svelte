@@ -183,6 +183,11 @@ spec:
             storage: 1Gi</code
     ></pre>
   <p>
+    The manifest asks for 10 GiB of disk for the leader's data. To check whether your leader needs
+    more, see
+    <a href="/docs/install-leader/sizing">Size a leader</a>.
+  </p>
+  <p>
     Apply it in the intended namespace, wait for <code>smeltr-leader-0</code>, and inspect its
     console for startup errors:
   </p>
