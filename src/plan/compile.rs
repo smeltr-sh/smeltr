@@ -1014,12 +1014,15 @@ fn every_eval(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
     }
 }
 
-/// Each call in `instrs`, inside loops too.
-pub(crate) fn every_call<'i>(instrs: &'i [Instr], f: &mut impl FnMut(&'i Call)) {
+/// The table of each lookup in `instrs`, inside loops too.
+pub(crate) fn every_lookup<'i>(instrs: &'i [Instr], f: &mut impl FnMut(&'i crate::lookup::Table)) {
     for instr in instrs {
         match &instr.op {
-            Op::Call { call, .. } => f(call),
-            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_call(body, f),
+            Op::Call {
+                call: Call::Lookup(lookup),
+                ..
+            } => f(&lookup.table),
+            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_lookup(body, f),
             _ => {}
         }
     }

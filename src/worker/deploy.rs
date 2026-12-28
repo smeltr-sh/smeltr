@@ -901,7 +901,7 @@ mod tests {
             memory_warning: None,
             banks: (MemoryBank::new(0), MemoryBank::new(0)),
             maintenance: MemoryBank::new(0).open(0),
-            regex: memory::RegexMemory::open(&Default::default(), 0, 0, 0),
+            regex: memory::RegexMemory::open(&[], 0, 0, 0),
             registry: registry.clone(),
         });
 
@@ -1315,12 +1315,12 @@ mod tests {
         const MIB: f64 = 1024.0 * 1024.0;
         let none = deploy(r#"Object.assign($, lookup("owners", _raw, {column: "host", fields: {owner: "owner"}}));"#);
         assert!(
-            none < MIB,
+            none < 5.0 * MIB,
             "a pipeline with a large table and no regex uses {none} bytes"
         );
         for (body, least) in [
             (r#"x = replaceAll(_raw, /[\w-]{1,100}@[\w.]{1,100}/, "x");"#, 10.0 * MIB),
-            (r#"x = grok(_raw, ["%{COMBINEDAPACHELOG}"]);"#, 5.0 * none),
+            (r#"x = grok(_raw, ["%{COMBINEDAPACHELOG}"]);"#, none + MIB / 8.0),
             ("x = parseUserAgent(_raw).name;", 90.0 * MIB),
         ] {
             let bytes = deploy(body);

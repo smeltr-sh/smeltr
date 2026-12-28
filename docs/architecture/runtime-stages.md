@@ -370,7 +370,7 @@ cost is that no destination can use the reserve while no checkpoint is written.
 
 ### The regex bank
 
-A worker's regexes are the patterns of its regex tables, and the regexes its
+A worker counts the memory of its regex tables' patterns, and of the regexes its
 pipelines and routes match with: Grok patterns, the language's regex functions
 and the rules of `parseUserAgent`. They are compiled when a deployment loads,
 and the transform threads share them. One thread compiles a whole deployment, so
@@ -378,8 +378,8 @@ a worker measures what compiling it allocates and sets that aside. A lookup
 table's cells are left out.
 
 Each transform thread also fills a cache for each regex as it matches. Matching
-is many times slower without it. A worker with regexes has a bank for these
-caches.
+is many times slower without it. Every worker has a bank for these caches, because
+a capture's filter can have a regex where no pipeline does.
 
 ```mermaid
 flowchart LR
