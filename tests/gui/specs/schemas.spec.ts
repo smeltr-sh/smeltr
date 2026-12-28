@@ -1610,8 +1610,15 @@ test("an assignment stays in its card, at the top and in an If step's branches, 
       const cross = step.getByRole('button', { name: 'Remove assignment' }).nth(row);
       const { x, width } = (await cross.boundingBox())!;
       expect(x + width, `${id} ${row}`).toBeLessThanOrEqual(card.x + card.width);
+      const target = (await step.getByPlaceholder('target field').nth(row).boundingBox())!;
       const expr = (await step.getByPlaceholder('expression').nth(row).boundingBox())!;
-      expect(expr.width, `${id} ${row}`).toBeGreaterThan(150);
+      expect(expr.width, `${id} ${row}`).toBeGreaterThan(250);
+      // In a branch's narrow card it is under its target, indented a little.
+      if (id !== 'top') {
+        expect(expr.y, `${id} ${row}`).toBeGreaterThan(target.y + target.height);
+        expect(expr.x - target.x, `${id} ${row}`).toBeGreaterThan(20);
+        expect(expr.x - target.x, `${id} ${row}`).toBeLessThan(60);
+      }
     }
   }
 });
