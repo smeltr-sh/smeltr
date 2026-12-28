@@ -2479,7 +2479,7 @@ mod tests {
     fn a_parse_over_a_sources_columns_replaces_them_and_counts_what_its_step_declares() {
         let docs = [r#"{"id": 7}"#, r#"{"id": "a-17"}"#, r#"{"q": 1}"#];
         let captured = crate::heartbeat::CaptureBatch {
-            columns: [("id", "i64"), ("doc", "str")]
+            columns: [("id", "i64"), ("doc", "str"), (r#"["k8s.namespace"]"#, "str")]
                 .map(|(name, ty)| crate::heartbeat::CaptureColumn {
                     name: name.into(),
                     ty: ty.into(),
@@ -2487,7 +2487,7 @@ mod tests {
                 .to_vec(),
             rows: docs
                 .map(|doc| crate::heartbeat::CapturedRow {
-                    values: vec![1.into(), doc.into()],
+                    values: vec![1.into(), doc.into(), "web".into()],
                     ..Default::default()
                 })
                 .to_vec(),

@@ -3322,7 +3322,7 @@ impl Compiler<'_> {
             // The parse reports each field typed here as one its step declares, so the source's own fields are left out.
             let source = |name: &str| {
                 let mut ingested = self.syms.origins.iter().take_while(|o| o.origin == Origin::Ingest);
-                ingested.any(|o| o.name == name)
+                ingested.any(|o| o.name == tree::spell(name))
             };
             fields.retain(|(name, ty)| *ty != DataType::Null && !source(name));
         }
