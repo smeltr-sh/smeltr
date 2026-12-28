@@ -455,9 +455,9 @@ impl Readings {
             return learned;
         }
         let learned = Arc::new(learn(store, as_of, learning, pick.clone()));
-        // What was learned is kept for the hour, and the senders picked for the day, only once some source has a normal
-        // or a gap that judges it. Until then a fleet whose history was just written is learned again, and judged, at
-        // its next reading.
+        // Nothing is kept until some source has a normal or a gap that judges it. Until then a fleet whose history was
+        // just written is learned again, and judged, at its next reading. Then what was learned is kept until the next
+        // hour's replaces it, and the senders picked are kept for the day.
         if learned.widths.values().any(|n| !n.is_empty()) || learned.gaps.values().any(|g| g.judged.is_some()) {
             *self.learned.lock() = Some((as_of, learning.clone(), learned.clone()));
             *pick = Some(learned.pick.clone());
