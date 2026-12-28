@@ -380,20 +380,14 @@ pub(crate) mod helpers {
         }
         pub(crate) fn str(c: &Column) -> Option<Side<'_, StrRows<'_>, &str>> {
             match (c.str(), c.constant_value()) {
-                (Ok(r), _) => {
-                    let validity = r.validity;
-                    Some(Side::Rows(r, validity))
-                }
+                (Ok(r), _) => Some(Side::Rows(r, r.validity)),
                 (Err(_), Some(Scalar::Str(s))) => Some(Side::One(s)),
                 (Err(_), _) => None,
             }
         }
         pub(crate) fn var(c: &Column) -> Option<Side<'_, VarLen<'_>, &[u8]>> {
             match (c.var(), c.constant_value()) {
-                (Ok(v), _) => {
-                    let validity = v.validity;
-                    Some(Side::Rows(v, validity))
-                }
+                (Ok(v), _) => Some(Side::Rows(v, v.validity)),
                 (Err(_), Some(Scalar::Str(s))) => Some(Side::One(s.as_bytes())),
                 (Err(_), Some(Scalar::Bytes(b))) => Some(Side::One(b.as_slice())),
                 (Err(_), _) => None,

@@ -164,7 +164,7 @@ pub struct BitsMut<'a> {
     pub validity: &'a mut Validity,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct VarLen<'a> {
     pub offsets: &'a [u32],
     pub(crate) data: &'a [u8],
@@ -199,7 +199,7 @@ impl<'a> VarLen<'a> {
 
 /// A `Str` column's rows. Its bytes were checked as UTF-8 once, when the column was sealed (`StrBuilder`'s `finish`
 /// or `finish_growing`), so a row is read as text with no check of its own.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct StrRows<'a> {
     rows: VarLen<'a>,
     pub(crate) validity: &'a Validity,

@@ -930,8 +930,8 @@ fn stringify_key(col: &Column, row: usize) -> Option<Cow<'_, str>> {
         }
         // Borrowed: a `Str` column always holds text.
         DataType::Str => {
-            let v = col.var().ok()?;
-            v.validity.is_valid(row).then(|| String::from_utf8_lossy(v.get(row)))
+            let v = col.str().ok()?;
+            v.validity.is_valid(row).then(|| Cow::Borrowed(v.get(row)))
         }
         // As bytes are spelled everywhere they become text.
         DataType::Bytes => {

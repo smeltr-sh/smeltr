@@ -383,7 +383,7 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
         DataType::F64 => Read::F64(col.f64().expect("an f64 column").values[row]),
         DataType::DateTime => Read::DateTime(col.datetime().expect("a datetime column").values[row]),
         DataType::Duration => Read::Duration(col.duration().expect("a duration column").values[row]),
-        DataType::Str => Read::Str(String::from_utf8_lossy(col.var().expect("a str column").get(row))),
+        DataType::Str => Read::Str(Cow::Borrowed(col.str().expect("a str column").get(row))),
         DataType::Bytes => Read::Bytes(col.var().expect("a bytes column").get(row)),
         DataType::Array(_) => {
             let list = col.list().expect("an array column");
