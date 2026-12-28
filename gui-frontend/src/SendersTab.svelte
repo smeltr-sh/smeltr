@@ -594,31 +594,28 @@
     margin: 0 0 0.6rem 1.6rem;
   }
 
-  /* A narrow panel has no room for a day's chart beside each sender, and only just for the other columns. */
+  /* A narrow panel has no room for a day's chart beside each sender, nor for a host name: a sender's name takes a line
+     of its own, and its values line up under their heads on the next. */
   @container (max-width: 32rem) {
     .chart-col {
       display: none;
     }
 
-    .senders,
-    .more {
-      margin-left: 0;
-      width: 100%;
-    }
-
     .senders tr {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 3.2rem 4.4rem 4.6rem;
-      gap: 0.25rem 0.5rem;
+      grid-template-columns: 1fr 3.2rem 4.4rem 4.6rem;
+      gap: 0.2rem 0.5rem;
     }
 
-    .value {
+    .value,
+    .whole {
+      grid-column: 1 / -1;
       white-space: normal;
       overflow-wrap: anywhere;
     }
 
-    .whole {
-      grid-column: 1 / -1;
+    .value + .chart-col + td {
+      grid-column: 2;
     }
   }
 

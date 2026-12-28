@@ -241,6 +241,9 @@ test('a source that drops below its normal is ranked and warned of, and an edito
     for (const row of [0, 1]) {
       const value = (await cells(row).nth(column).boundingBox())!;
       expect(value.x + value.width).toBeCloseTo(head.x + head.width, 0);
+      // The sender's name has the line above to itself.
+      const named = (await cells(row).nth(0).boundingBox())!;
+      expect(named.y + named.height).toBeLessThanOrEqual(value.y);
     }
   }
   await shoot(admin, '2a-senders-of-the-issue');
