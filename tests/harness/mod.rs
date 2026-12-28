@@ -101,9 +101,15 @@ pub fn queue_account() -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
     account(tick::QUEUE_BYTES)
 }
 
-/// The folder this test process's sources keep their ledgers in.
+/// The state folder of this test process's sources, empty when the process first asks for it.
 pub fn ledgers() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("smeltr-ledgers-{}", std::process::id()))
+    static EMPTIED: std::sync::LazyLock<std::path::PathBuf> = std::sync::LazyLock::new(|| {
+        let folder = std::env::temp_dir().join(format!("smeltr-ledgers-{}", std::process::id()));
+        // Left by an earlier process with the same id.
+        let _ = std::fs::remove_dir_all(&folder);
+        folder
+    });
+    EMPTIED.clone()
 }
 
 /// `config` opened with `secrets`, its sources' bank that of a worker whose memory is unknown.

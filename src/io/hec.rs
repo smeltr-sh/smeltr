@@ -6,13 +6,15 @@
 //! endpoint takes a record per line, each filed under what the request's query names.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::framing::Framed;
-use super::{Meta, RecordChunk, SourceColumn, elastic_receiver, otlp};
+use super::values::Value;
+use super::{Meta, RecordChunk, SourceColumn, SourceRecord, elastic_receiver, otlp};
 use crate::core::column::DataType;
+use crate::core::variant::EncodedBuf;
 use crate::format::json_scan::{Malformed, Next, Reader};
 
 /// Where a HEC receiver answers whether it takes requests, as Splunk does.
@@ -57,6 +59,33 @@ const FILED_AS: [(&str, &str, DataType); 13] = [
     (otlp::SCOPE_ATTRIBUTES, "__source.scope.attributes", DataType::Variant),
     (CONTENT_TYPE, CONTENT_TYPE, DataType::Str),
 ];
+
+/// What `record` is filed under, each value by its key, as a file keeps it.
+pub(crate) fn stored(record: &SourceRecord) -> BTreeMap<String, Value> {
+    let values = FILED_AS.iter().filter_map(|(key, name, data_type)| {
+        let value = match data_type {
+            DataType::DateTime => Value::Time(record.int(name)?),
+            DataType::Variant => Value::Json(EncodedBuf::check(record.variant(name)?.bytes().to_vec())),
+            _ => Value::Str(record.text(name)?.into_owned()),
+        };
+        Some((key.to_string(), value))
+    });
+    values.collect()
+}
+
+/// The [`Filed`] that [`stored`] was made from. A key this build does not know is left out.
+pub(crate) fn restored(mut stored: BTreeMap<String, Value>) -> Filed {
+    let values = FILED_AS.iter().filter_map(|(key, ..)| {
+        let value = match stored.remove(*key)? {
+            Value::Time(micros) => micros.to_string().into_bytes(),
+            Value::Json(object) => object.get().bytes().to_vec(),
+            Value::Str(text) => text.into_bytes(),
+            _ => return None,
+        };
+        Some((*key, value))
+    });
+    values.collect()
+}
 
 /// `chunk` with what each of its rows is filed under, `filed`, as its `__source` fields: a field for each key any row
 /// is filed under, null in a row filed under no such key.

@@ -286,7 +286,7 @@ fn amz_date(now: SystemTime) -> (String, String) {
     (date, stamp)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     BytesForm::Hex.text(digest(&SHA256, bytes).as_ref())
 }
 

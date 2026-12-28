@@ -68,7 +68,7 @@ use std::time::Duration;
 
 use super::marks::Marks;
 use super::senders::{self, Pick, Sender, SenderKey};
-use super::series::{RegistryStore, Silence, SubjectPoints, Swing, Tier, Watch, YEAR_MS};
+use super::series::{RegistryStore, Silence, Swing, Tier, Watch, YEAR_MS};
 use super::warnings::{self, Condition, SubjectKind};
 use super::{AppState, ROWS_IN_METRIC, run_store};
 
@@ -1396,29 +1396,17 @@ fn history(
     into: Tier,
     since_ms: i64,
 ) -> Result<History, super::store::StoreError> {
-    // The tiers hold disjoint spans of age, so the history is all of them read together.
-    Ok(summed(
-        store
-            .series_since_at(ROWS_IN_METRIC, tiers, since_ms)?
-            .into_iter()
-            .flatten(),
-        into,
-    ))
-}
-
-/// Rows read per source, summed into `into`'s buckets.
-fn summed(series: impl Iterator<Item = (String, SubjectPoints)>, into: Tier) -> History {
     let mut buckets = History::new();
-    for (key, points) in series {
+    store.each_series(ROWS_IN_METRIC, tiers, since_ms, |key, points| {
         let Some(source) = warnings::source_of(&key) else {
-            continue;
+            return;
         };
         let of = buckets.entry(source).or_default();
         for (at, rows) in points {
             *of.entry(into.align(at)).or_default() += rows;
         }
-    }
-    buckets
+    })?;
+    Ok(buckets)
 }
 
 /// A source's rows, or one of its sender's, against its range, as [`chart`] draws them.
@@ -1875,6 +1863,30 @@ mod tests {
 
     fn windows(r: &Reading) -> Vec<u64> {
         r.judged.iter().map(|j| j.window.as_secs() / 60).collect()
+    }
+
+    /// A source's rows are every worker's, added together whichever tier each worker's rows are in.
+    #[test]
+    fn a_sources_history_adds_its_workers_across_the_tiers() {
+        let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
+        let step = BUCKET.bucket_ms();
+        for (source, worker, rows) in [("s", "w1", 1.0), ("s", "w2", 10.0), ("other", "w1", 100.0)] {
+            let key = serde_json::to_string(&[("group", "g"), ("source", source), ("worker", worker)]).unwrap();
+            for at in [0, 10_000, step] {
+                store.record_delta(ROWS_IN_METRIC, &key, at, rows).unwrap();
+            }
+        }
+        // The first bucket's rows move up a tier, and the second's stay in the finest.
+        store.maintain(Tier::TenSeconds.retention_ms() + step).unwrap();
+        let read = history(&store, BUCKET.and_finer(), BUCKET, 0).unwrap();
+        let source = |id: &str| ("g".to_string(), id.to_string());
+        assert_eq!(
+            read,
+            History::from([
+                (source("s"), BTreeMap::from([(0, 22.0), (step, 11.0)])),
+                (source("other"), BTreeMap::from([(0, 200.0), (step, 100.0)])),
+            ])
+        );
     }
 
     #[test]

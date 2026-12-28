@@ -748,7 +748,7 @@ impl ObjectSource {
             match fetch {
                 Ok(Fetch::Rows(chunk, size)) => {
                     fetched.shared.take_queued(size as u64);
-                    self.rows = Some((read, ChunkRows::new(chunk)));
+                    self.rows = Some((read, ChunkRows::new(Arc::new(chunk))));
                     return true;
                 }
                 Ok(Fetch::End) => {

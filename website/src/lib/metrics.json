@@ -424,7 +424,7 @@
     "name": "smeltr_source_shared_memory_bytes",
     "kind": "gauge",
     "labels": [],
-    "what": "Bytes the sources sized to the worker's memory have borrowed from the memory they share, above their reserves. At smeltr_source_shared_memory_budget_bytes, they can borrow no more."
+    "what": "Bytes the sources sized to the worker's memory have borrowed from the memory they share, above their reserves. At smeltr_source_shared_memory_budget_bytes, they can borrow no more. It does not count the copies of undelivered requests that receivers keep in unused shared memory."
   },
   {
     "group": "Memory",

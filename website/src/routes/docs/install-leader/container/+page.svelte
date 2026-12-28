@@ -152,6 +152,7 @@ key = "/run/secrets/smeltr/sealing.key"</code
       >sudo install -o root -g 1000 -m 0640 ./container-smeltr.toml /srv/smeltr/smeltr.toml
 docker run --name smeltr-leader \
   --restart unless-stopped \
+  --stop-timeout 430 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:4000:4000 \
   -e SMELTR_CONFIG_FILE=/etc/smeltr/smeltr.toml \

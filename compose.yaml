@@ -13,6 +13,9 @@ services:
     # Built by `Dockerfile`, or the handoff folder's own. Pin a digest for anything but a trial.
     image: ${SMELTR_IMAGE:-smeltr:latest}
     restart: unless-stopped
+    # The slowest stop can take this long. Most take seconds. A container killed sooner can lose records its
+    # receivers had not delivered.
+    stop_grace_period: 430s
     # Smeltr writes only to its volume, so the rest of the container is read-only and holds no privileges.
     read_only: true
     cap_drop: [ALL]

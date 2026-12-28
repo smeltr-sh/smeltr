@@ -1,16 +1,39 @@
 //! The leader's own periodic work, due whether or not a worker heartbeats or a person reads anything.
 
 use super::{
-    AppState, PRUNE_PROGRESS_EVERY, capture, forget, pack_repo, prune_source_progress, registry::cut_over_if_due,
+    AppState, PRUNE_PROGRESS_EVERY, capture, forget, pack_repo, prune_source_progress,
+    registry::{Registry, cut_over_if_due},
+    series::Tier,
     warnings::catalog,
 };
 use crate::core::time::now_millis;
+use std::sync::Arc;
 
 /// Runs [`tick`] once a heartbeat interval, for as long as the leader runs.
 pub async fn run(state: AppState) {
+    let _ = RUNNING.set(state.registry.clone());
     loop {
         tick(&state, now_millis()).await;
         tokio::time::sleep(crate::startup_config::leader_heartbeat_interval()).await;
+    }
+}
+
+/// The registry of this process's leader, set as it starts.
+static RUNNING: std::sync::OnceLock<Arc<Registry>> = std::sync::OnceLock::new();
+
+/// Writes the statistics this process's leader has in memory (`series::RegistryStore`) before the process ends. Does
+/// nothing where the process runs no leader.
+pub fn stop_before_exit() {
+    let Some(store) = RUNNING.get().and_then(|registry| registry.series()) else {
+        return;
+    };
+    // As of the next bucket, so the one still open is written too.
+    if let Err(e) = store.maintain(now_millis() + Tier::TenSeconds.bucket_ms()) {
+        tracing::warn!(
+            name: "not_written", target: "status",
+            error = %e,
+            "the statistics of the last minute could not be written as the leader stopped, so they are lost"
+        );
     }
 }
 

@@ -122,7 +122,7 @@ spec:
         accessModes: ["ReadWriteOnce"]
         resources:
           requests:
-            storage: 2Gi</code
+            storage: 10Gi</code
     ></pre>
   <p>
     The StatefulSet gives each numbered worker pod its own persistent volume. Never share or clone

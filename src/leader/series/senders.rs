@@ -5,12 +5,11 @@ use std::collections::HashSet;
 
 use super::super::senders::{Buckets, Days, FieldDays, FieldKey, Pending, Rows, Sender, SenderKey};
 use super::*;
-use crate::heartbeat::SenderCounts;
 
 impl RegistryStore {
-    /// Adds a beat's `senders`, of the group named with them, to the bucket `now_ms` falls in, once the bucket held
-    /// before is written. A bucket that cannot be written is logged and dropped: its senders read as not counted in it.
-    pub(super) fn count_senders(&self, conn: &mut Connection, senders: Option<(&str, &[SenderCounts])>, now_ms: i64) {
+    /// Adds the senders of a beat's `streams` to the bucket `now_ms` falls in, once the bucket before
+    /// it is written. A bucket that cannot be written is logged and dropped: its senders read as not counted in it.
+    pub(super) fn count_senders(&self, conn: &mut Connection, streams: Option<&Streams>, now_ms: i64) {
         let mut held = self.senders.lock();
         let bucket = super::super::senders::TIER.align(now_ms);
         if held.pending.bucket_ms != bucket {
@@ -28,8 +27,8 @@ impl RegistryStore {
                 );
             }
         }
-        if let Some((group, senders)) = senders {
-            held.pending.add(group, senders);
+        if let Some(streams) = streams {
+            held.pending.add(&streams.group_id, &streams.report.senders);
         }
     }
 
