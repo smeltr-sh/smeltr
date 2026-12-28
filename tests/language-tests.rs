@@ -88,16 +88,21 @@ impl<'de> serde::de::Visitor<'de> for OnceEach {
 fn run(code: &str, input: &[&str]) -> Result<Vec<(Value, String)>, String> {
     let mut p = pipeline(vec![harness::code(0, code.trim())]);
     let codes = LookupSource::Inline {
-        headers: vec!["code".into(), "message".into()],
-        rows: vec![vec!["200".into(), "ok".into()], vec!["404".into(), "not found".into()]],
+        headers: vec!["code".into(), "message".into(), "level".into()],
+        rows: vec![
+            vec!["200".into(), "ok".into(), "1".into()],
+            vec!["404".into(), "not found".into(), "4".into()],
+        ],
     };
     let codes = LookupTable {
         source: codes,
-        fields: vec![DeclaredField {
-            name: "message".into(),
-            ty: DataType::Str,
-            time_source: None,
-        }],
+        fields: [("message", DataType::Str), ("level", DataType::I64)]
+            .map(|(name, ty)| DeclaredField {
+                name: name.into(),
+                ty,
+                time_source: None,
+            })
+            .to_vec(),
     };
     p.lookup_tables.insert("codes".into(), Ok(codes));
     let plan =
@@ -531,6 +536,9 @@ cases! {
         "f: bool; s: str; Object.assign($, json(_raw)); if (f) { Object.assign($, {n: s as i64}); } else { Object.assign($, {n: 2}); } delete(f, s);",
         [r#"{"f": true, "n": "07"}"#, r#"{"f": true, "s": "5", "n": "07"}"#, r#"{"f": false, "n": "07"}"#],
         Rows(&[(r#"{"n": "07"}"#, None), (r#"{"n": 5}"#, None), (r#"{"n": 2}"#, None)]);
+    a_parse_and_a_lookup_give_a_variant_field_the_type_they_find:
+        "s: str; Object.assign($, json(_raw)); x: variant = null; y: variant = null; z: variant = null; Object.assign($, grok(s, [\"%{INT:x}\"])); Object.assign($, lookup(\"codes\", s, {column: \"code\", fields: {y: \"level\", z: \"code\"}})); delete(s);",
+        [r#"{"s": "404"}"#], Rows(&[(r#"{"x": 404, "y": 4, "z": "404"}"#, None)]);
     a_type_stated_in_an_if_converts_the_rows_it_skips:
         "f: bool; Object.assign($, json(_raw)); if (f) { n: i64 = 5; } m = n + 1; delete(f);",
         [r#"{"f": false, "n": "7"}"#], Rows(&[(r#"{"n": 7, "m": 8}"#, None)]);
