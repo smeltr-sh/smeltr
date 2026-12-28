@@ -4859,6 +4859,9 @@ export type NodeReadingDto = {
   queue?: QueueSummaryDto;
   /** A source's lag, in what its system counts (`LAG_COUNTS`), summed over the partitions reporting now. */
   lag?: number;
+  /** An estimate of how long the source needs to read the lag of its furthest-behind partition. Absent with `lag`
+   * present: it finished nothing over the last 30 minutes. */
+  behindMillis?: number;
   /** The worker a single-worker source is assigned to, which alone reads it. Absent when it is assigned to none. */
   assignedWorker?: string;
   /** When the leader last heard from `assignedWorker`. Absent with `assignedWorker` present: not heard since the
