@@ -218,53 +218,72 @@ once, not once a row.
 A field declared as an object is its leaves, each declared: `source: {ip: str,
 port: i64};` declares two.
 
-A first write binds its target to the value's type, so `y = 1` declares `y` as
-`i64`. `null` and `[]` have none: a name first written either takes the type
-the writes after it in the block blend to, so `let out = []; for (let x of xs)
-{ out = push(out, x * 2); }` makes `out` an `array<i64>`. A write whose type
-cannot blend with the writes before it is a compile error: `[]` is an array, so
-`let l = []; l = "s";` is refused. A name so typed before an `if`, a loop or a
-`try` keeps that type inside it, as `let l = [1]` would. With no write after it
-to give one, the first write names the type: `x: i64 = null`, `xs: array<str> =
-[]`. A declaration after it of the type it holds restates it and does nothing,
-so a pipeline another calls may declare the fields its caller writes. One of
-another type is a compile error, as is one of a path under it or of a key an
-open object may hold: after `x = $.v`, `x: i64;`, `x.a: str;` and, after a JSON
-parse, `k: str;` each name the conversion instead.
+Each write of a name makes a new version of it, and a read takes the version
+that reaches it. A type belongs to a version. What the record arrived with is
+the first version, and it has no type until the code gives it one: a read of it
+is a variant, and nothing converts it.
 
-A later assignment keeps the type and converts nothing: an `i64` widens to
-`f64`, a value holds in a `variant`, and any other value is a compile error
-naming `expr as type`. An object written over an object replaces it, type and
-all, as `$ = e` replaces the record. Inside an `if` or a loop, where the write
-reaches only some records, the object keeps its type the same way: its fields
-take the value's, a field the value lacks is null, a key of the value that an
-open object has no field for joins the object's unclaimed fields, and an open
-value does not fit a closed object.
+```text
+  if (f) { n = 1; }
 
-`expr as type` converts the value, whatever it is, by the same table. Only
-`name: type = expr` changes a leaf's type, and it converts only a variant: `x:
-i64 = $.v`, `y: array<str> = []`, `x: str = x as str`. An object converted to
-an object type takes each field from the value's field of that name, else from
-a key of its unclaimed fields; an open type keeps the value's other keys, and a
-closed one drops each.
+  n as it arrived ──┬── f is true ───► n = 1, an i64 ──┐
+                    │                                  ├──► n, a variant
+                    └── f is not true ─────────────────┘
+```
 
-A name is bound at the top level. A first write inside an `if` or a loop binds
-the name there, typed by every write to it in that construct, and null on a
-record no arm ran: `if (c) x = 1; else x = "1";` makes `x` a variant, and a
-lone `if (c) x = 1;` an `i64`. The name is declared ahead of the construct, so
-a read inside it that no write there comes before reads null, which compiles
-with a warning. A declaration inside the construct states that type instead,
-once, and the construct's other writes keep it; a declaration there of a name
-bound outside is a compile error, and `let` binds the body's own names. Where
-the record may hold a key of the name, a record no write runs on keeps the
-key's value as it arrived. The name is then a variant, inside the construct and
-after it, and `x: i64 = x;` after the construct types it. Where every path
-through the construct writes the name, as an `if` and its `else` or a `try` and
-its `catch` do, no record keeps an old value, and the name has the type its
-writes blend to. But a declaration inside the construct, `if (c) x: i64 = 1;`,
-converts the value on the records no write runs on too. An object written
-there, `if (c) o = {a: 1};`, is open, so a record no write runs on keeps the
-object's other keys.
+A plain write, `x = e`, keeps the type of the version before it. An `i64` widens
+to `f64`, a `variant` takes any value, `null` has every type, and any other value
+is a compile error. Changing a type is written out:
+
+| Write | The type of `x` | What it converts |
+|---|---|---|
+| `x = e`, the first write | the value's | nothing |
+| `x = e`, a later write | kept | nothing |
+| `x := e` | the value's | nothing |
+| `x: T = e` | `T` | a variant |
+| `x = e as T` | kept, so `T` must fit it | the value, whatever it is |
+
+The rule is one for a field, a local, an object and the record, `$`. An object
+written over an object may gain fields and lose them, and each field that both
+have keeps its type: after `o = {a: 1}`, `o = {b: "x"}` compiles, `o = {a: "x"}`
+does not, and `o := {a: "x"}` does.
+
+`null` and `[]` have no type of their own. A name first written either takes the
+type of the first write after it that has one, so `let out = []; for (let x of
+xs) { out = push(out, x * 2); }` makes `out` an `array<i64>`. With no such write,
+the first write names the type: `x: i64 = null`, `xs: array<str> = []`.
+
+A declaration of the type a name holds restates it and does nothing, so a
+pipeline another calls may declare the fields its caller writes. One of another
+type is a compile error, as is one of a path under it or of a key an open object
+may hold: after `x = $.v`, `x: i64;`, `x.a: str;` and, after a JSON parse,
+`k: str;` each name the conversion instead.
+
+Paths meet after an `if`, a `switch`, a `try` and a step with a filter, and at the
+start of each trip of a loop. A `return`, a `break`, a `continue` and an exception
+that a `try` catches each make a path of their own. Where paths meet, so do the
+versions they bring:
+
+- Versions of one type keep it, and `i64` with `f64` is `f64`.
+- Versions of any other two types make a variant, and so does a typed version with
+  what the record arrived with. No type is kept then, so the next write may give
+  any.
+- A path that wrote nothing, where the record can hold no key of the name, brings
+  null, which has every type.
+
+So a type given on some paths holds on those paths. After `if (c) { n: i64 = 1; }`,
+`n` is a variant that holds what each skipped record arrived with, and `n: i64 =
+n;` gives it a type on every record. Where every path writes an `i64`, `n` is an
+`i64`. A read inside an `if` or a loop that comes before every write there reads
+null, which compiles with a warning. `let` binds the body's own names.
+
+An object written on some paths, `if (c) o = {a: 1};`, is open, so a record no
+write runs on keeps the object's other keys.
+
+`expr as type` converts the value, whatever it is, by the same table. An object
+converted to an object type takes each field from the value's field of that name,
+else from a key of its unclaimed fields; an open type keeps the value's other
+keys, and a closed one drops each.
 
 A parse function that cannot read its text is an exception, as a declared field
 that refuses is.
@@ -520,9 +539,8 @@ switch (c) { case "a": x = 1; break; default: x = 0; }
 ```
 
 - `delete(a, b.c)` is the reverse of a declaration. At the top level the name
-  leaves the tree, and a later write binds it afresh. Inside an `if` or a loop
-  a bound name is a compile error, `a = null` clears it; a key an open object
-  may hold is taken out on the records selected.
+  leaves the tree, and a later write binds it afresh. Inside an `if`, a loop or a
+  `try` it takes the name out of the records it runs on.
 - `o.b = null` over the object `o.b` nulls each of its fields and keeps
   them at their types, so `o.b.c` reads null and a whole read of `o` still
   has a type. The encoder leaves the empty object out.
@@ -600,11 +618,12 @@ variant or a scalar is a compile error: convert the variant to an object first,
 `p.key = value` would. Where both hold an object under a key, it does the same
 with that object's keys. `{...p, ...a}` makes a new object by the same rule.
 
-- An undeclared key takes the type of the value written to it. A record where
-  that value is null keeps the key's own value, converted to that type.
+- A key of `p` with no type is one no value of `a` converts: a record where the
+  value written is null keeps what it arrived with. The key is a variant, unless
+  no record can write null there.
 - A value that does not fit its field's type is a compile error. So is a scalar
   or an array written over an object, or an object written over a scalar or an
-  array. `n: i64 = …` gives `n` a new type.
+  array. `n := …` gives `n` a new type.
 - A variant, such as what `json` returns, writes the keys its value has on each
   record, each converted to its field's type. A key that does not convert raises
   an exception, and the field keeps its value. A value that is no object, where
@@ -669,8 +688,9 @@ flowchart LR
 
 `o[k] = v` writes the same place `o.a = v` would, on each record whose `k` is
 `a`: the field of that key, a leaf or an object, else the key in `o`'s
-unclaimed fields. `v` is coerced to the field's type by the table above, and
-a record it does not fit is null there with an exception. A null `v` takes the
+unclaimed fields. `v` is coerced to the field's type by the table above. On a
+record where it does not fit, the field keeps its value, and the record carries
+an exception. A null `v` takes the
 key out; `omit(o, k)` is that write. On a closed object it is a compile
 error. An unbound name first becomes an open object with the keys the record
 has under that name, so a loop may build one:

@@ -56,6 +56,14 @@ name to it.
 - A name resolves to one slot for every row. A write under a guard goes to a
   fresh slot and is blended into the name's prior value. A guarded parser
   parses into fresh slots and blends each the same way.
+- A slot holds the values of every path, so its type may be wider than the type a
+  path wrote: an `i64` blended with what a record arrived with is a variant
+  column. The compiler keeps the type of each name's version on the path it is
+  compiling, and a read converts the slot to it, which no value there refuses.
+  Where paths meet, it meets their versions as the
+  [language](language.md#a-field-is-declared) says.
+- A loop is compiled again until each name starts a trip with the version that
+  the trip before it can end with.
 - Slots with the same values may share one column. A blend that changes no row
   copies nothing.
 - Every field that holds a value when the pipeline ends is output, under the
