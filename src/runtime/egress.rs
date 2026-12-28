@@ -297,8 +297,7 @@ impl Queue {
         // The most bytes of rows like these that `of` bytes of the account can hold: no more than `of`, since rows
         // charge at least their bytes.
         let in_rows = |of: usize| (of as u128 * bytes as u128 / charged.max(1) as u128) as usize;
-        // The senders hold theirs for as long as the queue runs, so that room is never there for a delivery unit.
-        let largest = account.largest().saturating_sub(self.senders_held());
+        let largest = account.largest();
         if charged > largest {
             return Err(TooLarge {
                 bytes,
@@ -596,6 +595,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
     // The rows refused and kept, written on change.
     let mut kept_reported: Option<u64> = None;
     let mut open_reported: Option<usize> = None;
+    let mut senders_held = 0;
     // Held while any are kept, so a capture at this destination waits to be shown them.
     let mut holding: Option<crate::worker::capture::session::Holding> = None;
     let mut phase = Phase::Running;
@@ -769,6 +769,11 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
             &mut cut_off,
             &mut backoff,
         );
+        // A sender that ended gave back its memory, and nothing else wakes a lane that waits for it.
+        let senders_held_before = std::mem::replace(&mut senders_held, queue.senders_held());
+        if senders_held < senders_held_before {
+            queue.wake_for_room();
+        }
         note_concurrency(metrics, id, destination.concurrency(), &mut reported);
         note_open(metrics, id, destination.open_bytes(), &mut open_reported);
         let mut ledger = queue.ledger.lock();
@@ -1312,6 +1317,9 @@ mod tests {
 
     const STALL_AFTER: Duration = Duration::from_secs(30);
 
+    /// Long enough for the egress thread to have looked at its destination several times.
+    const SETTLED: Duration = Duration::from_millis(50);
+
     /// What one of `rows` holds.
     const ROW: usize = std::mem::size_of::<OwnedRecord>();
 
@@ -1518,7 +1526,13 @@ mod tests {
     }
 
     /// A destination whose senders hold the given bytes of its queue's account.
-    struct Senders(usize);
+    struct Senders(Arc<AtomicUsize>);
+
+    impl Senders {
+        fn holding(bytes: usize) -> Senders {
+            Senders(Arc::new(AtomicUsize::new(bytes)))
+        }
+    }
 
     impl Destination for Senders {
         fn send(&self, _: BatchId, _: &[OwnedRecord]) -> Result<Vec<crate::io::Rejection>, crate::io::Unsent> {
@@ -1530,7 +1544,7 @@ mod tests {
         }
 
         fn senders_held(&self) -> usize {
-            self.0
+            self.0.load(Ordering::Relaxed)
         }
     }
 
@@ -1553,7 +1567,7 @@ mod tests {
         let account = bank.open(4 * ROW);
         let senders = account.try_take(12 * ROW).unwrap().expect("room for two senders");
         assert_eq!(bank.borrowed(), (12 - 4) * ROW, "the reserve first");
-        let queue = opened(100, account, Box::new(Senders(12 * ROW)));
+        let queue = opened(100, account, Box::new(Senders::holding(12 * ROW)));
         assert_eq!(
             queue.share(),
             (20 - 12) * ROW,
@@ -1637,24 +1651,46 @@ mod tests {
         );
     }
 
-    /// The senders hold theirs for as long as the queue runs, so a delivery unit too large beside them is too large
-    /// for good, and one that fits beside them still fits.
+    /// The senders give their memory back once idle, so a delivery unit too large beside them waits for it, and one
+    /// that fits beside them goes at once.
     #[test]
-    fn a_unit_larger_than_its_account_holds_beside_its_senders_is_too_large() {
+    fn a_unit_larger_than_its_account_holds_beside_its_senders_waits_for_them() {
         let bank = bank(4 + 16);
         let account = bank.open(4 * ROW);
-        let _sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
-        let queue = opened(100, account, Box::new(Senders(6 * ROW)));
-        assert_eq!(
-            queue.try_take(&rows(15)).map(|g| g.is_some()),
-            Err(TooLarge {
-                bytes: 15 * ROW,
-                most: 14 * ROW
-            }),
-            "the sender's 6 is never there for a unit"
-        );
+        let sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
+        let held = Arc::new(AtomicUsize::new(6 * ROW));
+        let queue = opened(100, account, Box::new(Senders(held.clone())));
+        assert!(!room(&queue, 15), "the sender has 6 of the 20");
         queued(&queue, 14);
         assert_eq!(bank.borrowed(), 16 * ROW, "the unit took what the sender left");
+        acknowledge(&queue);
+        drop(sender);
+        held.store(0, Ordering::Relaxed);
+        assert!(room(&queue, 15), "the sender ended");
+    }
+
+    /// Nothing is acknowledged as a sender ends, so its queue wakes the lanes that wait for the memory it gave back.
+    #[test]
+    fn a_sender_that_ends_wakes_a_lane_waiting_for_room() {
+        const WITHIN: Duration = Duration::from_secs(5);
+        let ready = Arc::new(Ready::new());
+        let held = Arc::new(AtomicUsize::new(ROW));
+        let _egress = Egress::start(
+            DestId::new(0),
+            "d",
+            Box::new(Senders(held.clone())),
+            STALL_AFTER,
+            ROW,
+            bank(1).open(0),
+            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test"),
+        )
+        .with_pool(ready.clone());
+        let waiting = ready.lane();
+        while ready.next(SETTLED).is_some() {}
+        waiting.wait_for_room();
+        assert_eq!(ready.next(SETTLED), None, "the sender still holds its memory");
+        held.store(0, Ordering::Relaxed);
+        assert_eq!(ready.next(WITHIN), Some(waiting.lane()));
     }
 
     /// Only a refusal of the credentials names them, and only when the destination signs in with any.

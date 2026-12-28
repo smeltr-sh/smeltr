@@ -2151,3 +2151,82 @@ fn a_destination_that_takes_none_of_a_unit_with_a_refused_row_is_down() {
         dest.fail_rows(sent, vec![rows - 1], refused.collect(), "down");
     }));
 }
+
+/// A request that waits for `open`, and is then answered 200.
+struct Gated(Arc<AtomicBool>);
+
+impl smeltr::io::http::Transport for Gated {
+    fn post(&mut self, _: &str, _: &[u8], _: Duration) -> Result<smeltr::io::http::Response, IoError> {
+        wait_until("the service to answer", timeout(), || self.0.load(Ordering::SeqCst));
+        Ok(smeltr::io::http::Response {
+            status: 200,
+            headers: Vec::new(),
+            body: Vec::new(),
+        })
+    }
+}
+
+/// A destination that needed many senders for a moment has the memory of its idle ones back, so neither it nor
+/// another destination on its bank waits for that memory.
+#[test]
+fn senders_no_longer_needed_leave_their_memory_to_every_queue() {
+    const MIB: usize = 1024 * 1024;
+    const RESERVE: usize = 4 * MIB;
+    /// What a worker of 1.5 GiB lets its destinations borrow.
+    const SHARED: usize = 101 * MIB;
+    let config = smeltr::io::settings::HttpDestinationConfig {
+        address: smeltr::io::settings::Address::new("http://search"),
+        body: Default::default(),
+        payload: smeltr::plan::config::Payload::Record,
+        newlines: Default::default(),
+        gzip: None,
+        headers: Vec::new(),
+        credentials: Vec::new(),
+        in_flight: 4,
+        max_request_bytes: MIB,
+    };
+    let bank = MemoryBank::new(2 * RESERVE + SHARED);
+    let accounts = [bank.open(RESERVE), bank.open(RESERVE)];
+    let answers = Arc::new(AtomicBool::new(false));
+    let search = {
+        let answers = answers.clone();
+        smeltr::io::http::HttpDestinationBuilder::new(smeltr::io::http_post::Post::new(&config)).with_senders_from(
+            move || Gated(answers.clone()),
+            config.in_flight,
+            &accounts[0],
+        )
+    };
+    let archive = AsyncDestination::new();
+    let start = |id, destination, account: &Arc<smeltr::memory_bank::MemoryAccount>| {
+        Egress::start(
+            DestId::new(id),
+            "d",
+            destination,
+            timeout(),
+            SHARED,
+            account.clone(),
+            metrics(),
+        )
+    };
+    let egresses = [
+        start(0, Box::new(search) as Box<dyn Destination>, &accounts[0]),
+        start(1, Box::new(archive), &accounts[1]),
+    ];
+    let [mut search, mut archive] = egresses.each_ref().map(Handle::of);
+
+    // Search catches up: many small delivery units at once, each request with a sender of its own.
+    for batch in 0..40 {
+        hand(&mut search, batch, &[OutgoingRecord::new(b"one line")]);
+    }
+    answers.store(true, Ordering::SeqCst);
+    assert_eq!(completions(&mut search, 40).unwrap().len(), 40);
+
+    // The archive keeps a batch until its files commit, and borrows for it.
+    hand(&mut archive, 0, &[OutgoingRecord::new(&vec![b'x'; RESERVE + MIB])]);
+    wait_until("search to have room, with nothing queued", timeout(), || {
+        has_room(&search, 1024)
+    });
+    wait_until("the archive to have room beside it", timeout(), || {
+        has_room(&archive, 30 * MIB)
+    });
+}
