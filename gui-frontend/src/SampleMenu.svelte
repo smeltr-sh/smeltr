@@ -5,8 +5,8 @@
 -->
 <script lang="ts">
   import ChipPicker from './ChipPicker.svelte';
-  import SampleIcon from './SampleIcon.svelte';
-  import TestIcon from './TestIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import TestStanding from './TestStanding.svelte';
   import TestTally from './TestTally.svelte';
   import type { Standing } from './objectChanges';
@@ -126,15 +126,18 @@
   {#snippet face()}
     <!-- The glyph says which it is; `label` says it in words. -->
     {#if testName}
-      <TestIcon />
+      <GlyphMark glyph={ICONS.test} size={16} />
       <strong class="ellipsis face-name">{testName}</strong>
     {:else}
-      <SampleIcon />
+      <GlyphMark glyph={ICONS.sample} size={16} />
       <strong class="ellipsis face-name">{selectedName}</strong>
     {/if}
     {#if records !== null}<span class="dim">{count(records, 'record')}</span>{/if}
     {#if failing > 0}
-      <span class="glyphed"><span class="dim">·</span> <TestIcon /><TestTally {failing} /></span>
+      <span class="glyphed"
+        ><span class="dim">·</span>
+        <GlyphMark glyph={ICONS.test} size={16} /><TestTally {failing} /></span
+      >
     {/if} ▾
   {/snippet}
   {#snippet children()}
@@ -159,7 +162,7 @@
       />
       {#if foundTests.length}
         <div class="list" role="listbox" aria-label="Tests">
-          <span class="group"><TestIcon /> Tests</span>
+          <span class="group"><GlyphMark glyph={ICONS.test} size={16} /> Tests</span>
           {#each foundTests as t (t.id)}
             <button
               type="button"
@@ -179,7 +182,9 @@
         </div>
       {/if}
       <div class="list" role="listbox" aria-label="Samples">
-        {#if foundTests.length}<span class="group"><SampleIcon /> Samples</span>{/if}
+        {#if foundTests.length}<span class="group"
+            ><GlyphMark glyph={ICONS.sample} size={16} /> Samples</span
+          >{/if}
         {#each found as s (s.id)}
           <button
             type="button"

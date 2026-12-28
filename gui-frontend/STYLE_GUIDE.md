@@ -38,30 +38,32 @@ magnifier for a lookup, a diamond for a branch -- drawn on the logo's 64-unit
 grid, one path, `currentColor`. Any horizontal bar in it is drafted, wider at
 the base: the house's one touch.
 
-The control that opens a menu carries three such bars:
+`src/GlyphMark.svelte` draws a glyph. The control that opens a menu carries
+three such bars, `ICONS.menu`, and also folds the section rail, the section's
+own menu. It is 18px in a compact icon control, as the brand mark is, and
+never below 16px, where the gaps between the bars close.
 
-```html
-<svg viewBox="0 0 64 64" width="18" height="18" fill="none" aria-hidden="true">
-  <path d="M14 14 H50 L54 22 H10 Z M14 28 H50 L54 36 H10 Z M14 42 H50 L54 50 H10 Z" fill="currentColor" />
-</svg>
-```
+A glyph's shape is written once and used wherever its operation is offered,
+so the sign and the operation stay one thing. The shapes are in
+`src/icons.ts`, among them:
 
-18px in a compact icon control, as the brand mark is, and never below 16px,
-where the gaps close. It is `src/MenuIcon.svelte`, and it is also the control
-that folds the section rail, the section's own menu.
+- `edit` opens an object's editor, or edits its name in place.
+- `view` is how the records are drawn, the reader's own choice.
+- `disable` keeps a step in its pipeline but out of play.
+- `test` and `sample` stand for a test and a sample wherever either is listed
+  or chosen.
 
-A glyph is drawn once and used wherever its operation is offered, so the sign
-and the operation stay one thing: `src/PencilIcon.svelte` is edit -- open this
-object's editor -- and `src/ColumnsIcon.svelte` is stats, how much went each
-way. `src/GearIcon.svelte` is view -- how the records are drawn,
-the reader's own choice. `src/CrossIcon.svelte` is remove or close -- take this item out
-of the list it is in, or close or clear what is on screen -- and `src/CrossButton.svelte` is the control that
-offers it. Only remove reddens on hover: it is the one Save makes stick. `src/DisableIcon.svelte` is disable -- keep a step in its pipeline but
-out of play. `src/ChevronIcon.svelte` is fold -- it points right while what it folds is
-closed and down while it is open; a button that is only the chevron is an `icon` control. `src/WidenIcon.svelte` is
-widen -- spread the map's panel across the page, and narrow it back. Renaming is not its own sign: it is the editor a worker group happens to
-have, having nothing else to change in place. `src/TestIcon.svelte` is a test, a clipboard
-with its check, and `src/SampleIcon.svelte` is a sample, a stack of records, wherever either is listed or chosen.
+Four signs are components, since each is more than its shape:
+
+- `src/CrossIcon.svelte` removes an item from its list, or closes or clears
+  what is on screen. `src/CrossButton.svelte` is the control that offers it.
+  Only remove reddens on hover: it is the one Save makes stick.
+- `src/ChevronIcon.svelte` folds. It points right while what it folds is
+  closed and down while it is open. A button that is only the chevron is an
+  `icon` control.
+- `src/WidenIcon.svelte` spreads the map's panel across the page, and
+  narrows it back.
+- `src/OverrideIcon.svelte` marks a setting a row can replace.
 
 A state has a sign, `src/StateMark.svelte`: a dot for info, a check for ok,
 a triangle for a warning, an octagon struck with an X for an error. Wherever
@@ -593,8 +595,7 @@ current one marked, with the page itself beside it. The rail opens with
 the section's own name as a heading, then the scope picker beneath it
 where a page has one (`nav.ts`'s `showsScope`) -- both inside the same
 bordered head block, since the scope only ever qualifies that section. Every
-item carries an icon: Admin's are its pages' own components, the rest come
-from `src/railGlyphs.ts`. The row already
+item carries an icon, from `src/railGlyphs.ts`. The row already
 on gets a left bar in `--accent` -- the rail is the section's tab strip,
 and this is its active tab -- and an ink tint behind bold text, not a
 filled button --

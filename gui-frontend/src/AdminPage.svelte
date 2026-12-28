@@ -9,7 +9,8 @@
   import { Load } from './load.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
-  import WorkerGroupIcon from './WorkerGroupIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import { slugify } from './slugify';
   import { provideValidation } from './validation.svelte';
   import { bareError, errors, unreported } from './errors.svelte';
@@ -24,7 +25,6 @@
   import { dropScope } from './edits';
   import Dialog from './Dialog.svelte';
   import HueWheel from './HueWheel.svelte';
-  import MoreIcon from './MoreIcon.svelte';
   import ChipPicker from './ChipPicker.svelte';
   import SortButton from './SortButton.svelte';
   import { TableSort } from './sort.svelte';
@@ -695,7 +695,8 @@
                   ><SortButton sort={workerSort} key="worker">Worker</SortButton></th
                 >
                 <th aria-sort={workerSort.aria('group')}
-                  ><SortButton sort={workerSort} key="group"><WorkerGroupIcon />Group</SortButton
+                  ><SortButton sort={workerSort} key="group"
+                    ><GlyphMark glyph={ICONS.workerGroup} />Group</SortButton
                   ></th
                 >
                 <th aria-sort={workerSort.aria('kind')}
@@ -739,7 +740,7 @@
                       }
                     >
                       {#snippet face()}
-                        <MoreIcon />
+                        <GlyphMark glyph={ICONS.more} />
                       {/snippet}
                       {#if canAsk(w, 'restart')}
                         <Button
@@ -825,7 +826,7 @@
       <div class="mintrow">
         <Field
           label="Group"
-          icon={WorkerGroupIcon}
+          icon={ICONS.workerGroup}
           help="Only live worker groups can receive new workers."
           note={mintableGroups.length === 0
             ? 'Add a worker group on Worker groups and deploy it, then mint.'
@@ -907,7 +908,9 @@
             <thead>
               <tr>
                 <th aria-sort={codeSort.aria('group')}
-                  ><SortButton sort={codeSort} key="group"><WorkerGroupIcon />Group</SortButton></th
+                  ><SortButton sort={codeSort} key="group"
+                    ><GlyphMark glyph={ICONS.workerGroup} />Group</SortButton
+                  ></th
                 >
                 <th aria-sort={codeSort.aria('kind')}
                   ><SortButton sort={codeSort} key="kind">Kind</SortButton></th
@@ -1137,7 +1140,7 @@
                       }
                     >
                       {#snippet face()}
-                        <MoreIcon />
+                        <GlyphMark glyph={ICONS.more} />
                       {/snippet}
                       <button
                         type="button"

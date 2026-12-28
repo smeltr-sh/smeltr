@@ -34,7 +34,8 @@
   import Panel from './Panel.svelte';
   import InlineSaveBar from './InlineSaveBar.svelte';
   import Toggle from './Toggle.svelte';
-  import WorkerGroupIcon from './WorkerGroupIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import { ago, dateTime } from './time';
   import TimePicker from './TimePicker.svelte';
 
@@ -417,7 +418,7 @@
         <div class="channel head dim" role="row">
           <span role="columnheader">Name</span><span role="columnheader">Sends to</span><span
             role="columnheader"
-            class="glyphed"><WorkerGroupIcon />Worker groups</span
+            class="glyphed"><GlyphMark glyph={ICONS.workerGroup} />Worker groups</span
           ><span role="columnheader">Message</span><span></span>
         </div>
         {#each settings.channels as c (c.id)}
@@ -629,7 +630,7 @@
         </Field>
       {/if}
       <fieldset class="groups">
-        <legend class="glyphed"><WorkerGroupIcon />Worker groups</legend>
+        <legend class="glyphed"><GlyphMark glyph={ICONS.workerGroup} />Worker groups</legend>
         <label
           ><input type="radio" bind:group={draft.groupsTaken} value="all" /> All worker groups</label
         >
