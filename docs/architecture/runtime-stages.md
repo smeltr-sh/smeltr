@@ -302,9 +302,8 @@ queues, so a source never stops a queue from draining.
   so it is queued only with room for its own sending.
 - A destination that sends many requests at once starts extra senders, and
   each takes memory from the destination's account. An extra sender that
-  goes idle ends and gives its memory back. A request goes to a sender
-  the destination started with before an extra one, so unneeded extra senders
-  go idle.
+  goes idle ends and gives its memory back. Requests use the destination's
+  initial senders before extra ones, so unneeded extra senders go idle.
 - Pacing keeps each queue to its share of its bank, so a busy destination
   takes what idle ones leave.
 - A delivery unit too large for its account goes in parts that fit. A record
