@@ -394,9 +394,9 @@ An admin sets the weights in a worker's startup settings.
 ### What pacing does not cover
 
 A file destination is not paced: it commits its files before what it holds
-fills its share. Its open files may use half of that share. They are counted at
-all the memory they use: rows not encoded yet, encoded bytes, codecs,
-dictionaries, bloom filters, and bytes on their way to the store.
+fills its share. Its open files may use half of that share. Their memory usage
+includes unencoded rows, encoded bytes, codecs, dictionaries, bloom filters, and
+pending uploads.
 
 - When the files would pass their half, the file that uses the most uploads what
   it has encoded, or closes early when it has nothing to upload. As a
