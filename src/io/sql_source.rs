@@ -1360,9 +1360,6 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
         if !self.config.mode.keeps_ledger() {
             return Ok(());
         }
-        for item in from.removed {
-            self.ledger.remove(&item).map_err(IoError::transient)?;
-        }
         let added = from.added.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
         self.ledger.keep(added, |_| self.generation).map_err(IoError::transient)
     }
@@ -2414,12 +2411,19 @@ mod tests {
         let mut first = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
         let records = poll(&mut first, 10);
         commit(&mut first, &records);
-        let mut progress = first.take_progress().unwrap();
-        progress.added.extend((2..100).map(|i| LedgerEntry {
-            item: format!(r#"[{{"int":{i}}}]"#),
-            entry: "e".repeat(64),
-        }));
+        let progress = first.take_progress().unwrap();
+        let rest = Progress {
+            cursor: progress.cursor.clone(),
+            added: (2..100)
+                .map(|i| LedgerEntry {
+                    item: format!(r#"[{{"int":{i}}}]"#),
+                    entry: "e".repeat(64),
+                })
+                .collect(),
+            ..Default::default()
+        };
         s.resume(progress).unwrap();
+        s.resume(rest).unwrap();
         assert_eq!((s.held_bytes(), s.account.held()), (Some(0), 0));
         driver.answer(COLUMNS, vec![row(1, "a")]);
         assert!(poll(&mut s, 10).is_empty(), "the resumed ledger has the row");

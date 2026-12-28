@@ -1049,7 +1049,10 @@ pub(crate) mod tests {
                             coverage.reach("moved past a file given up");
                         }
                         queue = super::tests::queue(whole, &commits);
-                        queue.resume(leader.clone()).unwrap();
+                        let (mut first, mut rest) = (leader.clone(), leader.clone());
+                        rest.added = first.added.split_off(first.added.len() / 2);
+                        queue.resume(first).unwrap();
+                        queue.resume(rest).unwrap();
                         held.clear();
                         lapses.clear();
                         // What the leader never heard of is read again.

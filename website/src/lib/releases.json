@@ -478,6 +478,10 @@
           {
             "text": "On workers with little memory, a large batch no longer becomes hundreds of tiny Parquet, Iceberg or Delta files, and is no longer refused as too large.",
             "prs": [2185]
+          },
+          {
+            "text": "A source with `afterCommit` set to `keep` that has read millions of objects or files can now start again after its worker restarts.",
+            "prs": [2189]
           }
         ]
       },
