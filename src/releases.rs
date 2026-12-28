@@ -205,7 +205,8 @@ fn read_message(name: &str, message: &[u8]) -> Result<(), String> {
     .map_err(|e| format!("{name}: {e}"))
 }
 
-/// Write `tests/fixtures/releases/$SMELTR_RECORD_RELEASE/` from this build, and record its steps as released.
+/// Write `tests/fixtures/releases/$SMELTR_RECORD_RELEASE/` from this build, record its steps as released, and set
+/// smeltr's version to the release in each of [`VERSIONED`].
 #[test]
 #[ignore = "run by `just record-release`, once per release"]
 fn record_release() {
@@ -277,6 +278,44 @@ fn record_release() {
     let mut releases = released();
     releases.push(release);
     std::fs::write(releases_dir().join("releases.txt"), releases.join("\n") + "\n").unwrap();
+
+    for file in VERSIONED {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, with_version(&text, releases.last().unwrap())).unwrap();
+    }
+}
+
+/// The files that state smeltr's version. `cargo auditable` copies it from them into the binary, where the SBOM reads
+/// it.
+const VERSIONED: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
+
+/// The text of one of [`VERSIONED`] with smeltr's version set to `release`.
+fn with_version(text: &str, release: &str) -> String {
+    let version = regex::Regex::new(r#"(\nname = "smeltr"\r?\nversion = )"[^"]*""#).unwrap();
+    assert_eq!(version.find_iter(text).count(), 1, "smeltr's version is named once");
+    version.replace(text, format!("${{1}}\"{release}\"")).into_owned()
+}
+
+#[test]
+fn a_release_sets_only_smeltrs_version() {
+    for file in VERSIONED {
+        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        let released = with_version(&text, "98.7.6");
+        let changed: Vec<_> = text
+            .lines()
+            .zip(released.lines())
+            .filter(|(was, is)| was != is)
+            .collect();
+        let was = format!("version = \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert_eq!(changed, [(was.as_str(), "version = \"98.7.6\"")], "{file}");
+        assert_eq!(with_version(&released, env!("CARGO_PKG_VERSION")), text, "{file}");
+    }
+}
+
+#[test]
+fn smeltrs_version_is_the_newest_release() {
+    assert_eq!(newest_released().as_deref(), Some(env!("CARGO_PKG_VERSION")));
 }
 
 /// A step this build has and no release has shipped, by store, and whether a build without it can still use the
