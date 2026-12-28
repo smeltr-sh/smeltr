@@ -11,8 +11,10 @@ export interface DiffEntry {
   after?: unknown;
 }
 
-function sameValue(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+/** Whether two values draw the same. Most are the same scalar, which `===`
+ * settles without serializing either. */
+export function sameValue(a: unknown, b: unknown): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
 }
 
 /** Every key either side has: `before`'s keys in its order, then keys only
