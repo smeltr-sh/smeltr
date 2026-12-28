@@ -12,7 +12,7 @@
   import Button, { BUSY } from './Button.svelte';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
-  import { reported, unreported } from './errors.svelte';
+  import { unreported } from './errors.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import SecondaryTabs from './SecondaryTabs.svelte';

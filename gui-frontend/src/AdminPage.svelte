@@ -12,7 +12,7 @@
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
   import { slugify } from './slugify';
   import { provideValidation } from './validation.svelte';
-  import { bareError, errors, reported, unreported } from './errors.svelte';
+  import { bareError, errors, unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import { untrack } from 'svelte';
   import { Polled } from './poll.svelte';
