@@ -304,7 +304,7 @@ queues, so a source never stops a queue from draining.
   also keeps the source records its rows were made from, for a capture of the
   source. It lets them go if they would make it too large for its destination's
   account. A destination that writes files refuses a row only as it takes the
-  rows, so it lets the source records go after that.
+  rows, so after that it keeps only the source records of the rows it refused.
 - Pacing keeps each queue to its share of its bank, so a busy destination
   takes what idle ones leave.
 - A delivery unit too large for its account goes in parts that fit. A record

@@ -813,11 +813,21 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
 /// would wait is left for the egress thread to prepare, and one that failed for it to hand over again.
 fn hand_over(queue: &Queue, destination: &dyn Destination, mut delivery_unit: DeliveryUnit) {
     let local = queue.ledger.lock().begin(delivery_unit.grant.bytes());
-    let sent = destination.send(local, &delivery_unit.rows);
-    // A destination that writes files refuses a row only in `send`, and keeps the rows until it commits their files.
-    let writes_files = destination.open_bytes().is_some();
-    if sent.is_ok() && writes_files && crate::io::drop_sources(&mut delivery_unit.rows) {
-        let rows = std::mem::take(&mut delivery_unit.rows);
+    let mut sent = destination.send(local, &delivery_unit.rows);
+    // A destination that writes files refuses a row only in `send`, and keeps the rows until it commits their files. Only
+    // the rows it refused still need their source records.
+    if let Ok(rejections) = &mut sent
+        && destination.open_bytes().is_some()
+        && crate::io::drop_sources(&mut delivery_unit.rows)
+    {
+        let mut rows = std::mem::take(&mut delivery_unit.rows);
+        // Each refused row goes back whole, so that the grant counts it.
+        for rejection in rejections {
+            if let Some(row) = rejection.record.take() {
+                rows[rejection.doc] = row;
+            }
+        }
+        crate::io::own_sources(&mut rows);
         queue.release(&mut delivery_unit, &rows);
         delivery_unit.rows = rows;
     }
@@ -1582,31 +1592,42 @@ mod tests {
     }
 
     /// Rows wait for their file to be committed without the source records they were made from. The row refused as they
-    /// were handed over keeps its own.
+    /// were handed over keeps its own, copied out of its poll and counted.
     #[test]
-    fn rows_waiting_for_a_file_keep_no_source_records() {
-        let mut made = rows(2);
-        for (nth, row) in made.iter_mut().enumerate() {
-            let record = SourceRecord::of_topic([b'x'; 4096], "t", 0, 0);
-            row.source = Some(crate::io::SourceRow { record, nth });
+    fn rows_waiting_for_a_file_keep_only_refused_source_records() {
+        let mut made = rows(100);
+        let mut poll = crate::io::RecordChunkBuilder::new(&[], 100 * 4096);
+        for _ in 0..100 {
+            poll.push(&[&[b'x'; 4096]], &[]);
         }
-        let queue = opened(100_000, MemoryBank::new(100_000).open(0), Box::new(Files));
+        let chunk = Arc::new(poll.into_chunk());
+        let poll = Arc::downgrade(&chunk);
+        for (at, row) in (0..).zip(made.iter_mut()) {
+            let record = SourceRecord {
+                chunk: chunk.clone(),
+                row: at,
+            };
+            row.source = Some(crate::io::SourceRow { record, nth: 0 });
+        }
+        drop(chunk);
+        let queue = opened(1_000_000, MemoryBank::new(1_000_000).open(0), Box::new(Files));
         let mut unit = delivery_unit(&queue, 0);
         unit.grant = queue.try_take(&made).unwrap().expect("there is room");
-        assert!(unit.grant.bytes() > 2 * 4096);
+        assert!(unit.grant.bytes() > 100 * 4096);
         unit.rows = made;
         hand_over(&queue, &Files, unit);
 
         let ledger = queue.ledger.lock();
         let owed = ledger.owed.values().next().expect("the destination owes an answer");
-        assert!(owed.delivery_unit.rows.iter().all(|row| row.source.is_none()));
-        assert_eq!(
-            owed.delivery_unit.grant.bytes(),
-            2 * ROW,
-            "what they held is given back"
+        let unit = &owed.delivery_unit;
+        let keeps: Vec<bool> = unit.rows.iter().map(|row| row.source.is_some()).collect();
+        assert_eq!(keeps, (0..100).map(|i| i == 0).collect::<Vec<_>>());
+        let held = unit.grant.bytes();
+        assert!(
+            (100 * ROW + 4096..100 * ROW + 3 * 4096).contains(&held),
+            "{held} counted"
         );
-        let refused = owed.rejections[0].record.as_ref().expect("carries its record");
-        assert!(refused.source.is_some());
+        assert!(poll.upgrade().is_none(), "the refusal keeps the whole poll");
     }
 
     #[test]
