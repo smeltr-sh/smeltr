@@ -48,6 +48,7 @@ fn open(
         changes: TableChanges::ALL,
         count_distinct_values: true,
         listed: Default::default(),
+        comment: None,
         table: IcebergTable {
             catalog: polaris.catalog(),
             warehouse: Some(live::POLARIS_CATALOG.to_string()),
@@ -251,7 +252,8 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     assert_eq!(named, keys);
 }
 
-/// Trino shows the descriptions in a pipeline's schemas as the comments of the table's columns.
+/// Trino shows the descriptions in a pipeline's schemas as the comments of the table's columns, and its rows' table
+/// description as the table's comment.
 #[test]
 fn live_trino_shows_the_descriptions_of_a_tables_fields_as_comments() {
     let name = "live_trino_shows_the_descriptions_of_a_tables_fields_as_comments";
@@ -269,7 +271,11 @@ fn live_trino_shows_the_descriptions_of_a_tables_fields_as_comments() {
     for batch in 1..=2 {
         let written = harness::described(&plan, &[("host", "The machine's name.")]);
         let mut d = open(&polaris, writer.clone(), &namespace, "described", &[], 2, written);
-        deliver(d.as_mut(), batch, rows(&plan, &[r#"{"host":"a","own":"b"}"#]));
+        let mut sent = rows(&plan, &[r#"{"host":"a","own":"b"}"#]);
+        sent[0].table_description = Some("Logins".into());
+        deliver(d.as_mut(), batch, sent);
+        assert_eq!(live::trino_table_comment(&trino, &table), "Logins", "opening {batch}");
+        query(&format!("COMMENT ON TABLE {table} IS NULL"));
         let comments = live::trino_comments(&trino, &table);
         assert_eq!(comments["host"], "The machine's name.", "opening {batch}");
         assert_eq!(comments["own"], "");

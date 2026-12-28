@@ -871,6 +871,7 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
             sorted_file_cluster_bytes: None,
         },
         listed: Default::default(),
+        comment: None,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -1064,7 +1065,17 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         let given: BTreeMap<String, String> = (case.fields.iter())
             .map(|(name, _)| (name.clone(), format!("the {name} of a row")))
             .collect();
+        // Only these rows give the table a comment.
+        let mut commenting = rows.to_vec();
+        commenting[0].table_description = Some("Rows of one kind".into());
+        let made = || build().prepare(&commenting).expect("made");
         made();
+        let table_expected = case.evolve_schema.then_some("Rows of one kind");
+        assert_eq!(
+            metadata(s3, &root)["description"].as_str(),
+            table_expected,
+            "the table's comment"
+        );
         let expected = match case.evolve_schema {
             true => given,
             false => BTreeMap::new(),
@@ -1073,6 +1084,12 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         clear_comments(s3, &root, case.in_commit_timestamps);
         made();
         assert_eq!(comments(s3, &root), expected, "the comments given again");
+        let given_again = metadata(s3, &root);
+        assert_eq!(
+            given_again["description"].as_str(),
+            table_expected,
+            "the table's comment given again"
+        );
     }
     seen
 }
@@ -1097,7 +1114,7 @@ fn comments(s3: &str, root: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Clears every column's comment, as another writer would.
+/// Clears the table's comment and every column's, as another writer would.
 fn clear_comments(s3: &str, root: &str, timestamps: bool) {
     let mut metadata = metadata(s3, root);
     let mut schema: Value = serde_json::from_str(metadata["schemaString"].as_str().unwrap()).unwrap();
@@ -1105,6 +1122,7 @@ fn clear_comments(s3: &str, root: &str, timestamps: bool) {
         field["metadata"].as_object_mut().unwrap().remove("comment");
     }
     metadata["schemaString"] = json!(schema.to_string());
+    metadata.as_object_mut().unwrap().remove("description");
     let mut info = json!({"timestamp": 0, "operation": "CHANGE COLUMN", "engineInfo": "fuzz"});
     if timestamps {
         // A time later than that of every earlier commit. Each of those is this clock's time or one more than the

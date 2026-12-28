@@ -68,6 +68,7 @@ fn s3_table(s3: &str, root: &str, partition_by: &[&str], written: impl Into<Writ
         max_object_bytes: 1024 * 1024,
         file_interval: Duration::from_secs(60),
         listed: Default::default(),
+        comment: None,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -374,6 +375,7 @@ fn write_through_unity(location: String, endpoint: &str, vended: serde_json::Val
         max_object_bytes: 1024 * 1024,
         file_interval: Duration::from_secs(60),
         listed: Default::default(),
+        comment: None,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("client-secret".to_string(), 1, "s3cr3t".to_string())]);
@@ -516,6 +518,7 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
         max_object_bytes: 1024 * 1024,
         file_interval: Duration::from_secs(60),
         listed: Default::default(),
+        comment: None,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("client-secret".to_string(), 1, "s3cr3t".to_string())]);
@@ -589,7 +592,8 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
     );
 }
 
-/// Trino shows the descriptions in a pipeline's schemas as the comments of the table's columns.
+/// Trino shows the descriptions in a pipeline's schemas as the comments of the table's columns, and its rows' table
+/// description as the table's comment.
 #[test]
 fn live_trino_shows_the_descriptions_of_a_tables_fields_as_comments() {
     let name = "live_trino_shows_the_descriptions_of_a_tables_fields_as_comments";
@@ -602,14 +606,18 @@ fn live_trino_shows_the_descriptions_of_a_tables_fields_as_comments() {
     let plan = harness::compile_ok(vec![harness::code(0, body)]);
     let written = harness::described(&plan, &[("host", "The machine's name.")]);
     let mut d = s3_table(&s3, &table, &[], written);
-    deliver(d.as_mut(), 1, rows(&plan, &[r#"{"host":"a","own":"b"}"#]));
+    let mut sent = rows(&plan, &[r#"{"host":"a","own":"b"}"#]);
+    sent[0].table_description = Some("Logins".into());
+    deliver(d.as_mut(), 1, sent);
     let query = |sql: &str| live::trino_query(&trino, sql).unwrap_or_else(|e| panic!("Trino: {e}"));
     query("CREATE SCHEMA IF NOT EXISTS delta.described");
     query(&format!(
         "CALL delta.system.register_table(schema_name => 'described', table_name => '{table}', \
          table_location => 's3://{BUCKET}/{table}')"
     ));
-    let comments = live::trino_comments(&trino, &format!("delta.described.{table}"));
+    let name = format!("delta.described.{table}");
+    assert_eq!(live::trino_table_comment(&trino, &name), "Logins");
+    let comments = live::trino_comments(&trino, &name);
     assert_eq!(comments["host"], "The machine's name.");
     assert_eq!(comments["own"], "");
     let counted = query(&format!("SELECT count(*) FROM delta.described.{table}"));
