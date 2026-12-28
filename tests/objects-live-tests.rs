@@ -901,6 +901,18 @@ fn listing_source(
     prefix: &str,
     after_commit: smeltr::io::settings::AfterCommit,
 ) -> Box<dyn smeltr::io::Source> {
+    let mut source = unresumed(place, prefix, after_commit, 1);
+    source.resume(smeltr::io::Progress::default()).expect("resumed");
+    source
+}
+
+/// A listing source on `place` under `prefix`, over `connections`, that has still to resume.
+fn unresumed(
+    place: smeltr::io::settings::ListPlace,
+    prefix: &str,
+    after_commit: smeltr::io::settings::AfterCommit,
+    connections: usize,
+) -> Box<dyn smeltr::io::Source> {
     // Azure and SFTP list a file while it is still being written; S3 and GCS list only whole objects.
     let read_when = match place {
         smeltr::io::settings::ListPlace::Azure(_) | smeltr::io::settings::ListPlace::Sftp(_) => {
@@ -908,7 +920,7 @@ fn listing_source(
         }
         _ => smeltr::io::settings::ReadWhen::Immediately,
     };
-    let mut source = object_source(
+    object_source(
         smeltr::io::settings::ObjectQueue::List {
             place,
             prefix: prefix.to_string(),
@@ -916,11 +928,93 @@ fn listing_source(
             start: smeltr::io::settings::ListStart::Everything,
             read_when,
             after_commit,
+            connections,
         },
         Duration::from_secs(30),
+    )
+}
+
+/// The keys [`a_listing_in_ranges`] reads, on both sides of where the store's listing is split.
+const RANGED: [&str; 4] = ["in/00000", "in/09999", "in/10000x", "in/99999"];
+
+/// Lists [`RANGED`] in `place` in ranges, split at the keys of a ledger that holds 11,000 objects no longer there.
+/// Each object is read once, and all the ledger held is gone.
+fn a_listing_in_ranges(place: smeltr::io::settings::ListPlace) {
+    const GONE: usize = 11_000;
+    let mut source = unresumed(place, "in/", smeltr::io::settings::AfterCommit::Keep, 4);
+    let added: Vec<_> = (0..GONE)
+        .map(|at| serde_json::json!({ "item": format!("in/{at:05}-gone"), "entry": "gone" }))
+        .collect();
+    let ledger = serde_json::from_value(serde_json::json!({ "added": added })).unwrap();
+    source.resume(ledger).expect("resumed");
+    let mut records = harness::fake::Batches::default();
+    let (mut kept, mut gone) = (Vec::new(), Vec::new());
+    harness::wait_until("the ledger to hold only what is there", Duration::from_secs(60), || {
+        let polled = harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled");
+        source.commit(&polled.ids).expect("committed");
+        records.extend(polled);
+        if let Some(progress) = source.take_progress() {
+            kept.extend(progress.added.into_iter().map(|entry| entry.item));
+            gone.extend(progress.removed);
+        }
+        gone.len() >= GONE
+    });
+    let mut lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, RANGED.map(str::as_bytes));
+    kept.sort_unstable();
+    assert_eq!(kept, RANGED);
+    assert!(
+        gone.len() == GONE && gone.iter().all(|key| key.ends_with("-gone")),
+        "{} gone",
+        gone.len()
     );
-    source.resume(smeltr::io::Progress::default()).expect("resumed");
-    source
+}
+
+#[test]
+fn live_a_bucket_is_listed_in_ranges() {
+    live::each_s3("live_a_bucket_is_listed_in_ranges", |endpoint| {
+        let bucket = unique("smeltr-ranges");
+        live::bucket(endpoint, &bucket);
+        for key in RANGED {
+            (ureq::put(format!("{endpoint}/{bucket}/{key}")).send(key)).expect("object put");
+        }
+        a_listing_in_ranges(smeltr::io::settings::ListPlace::S3 {
+            bucket,
+            access: S3Access {
+                region: Some("us-east-1".to_string()),
+                endpoint: Some(endpoint.to_string()),
+                auth_endpoint: None,
+                sign_in: AwsSignIn::Key(AccessKey {
+                    id: stored("key-id"),
+                    secret: stored("key"),
+                }),
+            },
+        });
+    });
+}
+
+#[test]
+fn live_a_gcs_bucket_is_listed_in_ranges() {
+    let Some(endpoint) = live::gcs("live_a_gcs_bucket_is_listed_in_ranges") else {
+        return;
+    };
+    let bucket = unique("smeltr-ranges");
+    ureq::post(format!("{endpoint}/storage/v1/b?project=smeltr"))
+        .send_json(serde_json::json!({ "name": bucket }))
+        .expect("bucket made");
+    for key in RANGED {
+        let name = key.replace('/', "%2F");
+        let url = format!("{endpoint}/upload/storage/v1/b/{bucket}/o?uploadType=media&name={name}");
+        ureq::post(url).send(key).expect("object put");
+    }
+    a_listing_in_ranges(smeltr::io::settings::ListPlace::Gcs(GcsStore {
+        bucket,
+        access: GcsAccess {
+            endpoint: Some(endpoint.clone()),
+            service_account_key: Some(stored("gcs-key")),
+        },
+    }));
 }
 
 /// Reads `source` until it gives exactly `want` lines, checks they came from `topic`, and commits the last.

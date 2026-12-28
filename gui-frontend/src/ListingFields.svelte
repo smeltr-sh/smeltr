@@ -54,6 +54,7 @@
   export function listingModified(d: ListingSettings, readWhen: ReadWhen): boolean {
     return (
       (d.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default) !== LIMITS.pollIntervalSecs.default ||
+      (d.listConnections ?? LIMITS.listConnections.default) !== LIMITS.listConnections.default ||
       (d.readWhen ?? readWhen) !== readWhen
     );
   }
@@ -69,6 +70,7 @@
     noun,
     within,
     readWhen,
+    inRanges,
     show,
   }: {
     /** The source the listing settings sit in, flattened. */
@@ -79,6 +81,8 @@
     within: string;
     /** When the kind reads what it lists by default. */
     readWhen: ReadWhen;
+    /** Whether the kind can list several ranges of the keys at once. */
+    inRanges: boolean;
     show: 'main' | 'advanced';
   } = $props();
 
@@ -162,6 +166,21 @@
       onchange={(n) => (value.pollIntervalSecs = n)}
     />
   </Field>
+  {#if inRanges}
+    <Field optional field="listConnections" label="list connections">
+      {#snippet help()}
+        Raise this if listing takes longer than the poll interval, which can happen with hundreds of
+        thousands of {noun}s under the prefix. The source then lists using this many connections at
+        once, up to {LIMITS.listConnections.max}. Its first listing uses one. Listings that finish
+        sooner can run more often, so you may pay for more list requests.
+      {/snippet}
+      <LimitedInput
+        value={value.listConnections}
+        limit={LIMITS.listConnections}
+        onchange={(n) => (value.listConnections = n)}
+      />
+    </Field>
+  {/if}
   <Field field="readWhen" label="read when">
     {#snippet help()}
       When the source reads {article}
