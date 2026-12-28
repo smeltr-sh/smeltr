@@ -19,6 +19,8 @@ jobs:
         env:
           SMELTR_NO_GUI: 1
           SMELTR_ALLOW_STALE_FRONTENDS: 1
+          CFLAGS: -std=gnu17
+          WARN_CFLAGS: -Wall
         run: |
           cp -r tests/{certs,harness,panos,reference} examples/
           mkdir -p "$RUNNER_TEMP/bin"
