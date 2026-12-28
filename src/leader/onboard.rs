@@ -136,18 +136,18 @@ fn is_json(text: &str) -> bool {
 }
 
 fn is_xml(text: &str) -> bool {
-    xml_scan::parse_document(text.as_bytes(), &mut xml_scan::Scratch::default()).0
+    xml_scan::parse_document(text, &mut xml_scan::Scratch::default()).0
 }
 
 fn is_cef(text: &str) -> bool {
     let mut pairs = Vec::new();
-    cef_scan::split_record(text.as_bytes(), &mut pairs)
+    cef_scan::split_record(text, &mut pairs)
 }
 
 /// At least two `key=value` pairs, every key a name rather than a stretch of prose that happened to hold an `=`.
 fn is_key_value(text: &str) -> bool {
     let mut pairs = Vec::new();
-    kv_scan::split_pairs(text.trim().as_bytes(), &KvConfig::default(), &mut pairs)
+    kv_scan::split_pairs(text.trim(), &KvConfig::default(), &mut pairs)
         && pairs.len() >= 2
         && pairs.iter().all(|p| is_name(p.key))
 }
@@ -165,7 +165,7 @@ fn csv_fields(text: &str, delimiter: u8) -> Option<Vec<String>> {
     if text.bytes().filter(|b| *b == delimiter).count() >= STREAM_FIELDS_PER_PARSER {
         return None;
     }
-    let fields = csv_scan::split_line(text.as_bytes(), delimiter)?;
+    let fields = csv_scan::split_line(text, delimiter)?;
     Some(fields.into_iter().map(|f| f.text.into_owned()).collect())
 }
 
@@ -219,10 +219,11 @@ fn is_header(first: &[String], rest: &[Option<Vec<String>>]) -> bool {
     let mut seen = std::collections::HashSet::new();
     let names = first.iter().all(|f| is_name(f.trim()) && seen.insert(f.trim()));
     names
-        && rest.iter().flatten().filter(|r| r.len() == first.len()).any(|r| {
-            r.iter()
-                .any(|f| !matches!(sniff_scalar(f.trim().as_bytes()), Tag::Str(_)))
-        })
+        && rest
+            .iter()
+            .flatten()
+            .filter(|r| r.len() == first.len())
+            .any(|r| r.iter().any(|f| !matches!(sniff_scalar(f.trim()), Tag::Str(_))))
 }
 
 /// The type a CSV column's values suggest, as a preview suggests one for a field it read (`tag::Suggestion`). An
@@ -230,7 +231,7 @@ fn is_header(first: &[String], rest: &[Option<Vec<String>>]) -> bool {
 fn column_type<'a>(values: impl Iterator<Item = &'a str>) -> String {
     let mut seen = Suggestion::default();
     for v in values.map(str::trim).filter(|v| !v.is_empty()) {
-        seen.saw(&sniff_scalar(v.as_bytes()));
+        seen.saw(&sniff_scalar(v));
     }
     match seen.suggest() {
         DataType::Null => DataType::Str,

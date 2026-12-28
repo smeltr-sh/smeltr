@@ -3,7 +3,7 @@
 //! its own).
 
 use crate::core::buffer::BufferPool;
-use crate::core::column::{Column, DataType};
+use crate::core::column::Column;
 use crate::format::csv_scan;
 use crate::format::spread::{self, Scanner, Spread};
 use crate::plan::compile::Output;
@@ -15,13 +15,11 @@ pub(crate) struct Csv<'c> {
     config: &'c CsvConfig,
     /// The field each position of the column table names, by its index in the outputs.
     columns: Vec<Option<usize>>,
-    /// A `Str` column is text already; only a `Bytes` input has to be checked field by field.
-    trusted_utf8: bool,
 }
 
 impl<'c> Csv<'c> {
     /// The column table is positional, so each position resolves to its field once here, and the row loop indexes.
-    pub(crate) fn new(config: &'c CsvConfig, outputs: &[Output], input: &Column) -> Self {
+    pub(crate) fn new(config: &'c CsvConfig, outputs: &[Output]) -> Self {
         let columns = config
             .headers
             .iter()
@@ -30,11 +28,7 @@ impl<'c> Csv<'c> {
                 outputs.iter().position(|o| o.name == name)
             })
             .collect();
-        Csv {
-            config,
-            columns,
-            trusted_utf8: matches!(input.data_type(), DataType::Str),
-        }
+        Csv { config, columns }
     }
 }
 
@@ -50,9 +44,9 @@ impl Scanner for Csv<'_> {
         spread: &mut Spread<'d>,
         pool: &mut BufferPool,
     ) -> Option<bool> {
-        let bytes = spread::row_bytes(input, row)?;
+        let text = spread::row_text(input, row)?;
         // A record that is not whole keeps the fields read before it broke off.
-        let whole = csv_scan::split_line_into(bytes, self.config, self.trusted_utf8, fields);
+        let whole = csv_scan::split_line_into(text, self.config, fields);
         spread.row(row, pool);
         // Past the column table nothing names the column -- a record carries no header row -- so the row's tail is
         // dropped.
@@ -142,7 +136,7 @@ mod tests {
         seed(&mut pool, &mut batch, &["10,20,thirty"]);
 
         let mut ctx = Ctx::new(&mut pool, &mut errors);
-        let csv = Csv::new(&config, &fields, batch.peek(SLOT_RAW));
+        let csv = Csv::new(&config, &fields);
         let every = vec![true; batch.rows()];
         spread::parse_batch(csv, SLOT_RAW, &fields, &[], &every, &mut batch, &mut ctx);
         assert!(errors.is_empty(), "a wide row still parses");
@@ -177,7 +171,7 @@ mod tests {
         seed(&mut pool, &mut batch, &rows);
 
         let mut ctx = Ctx::new(&mut pool, &mut errors);
-        let csv = Csv::new(&config, &fields, batch.peek(SLOT_RAW));
+        let csv = Csv::new(&config, &fields);
         let every = vec![true; batch.rows()];
         spread::parse_batch(csv, SLOT_RAW, &fields, &[], &every, &mut batch, &mut ctx);
         assert!(errors.is_empty(), "every row parses");

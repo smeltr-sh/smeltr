@@ -241,19 +241,19 @@ fn corrupt(rng: &mut Rng, doc: &mut Vec<u8>) {
 
 /// A generated document, valid roughly a quarter of the time and corrupted
 /// in one to three places otherwise.
-fn random_doc(rng: &mut Rng) -> Vec<u8> {
+fn random_doc(rng: &mut Rng) -> String {
     let mut doc = Vec::new();
     gen_object(rng, 0, &mut doc);
     let corruptions = rng.below(4);
     for _ in 0..corruptions {
         corrupt(rng, &mut doc);
     }
-    doc
+    String::from_utf8_lossy(&doc).into_owned()
 }
 
 /// `parse_object` may reject anything; it may not unwind.
 #[test]
-fn json_scan_never_panics_on_arbitrary_bytes() {
+fn json_scan_never_panics_on_arbitrary_text() {
     fuzz::run(1..20_000, |seed| {
         let doc = random_doc(&mut Rng(seed));
         let mut sink = CountingSink::default();
@@ -262,7 +262,7 @@ fn json_scan_never_panics_on_arbitrary_bytes() {
         }));
         result
             .map(drop)
-            .map_err(|_| format!("panicked on input {:?} ({:02x?})", String::from_utf8_lossy(&doc), doc))
+            .map_err(|_| format!("panicked on input {:?} ({:02x?})", doc, doc.as_bytes()))
     });
 }
 
@@ -271,16 +271,8 @@ fn json_scan_never_panics_on_arbitrary_bytes() {
 #[test]
 fn json_scan_survives_pathological_nesting() {
     for depth in [8usize, 64, 512, 4096, 65_536] {
-        for (open, close) in [(&b"["[..], &b"]"[..]), (&b"{\"a\":"[..], &b"}"[..])] {
-            let mut doc = Vec::new();
-            doc.extend_from_slice(b"{\"k\":");
-            for _ in 0..depth {
-                doc.extend_from_slice(open);
-            }
-            for _ in 0..depth {
-                doc.extend_from_slice(close);
-            }
-            doc.extend_from_slice(b"}");
+        for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+            let doc = format!("{{\"k\":{}{}}}", open.repeat(depth), close.repeat(depth));
             let mut sink = CountingSink::default();
             let _ = json_scan::parse_object(&doc, &mut Scratch::default(), &mut sink);
         }
@@ -293,7 +285,11 @@ fn json_scan_survives_every_truncation_of_a_valid_document() {
     let full = b"{\"a\":1,\"b\":[1,2,{\"c\":\"x\xc3\xa9y\"}],\"d\":{\"e\":true,\"f\":null},\"g\":-1.5e3}";
     for cut in 0..=full.len() {
         let mut sink = CountingSink::default();
-        let _ = json_scan::parse_object(&full[..cut], &mut Scratch::default(), &mut sink);
+        let _ = json_scan::parse_object(
+            &String::from_utf8_lossy(&full[..cut]),
+            &mut Scratch::default(),
+            &mut sink,
+        );
     }
 }
 
@@ -306,7 +302,7 @@ fn json_scan_survives_single_byte_corruption_everywhere() {
             let mut doc = full.to_vec();
             doc[pos] = byte;
             let mut sink = CountingSink::default();
-            let _ = json_scan::parse_object(&doc, &mut Scratch::default(), &mut sink);
+            let _ = json_scan::parse_object(&String::from_utf8_lossy(&doc), &mut Scratch::default(), &mut sink);
         }
     }
 }
@@ -371,7 +367,7 @@ const XML_PIECES: &[&[u8]] = &[
 ];
 
 /// Elements nested at random, valid where the generator closes what it opened.
-fn random_xml(rng: &mut Rng) -> Vec<u8> {
+fn random_xml(rng: &mut Rng) -> String {
     let mut doc = Vec::new();
     let mut open = Vec::new();
     for _ in 0..rng.below(40) {
@@ -399,7 +395,7 @@ fn random_xml(rng: &mut Rng) -> Vec<u8> {
         let piece = XML_PIECES[rng.below(XML_PIECES.len())];
         doc.splice(pos..pos, piece.iter().copied());
     }
-    doc
+    String::from_utf8_lossy(&doc).into_owned()
 }
 
 /// The texts in a variant, at any depth.
@@ -415,7 +411,7 @@ fn texts(v: variant::Encoded) -> usize {
 /// `parse_document` may reject anything; it may not unwind, and enough of what it is given must parse to reach the
 /// compact shape.
 #[test]
-fn xml_scan_never_panics_on_arbitrary_bytes() {
+fn xml_scan_never_panics_on_arbitrary_text() {
     let (mut accepted, mut leaves) = (0usize, 0usize);
     fuzz::run(1..20_000, |seed| {
         let doc = random_xml(&mut Rng(seed));
@@ -428,7 +424,7 @@ fn xml_scan_never_panics_on_arbitrary_bytes() {
         leaves += result.as_ref().map_or(0, |&(_, n)| n);
         result
             .map(drop)
-            .map_err(|_| format!("panicked on input {:?} ({:02x?})", String::from_utf8_lossy(&doc), doc))
+            .map_err(|_| format!("panicked on input {:?} ({:02x?})", doc, doc.as_bytes()))
     });
     if fuzz::expects_coverage() {
         assert!(accepted > 2_000, "only {accepted}/19999 generated documents parsed");
@@ -441,7 +437,7 @@ fn xml_scan_never_panics_on_arbitrary_bytes() {
 fn xml_scan_survives_pathological_nesting() {
     for depth in [8usize, 63, 64, 512, 65_536] {
         let doc = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
-        let (whole, _) = xml_scan::parse_document(doc.as_bytes(), &mut xml_scan::Scratch::default());
+        let (whole, _) = xml_scan::parse_document(&doc, &mut xml_scan::Scratch::default());
         assert_eq!(whole, depth < 64, "depth {depth}");
     }
 }
@@ -451,8 +447,8 @@ fn xml_scan_survives_pathological_nesting() {
 fn xml_scan_survives_every_truncation_of_a_valid_document() {
     let full = "<?xml version=\"1.0\"?><s:E xmlns:s=\"urn:s\"><S a=\"1\">x &amp; <![CDATA[y]]></S>\
                 <D N=\"u\">b\u{e9}</D><D N=\"i\"/></s:E>";
-    for cut in 0..=full.len() {
-        let _ = xml_scan::parse_document(&full.as_bytes()[..cut], &mut xml_scan::Scratch::default());
+    for cut in (0..=full.len()).filter(|&cut| full.is_char_boundary(cut)) {
+        let _ = xml_scan::parse_document(&full[..cut], &mut xml_scan::Scratch::default());
     }
 }
 
@@ -487,7 +483,7 @@ const DELIMITED_PIECES: &[&[u8]] = &[
     b"\x00",
 ];
 
-fn random_delimited_line(rng: &mut Rng) -> Vec<u8> {
+fn random_delimited_line(rng: &mut Rng) -> String {
     let mut out = Vec::new();
     for _ in 0..rng.below(12) + 1 {
         if rng.below(5) == 0 {
@@ -496,11 +492,11 @@ fn random_delimited_line(rng: &mut Rng) -> Vec<u8> {
             out.extend_from_slice(DELIMITED_PIECES[rng.below(DELIMITED_PIECES.len())]);
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[test]
-fn csv_scan_never_panics_on_arbitrary_bytes() {
+fn csv_scan_never_panics_on_arbitrary_text() {
     fuzz::run(1..20_000, |seed| {
         let mut rng = Rng(seed);
         let line = random_delimited_line(&mut rng);
@@ -513,16 +509,14 @@ fn csv_scan_never_panics_on_arbitrary_bytes() {
             ..Default::default()
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            csv_scan::split_line_into(&line, &config, false, &mut Vec::new())
+            csv_scan::split_line_into(&line, &config, &mut Vec::new())
         }));
-        result
-            .map(drop)
-            .map_err(|_| format!("{config:?} panicked on {:?}", String::from_utf8_lossy(&line)))
+        result.map(drop).map_err(|_| format!("{config:?} panicked on {line:?}"))
     });
 }
 
 #[test]
-fn kv_scan_never_panics_on_arbitrary_bytes() {
+fn kv_scan_never_panics_on_arbitrary_text() {
     fuzz::run(1..20_000, |seed| {
         let mut rng = Rng(seed);
         let line = random_delimited_line(&mut rng);
@@ -539,50 +533,42 @@ fn kv_scan_never_panics_on_arbitrary_bytes() {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             kv_scan::split_pairs(&line, &config, &mut Vec::new())
         }));
-        result.map(drop).map_err(|_| {
-            format!(
-                "pair_sep {pair_sep:?} kv_sep {kv_sep:?} quote {quote:?} panicked on {:?}",
-                String::from_utf8_lossy(&line)
-            )
-        })
+        result
+            .map(drop)
+            .map_err(|_| format!("pair_sep {pair_sep:?} kv_sep {kv_sep:?} quote {quote:?} panicked on {line:?}"))
     });
 }
 
 #[test]
-fn cef_scan_never_panics_on_arbitrary_bytes() {
+fn cef_scan_never_panics_on_arbitrary_text() {
     fuzz::run(1..20_000, |seed| {
         let mut rng = Rng(seed);
-        let mut line = b"CEF:0|".to_vec();
+        let mut line = "CEF:0|".to_owned();
         line.extend(
             random_delimited_line(&mut rng)
-                .into_iter()
-                .map(|b| b"|= \\a"[usize::from(b) % 5]),
+                .bytes()
+                .map(|b| ['|', '=', ' ', '\\', 'é'][usize::from(b) % 5]),
         );
         let result = std::panic::catch_unwind(|| cef_scan::split_record(&line, &mut Vec::new()));
-        result
-            .map(drop)
-            .map_err(|_| format!("panicked on {:?}", String::from_utf8_lossy(&line)))
+        result.map(drop).map_err(|_| format!("panicked on {line:?}"))
     });
 }
 
 /// Sniffing and coercion see attacker bytes too, and are the one place
 /// that calls `str::parse` on them.
 #[test]
-fn scalar_sniffing_never_panics_on_arbitrary_bytes() {
+fn scalar_sniffing_never_panics_on_arbitrary_text() {
     fuzz::run(1..20_000, |seed| {
         let text = random_delimited_line(&mut Rng(seed));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = spread::sniff_scalar(&text);
-            let text = String::from_utf8_lossy(&text);
             let _ = (
                 convert::parse_bool(&text),
                 convert::parse_i64(&text),
                 convert::parse_f64(&text),
             );
         }));
-        result
-            .map(drop)
-            .map_err(|_| format!("panicked sniffing {:?}", String::from_utf8_lossy(&text)))
+        result.map(drop).map_err(|_| format!("panicked sniffing {text:?}"))
     });
 }
 
@@ -590,40 +576,36 @@ fn scalar_sniffing_never_panics_on_arbitrary_bytes() {
 /// somewhere finite.
 #[test]
 fn scalar_sniffing_handles_numeric_extremes() {
-    let cases: &[&[u8]] = &[
-        b"1e999999999",
-        b"-1e999999999",
-        b"1e-999999999",
-        b"9223372036854775808",
-        b"-9223372036854775809",
-        b"18446744073709551616",
-        b"340282366920938463463374607431768211456",
-        &[b'9'; 4096],
-        b"-",
-        b"+",
-        b".",
-        b"-.",
-        b"0.",
-        b".0",
-        b"1e",
-        b"1e+",
-        b"--1",
-        b"0x10",
-        b"NaN",
-        b"inf",
-        b"Infinity",
-        b"-Infinity",
+    let cases: &[&str] = &[
+        "1e999999999",
+        "-1e999999999",
+        "1e-999999999",
+        "9223372036854775808",
+        "-9223372036854775809",
+        "18446744073709551616",
+        "340282366920938463463374607431768211456",
+        &"9".repeat(4096),
+        "-",
+        "+",
+        ".",
+        "-.",
+        "0.",
+        ".0",
+        "1e",
+        "1e+",
+        "--1",
+        "0x10",
+        "NaN",
+        "inf",
+        "Infinity",
+        "-Infinity",
     ];
     for case in cases {
         let tag = spread::sniff_scalar(case);
         if let Tag::F64(f) = tag {
-            assert!(
-                f.is_finite(),
-                "sniffing {:?} produced non-finite {f}",
-                String::from_utf8_lossy(case)
-            );
+            assert!(f.is_finite(), "sniffing {case:?} produced non-finite {f}");
         }
-        assert!(convert::parse_f64(&String::from_utf8_lossy(case)).is_none_or(f64::is_finite));
+        assert!(convert::parse_f64(case).is_none_or(f64::is_finite));
     }
 }
 

@@ -128,7 +128,7 @@ impl Guess {
             return;
         }
         narrow(&mut self.fit, cell);
-        self.seen.saw(&sniff_scalar(cell.trim().as_bytes()));
+        self.seen.saw(&sniff_scalar(cell.trim()));
     }
 
     /// Adds an MMDB value, which has a type of its own.

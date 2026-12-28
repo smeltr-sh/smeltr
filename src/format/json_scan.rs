@@ -3,9 +3,8 @@
 //! string and array and is thrown away after one read. A value the sink copies is encoded straight into its bytes
 //! (`core::variant`).
 //!
-//! `_raw` is untrusted input. Nothing here panics on it: every path returns `Result`/`bool`, nesting is bounded by
-//! `MAX_DEPTH`, and string content is validated as UTF-8. The tests differential-test this scanner against `serde_json`
-//! (a dev-dependency).
+//! `_raw` is untrusted input. Nothing here panics on it: every path returns `Result`/`bool`, and nesting is
+//! bounded by `MAX_DEPTH`. The tests differential-test this scanner against `serde_json` (a dev-dependency).
 //!
 //! The scanner reads what log systems write beyond RFC 8259 and `serde_json`: a trailing comma before `}` or `]`, raw
 //! control bytes in a string, `\xHH` escapes (nginx, Apache), a surrogate escape without its partner, and `NaN` and
@@ -64,17 +63,11 @@ pub struct Scratch<'d> {
     pub(crate) lost: Lost,
 }
 
-/// Parse `bytes` as one JSON document.
+/// Parse `text` as one JSON document.
 ///
 /// Returns `true` for a well-formed document whose top-level value is an object with nothing but whitespace after it.
 /// Everything else is `false`.
-pub fn parse_object<'d>(bytes: &'d [u8], scratch: &mut Scratch<'d>, sink: &mut impl Sink<'d>) -> bool {
-    // One check of the whole row: checking each string costs more in calls than in bytes. Any byte that is not UTF-8
-    // would fail the row anyway, inside a string or out.
-    let Ok(text) = simdutf8::basic::from_utf8(bytes) else {
-        scratch.lost = Lost::default();
-        return false;
-    };
+pub fn parse_object<'d>(text: &'d str, scratch: &mut Scratch<'d>, sink: &mut impl Sink<'d>) -> bool {
     let mut s = Scanner::of(text);
     s.skip_ws();
     let ok = s.peek() == Some(b'{') && scan_object(&mut s, scratch, sink, 0).is_ok() && {
@@ -88,7 +81,7 @@ pub fn parse_object<'d>(bytes: &'d [u8], scratch: &mut Scratch<'d>, sink: &mut i
 
 struct Scanner<'a> {
     b: &'a [u8],
-    /// `b`, validated once.
+    /// `b`, as text.
     t: &'a str,
     i: usize,
     lost: Lost,
@@ -696,8 +689,8 @@ pub(crate) enum Next<'d> {
 }
 
 impl<'d> Reader<'d> {
-    /// `bytes`, at their first value. `Malformed` where they are not UTF-8: one check of the whole document, as
-    /// `parse_object` makes.
+    /// `bytes`, at their first value. `Malformed` where they are not UTF-8, which is checked once for the whole
+    /// document.
     pub(crate) fn new(bytes: &'d [u8]) -> Result<Reader<'d>, Malformed> {
         Ok(Reader::of_str(
             simdutf8::basic::from_utf8(bytes).map_err(|_| Malformed)?,
@@ -919,7 +912,7 @@ mod tests {
 
     fn collect(doc: &str) -> Option<Collect<'_>> {
         let mut sink = Collect::default();
-        parse_object(doc.as_bytes(), &mut Scratch::default(), &mut sink).then_some(sink)
+        parse_object(doc, &mut Scratch::default(), &mut sink).then_some(sink)
     }
 
     fn decoded(got: Vec<(String, Vec<u8>)>) -> Vec<(String, Tag<'static>)> {
@@ -951,7 +944,7 @@ mod tests {
             fn leave(&mut self) {}
         }
         let mut sink = One(Vec::new(), false);
-        if !parse_object(doc.as_bytes(), &mut Scratch::default(), &mut sink) {
+        if !parse_object(doc, &mut Scratch::default(), &mut sink) {
             return None;
         }
         let bytes = Box::leak(sink.0.into_boxed_slice());
@@ -1145,15 +1138,6 @@ mod tests {
         assert!(scan(r#"{"a":-Inf}"#).is_none());
         assert!(scan(r#"{"a":1"#).is_none());
         assert!(scan(r#"{"a":1}}"#).is_none());
-    }
-
-    #[test]
-    fn invalid_utf8_in_raw_bytes_is_rejected_not_panicking() {
-        let mut doc = br#"{"a":""#.to_vec();
-        doc.push(0xFF);
-        doc.extend_from_slice(br#""}"#);
-        let mut sink = Collect::default();
-        assert!(!parse_object(&doc, &mut Scratch::default(), &mut sink));
     }
 
     #[test]
@@ -1535,7 +1519,7 @@ mod tests {
     fn read(doc: &str) -> (Option<Vec<(String, Tag<'static>)>>, Lost) {
         let mut sink = Collect::default();
         let mut scratch = Scratch::default();
-        let ok = parse_object(doc.as_bytes(), &mut scratch, &mut sink);
+        let ok = parse_object(doc, &mut scratch, &mut sink);
         (ok.then(|| decoded(sink.got)), scratch.lost)
     }
 

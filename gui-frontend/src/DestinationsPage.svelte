@@ -4,13 +4,8 @@
 -->
 <script lang="ts">
   import Connections from './Connections.svelte';
-  import UnreadableFiles from './UnreadableFiles.svelte';
-  import SectionShell from './SectionShell.svelte';
-  import PageHeader from './PageHeader.svelte';
-  import SaveBar from './SaveBar.svelte';
   import { provideValidation } from './validation.svelte';
-  import SaveConflictPanel from './SaveConflict.svelte';
-  import HeldEdit from './HeldEdit.svelte';
+  import SectionPage from './SectionPage.svelte';
   import { SectionEditor } from './sectionEditor.svelte';
   import { sharedConfig, kafkaFacts, NO_KAFKA_FACTS, type KafkaFacts } from './api';
   import DocsLink from './DocsLink.svelte';
@@ -20,7 +15,6 @@
   import ExceptionsFold from './ExceptionsFold.svelte';
   import { BUILT_IN, lay, overrideCount, problems } from './exceptions';
   import DestinationFields from './DestinationFields.svelte';
-  import JsonEditPage from './JsonEditPage.svelte';
   import CaptureFlow from './CaptureFlow.svelte';
   import {
     currentScope,
@@ -37,7 +31,7 @@
   import { bundleRoutes } from './routeFlow';
   import { at, typeLabel, writes } from './destinations';
   import NewDestination from './NewDestination.svelte';
-  import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
+  import type { MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
 
   // `focus` is a destination's own way in from the map (design doc "The map"): which card to
@@ -127,162 +121,122 @@
   }
 </script>
 
-{#if showJson && editor.loaded}
-  <JsonEditPage
-    title="Edit JSON — Destinations"
-    initialText={JSON.stringify(destinations, null, 2)}
-    backHash="#/build/destinations"
-    onSave={(text) => editor.saveFromJson(text)}
-  />
-{:else}
-  <SectionShell>
-    {#if editor.loading}
-      <p class="dim">Loading…</p>
-    {:else if !editor.loadFailed}
-      <PageHeader title="Destinations" />
-
-      <div class="form">
-        <UnreadableFiles problems={editor.bundleProblems} onchanged={() => editor.load()} />
-
-        {#if editor.moved}
-          <HeldEdit
-            what="destinations"
-            rows={editor.moved.rows}
-            onrestore={() => editor.restoreHeld()}
-            ondiscard={() => editor.dropHeld()}
-          />
-        {/if}
-
-        {#if editor.conflict}
-          <SaveConflictPanel
-            conflict={editor.conflict}
-            onDiscard={() => location.reload()}
-            onRetry={() => editor.save()}
-          />
-        {/if}
-
-        <ObjectList
-          items={destinations}
-          shared={sharedDestinations}
-          noun="destination"
-          {validation}
-          idOf={(d) => d.id}
-          folderOf={(d) => d.folder}
-          onfolder={(d, folder) => (d.folder = folder || undefined)}
-          typeOf={(d) => d.type}
-          typeLabel={(t) => typeLabel(t as DestinationDto['type'])}
-          columns={[
-            { key: 'writes', label: 'writes to', value: writes },
-            { key: 'at', label: 'at', value: at },
-            // Only where some row has one: a column empty all the way down is room the others need.
-            ...(destinations.some((d) => overrideCount(d.exceptions) > 0)
-              ? [
-                  {
-                    key: 'exceptions',
-                    label: 'exceptions',
-                    value: (d: DestinationDto) => overrideCount(d.exceptions) || null,
-                    width: '7rem',
-                  },
-                ]
-              : []),
-          ]}
-          anchor={(d) => `destination-${encodeURIComponent(d.id)}`}
-          {highlight}
-          {only}
-          onduplicate={(d) => (adding = { from: d })}
-          empty="No destinations yet."
+<SectionPage
+  title="Destinations"
+  hash="#/build/destinations"
+  {editor}
+  json={showJson && { value: destinations, save: (text) => editor.saveFromJson(text) }}
+  bind:moving
+  bind:areas
+  {refusals}
+>
+  <div class="form">
+    <ObjectList
+      items={destinations}
+      shared={sharedDestinations}
+      noun="destination"
+      {validation}
+      idOf={(d) => d.id}
+      folderOf={(d) => d.folder}
+      onfolder={(d, folder) => (d.folder = folder || undefined)}
+      typeOf={(d) => d.type}
+      typeLabel={(t) => typeLabel(t as DestinationDto['type'])}
+      columns={[
+        { key: 'writes', label: 'writes to', value: writes },
+        { key: 'at', label: 'at', value: at },
+        // Only where some row has one: a column empty all the way down is room the others need.
+        ...(destinations.some((d) => overrideCount(d.exceptions) > 0)
+          ? [
+              {
+                key: 'exceptions',
+                label: 'exceptions',
+                value: (d: DestinationDto) => overrideCount(d.exceptions) || null,
+                width: '7rem',
+              },
+            ]
+          : []),
+      ]}
+      anchor={(d) => `destination-${encodeURIComponent(d.id)}`}
+      {highlight}
+      {only}
+      onduplicate={(d) => (adding = { from: d })}
+      empty="No destinations yet."
+    >
+      {#snippet toolbar()}
+        <button type="button" class="primary" onclick={() => (adding = {})}
+          >+ Add destination</button
         >
-          {#snippet toolbar()}
-            <button type="button" class="primary" onclick={() => (adding = {})}
-              >+ Add destination</button
-            >
-          {/snippet}
-          {#snippet extra()}
-            <button type="button" onclick={() => (location.hash = '#/build/destinations/json')}
-              >Edit JSON&hellip;</button
-            >
-          {/snippet}
-          {#snippet body(destination)}
-            <Connections kind="destination" id={destination.id} />
-            <div class="pair">
-              <Field required field="id" label="id">
-                <input type="text" bind:value={destination.id} />
-              </Field>
-              <Field label="type"
-                ><span class="fixed"
-                  >{typeLabel(destination.type)}
-                  <DocsLink path={docsOfType('destination', destination.type)} /></span
-                ></Field
-              >
-            </div>
-            <DestinationFields {destination} {kafka} />
-            <ExceptionsFold
-              bind:value={destination.exceptions}
-              name={destination.id}
-              rows={['Refused']}
-              beneath={lay(BUILT_IN, group)}
-              targets={all.map((x) => x.id).filter((x) => x !== destination.id)}
-            >
-              {#snippet help()}What happens to a record this destination refuses.{/snippet}
-            </ExceptionsFold>
-          {/snippet}
-          {#snippet rowActions(destination, i)}
-            {#if captureGroup}{@render captureButton(destination.id, captureGroup)}{/if}
-            {#if areas.length > 1}
-              <button
-                type="button"
-                class="pick"
-                onclick={() => (moving = { part: 'destination', id: destination.id })}
-                >Move to&hellip;</button
-              >
-            {/if}
-            <button type="button" class="pick remove" onclick={() => removeDestination(i)}
-              >Remove</button
-            >
-          {/snippet}
-          {#snippet sharedActions(destination)}
-            {@render captureButton(destination.id, SHARED_SCOPE)}
-            <!-- Reloads: the rows and the saved baseline were read under the old scope, and every
-                 write from here carries the new one. -->
-            <button type="button" class="pick" onclick={() => setScope(SHARED_SCOPE)}
-              >Edit in shared/</button
-            >
-          {/snippet}
-        </ObjectList>
-
-        <NewDestination
-          open={adding !== null}
-          from={adding?.from}
-          unavailable={unavailable()}
-          {kafka}
-          onadd={add}
-          oncancel={() => (adding = null)}
-        />
-        <MoveDialog
-          bind:moving
-          bind:areas
-          dirty={editor.isDirty}
-          readAt={editor.readAtCommit}
-          onmoved={() => void editor.load()}
-        />
-
-        {#if capturing !== null && captureGroup}
-          <CaptureFlow
-            target={{ kind: 'destination', ...capturing, group: captureGroup }}
-            oncancel={() => (capturing = null)}
-          />
+      {/snippet}
+      {#snippet extra()}
+        <button type="button" onclick={() => (location.hash = '#/build/destinations/json')}
+          >Edit JSON&hellip;</button
+        >
+      {/snippet}
+      {#snippet body(destination)}
+        <Connections kind="destination" id={destination.id} />
+        <div class="pair">
+          <Field required field="id" label="id">
+            <input type="text" bind:value={destination.id} />
+          </Field>
+          <Field label="type"
+            ><span class="fixed"
+              >{typeLabel(destination.type)}
+              <DocsLink path={docsOfType('destination', destination.type)} /></span
+            ></Field
+          >
+        </div>
+        <DestinationFields {destination} {kafka} />
+        <ExceptionsFold
+          bind:value={destination.exceptions}
+          name={destination.id}
+          rows={['Refused']}
+          beneath={lay(BUILT_IN, group)}
+          targets={all.map((x) => x.id).filter((x) => x !== destination.id)}
+        >
+          {#snippet help()}What happens to a record this destination refuses.{/snippet}
+        </ExceptionsFold>
+      {/snippet}
+      {#snippet rowActions(destination, i)}
+        {#if captureGroup}{@render captureButton(destination.id, captureGroup)}{/if}
+        {#if areas.length > 1}
+          <button
+            type="button"
+            class="pick"
+            onclick={() => (moving = { part: 'destination', id: destination.id })}
+            >Move to&hellip;</button
+          >
         {/if}
-        <SaveBar
-          dirty={editor.isDirty}
-          saving={editor.saving}
-          {refusals}
-          onsave={() => void editor.save()}
-          ondiscard={() => editor.discard()}
-        />
-      </div>
+        <button type="button" class="pick remove" onclick={() => removeDestination(i)}
+          >Remove</button
+        >
+      {/snippet}
+      {#snippet sharedActions(destination)}
+        {@render captureButton(destination.id, SHARED_SCOPE)}
+        <!-- Reloads: the rows and the saved baseline were read under the old scope, and every
+                 write from here carries the new one. -->
+        <button type="button" class="pick" onclick={() => setScope(SHARED_SCOPE)}
+          >Edit in shared/</button
+        >
+      {/snippet}
+    </ObjectList>
+
+    <NewDestination
+      open={adding !== null}
+      from={adding?.from}
+      unavailable={unavailable()}
+      {kafka}
+      onadd={add}
+      oncancel={() => (adding = null)}
+    />
+
+    {#if capturing !== null && captureGroup}
+      <CaptureFlow
+        target={{ kind: 'destination', ...capturing, group: captureGroup }}
+        oncancel={() => (capturing = null)}
+      />
     {/if}
-  </SectionShell>
-{/if}
+  </div>
+</SectionPage>
 
 {#snippet captureButton(id: string, scope: string)}
   {#if captureGroup && mayCapture({ kind: 'destination', scope, group: captureGroup })}
