@@ -58,6 +58,7 @@ impl SourceSpec for SftpSourceDto {
                     access: to_sftp_access(access),
                 }),
                 listing,
+                ListConnections::default(),
             ),
             framing,
         )

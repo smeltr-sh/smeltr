@@ -99,7 +99,7 @@ it('keeps Escape to itself while its list is open, even with nothing matching', 
   expect([escape.defaultPrevented, box.getAttribute('aria-expanded')]).toEqual([true, 'false']);
 });
 
-it('keeps its choice on Enter, as the list opens with it highlighted', () => {
+it('leaves its choice alone on Enter, as the list opens with it highlighted', () => {
   const picked: string[] = [];
   const box = open({
     value: 'b',
@@ -109,7 +109,7 @@ it('keeps its choice on Enter, as the list opens with it highlighted', () => {
   });
   box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   flushSync();
-  expect(picked).toEqual(['b']);
+  expect(picked).toEqual([]);
 });
 
 it('puts back its choice when left with text typed', () => {
@@ -125,4 +125,60 @@ it('is disabled, saying why, with nothing to choose and nothing to make', () => 
   const box = open({ value: '', choices: [], onpick: () => {}, empty: 'no source yet' });
   expect([box.disabled, box.placeholder]).toEqual([true, 'no source yet']);
   expect(box.closest('[data-why]')?.getAttribute('data-why')).toBe('no source yet');
+});
+
+it('finds the words typed in any order, in the text of a choice or its value', () => {
+  const box = open({
+    value: '',
+    choices: ['vpn-lon-prod', 'vpn-nyc-prod', 'dns-lon-prod'],
+    choiceLabel: (v: string) => (v === 'dns-lon-prod' ? 'Resolvers' : v),
+    onpick: () => {},
+  });
+  type(box, 'lon  VPN ');
+  expect(choices()).toEqual(['vpn-lon-prod']);
+  type(box, 'dns resolvers');
+  expect(choices()).toEqual(['Resolvers']);
+});
+
+it('heads each section once, and only while the list shows one of its choices', () => {
+  const box = open({
+    value: '',
+    choices: ['source:web', 'source:db', 'destination:lake'],
+    choiceLabel: (v: string) => v.split(':')[1],
+    choiceSection: (v: string) => (v.startsWith('source:') ? 'Sources' : 'Destinations'),
+    onpick: () => {},
+  });
+  const sections = () => [...document.querySelectorAll('li.section')].map((s) => s.textContent);
+  expect(sections()).toEqual(['Sources', 'Destinations']);
+  type(box, 'lake');
+  expect(sections()).toEqual(['Destinations']);
+});
+
+it('fires a change on a pick, as a select does, once the caller has its new value', () => {
+  const seen: string[] = [];
+  const box = open({ value: 'a', choices: ['a', 'b'], onpick: (v: string) => seen.push(v) });
+  const changed = () => seen.push('change');
+  document.body.addEventListener('change', changed);
+  type(box, 'b');
+  document.querySelector<HTMLElement>('[role="option"]')!.click();
+  document.body.removeEventListener('change', changed);
+  expect(seen).toEqual(['b', 'change']);
+});
+
+it('can still pick nothing when the choice it holds is the last one gone', () => {
+  const box = open({ value: 'gone', none: 'none', choices: [], onpick: () => {} });
+  expect(box.disabled).toBe(false);
+  expect(choices()).toEqual(['none']);
+});
+
+it('lists what a choice is under its name, and finds the choice by it', () => {
+  const box = open({
+    value: '',
+    choices: ['rows_total', 'bytes_total'],
+    choiceDetail: (v: string) =>
+      v === 'rows_total' ? 'Records read.' : 'The size of those records.',
+    onpick: () => {},
+  });
+  type(box, 'size');
+  expect(choices()).toEqual(['bytes_totalThe size of those records.']);
 });

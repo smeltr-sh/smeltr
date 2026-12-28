@@ -5,6 +5,7 @@ import type { Locator, Page } from '@playwright/test';
 import type { Authority } from '../acme';
 import { expect } from '../fleet';
 import { openAdmin } from './admin';
+import { pick } from '../pick';
 
 export type Pki = { certificate: string; privateKey: string; authority: string };
 
@@ -75,7 +76,7 @@ export async function chooseUploaded(
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   served = page.getByRole('region', { name: /^Leader certificate/ });
   await source(served, 'Uploaded').click();
-  await served.getByRole('combobox', { name: 'Certificate' }).selectOption(name);
+  await pick(served.getByRole('combobox', { name: 'Certificate' }), name);
   return { served, name };
 }
 

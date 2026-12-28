@@ -328,22 +328,20 @@ async fn record(
             .zip(deployed.as_deref())
             .and_then(|(group_id, deployed)| config(group_id, deployed));
         // A worker too old to state its group reports under none, and its streams go unrecorded.
-        let streams = streams
-            .as_ref()
-            .zip(group.as_deref())
-            .map(|(report, group_id)| series::Streams {
-                group_id,
-                report,
-                // A worker that names no commit, or a leader with nothing deployed, cannot tell a rollout apart,
-                // so the report counts as the deployed one.
-                deployed: match (&facts.commit, &deployed) {
-                    (Some(running), Some(deployed)) => {
-                        held.is_some() && (running == deployed || config(group_id, running) == held)
-                    }
-                    _ => true,
-                },
-                config: held.as_deref(),
-            });
+        let streams = streams.zip(group.as_deref()).map(|(report, group_id)| series::Streams {
+            group_id: group_id.to_string(),
+            report,
+            // A worker that names no commit, or a leader with nothing deployed, cannot tell a rollout apart,
+            // so the report counts as the deployed one.
+            deployed: match (&facts.commit, &deployed) {
+                (Some(running), Some(deployed)) => {
+                    held.is_some() && (running == deployed || config(group_id, running) == held)
+                }
+                _ => true,
+            },
+            config: held.clone(),
+            seen_ms: now_ms,
+        });
         let window = series::Window { boot_id, seq, streams };
         registry.record_heartbeat(&worker, threads, facts, window, now_ms)
     })

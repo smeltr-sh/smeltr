@@ -573,6 +573,7 @@ export const LIMITS = {
   ackDeadlineSecs: { min: 1, max: 600, default: 60 },
   maxDeliveries: { min: 1, max: 1000, default: 5 },
   pollIntervalSecs: { min: 1, default: 60 },
+  listConnections: { min: 1, max: 32, default: 1 },
   sqlBatch: { min: 1, max: 100_000, default: 100_000 },
 } as const;
 
@@ -1072,6 +1073,9 @@ export interface ListingSettings extends ReadFormat, FramingSettings {
   /** Seconds from the start of one listing to the start of the next. Absent is
    * `LIMITS.pollIntervalSecs.default`. */
   pollIntervalSecs?: number;
+  /** How many ranges of the keys are listed at once. Only for a kind that `LISTED` says lists in ranges. Absent is
+   * `LIMITS.listConnections.default`. */
+  listConnections?: number;
   /** Absent is `everything`. */
   start?: ListStart;
   /** Absent is `keep`. */

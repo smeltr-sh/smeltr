@@ -24,6 +24,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import Field from './Field.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import type { CertificateDto } from './api';
   import { certificates as catalog } from './catalog.svelte';
   import { expiry } from './time';
@@ -81,23 +82,13 @@
 {/snippet}
 
 <Field {label} {help} {field} {optional} {required} {warning} error={refused} note={shownNote}>
-  <select bind:value>
-    {#if optional}
-      <option value={undefined}>none</option>
-    {:else}
-      <option value={undefined} disabled>choose one</option>
-    {/if}
-    {#each certificates ?? [] as c (c.name)}
-      <option value={c.name}>{c.name}</option>
-    {/each}
-    {#if value !== undefined && certificates && !entry}
-      <option {value}>{value} (not listed)</option>
-    {/if}
-  </select>
+  <PickOrNew
+    value={value ?? ''}
+    choices={(certificates ?? []).map((c) => c.name)}
+    choiceLabel={(name) =>
+      certificates && name === value && !entry ? `${name} (not listed)` : name}
+    placeholder="choose one"
+    none={optional ? 'none' : undefined}
+    onpick={(name) => (value = name || undefined)}
+  />
 </Field>
-
-<style>
-  select {
-    width: 100%;
-  }
-</style>

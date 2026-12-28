@@ -6,6 +6,7 @@
 <script lang="ts">
   import ChipPicker from './ChipPicker.svelte';
   import GlyphMark from './GlyphMark.svelte';
+  import { finds } from './finds';
   import { ICONS } from './icons';
   import TestStanding from './TestStanding.svelte';
   import TestTally from './TestTally.svelte';
@@ -99,16 +100,11 @@
     }),
   ]);
 
-  let q = $derived(query.trim().toLowerCase());
   let failing = $derived(tests.filter((t) => standings?.[t.id] === 'failing').length);
   let testName = $derived(tests.find((t) => t.id === test)?.name);
   const sampleName = (id: string) => samples.find((s) => s.id === id)?.name ?? id;
-  let foundTests = $derived(
-    tests.filter((t) => `${t.name} ${sampleName(t.sample)}`.toLowerCase().includes(q)),
-  );
-  let found = $derived(
-    listed.filter((s) => `${s.name} ${s.source ?? ''}`.toLowerCase().includes(q)),
-  );
+  let foundTests = $derived(tests.filter((t) => finds(query, `${t.name} ${sampleName(t.sample)}`)));
+  let found = $derived(listed.filter((s) => finds(query, `${s.name} ${s.source ?? ''}`)));
   /** The chip's name, which a screen reader reads in place of its face: what it chooses, what is chosen, and what
    * fails. */
   let label = $derived(
@@ -122,7 +118,14 @@
   );
 </script>
 
-<ChipPicker kind="columns" align="left" bind:open ariaLabel={label} onopen={() => (query = '')}>
+<ChipPicker
+  kind="columns"
+  align="left"
+  bind:open
+  bind:query
+  find={tests.length ? 'Find a test or sample' : 'Find a sample'}
+  ariaLabel={label}
+>
   {#snippet face()}
     <!-- The glyph says which it is; `label` says it in words. -->
     {#if testName}
@@ -152,14 +155,6 @@
           }}>Add sample</button
         >
       {/if}
-      <!-- svelte-ignore a11y_autofocus -->
-      <input
-        type="search"
-        bind:value={query}
-        placeholder={tests.length ? 'Find a test or sample' : 'Find a sample'}
-        aria-label={tests.length ? 'Find a test or sample' : 'Find a sample'}
-        autofocus
-      />
       {#if foundTests.length}
         <div class="list" role="listbox" aria-label="Tests">
           <span class="group"><GlyphMark glyph={ICONS.test} size={16} /> Tests</span>

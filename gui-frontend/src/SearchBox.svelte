@@ -49,7 +49,7 @@
     /** Enter searches for the text as typed, and picks only an item reached with an arrow key or the pointer. */
     enterSearches?: boolean;
     disabled?: boolean;
-    /** Sets `aria-invalid` on the box. The caller draws the invalid style. */
+    /** The box's text is not valid, so the box is marked as an error. */
     invalid?: boolean;
     /** An item that stays at the list's bottom edge while the rest scroll under it. */
     pinned?: (item: T) => boolean;
@@ -210,6 +210,10 @@
 
   .field:focus-within {
     border-color: var(--accent);
+  }
+
+  .field:has([aria-invalid='true']) {
+    border-color: var(--error);
   }
 
   input {

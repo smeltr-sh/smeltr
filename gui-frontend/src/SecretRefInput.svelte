@@ -115,8 +115,9 @@
     newLabel="+ New secret…"
     onnew={isAdministrator() ? () => (adding = true) : undefined}
     onpick={choose}
+    repicks
     label="{label} source"
-    empty="no secrets yet: an administrator adds them"
+    empty="No secrets yet. Ask an administrator to add one."
   />
   {#if isLeaderStored(value)}
     <span class="at mono">v{value.version}</span>

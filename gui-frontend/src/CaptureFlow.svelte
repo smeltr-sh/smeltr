@@ -26,6 +26,7 @@
   import Dialog from './Dialog.svelte';
   import CaptureDialog from './CaptureDialog.svelte';
   import Field from './Field.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import ValidatedField from './ValidatedField.svelte';
   import Advanced from './Advanced.svelte';
   import StartAt from './StartAt.svelte';
@@ -379,36 +380,29 @@
           ? "No worker groups yet — a capture is asked of a worker group's workers."
           : null}
       >
-        <select bind:value={group}>
-          {#each groups as g (g.id)}
-            <option value={g.id}>{g.name}</option>
-          {/each}
-        </select>
+        <PickOrNew
+          value={group}
+          choices={groups.map((g) => g.id)}
+          choiceLabel={(id) => groups.find((g) => g.id === id)?.name ?? id}
+          onpick={(id) => (group = id)}
+        />
       </Field>
       <Field label="Capture target">
         <!-- A start was chosen for the source it was chosen on. -->
-        <select
-          bind:value={selected}
-          onchange={() => {
+        <PickOrNew
+          value={selected}
+          choices={[
+            ...sources.map((s) => targetKey('source', s.id)),
+            ...destinations.map((d) => targetKey('destination', d.id)),
+          ]}
+          choiceLabel={(target) => target.slice(target.indexOf(':') + 1)}
+          choiceSection={(target) => (target.startsWith('source:') ? 'Sources' : 'Destinations')}
+          onpick={(target) => {
+            selected = target;
             start = undefined;
             raw = false;
           }}
-        >
-          {#if sources.length > 0}
-            <optgroup label="Sources">
-              {#each sources as s (s.id)}
-                <option value={targetKey('source', s.id)}>{s.id}</option>
-              {/each}
-            </optgroup>
-          {/if}
-          {#if destinations.length > 0}
-            <optgroup label="Destinations">
-              {#each destinations as d (d.id)}
-                <option value={targetKey('destination', d.id)}>{d.id}</option>
-              {/each}
-            </optgroup>
-          {/if}
-        </select>
+        />
       </Field>
       {#if !asSent}
         <Field optional label="Keep records where" error={filterError} warning={filterWarning}>
@@ -528,8 +522,7 @@
     align-items: center;
     gap: 0.5rem;
   }
-  input,
-  select {
+  input {
     width: 100%;
     box-sizing: border-box;
   }
