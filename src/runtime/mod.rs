@@ -259,7 +259,6 @@ struct Undelivered {
     _hold: Option<crate::worker::capture::session::Holding>,
 }
 
-/// What one run of a batch's pipelines made and has not handed over yet.
 impl Undelivered {
     /// The rows of the part that waits on `w`'s destination.
     fn waiting_rows(&self, w: &Waiting) -> &[OwnedRecord] {
@@ -268,6 +267,7 @@ impl Undelivered {
     }
 }
 
+/// What one run of a batch's pipelines made and has not handed over yet.
 struct Processed {
     /// The destinations still to be handed their rows, in hand-off order.
     dests: Vec<DestId>,

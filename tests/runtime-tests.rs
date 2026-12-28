@@ -1,6 +1,7 @@
 //! The runtime over fakes: `FakeSource` in, through routing and a compiled
 //! pipeline, out through a fake destination, driven by `TickDriver::tick`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,8 +12,10 @@ use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::format::encoding::Encoding;
 use smeltr::io::settings::SourceMetas;
 use smeltr::io::{
-    BatchId, Destination, IoError, ListedColumns, PartitionLag, Rejection, Source, SourceRecord, TopicPartition,
+    BatchCompletion, BatchId, Destination, IoError, ListedColumns, OwnedRecord, PartitionLag, Rejection, Source,
+    SourceRecord, TopicPartition, Unsent,
 };
+use smeltr::memory_bank::MemoryBank;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step, Wrap};
@@ -4075,6 +4078,63 @@ fn a_dlq_without_room_holds_the_refusing_destinations_acknowledgment() {
     w.settle().unwrap();
     assert_eq!(dlq1.units().len(), 2, "DLQ 1 took each row once");
     assert_eq!(src.committed().last(), Some(&[(tp(0), 11i64)].into_iter().collect()));
+}
+
+/// A destination whose extra senders use so many bytes of its account.
+struct WithSenders(AsyncDestination, Arc<AtomicUsize>);
+
+impl Destination for WithSenders {
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
+        self.0.send(batch, rows)
+    }
+
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        self.0.poll_completions()
+    }
+
+    fn senders_held(&self) -> usize {
+        self.1.load(Ordering::Relaxed)
+    }
+}
+
+/// A refused row that does not fit beside its DLQ's extra senders has a claim until the DLQ takes it.
+#[test]
+fn a_large_refused_row_claims_its_room_at_a_dlq() {
+    let row = salvaged_unit_bytes("a");
+    let bank = MemoryBank::new(2 * row);
+    let (account, neighbor) = (bank.open(0), bank.open(0));
+    let senders = account.try_take(2 * row - 1).unwrap().expect("room for the senders");
+    let held = Arc::new(AtomicUsize::new(2 * row - 1));
+    let borrows = || neighbor.try_take(1).unwrap().is_some();
+
+    let src = FakeSource::new([record("a", 10, 0)]);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    let (main, dlq) = (AsyncDestination::new(), AsyncDestination::new());
+    w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
+    let stage = Egress::start(
+        DestId::new(1),
+        "d",
+        Box::new(WithSenders(dlq.clone(), held.clone())),
+        Duration::from_secs(5),
+        2 * row,
+        account,
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    w.add_destination(Target::of(DestId::new(1), stage));
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
+    assert!(borrows(), "nothing waits yet");
+
+    main.complete_with(batch, vec![refusal(0)]);
+    settle_until(&mut w, "the refused row to claim its room", || !borrows());
+    turn(&mut w).unwrap();
+    assert!(!borrows(), "the claim lasts from one look to the next");
+    assert!(dlq.units().is_empty(), "the senders still use the memory");
+
+    drop(senders);
+    held.store(0, Ordering::Relaxed);
+    settle_until(&mut w, "the refused row to reach the DLQ", || !dlq.units().is_empty());
+    assert!(borrows(), "the claim ended");
 }
 
 /// Refused rows larger together than a DLQ could ever hold go to it in parts that fit. Only a row too large on its own
