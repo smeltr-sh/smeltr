@@ -358,8 +358,10 @@ impl Queue {
     /// acknowledgment, never merely on send. Every lane waiting for room is woken, since a lane parked on another queue
     /// of the same bank may be waiting on these bytes too.
     fn release(&self, delivery_unit: &mut DeliveryUnit, keep: &[OwnedRecord]) {
-        let kept =
-            (delivery_unit.carried.iter()).fold(self.charged(keep), |sum, r| sum + self.charged(r.record.as_slice()));
+        let mut kept = self.charged(keep);
+        for refusal in &delivery_unit.carried {
+            kept += self.charged(refusal.record.as_slice());
+        }
         // The kept bytes take the reserve first, so rows kept for a long time borrow no more than they must.
         delivery_unit.grant = delivery_unit.grant.split(kept.min(delivery_unit.grant.bytes()));
         self.wake_for_room();
@@ -908,10 +910,7 @@ fn finish(
     again.push((
         Instant::now() + backoff,
         DeliveryUnit {
-            to: delivery_unit.to,
-            batch: delivery_unit.batch,
             rows,
-            grant: delivery_unit.grant,
             held: Some(Box::new(Held {
                 since,
                 backoff,
@@ -920,6 +919,7 @@ fn finish(
             })),
             carried: passed,
             retry: None,
+            ..delivery_unit
         },
     ));
 }
