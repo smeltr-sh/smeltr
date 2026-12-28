@@ -1861,7 +1861,11 @@ impl Compiler<'_> {
                         format!("`{target}` has no type: `null` is null; write `{target}: {{...}} = null` before it"),
                     );
                 }
-                self.open_empty(name, id)
+                if self.syms.is_local_itself(name) {
+                    self.open_new(name, id);
+                } else {
+                    self.open_path(&Place::Unclaimed(name.to_string()).to_string(), id);
+                }
             }
             _ => {}
         }
@@ -1946,14 +1950,6 @@ impl Compiler<'_> {
                 place => self.bind_resolved(&place, Resolved::Ir(flatten(ir)), here),
             }
         }
-    }
-
-    /// Make `name` an open object with nothing in it: unclaimed fields bound to a column that holds none, so a loop
-    /// has them to add to.
-    fn open_empty(&mut self, name: &str, id: FunctionId) {
-        self.open_path(name, id);
-        self.syms.unbind(name);
-        self.open_new(name, id);
     }
 
     /// `ir`, computed once into a slot of its own where it computes anything, for a caller that reads it more than
