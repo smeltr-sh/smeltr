@@ -1132,9 +1132,10 @@ impl RegistryStore {
     }
 
     /// Gives `each` every subject of `metric` with a point at or after `since_ms`, one at a time, with its points at
-    /// `tiers`, so only one subject's points are in memory at once. A subject's tiers are read together:
-    /// [`RegistryStore::maintain`] cannot move a bucket from one to the next between them, which would count it in both.
-    /// The store is unlocked between subjects, so a heartbeat does not wait for the whole read.
+    /// `tiers`, so only one subject's points are in memory at once. The points come in the order of `tiers`, oldest
+    /// first within each. A subject's tiers are read together: [`RegistryStore::maintain`] cannot move a bucket from
+    /// one to the next between them, which would count it in both. The store is unlocked between subjects, so a
+    /// heartbeat does not wait for the whole read.
     pub(crate) fn each_series(
         &self,
         metric: &str,
