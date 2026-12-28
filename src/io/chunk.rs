@@ -13,6 +13,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::core::FoldHashMap;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType, Scalar, StrBuilder, VarType};
 use crate::plan::fields::SOURCE_BYTES;
@@ -101,26 +102,26 @@ impl SourceRecord {
     }
 }
 
-/// Point `records` at chunks of their own rows only, when they share a chunk with records not among them: a record
-/// kept past its batch would otherwise keep its whole poll in memory. Records that are every row of their chunk keep
-/// it, and records that shared a chunk share the new one.
-pub(crate) fn own_rows(records: &mut [SourceRecord]) {
-    let mut chunks: Vec<(Arc<RecordChunk>, Vec<usize>)> = Vec::new();
-    for (i, record) in records.iter().enumerate() {
-        match chunks.iter_mut().find(|(c, _)| Arc::ptr_eq(c, &record.chunk)) {
-            Some((_, at)) => at.push(i),
-            None => chunks.push((record.chunk.clone(), vec![i])),
-        }
+/// Copy `records` into a chunk of their own when they are less than half of the chunk they share: a record kept past its
+/// batch would otherwise keep its whole poll in memory. Records that shared a chunk share the new one.
+pub(crate) fn own_rows<'a>(records: impl Iterator<Item = &'a mut SourceRecord>) {
+    let mut chunks: FoldHashMap<*const RecordChunk, Vec<&mut SourceRecord>> = FoldHashMap::default();
+    for record in records {
+        chunks.entry(Arc::as_ptr(&record.chunk)).or_default().push(record);
     }
-    for (chunk, at) in chunks {
-        if at.len() == chunk.len() {
+    for records in chunks.into_values() {
+        let chunk = records[0].chunk.clone();
+        let mut rows: Vec<u32> = records.iter().map(|r| r.row).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let held: usize = rows.iter().map(|&row| chunk.row_size(row as usize)).sum();
+        if held >= chunk.held() / 2 {
             continue;
         }
-        let rows: Vec<u32> = at.iter().map(|&i| records[i].row).collect();
         let own = Arc::new(chunk.take_rows(&rows));
-        for (row, i) in at.into_iter().enumerate() {
-            records[i].chunk = own.clone();
-            records[i].row = row as u32;
+        for record in records {
+            record.row = rows.partition_point(|&row| row < record.row) as u32;
+            record.chunk = own.clone();
         }
     }
 }
@@ -1004,12 +1005,8 @@ mod tests {
     #[test]
     fn records_kept_hold_only_their_own_rows() {
         let records = poll(&[(b"a", b"t", 0), (b"b", b"\xff", 1), (b"c", b"t", 2), (b"d", b"u", 3)]);
-        let mut whole = records.clone();
-        own_rows(&mut whole);
-        assert!(Arc::ptr_eq(&whole[0].chunk, &records[0].chunk), "a whole chunk is kept");
-
-        let mut some = vec![records[3].clone(), records[1].clone()];
-        own_rows(&mut some);
+        let mut some = [records[3].clone(), records[1].clone()];
+        own_rows(some.iter_mut());
         assert_eq!(some[0].chunk.len(), 2);
         assert!(
             Arc::ptr_eq(&some[0].chunk, &some[1].chunk),
@@ -1020,8 +1017,42 @@ mod tests {
         assert_eq!((some[0].int(OFFSET), some[1].int(OFFSET)), (Some(3), Some(1)));
         assert_eq!(
             some[0].chunk.source_column(TOPIC).unwrap().repaired,
-            [1],
+            [some[1].row],
             "the repaired row moves with it"
         );
+    }
+
+    /// A small poll's chunk has room for its thread's last poll, however large that was. What is kept of the small one
+    /// gives that room back.
+    #[test]
+    fn a_small_poll_kept_after_a_large_one_gives_back_its_room() {
+        poll(&[(&[b'x'; 1 << 20], b"t", 0)]);
+        let mut small = poll(&[(b"a", b"t", 0)]);
+        let before = small[0].chunk.held();
+        assert!(before > 1 << 20, "{before}");
+        own_rows(small.iter_mut());
+        assert!(small[0].chunk.held() < 1024, "{}", small[0].chunk.held());
+        assert_eq!(small[0].bytes().unwrap(), b"a");
+    }
+
+    /// Rows that are most of what a chunk holds keep it, since a copy of them would take as much again. A row named
+    /// more than once is copied once.
+    #[test]
+    fn records_kept_are_copied_only_out_of_a_larger_chunk() {
+        let large = [b'x'; 48 * 1024];
+        let records = poll(&[(&large, b"t", 0), (b"b", b"t", 1), (b"c", b"t", 2)]);
+
+        let mut most = records[..2].to_vec();
+        own_rows(most.iter_mut());
+        assert!(
+            Arc::ptr_eq(&most[0].chunk, &records[0].chunk),
+            "the large row's chunk is kept"
+        );
+
+        let mut twice = [records[2].clone(), records[1].clone(), records[2].clone()];
+        own_rows(twice.iter_mut());
+        assert_eq!(twice[0].chunk.len(), 2, "each row once");
+        let read: Vec<&[u8]> = twice.iter().map(|r| r.bytes().unwrap()).collect();
+        assert_eq!(read, [&b"c"[..], b"b", b"c"]);
     }
 }

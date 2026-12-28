@@ -4509,6 +4509,54 @@ fn a_row_too_large_for_its_destination_alone_meets_the_unprocessable_answer() {
     }
 }
 
+/// A row made from a record larger than its destination, or a DLQ after it, could ever hold is still taken when the row
+/// itself fits, though the destination is set to block and so would keep the record for a capture.
+#[test]
+fn a_row_that_fits_is_taken_though_its_source_record_is_too_large_to_keep() {
+    let large = format!(r#"{{"n":1{}}}"#, " ".repeat(64 * 1024));
+    let small = |id: u32, dest: &FakeDestination| {
+        let room = 4 * salvaged_unit_bytes("a");
+        let egress = Egress::start(
+            DestId::new(id),
+            "d",
+            Box::new(dest.clone()),
+            Duration::from_secs(5),
+            room,
+            crate::harness::account(room),
+            MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+        );
+        Target::of(DestId::new(id), egress)
+    };
+    for salvaged in [false, true] {
+        let src = FakeSource::new([record(&large, 10, 0), record(&large, 11, 0)]);
+        let (main, dlq) = (FakeDestination::new(), FakeDestination::new());
+        let mut w = worker_with_dlqs(
+            plain_route(),
+            vec![pipeline(
+                0,
+                vec![code(0, "n: i64; Object.assign($, json(_raw)); _raw = null;")],
+            )],
+            &src,
+            &[(DestId::new(0), vec![DestId::new(1)])],
+        );
+        if salvaged {
+            main.reject_next_sends(2);
+            w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
+        } else {
+            w.add_destination(small(0, &main));
+        }
+        w.add_destination(small(1, &dlq));
+
+        wait_until("the batch to be committed", Duration::from_secs(5), || {
+            let _ = turn(&mut w);
+            !src.committed().is_empty()
+        });
+        let taken = if salvaged { &dlq } else { &main };
+        assert_eq!(taken.sent().len(), 2, "salvaged: {salvaged}");
+        assert_eq!(counter(&w, "smeltr_rows_lost_total", &[("destination", "1")]), None);
+    }
+}
+
 /// A worker over `routes` whose topology knows each destination's DLQs, as a deployed one does: the serializer reads a
 /// DLQ's identity field only for a DLQ it knows of.
 fn worker_with_dlqs(

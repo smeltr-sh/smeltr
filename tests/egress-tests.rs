@@ -2132,7 +2132,7 @@ fn a_destination_that_throttles_everything_gives_back_what_another_waits_for() {
 /// threshold. Each unit handed over has two rows, and `answer` is given how many the unit to answer has.
 fn borrows_after(answer: impl Fn(&AsyncDestination, BatchId, usize)) -> bool {
     const STALL_AFTER: Duration = Duration::from_millis(200);
-    const ROW: usize = 10_000;
+    const ROW: usize = 20_000;
     let unit = smeltr::io::held_bytes(&[OwnedRecord::from(&OutgoingRecord::new(&[0; ROW]))]);
     let bank = MemoryBank::new(unit * 8);
     let dest = AsyncDestination::new();
