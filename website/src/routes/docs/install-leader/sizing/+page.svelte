@@ -16,7 +16,7 @@
 >
   <h1>Size a leader</h1>
   <p class="lede">
-    Start with 2 cores, 2 GiB of memory and 10 GiB of disk. That is enough for 100 workers that each
+    Start with 2 cores, 2 GiB of memory and 25 GiB of disk. That is enough for 100 workers that each
     run 10 routes.
   </p>
 
@@ -46,7 +46,7 @@
     The leader's data directory holds its databases, the configuration repository and lookup tables.
     The databases grow for the first 30 days, because the leader keeps statistics for 30 days.
   </p>
-  <p>Start with 10 GiB. Give the leader more if any of these apply:</p>
+  <p>Start with 25 GiB. Give the leader more if any of these apply:</p>
   <ul>
     <li>
       <strong>You have more than 100 workers.</strong> Add 1 GiB for each further 100 workers.
@@ -73,8 +73,8 @@
     </li>
   </ul>
   <p>
-    For example, give the leader 17 GiB for 200 workers in 20 worker groups, where each worker runs
-    10 routes, with 400 MiB of lookup tables: the first 10 GiB, 1 GiB for the workers, 2 GiB for the
+    For example, give the leader 32 GiB for 200 workers in 20 worker groups, where each worker runs
+    10 routes, with 400 MiB of lookup tables: the first 25 GiB, 1 GiB for the workers, 2 GiB for the
     routes and 4 GiB for the lookup tables.
   </p>
 
