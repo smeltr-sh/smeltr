@@ -137,11 +137,10 @@ impl RegistryStore {
     pub(super) fn hold_streams(&self, mut streams: Streams) {
         streams.report.senders.clear();
         let mut held = self.streams.lock();
-        // Apart by configuration: one that declares other fields starts a step's counts over (`write_streams`).
-        let same = |h: &&mut Streams| {
-            h.group_id == streams.group_id && h.deployed == streams.deployed && h.config == streams.config
-        };
-        match held.iter_mut().find(same) {
+        // Each run of one configuration is summed apart and kept in order, so the newest is written last: a
+        // configuration that declares other fields starts a step's counts over (`write_streams`).
+        let same = |h: &&mut Streams| h.group_id == streams.group_id && h.deployed == streams.deployed;
+        match held.iter_mut().rfind(same).filter(|h| h.config == streams.config) {
             Some(held) => {
                 held.report.absorb(streams.report);
                 held.seen_ms = streams.seen_ms;
@@ -1279,6 +1278,17 @@ mod tests {
         assert_eq!((parser.rows, parser.fields[0].suggested.as_str()), (20, "str"));
         store.maintain(8_000).unwrap();
         assert_eq!(store.streams(0).unwrap().parsers[0].rows, 20, "written once");
+
+        hold("datetime", "one", 9_000);
+        hold("str", "two", 10_000);
+        hold("datetime", "one", 11_000);
+        store.maintain(12_000).unwrap();
+        let parser = store.streams(0).unwrap().parsers.remove(0);
+        assert_eq!(
+            (parser.rows, parser.fields[0].suggested.as_str()),
+            (10, "datetime"),
+            "a rollback before the write leaves the newest configuration's counts"
+        );
     }
 
     /// Streams that will not write are left out, wholly, and everything else heartbeats brought is written: they fail
