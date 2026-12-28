@@ -1516,7 +1516,7 @@ __destination.columnDescriptions.extra = "Anything else";`,
 
   // An object's line folds from beside its name too.
   const labels = record.getByRole('button', { name: /^labels/ });
-  await labels.click({ position: { x: 200, y: 5 } });
+  await labels.click({ position: { x: 300, y: 5 } });
   await expect(labels).toHaveAttribute('aria-expanded', 'false');
 });
 
