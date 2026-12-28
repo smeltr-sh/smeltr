@@ -284,7 +284,8 @@ impl Queue {
     /// is none: the destination has not opened, the pacing budget is full, or the account has no room. An empty queue
     /// passes the budget: a delivery unit larger than it goes in alone, and the budget stops a second joining it. A
     /// closed queue needs no room: it gives an empty grant, so the hand-over reaches the refusal that says so.
-    /// `TooLarge` means the delivery unit can never fit in its account.
+    /// `TooLarge` means the delivery unit can never fit in its account, or that it has several rows and does not fit
+    /// beside the extra senders.
     ///
     /// While the destination is down, the queue's reserve is its budget.
     fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
@@ -293,7 +294,10 @@ impl Queue {
             return Ok((self.phase() == Phase::Closed).then(|| account.grant()));
         }
         let charged = self.charged(rows);
-        let largest = account.largest();
+        // Several rows are split to fit beside the senders. One row cannot be split, so it waits for the extra
+        // senders to end.
+        let senders = if rows.len() > 1 { self.senders_held() } else { 0 };
+        let largest = account.largest().saturating_sub(senders);
         if charged > largest {
             return Err(TooLarge {
                 bytes: charged,
@@ -1642,22 +1646,36 @@ mod tests {
         );
     }
 
-    /// The senders give their memory back once idle, so a delivery unit too large beside them waits for it, and one
-    /// that fits beside them goes at once.
+    /// Traffic can keep the extra senders busy, so several rows that do not fit beside them count as too large, and go
+    /// in parts. A single row cannot be split, so it waits until the extra senders end.
     #[test]
-    fn a_unit_larger_than_its_account_holds_beside_its_senders_waits_for_them() {
+    fn only_a_single_row_waits_for_the_senders_to_end() {
         let bank = bank(4 + 16);
         let account = bank.open(4 * ROW);
         let sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
         let held = Arc::new(AtomicUsize::new(6 * ROW));
         let queue = opened(100, account, Box::new(Senders(held.clone())));
-        assert!(!room(&queue, 15), "the sender has 6 of the 20");
-        queued(&queue, 14);
-        assert_eq!(bank.borrowed(), 16 * ROW, "the unit took what the sender left");
-        acknowledge(&queue);
-        drop(sender);
+        assert_eq!(
+            queue.try_take(&rows(15)).map(|g| g.is_some()),
+            Err(TooLarge {
+                bytes: 15 * ROW,
+                most: 14 * ROW
+            }),
+            "the sender has 6 of the 20"
+        );
+        assert!(room(&queue, 14), "what fits beside the sender goes at once");
+        let more = queue
+            .account
+            .try_take(14 * ROW)
+            .unwrap()
+            .expect("room for more senders");
+        held.store(20 * ROW, Ordering::Relaxed);
+        assert!(queue.try_take(&rows(2)).is_err(), "two rows can go one at a time");
+        assert!(matches!(queue.try_take(&rows(1)), Ok(None)), "one row waits");
+        drop((sender, more));
         held.store(0, Ordering::Relaxed);
-        assert!(room(&queue, 15), "the sender ended");
+        assert!(room(&queue, 1), "the senders ended");
+        assert!(room(&queue, 15), "and left all their room");
     }
 
     /// Nothing is acknowledged as a sender ends, so its queue wakes the lanes that wait for the memory it gave back.
