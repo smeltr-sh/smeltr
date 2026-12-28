@@ -13,16 +13,11 @@
   what sits beside it is.
 -->
 <script lang="ts">
-  import type { Snippet, Component } from 'svelte';
+  import type { Snippet } from 'svelte';
   import ScopePicker from './ScopePicker.svelte';
   import { store, stored } from './stored';
-  import PersonIcon from './PersonIcon.svelte';
-  import LockIcon from './LockIcon.svelte';
-  import CertificateIcon from './CertificateIcon.svelte';
-  import WorkerIcon from './WorkerIcon.svelte';
-  import WorkerGroupIcon from './WorkerGroupIcon.svelte';
-  import SlidersIcon from './SlidersIcon.svelte';
-  import MenuIcon from './MenuIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import { RAIL_GLYPHS } from './railGlyphs';
   import { parseRoute, section, showsScope, TABS } from './nav';
 
@@ -50,17 +45,6 @@
     folded = !folded;
     store(FOLDED_KEY, String(folded));
   }
-
-  // Admin's items draw the icon components their pages already use; every
-  // other item draws its sign from `RAIL_GLYPHS`.
-  const RAIL_ICONS: Partial<Record<string, Component>> = {
-    Workers: WorkerIcon,
-    'Worker groups': WorkerGroupIcon,
-    Secrets: LockIcon,
-    Certificates: CertificateIcon,
-    Accounts: PersonIcon,
-    System: SlidersIcon,
-  };
 </script>
 
 {#if here}
@@ -75,7 +59,7 @@
             aria-label={folded
               ? `Show ${tabLabel} section names`
               : `Hide ${tabLabel} section names`}
-            onclick={fold}><MenuIcon /></button
+            onclick={fold}><GlyphMark glyph={ICONS.menu} /></button
           >
           {#if !folded}<span class="rail-title">{tabLabel}</span>{/if}
         </div>
@@ -83,7 +67,6 @@
         {#if showsScope(route)}<div hidden={folded}><ScopePicker /></div>{/if}
       </div>
       {#each here.items as item (item.hash)}
-        {@const Icon = RAIL_ICONS[item.label]}
         {@const glyph = RAIL_GLYPHS[item.label]}
         <!-- Folded, the label is truncated away entirely, so `title` carries it. -->
         <a
@@ -92,17 +75,7 @@
           aria-label={folded ? item.label : undefined}
           title={folded ? item.label : undefined}
         >
-          {#if Icon}<Icon />{:else if glyph}<svg
-              viewBox="0 0 64 64"
-              width="18"
-              height="18"
-              aria-hidden="true"
-              ><path
-                d={glyph.d}
-                fill="currentColor"
-                fill-rule={glyph.evenodd ? 'evenodd' : 'nonzero'}
-              /></svg
-            >{/if}
+          {#if glyph}<GlyphMark {glyph} />{/if}
           {#if !folded}{item.label}{/if}
         </a>
       {/each}

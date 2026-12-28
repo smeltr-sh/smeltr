@@ -7,7 +7,7 @@
   table's ticks -- saves the whole list as the page holds it.
 -->
 <script lang="ts">
-  import Button, { BUSY, INCOMPLETE, UNCHANGED } from './Button.svelte';
+  import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { Baseline } from './baseline.svelte';
   import { reported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
@@ -32,8 +32,10 @@
   import Help from './Help.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Panel from './Panel.svelte';
+  import InlineSaveBar from './InlineSaveBar.svelte';
   import Toggle from './Toggle.svelte';
-  import WorkerGroupIcon from './WorkerGroupIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import { ago, dateTime } from './time';
   import TimePicker from './TimePicker.svelte';
 
@@ -391,13 +393,12 @@
           />
         </Field>
       </div>
-      <div class="buttons">
-        <Button
-          class="primary"
-          type="submit"
-          disabled={busy ? BUSY : !mailForm.isDirty ? UNCHANGED : ''}>Save</Button
-        >
-      </div>
+      <InlineSaveBar
+        dirty={mailForm.isDirty}
+        label="Save"
+        disabled={busy ? BUSY : ''}
+        ondiscard={() => mailForm.discard()}
+      />
     {/if}
   </Panel>
 
@@ -417,7 +418,7 @@
         <div class="channel head dim" role="row">
           <span role="columnheader">Name</span><span role="columnheader">Sends to</span><span
             role="columnheader"
-            class="glyphed"><WorkerGroupIcon />Worker groups</span
+            class="glyphed"><GlyphMark glyph={ICONS.workerGroup} />Worker groups</span
           ><span role="columnheader">Message</span><span></span>
         </div>
         {#each settings.channels as c (c.id)}
@@ -550,13 +551,12 @@
           </tbody>
         </table>
       </div>
-      <div class="buttons">
-        <Button
-          class="primary"
-          type="submit"
-          disabled={busy ? BUSY : !ticksForm.isDirty ? UNCHANGED : ''}>Save</Button
-        >
-      </div>
+      <InlineSaveBar
+        dirty={ticksForm.isDirty}
+        label="Save"
+        disabled={busy ? BUSY : ''}
+        ondiscard={() => ticksForm.discard()}
+      />
     </Panel>
   {/if}
 {/if}
@@ -630,7 +630,7 @@
         </Field>
       {/if}
       <fieldset class="groups">
-        <legend class="glyphed"><WorkerGroupIcon />Worker groups</legend>
+        <legend class="glyphed"><GlyphMark glyph={ICONS.workerGroup} />Worker groups</legend>
         <label
           ><input type="radio" bind:group={draft.groupsTaken} value="all" /> All worker groups</label
         >
@@ -732,12 +732,6 @@
 
   .port {
     width: 6rem;
-  }
-
-  .buttons {
-    display: flex;
-    justify-content: flex-end;
-    gap: 0.5rem;
   }
 
   .channels {

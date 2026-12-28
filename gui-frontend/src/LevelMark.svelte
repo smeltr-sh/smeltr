@@ -5,6 +5,7 @@
   An eye reads, a nib writes, a rocket launches, a star holds everything.
 -->
 <script lang="ts">
+  import GlyphMark from './GlyphMark.svelte';
   import type { AccessLevel } from './session';
 
   let {
@@ -32,9 +33,7 @@
   title={named ? undefined : level}
   role={named ? undefined : 'img'}
   aria-label={named ? undefined : level}
-  ><svg viewBox="0 0 64 64" width="18" height="18" aria-hidden="true">
-    <path d={PATHS[level]} fill="currentColor" fill-rule="evenodd" /></svg
-  >{#if named}{level}{/if}</span
+  ><GlyphMark glyph={{ d: PATHS[level], evenodd: true }} />{#if named}{level}{/if}</span
 >
 
 <style>
@@ -45,7 +44,7 @@
     gap: 0.2rem;
   }
 
-  svg {
+  .level :global(svg) {
     align-self: center;
   }
 </style>

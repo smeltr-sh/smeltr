@@ -8,7 +8,8 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import ChipPicker from './ChipPicker.svelte';
-  import MoreIcon from './MoreIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import TypePicker from './TypePicker.svelte';
   import DatetimeFormat from './DatetimeFormat.svelte';
   import Nested from './Nested.svelte';
@@ -77,7 +78,7 @@
       {@render end()}
     {:else if actions && !disabled}
       <ChipPicker kind="row" compact ariaLabel={`${label} actions`} bind:open={menuOpen}>
-        {#snippet face()}<MoreIcon />{/snippet}
+        {#snippet face()}<GlyphMark glyph={ICONS.more} />{/snippet}
         <!-- Choosing closes the menu (`ChipPicker` leaves that to its caller). -->
         <div onclick={() => (menuOpen = false)} role="presentation">{@render actions()}</div>
       </ChipPicker>
