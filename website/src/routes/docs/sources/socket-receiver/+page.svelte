@@ -270,7 +270,8 @@ EOF`;
       restarts or deploys a new configuration, it saves the records it has not delivered to its
       state directory, and delivers them afterward. Those records are lost if the worker crashes, if
       it runs short of memory to keep them, if its state directory is not kept, or if you delete the
-      source before they are delivered.
+      source before they are delivered. Over UDP, records can also be lost if their destination
+      cannot take them while the worker stops.
     </li>
     <li>
       A receiver that is full, or <a href="/docs/delivery#hold">blocked</a>, stops reading from its
