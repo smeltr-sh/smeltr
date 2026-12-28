@@ -127,6 +127,11 @@ export function canonicalJson(value: unknown): string {
 
 export type Status = 'added' | 'removed' | 'changed';
 
+/** The status the page shows for a file, from git's letter `git`. */
+function statusOf(git: string): Status {
+  return git === 'A' ? 'added' : git === 'D' ? 'removed' : 'changed';
+}
+
 /** One step of a changed pipeline, in the order the pipeline runs it, with
  * a removed step kept where it stood. */
 export interface StepChange {
@@ -622,7 +627,7 @@ function outOfOrder(was: { id: string }[], now: { id: string }[]): Set<string> {
 export function groupChange(pair: ScopePair): ObjectChange | null {
   const { scope, manifest } = pair;
   if (scope === SHARED_SCOPE || manifest === undefined) return null;
-  const status: Status = manifest === 'A' ? 'added' : manifest === 'D' ? 'removed' : 'changed';
+  const status = statusOf(manifest);
   const pick = (config: FileConfigDto): Record<string, unknown> =>
     Object.fromEntries(
       MANIFEST_FIELDS.filter((k) => config[k] !== undefined).map((k) => [k, config[k]]),
@@ -703,8 +708,7 @@ export function fileChange(
   file: FileSides,
   routeName = (id: string) => id,
 ): ObjectChange {
-  const status: Status =
-    file.status === 'A' ? 'added' : file.status === 'D' ? 'removed' : 'changed';
+  const status = statusOf(file.status);
   const change: ObjectChange = {
     scope,
     section: file.kind,
@@ -779,7 +783,7 @@ function delimiterOf(config: FileConfigDto, path: string): string | undefined {
 }
 
 function lookupFileChange(scope: string, path: string, gitStatus: string): ObjectChange {
-  const status: Status = gitStatus === 'A' ? 'added' : gitStatus === 'D' ? 'removed' : 'changed';
+  const status = statusOf(gitStatus);
   // Two uploads of one name differ only in their path.
   const where: DiffEntry =
     status === 'removed'

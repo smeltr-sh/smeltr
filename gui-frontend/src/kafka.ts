@@ -140,6 +140,12 @@ export const SECTION_PROPS: readonly string[] = [
   ...Object.values(MECHANISM_FIELDS).flatMap((fields) => fields.map((f) => f.prop)),
 ];
 
+/** Whether a property is set by hand, one the security section does not write. */
+export function setByHand(props: KafkaProps): boolean {
+  const keys = Object.keys({ ...props.properties, ...props.credentials });
+  return keys.some((key) => !SECTION_PROPS.includes(key));
+}
+
 /** What the section is showing: the two choices, and nothing else. The
  * values themselves stay in the props maps, which are what is saved. */
 export type Security = {

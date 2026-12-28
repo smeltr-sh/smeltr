@@ -9,6 +9,7 @@ import {
   PROTOCOLS,
   readSecurity,
   SECTION_PROPS,
+  setByHand,
   setCredential,
   setField,
   writeSecurity,
@@ -31,6 +32,18 @@ describe('the security section', () => {
     ).toEqual({ protocol: 'SASL_SSL', mechanism: 'PLAIN' });
     // librdkafka's other spelling is still a mechanism.
     expect(readSecurity({ properties: { 'sasl.mechanisms': 'GSSAPI' } }).mechanism).toBe('GSSAPI');
+  });
+
+  it('counts only what it does not write as set by hand', () => {
+    expect(setByHand({})).toBe(false);
+    expect(
+      setByHand({
+        properties: { 'security.protocol': 'SASL_SSL', 'sasl.username': 'etl' },
+        credentials: { 'sasl.password': 'KAFKA_PASSWORD' },
+      }),
+    ).toBe(false);
+    expect(setByHand({ properties: { 'socket.timeout.ms': '60000' } })).toBe(true);
+    expect(setByHand({ credentials: { 'ssl.key.password': 'KEY_PASSWORD' } })).toBe(true);
   });
 
   it('asks for a mechanism only under a SASL protocol', () => {
