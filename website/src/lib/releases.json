@@ -820,6 +820,10 @@
           {
             "text": "The audit now shows when a person's agent did something. In `recorded` log lines, `actor` is the person's name followed by `(agent)`. Before, the audit named only the person.",
             "prs": [1771]
+          },
+          {
+            "text": "The SBOM now lists Smeltr by its release version. In earlier releases, it listed Smeltr as version 0.1.0.",
+            "prs": [2155, 2157]
           }
         ]
       }

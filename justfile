@@ -196,12 +196,14 @@ cves target="smeltr:latest": (trivy target "cves" "--scanners vuln --format json
       convert --scanners vuln --format table --output /out/report.txt /out/report.json
 
 # A CycloneDX SBOM, `sbom/sbom.cdx.json`, of an image (its packages and its binary's crates) or of a folder (the
-# crates of the executables in it). The recipe fails if the SBOM lists no crates: its binary carries no record from
-# `cargo auditable`. The release attests an image's SBOM on the pushed image.
+# crates of the executables in it). Trivy names what it scanned by the image's tag or the folder's path, and links an
+# image to Docker Hub, where smeltr is not published. So the SBOM's subject takes the name and version of the smeltr
+# crate, and loses the link. The recipe fails if the SBOM lists no smeltr crate, which means the binary carries no
+# record from `cargo auditable`. The release attests an image's SBOM on the pushed image.
 [unix]
-sbom target="smeltr:latest": (trivy target "sbom" "--format cyclonedx --output /out/sbom.cdx.json")
-    grep -q '"pkg:cargo/' sbom/sbom.cdx.json \
-      || { echo "sbom/sbom.cdx.json lists no crates: {{target}} carries no record from cargo auditable; build it with \`cargo auditable build\`" >&2; exit 1; }
+sbom target="smeltr:latest": (need "jq" "Install jq, which names the SBOM's subject.") (trivy target "sbom" "--format cyclonedx --output /out/trivy.cdx.json")
+    jq 'first((.components[] | select(.name == "smeltr" and .version)), error("{{target}} carries no record from cargo auditable; build it with `cargo auditable build`")) as $smeltr \
+      | .metadata.component |= (del(.purl) + ($smeltr | {name, version}))' sbom/trivy.cdx.json > sbom/sbom.cdx.json
 
 # Trivy on an image, or on a folder (it reads only the files there marked executable), writing into `out/`.
 [private]
@@ -214,12 +216,13 @@ trivy target out +args: need-docker
         aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa \
         "$kind" {{args}} "$scan"
 
-# The integration tests, run in an image's own root, so code that needs something the image lacks fails here and
-# not at a site. They are built in the image's builder (`Dockerfile`'s `tests` stage), so they link the glibc the
-# image carries, and nextest starts each test process in a container of the image (`tools/image-test-runner.sh`).
-# The whole suite runs first, its live tests skipping; then the Kerberos and Kafka TLS tests run again against
-# brokers started here, on the host, and must not skip; their scripts write the client's key and keytab for their own
-# user alone, so the image's user reads copies. `dist` tags the image it builds `smeltr:latest`.
+# The integration tests, run in an image's own root, so code that needs something the image lacks fails here and not
+# at a site. They are built in the image's builder (`Dockerfile`'s `tests` stage), so they link the glibc the image
+# carries, and nextest starts each test process in a container of the image (`tools/image-test-runner.sh`). The whole
+# suite runs first, its live tests skipping. It leaves out the tests of this repository's scripts, since the image has
+# no shell to run them in. Then the Kerberos and Kafka TLS tests run again against brokers started here, on the host,
+# and must not skip; their scripts write the client's key and keytab for their own user alone, so the image's user
+# reads copies. `dist` tags the image it builds `smeltr:latest`.
 [unix]
 image-tests image="smeltr:latest": need-docker kerberos-up tls-up
     rm -rf target/image-tests /tmp/krb/kinit-ran && mkdir -p target/image-tests/archive
@@ -228,7 +231,7 @@ image-tests image="smeltr:latest": need-docker kerberos-up tls-up
     export SMELTR_TEST_IMAGE={{image}} SMELTR_TEST_SOURCE="$PWD" SMELTR_TEST_DIR="$PWD/target/image-tests" \
         "CARGO_TARGET_$(uname -m | tr a-z A-Z)_UNKNOWN_LINUX_GNU_RUNNER=$PWD/tools/image-test-runner.sh" \
       && run="cargo nextest run --archive-file target/image-tests/tests.tar.zst --workspace-remap . --extract-to target/image-tests/archive --extract-overwrite" \
-      && $run \
+      && $run -E 'not test(/^(bench_log|sbom)_tests::/)' \
       && set -a && . /tmp/krb/env && . /tmp/smeltr-tls/env && set +a \
       && KRB5CCNAME=MEMORY:smeltr SMELTR_KINIT_RAN=/tmp/krb/kinit-ran SMELTR_LIVE_TESTS=required \
         $run -E 'test(/^kerberos_tests::/) | test(/^kafka_tls_tests::/)'
@@ -336,14 +339,15 @@ breaking-steps: need-nextest fips-dll
 check-package package: need-nextest stable
     cargo nextest run -p {{package}}
 
-# A release: its fixtures recorded and committed, and that commit tagged `v<release>`. The commit is signed because
-# the demo branch takes only commits whose signatures GitHub verifies, and the tag is signed to match. Nothing leaves
-# this machine: `git push --atomic origin <branch> v<release>` starts the release workflow. Semver: a major release
-# raises the upgrade floor or ships a breaking store step, a minor one adds features and additive steps
-# only, a patch fixes and adds no step. `just cut-release <release> force` does not check the semver rule above.
+# A release: its fixtures recorded and its version set in `Cargo.toml`, both committed, and that commit tagged
+# `v<release>`. The SBOM reads smeltr's version from `Cargo.toml`. The commit is signed because the demo branch takes
+# only commits whose signatures GitHub verifies, and the tag is signed to match. Nothing leaves this machine:
+# `git push --atomic origin <branch> v<release>` starts the release workflow. Semver: a major release raises the
+# upgrade floor or ships a breaking store step, a minor one adds features and additive steps only, a patch fixes and
+# adds no step. `just cut-release <release> force` does not check the semver rule above.
 [doc("Record a release, commit it and tag it.")]
 cut-release release force="": (has-notes release) (record-release if release =~ '^[0-9]+\.[0-9]+\.[0-9]+$' { release } else { error('a release is named major.minor.patch, like 1.0.0') } if force =~ '^(force)?$' { force } else { error('the only word allowed after the release is force') })
-    git add tests/fixtures/releases website/src/lib/api-releases website/static/docs/api
+    git add Cargo.toml Cargo.lock tests/fixtures/releases website/src/lib/api-releases website/static/docs/api
     git commit -S -m "Release {{release}}"
     git tag -s "v{{release}}" -m "Release {{release}}"
     @echo Nothing is pushed yet. Start the release workflow with: git push --atomic origin {{ `git branch --show-current` }} v{{release}}
