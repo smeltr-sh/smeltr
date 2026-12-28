@@ -224,7 +224,7 @@ impl SqlRead<'_> {
                         }
                     }
                     (SqlStartDto::Now | SqlStartDto::Beginning, Some(_)) => errors.at("mode").push(format!(
-                        "{what} gives a `start from` value but does not start from it; take the value off, or set `start from` to \"a value\""
+                        "{what} gives a `start from` value but does not start from it; remove the value, or set `start from` to \"a value\""
                     )),
                     (SqlStartDto::Now | SqlStartDto::Beginning, None) => {}
                 }

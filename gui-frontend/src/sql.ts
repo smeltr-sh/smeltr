@@ -173,7 +173,7 @@ export function bindNotes(
     const at = kind === 'mysql' ? `?${i + 1}` : `$${i + 1}`;
     if (bind === 'noted' && 'position' in mode) {
       const wait = mode.settleSecs ?? DEFAULT_SETTLE_SECS;
-      return `${at} = the highest ${mode.position[0]}, noted ${wait} second${wait === 1 ? '' : 's'} earlier`;
+      return `${at} = the highest ${mode.position[0]}, noted ${wait} second${wait === 1 ? '' : 's'} ago`;
     }
     if (typeof bind === 'string')
       return `${at} = ${start ?? 'where the source starts'} (start from)`;

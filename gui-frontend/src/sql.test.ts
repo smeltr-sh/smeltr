@@ -204,9 +204,9 @@ describe('a placeholder', () => {
 
   it('names the value a poll noted, and how long before', () => {
     const noted = { sql: '', binds: ['noted' as const] };
-    expect(bindNotes(noted, mode)).toEqual(['$1 = the highest event_id, noted 30 seconds earlier']);
+    expect(bindNotes(noted, mode)).toEqual(['$1 = the highest event_id, noted 30 seconds ago']);
     expect(bindNotes(noted, { ...mode, settleSecs: 1 })).toEqual([
-      '$1 = the highest event_id, noted 1 second earlier',
+      '$1 = the highest event_id, noted 1 second ago',
     ]);
   });
 
