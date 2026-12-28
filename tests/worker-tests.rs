@@ -2189,6 +2189,27 @@ fn a_full_receivers_records_survive_a_redeploy() {
     );
 }
 
+/// A receiver whose settings a deployment gets wrong keeps its saved records until a later deployment corrects the
+/// settings.
+#[test]
+fn records_survive_a_deployment_that_refuses_their_receivers_settings() {
+    let (refuses, _) = answering("127.0.0.1", "400 Bad Request");
+    let receiver = Unacknowledged::start("undelivered-settings", &refuses);
+    let (good, bodies) = collector("127.0.0.1");
+    let outcome = (|| {
+        receiver.send(10)?;
+        std::thread::sleep(BLOCKS_WITHIN);
+        let mut wrong: serde_json::Value = serde_json::from_str(&receiver.source("sys")).unwrap();
+        wrong["idleTimeoutSecs"] = 0.into();
+        receiver.redeploy(&[wrong.to_string()], &good)?;
+        receiver.redeploy(&[receiver.source("sys")], &good)?;
+        wait_for("the records delivered", Duration::from_secs(60), || {
+            numbers(&bodies).into_iter().eq(0..10).then_some(())
+        })
+    })();
+    receiver.standalone.finish(outcome);
+}
+
 /// A receiver removed, or replaced by another type of source, before its records were delivered loses them, and says
 /// so.
 #[test]

@@ -5,6 +5,7 @@ use crate::config_file::LoadedSystem;
 use crate::core::buffer::MemoryBudget;
 use crate::core::id::{DestId, SourceId};
 use crate::heartbeat::{self, PartitionRef};
+use crate::io::settings::SourceKind;
 use crate::io::{IoError, Opener};
 use crate::memory_bank::{MemoryAccount, MemoryBank};
 use crate::metrics::{Metrics, MetricsHandle};
@@ -379,7 +380,7 @@ fn spawn_reader(
         let open = move || {
             crate::io::check_refused(&config.refused)?;
             let mut source: Box<dyn crate::io::Source> = match &config.kind {
-                crate::io::settings::SourceKind::Kafka(kafka) => {
+                SourceKind::Kafka(kafka) => {
                     let tls = config.tls.as_ref();
                     Box::new(crate::io::kafka::KafkaSource::open(
                         kafka,
@@ -401,7 +402,7 @@ fn spawn_reader(
             Ok(source)
         };
         let receiver = match kind {
-            crate::io::settings::SourceKind::Receiver(receiver) => Some(receiver.clone()),
+            SourceKind::Receiver(receiver) => Some(receiver.clone()),
             _ => None,
         };
         Box::new(move || {
@@ -418,7 +419,7 @@ fn spawn_reader(
         ),
         None => assigned::DeployedSource::unassigned(open),
     };
-    let stops_last = matches!(kind, crate::io::settings::SourceKind::Metrics(_));
+    let stops_last = matches!(kind, SourceKind::Metrics(_));
     let stop = Arc::new(Stop::default());
     let thread_id = format!("reader-{source_id}");
     let report = Arc::new(Mutex::new(child::ReaderReport {
@@ -761,10 +762,12 @@ pub(crate) fn deploy(
     }
     record_memory_parts(registry, &ceilings);
     // Runs once nothing can refuse the deployment. Until then, the deployment before it may start again and need these
-    // files.
-    let receivers =
-        (system.topology.sources.iter()).filter(|s| matches!(s.kind, crate::io::settings::SourceKind::Receiver(_)));
-    let receivers: Vec<&str> = receivers.map(|s| s.name.as_str()).collect();
+    // files. A source whose settings a check refused may be a receiver, and takes its records back once the settings
+    // are fixed.
+    let receivers: Vec<&str> = (system.topology.sources.iter())
+        .filter(|s| matches!(s.kind, SourceKind::Receiver(_) | SourceKind::Refused))
+        .map(|s| s.name.as_str())
+        .collect();
     if let Err(e) = crate::io::receiver::delete_others(state, &receivers, registry) {
         tracing::warn!(name: "undelivered_not_deleted", target: "sources", error = %e, "the undelivered records of removed receivers could not be deleted, so they stay on the disk");
     }
