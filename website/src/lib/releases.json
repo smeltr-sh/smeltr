@@ -832,6 +832,10 @@
           {
             "text": "The SBOM now lists Smeltr by its release version. In earlier releases, it listed Smeltr as version 0.1.0.",
             "prs": [2155, 2157]
+          },
+          {
+            "text": "On the Map, a source's or destination's side panel now names its type as its card does. Before, the panel of a syslog receiver said `http`.",
+            "prs": [2169]
           }
         ]
       }
