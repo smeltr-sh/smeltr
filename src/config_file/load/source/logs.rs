@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LogsSourceDto {
     /// The lowest severity it carries. See [`LevelLabel`].
-    #[serde(default, skip_serializing_if = "LevelLabel::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) min_level: LevelLabel,
 }
 

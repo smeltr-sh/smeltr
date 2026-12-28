@@ -14,7 +14,7 @@ pub struct OtlpReceiverDto {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     answer_after_delivery: bool,
     /// The signal it takes. Absent is logs.
-    #[serde(default, skip_serializing_if = "is_logs")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) signal: Signal,
     /// Token name -> the credential holding a token an exporter may present as `Authorization: Bearer`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

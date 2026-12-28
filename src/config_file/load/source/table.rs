@@ -104,14 +104,14 @@ pub struct TableSourceDto<T> {
     /// Each field of the record, read from the table's column of the same name.
     pub(crate) fields: Vec<SqlFieldDto>,
     /// Where it starts the first time it runs, a time being when rows were committed to the table.
-    #[serde(default, skip_serializing_if = "StartPositionDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     start: StartPositionDto,
     /// What it sends of a commit that replaces files, when neither row tracking nor change data files
     /// tell which rows changed.
-    #[serde(default, skip_serializing_if = "RewrittenFilesDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     rewritten_files: RewrittenFilesDto,
     /// Seconds from the start of one look for new commits to the start of the next.
-    #[serde(default, skip_serializing_if = "PollIntervalSecs::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     poll_interval_secs: PollIntervalSecs,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,
@@ -125,12 +125,6 @@ pub enum RewrittenFilesDto {
     Read,
     /// None of them, so a row the commit changed or added is missed.
     Skip,
-}
-
-impl RewrittenFilesDto {
-    fn is_default(&self) -> bool {
-        *self == RewrittenFilesDto::Read
-    }
 }
 
 impl<T: TableDto> SourceSpec for TableSourceDto<T> {
