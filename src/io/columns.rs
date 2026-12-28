@@ -379,6 +379,15 @@ impl DecodedBatch {
         self.payload.len()
     }
 
+    /// The payload of `record`, and `record`'s place among the records of that payload.
+    pub(crate) fn place(&self, record: usize) -> (usize, usize) {
+        let payload = self.payload[record];
+        (
+            payload as usize,
+            record - self.payload.partition_point(|&p| p < payload),
+        )
+    }
+
     /// The payloads of `records`, ascending, each once.
     pub fn payloads_of(&self, records: impl Iterator<Item = usize>) -> impl Iterator<Item = usize> {
         let mut last = None;

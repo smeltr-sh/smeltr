@@ -156,7 +156,7 @@ fn commit_at(bound: usize) -> usize {
 /// What the open files that encode `rows` hold until they commit, as the egress queue's account counts it: as much as
 /// the rows themselves.
 fn encoded(rows: &[OwnedRecord]) -> usize {
-    super::held_bytes(rows)
+    super::held_bytes(rows) - super::source_bytes(rows)
 }
 
 /// A table's partition for one row: the schema its file holds, the directory its file goes under, and the values a
@@ -880,7 +880,7 @@ impl Destination for FileDestination {
         let mut refused = Vec::new();
         let mut groups: Vec<Group> = Vec::new();
         let mut at: HashMap<Partition, usize> = HashMap::new();
-        let bytes = super::held_bytes(rows) + encoded(rows);
+        let bytes = 2 * encoded(rows);
         // Each table the rows name, its target and the layout they are admitted in.
         let mut tables = HashMap::new();
         let mut unfit = None;

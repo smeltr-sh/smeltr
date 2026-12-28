@@ -721,7 +721,7 @@ impl Captures {
         records: &[SourceRecord],
         meta: &SourceMeta,
         decoded: &DecodedBatch,
-        why: &[String],
+        why: &[Option<String>],
     ) {
         let watching = self.owed(shown, |s| s.reads(source));
         for (session, admission) in &watching {
@@ -768,7 +768,7 @@ impl Captures {
         records: &[SourceRecord],
         meta: &SourceMeta,
         decoded: &DecodedBatch,
-        why: Option<&[String]>,
+        why: Option<&[Option<String>]>,
     ) {
         let filter = {
             let mut sessions = self.sessions.lock();
@@ -841,8 +841,8 @@ impl Captures {
                 continue;
             }
             if let Some(why) = why {
-                row.values
-                    .insert(0, why.get(payload).cloned().unwrap_or_default().into());
+                let Some(Some(why)) = why.get(i) else { continue };
+                row.values.insert(0, why.clone().into());
                 for field in &mut row.failed {
                     *field += 1;
                 }

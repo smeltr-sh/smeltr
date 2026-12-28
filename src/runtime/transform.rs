@@ -671,7 +671,7 @@ impl Transform {
                     out.value = &[];
                 }
                 let mut row = OwnedRecord::from(&out);
-                row.source = r.source.clone();
+                row.source = r.source.clone().filter(|_| self.blocks(dlq));
                 // A DLQ further down may write the form the row was sent in, which only its own value holds.
                 if r.unfit.is_none() && !row.kept.iter().any(|(p, _)| *p == r.payload) {
                     row.kept.push((r.payload.clone(), r.value.as_slice().into()));
@@ -1358,7 +1358,7 @@ impl Transform {
                         record_of: Some(RecordOf::Route(route as u32)),
                         columns: row.columns.clone(),
                         riders: Vec::new(),
-                        source: blocks_at[slot].then(|| arrived.records[arrived.payload_of(origin)].clone()),
+                        source: blocks_at[slot].then(|| arrived.source_row(origin)),
                     },
                 );
             }
@@ -1597,7 +1597,7 @@ impl Transform {
                             .collect(),
                         record_of: Some(of),
                         columns: chunk.clone().map(|chunk| Columns { chunk, row: i as u32 }),
-                        source: blocks.then(|| arrived.records[arrived.payload_of(row)].clone()),
+                        source: blocks.then(|| arrived.source_row(row)),
                         ..OwnedRecord::default()
                     },
                 );

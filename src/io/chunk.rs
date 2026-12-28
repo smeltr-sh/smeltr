@@ -115,7 +115,7 @@ pub(crate) fn own_rows<'a>(records: impl Iterator<Item = &'a mut SourceRecord>) 
         rows.sort_unstable();
         rows.dedup();
         let held: usize = rows.iter().map(|&row| chunk.row_size(row as usize)).sum();
-        if rows.len() == chunk.len() || held >= chunk.held() / 2 {
+        if held >= chunk.held() / 2 {
             continue;
         }
         let own = Arc::new(chunk.take_rows(&rows));
@@ -1003,10 +1003,6 @@ mod tests {
     #[test]
     fn records_kept_hold_only_their_own_rows() {
         let records = poll(&[(b"a", b"t", 0), (b"b", b"\xff", 1), (b"c", b"t", 2), (b"d", b"u", 3)]);
-        let mut whole = records.clone();
-        own_rows(whole.iter_mut());
-        assert!(Arc::ptr_eq(&whole[0].chunk, &records[0].chunk), "a whole chunk is kept");
-
         let mut some = [records[3].clone(), records[1].clone()];
         own_rows(some.iter_mut());
         assert_eq!(some[0].chunk.len(), 2);
@@ -1022,6 +1018,19 @@ mod tests {
             [some[1].row],
             "the repaired row moves with it"
         );
+    }
+
+    /// A small poll's chunk has room for its thread's last poll, however large that was. What is kept of the small one
+    /// gives that room back.
+    #[test]
+    fn a_small_poll_kept_after_a_large_one_gives_back_its_room() {
+        poll(&[(&[b'x'; 1 << 20], b"t", 0)]);
+        let mut small = poll(&[(b"a", b"t", 0)]);
+        let before = small[0].chunk.held();
+        assert!(before > 1 << 20, "{before}");
+        own_rows(small.iter_mut());
+        assert!(small[0].chunk.held() < 1024, "{}", small[0].chunk.held());
+        assert_eq!(small[0].bytes().unwrap(), b"a");
     }
 
     /// Rows that are most of what a chunk holds keep it, since a copy of them would take as much again. A row named

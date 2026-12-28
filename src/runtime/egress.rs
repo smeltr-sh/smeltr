@@ -820,9 +820,16 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
 
 /// Hand `delivery_unit` to the destination on the calling thread, without waiting on the network: a hand-over that
 /// would wait is left for the egress thread to prepare, and one that failed for it to hand over again.
-fn hand_over(queue: &Queue, destination: &dyn Destination, delivery_unit: DeliveryUnit) {
+fn hand_over(queue: &Queue, destination: &dyn Destination, mut delivery_unit: DeliveryUnit) {
     let local = queue.ledger.lock().begin(delivery_unit.grant.bytes());
     let sent = destination.send(local, &delivery_unit.rows);
+    // A destination that writes files refuses a row only in `send`, and keeps the rows until it commits their files.
+    let writes_files = destination.open_bytes().is_some();
+    if sent.is_ok() && writes_files && crate::io::drop_sources(&mut delivery_unit.rows) {
+        let rows = std::mem::take(&mut delivery_unit.rows);
+        queue.release(&mut delivery_unit, &rows);
+        delivery_unit.rows = rows;
+    }
     let mut ledger = queue.ledger.lock();
     if ledger.stopped {
         ledger.unsent(queue, local);
@@ -946,20 +953,32 @@ fn show_held<'a>(captures: &Captures, name: &str, delivery_units: impl Iterator<
             captures.offer_held_at(name, &mut held.shown, &delivery_unit.rows, &held.why);
             if let Some(facts) = &delivery_unit.to.facts {
                 facts.show_held(captures, &mut held.shown, || {
-                    refused_sources(&delivery_unit.rows, &held.why)
+                    let (records, refused) = refused_sources(&delivery_unit.rows, &held.why);
+                    (records, move |payload, nth| refused.get(&(payload, nth)).cloned())
                 });
             }
         }
     }
 }
 
-/// The source records `rows` were made from, each once, with the `why` of its first row.
-fn refused_sources(rows: &[OwnedRecord], why: &[String]) -> Vec<(SourceRecord, String)> {
-    let mut seen = HashSet::new();
-    (rows.iter().zip(why))
-        .filter_map(|(row, why)| Some((row.source.clone()?, why.clone())))
-        .filter(|(source, _)| seen.insert((Arc::as_ptr(&source.chunk), source.row)))
-        .collect()
+/// The source records `rows` were made from, each once, and why each record of their payloads was refused, by
+/// [`DecodedBatch::place`](crate::io::DecodedBatch::place): the `why` of the first of `rows` made from it.
+fn refused_sources(rows: &[OwnedRecord], why: &[String]) -> (Vec<SourceRecord>, HashMap<(usize, usize), String>) {
+    let (mut records, mut refused, mut seen) = (Vec::new(), HashMap::new(), HashMap::new());
+    for (row, why) in rows.iter().zip(why) {
+        for source in std::iter::once(row)
+            .chain(&row.riders)
+            .filter_map(|r| r.source.as_ref())
+        {
+            let at = (Arc::as_ptr(&source.record.chunk), source.record.row);
+            let payload = *seen.entry(at).or_insert_with(|| {
+                records.push(source.record.clone());
+                records.len() - 1
+            });
+            refused.entry((payload, source.nth)).or_insert_with(|| why.clone());
+        }
+    }
+    (records, refused)
 }
 
 /// What of `delivery_unit` was not delivered, as a delivery unit of its own to send again: the rows `undelivered`
@@ -1552,6 +1571,51 @@ mod tests {
         fn senders_held(&self) -> usize {
             self.0
         }
+    }
+
+    /// A destination that writes files, which refuses a row only as it is handed over.
+    struct Files;
+
+    impl Destination for Files {
+        fn send(&self, _: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
+            Ok(vec![Rejection::of(rows, 0, "no such column")])
+        }
+
+        fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+            Ok(Vec::new())
+        }
+
+        fn open_bytes(&self) -> Option<usize> {
+            Some(0)
+        }
+    }
+
+    /// Rows wait for their file to be committed without the source records they were made from. The row refused as they
+    /// were handed over keeps its own.
+    #[test]
+    fn rows_waiting_for_a_file_keep_no_source_records() {
+        let mut made = rows(2);
+        for (nth, row) in made.iter_mut().enumerate() {
+            let record = SourceRecord::of_topic([b'x'; 4096], "t", 0, 0);
+            row.source = Some(crate::io::SourceRow { record, nth });
+        }
+        let queue = opened(100_000, MemoryBank::new(100_000).open(0), Box::new(Files));
+        let mut unit = delivery_unit(&queue, 0);
+        unit.grant = queue.try_take(&made).unwrap().expect("there is room");
+        assert!(unit.grant.bytes() > 2 * 4096);
+        unit.rows = made;
+        hand_over(&queue, &Files, unit);
+
+        let ledger = queue.ledger.lock();
+        let owed = ledger.owed.values().next().expect("the destination owes an answer");
+        assert!(owed.delivery_unit.rows.iter().all(|row| row.source.is_none()));
+        assert_eq!(
+            owed.delivery_unit.grant.bytes(),
+            2 * ROW,
+            "what they held is given back"
+        );
+        let refused = owed.rejections[0].record.as_ref().expect("carries its record");
+        assert!(refused.source.is_some());
     }
 
     #[test]

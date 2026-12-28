@@ -780,6 +780,14 @@ impl<'a> OutgoingRecord<'a> {
     }
 }
 
+/// One of the records that decoding a source's payload makes.
+#[derive(Clone, Debug)]
+pub struct SourceRow {
+    pub record: SourceRecord,
+    /// Its place among the records of `record`'s payload.
+    pub(crate) nth: usize,
+}
+
 /// An [`OutgoingRecord`] held past the batch it borrows from: queued for a destination on another thread, or handed
 /// back with its refusal.
 #[derive(Clone, Debug, Default)]
@@ -803,7 +811,7 @@ pub struct OwnedRecord {
     pub riders: Vec<OwnedRecord>,
     /// The source record it was made from, for a capture of the source to show if this record is refused. Kept only on a
     /// record bound for a destination set to block, or with a DLQ set to block.
-    pub source: Option<SourceRecord>,
+    pub source: Option<SourceRow>,
 }
 
 impl OwnedRecord {
@@ -963,16 +971,13 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
     let mut chunks: Vec<&Arc<parquet::Chunk>> = Vec::new();
     // By address: most rows keep forms of their own, so a delivery unit can hold as many as it has rows.
     let mut kept: HashMap<*const u8, usize> = HashMap::new();
+    let sources = source_bytes(rows);
     let rows = || rows.iter().flat_map(|r| std::iter::once(r).chain(&r.riders));
     for r in rows() {
         if let Some(c) = &r.columns
             && !chunks.iter().any(|held| Arc::ptr_eq(held, &c.chunk))
         {
             chunks.push(&c.chunk);
-        }
-        if let Some(source) = &r.source {
-            kept.entry(Arc::as_ptr(&source.chunk).cast())
-                .or_insert_with(|| source.chunk.held());
         }
         for (_, form) in &r.kept {
             // Shared bytes have two reference counts in front of them.
@@ -982,17 +987,32 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
     rows().map(OwnedRecord::bytes).sum::<usize>()
         + chunks.iter().map(|c| c.bytes()).sum::<usize>()
         + kept.values().sum::<usize>()
+        + sources
+}
+
+/// The part of [`held_bytes`] that is the source records of `rows`: their chunks, each counted once.
+pub(crate) fn source_bytes(rows: &[OwnedRecord]) -> usize {
+    let mut chunks: HashMap<*const chunk::RecordChunk, usize> = HashMap::new();
+    for source in rows
+        .iter()
+        .flat_map(|r| std::iter::once(r).chain(&r.riders))
+        .filter_map(|r| r.source.as_ref())
+    {
+        let chunk = &source.record.chunk;
+        chunks.entry(Arc::as_ptr(chunk)).or_insert_with(|| chunk.held());
+    }
+    chunks.values().sum()
 }
 
 /// The `source` of each of `rows` and their riders.
-fn sources(rows: &mut [OwnedRecord]) -> impl Iterator<Item = &mut Option<SourceRecord>> {
+fn sources(rows: &mut [OwnedRecord]) -> impl Iterator<Item = &mut Option<SourceRow>> {
     rows.iter_mut()
         .flat_map(|r| std::iter::once(&mut r.source).chain(r.riders.iter_mut().map(|rider| &mut rider.source)))
 }
 
 /// Copies the source records of `rows` out of their polls, as [`own_rows`] does for records.
 pub(crate) fn own_sources(rows: &mut [OwnedRecord]) {
-    own_rows(sources(rows).flatten());
+    own_rows(sources(rows).flatten().map(|source| &mut source.record));
 }
 
 /// Let go of the source records of `rows`, which only a capture reads. Called when the rows are too large to be handed
@@ -1232,7 +1252,7 @@ mod tests {
     fn a_chunk_rows_were_made_from_is_counted_once() {
         let source = SourceRecord::of_topic([b'x'; 4096], "t", 0, 0);
         let made = |source: Option<SourceRecord>| OwnedRecord {
-            source,
+            source: source.map(|record| SourceRow { record, nth: 0 }),
             ..OwnedRecord::default()
         };
         let rows = |source: Option<SourceRecord>| {
