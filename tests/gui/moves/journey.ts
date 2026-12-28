@@ -1833,11 +1833,11 @@ const declareFromProduction: Move = {
     if ((await parser.getAttribute('aria-expanded')) !== 'true')
       await parser.click({ position: { x: 8, y: 8 } });
     const suggested = step.getByRole('group', { name: 'Suggested fields' });
-    // Shown once a worker's heartbeat has carried what the parser read to the leader. Suggesting again reads again.
+    // Shown once the leader has written what the parser read, which it does once a minute. Suggesting again reads again.
     await expect(async () => {
       await step.getByRole('button', { name: 'Suggest fields' }).click();
       await expect(suggested).toContainText('production', { timeout: 2_000 });
-    }).toPass({ timeout: 60_000 });
+    }).toPass({ timeout: 90_000 });
     const offered = suggested
       .getByRole('group')
       .filter({ has: page.getByRole('button', { name: 'Add', exact: true }) })

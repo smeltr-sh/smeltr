@@ -1809,7 +1809,8 @@ impl Compiler<'_> {
     }
 
     /// `target[key] = value`, with a key only the row knows, on an open object: on each row, the write `lay_key` says
-    /// the key's path takes. A name nothing binds is an open object with nothing in it first.
+    /// the key's path takes. A name nothing binds first becomes an open object with the keys the record has under that
+    /// name.
     fn keyed_write(&mut self, target: &str, index: &Expr, value: &Expr, here: Here) {
         let Here { guard, id } = here;
         let (name, node) = self.syms.named(target);
@@ -1818,7 +1819,7 @@ impl Compiler<'_> {
             return;
         }
         if guard.is_some() || self.in_loop() {
-            // A first write by key makes an open object with nothing in it: what a typing pass notes for the name.
+            // A typing pass notes a name first written by key as an open object with no fields.
             if node.is_none()
                 && let Pass::Typing(typing) = &mut self.pass
                 && !typing.iter().any(|(n, _)| n == name)
@@ -1861,7 +1862,12 @@ impl Compiler<'_> {
                         format!("`{target}` has no type: `null` is null; write `{target}: {{...}} = null` before it"),
                     );
                 }
-                self.open_empty(name, id)
+                // A deleted local must not take the keys of a record field with the same name, so it starts with none.
+                if self.syms.is_local_itself(name) {
+                    self.open_new(name, id);
+                } else {
+                    self.open_path(&Place::Unclaimed(name.to_string()).to_string(), id);
+                }
             }
             _ => {}
         }
@@ -1946,14 +1952,6 @@ impl Compiler<'_> {
                 place => self.bind_resolved(&place, Resolved::Ir(flatten(ir)), here),
             }
         }
-    }
-
-    /// Make `name` an open object with nothing in it: unclaimed fields bound to a column that holds none, so a loop
-    /// has them to add to.
-    fn open_empty(&mut self, name: &str, id: FunctionId) {
-        self.open_path(name, id);
-        self.syms.unbind(name);
-        self.open_new(name, id);
     }
 
     /// `ir`, computed once into a slot of its own where it computes anything, for a caller that reads it more than

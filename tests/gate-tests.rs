@@ -5965,6 +5965,36 @@ fn commit_to_east(leader: &Leader, branch: &str, files: &[(&str, serde_json::Val
     git::commit_edits(&repo, branch, &tip, Some(&tip), &edits, "east", &author).unwrap();
 }
 
+/// A leader asked to stop writes the statistics it has in memory, those of the bucket still open too.
+#[cfg(unix)]
+#[test]
+fn a_leader_that_stops_writes_the_statistics_it_holds() {
+    let mut leader = start("stops");
+    let op = operator(&leader);
+    let mut worker = reporting_worker(&leader, &op, serde_json::json!({}));
+    worker.beat["threads"][0]["metrics"] = serde_json::json!([
+        { "metric": "smeltr_rows_polled_total", "labels": [["source", "events"]], "value": { "kind": "counter", "value": 5 } },
+    ]);
+    // The first sets off the minute's write, which leaves the open bucket in memory. The rest wait for the next write.
+    for _ in 0..3 {
+        assert_eq!(worker.heartbeat(&leader), 200);
+    }
+    let stop = std::process::Command::new("kill")
+        .args(["-TERM", &leader.child.id().to_string()])
+        .status();
+    assert!(stop.unwrap().success());
+    assert!(leader.child.wait().unwrap().success());
+    let store = rusqlite::Connection::open(leader.data_dir.join("registry.db")).unwrap();
+    let rows: f64 = store
+        .query_row(
+            "SELECT SUM(value) FROM series_points JOIN series ON id = series_id WHERE metric = 'smeltr_rows_polled_total'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 15.0);
+}
+
 /// Writes at least 29 days of rows for the source `events`, 600 in each bucket, and for two of its senders, 60 each.
 /// The last bucket ends an hour from now, so none is missing while the examples are asked for.
 fn weeks_of_rows(data_dir: &std::path::Path) {
