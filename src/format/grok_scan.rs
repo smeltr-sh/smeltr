@@ -181,18 +181,20 @@ impl Pattern {
     /// earlier part may need a shorter or longer match.
     fn read(&self, parts: &[Part], text: &str, start: usize) -> Option<Vec<Option<Span>>> {
         let mut captures = vec![None; self.names.len()];
+        let mut slots = vec![None; 2 * self.names.len()];
         let mut at = start;
         for part in parts {
             let input = Input::new(text).range(at..).anchored(Anchored::Yes);
             let end = if part.regex.captures_len() == 1 {
                 part.regex.search_half(&input)?.offset()
             } else {
-                let mut own = part.regex.create_captures();
-                part.regex.search_captures(&input, &mut own);
-                for (index, span) in own.iter().enumerate().filter(|(_, span)| span.is_some()) {
-                    captures[index] = span;
+                part.regex.search_slots(&input, &mut slots)?;
+                for (capture, ends) in captures.iter_mut().zip(slots.as_chunks::<2>().0) {
+                    if let [Some(start), Some(end)] = ends {
+                        *capture = Some(Span::from(start.get()..end.get()));
+                    }
                 }
-                own.get_match()?.end()
+                slots[1]?.get()
             };
             if let Some(index) = part.capture {
                 captures[index] = Some(Span::from(at..end - part.literal));
