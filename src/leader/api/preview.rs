@@ -1539,7 +1539,14 @@ mod tests {
         let mut group = audit_calling_shared();
         (group.pipelines[0].steps).push(eval_step("last", "copied", "country"));
         group.routes = serde_json::from_value(serde_json::json!([
-            {"id": "r", "source": "orders", "pipeline": "audit", "deliver": []}
+            {"id": "r", "source": "orders", "pipeline": "audit", "deliver": []},
+            {"id": "s", "source": "audits", "pipeline": "audit", "deliver": []}
+        ]))
+        .unwrap();
+        group.sources = serde_json::from_value(serde_json::json!([
+            {"id": "audits", "type": "postgres", "host": "db", "database": "d", "user": "u",
+             "query": "SELECT action_id FROM audits", "mode": {"type": "everyPoll"},
+             "fields": [{"name": "action_id", "type": "i64"}]}
         ]))
         .unwrap();
         let config = serde_json::to_string(&group).unwrap();
@@ -1577,7 +1584,18 @@ mod tests {
         assert_eq!(
             ask("__source.topic.", None, None),
             Ok("str".into()),
-            "with no sample, its source gives it"
+            "with no sample, its first source gives it"
+        );
+        assert_eq!(
+            ask("action_id.", None, None),
+            Ok("i64".into()),
+            "its second source gives it"
+        );
+        assert_eq!(ask("__source.name.", None, None), Ok("str".into()), "both give it");
+        let source = ask("__source.", None, None).unwrap().to_string();
+        assert!(
+            source.contains("topic: str") && source.contains("database: str"),
+            "{source}"
         );
         assert_eq!(ask("__source.topic.", Some("s"), None), Ok(serde_json::Value::Null));
         assert_eq!(ask("attempt.", Some("s"), None), Ok(serde_json::Value::Null));
