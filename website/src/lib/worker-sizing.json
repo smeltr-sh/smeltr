@@ -40,6 +40,13 @@
       "what": "The compiled patterns, and a cache in which each transform thread remembers how to match them faster. A thread with no room to remember more forgets what it remembered and starts again, so it matches more slowly. The caches can pass their limit by what matching one value adds on each thread."
     },
     {
+      "id": "pipelines",
+      "part": "Pipelines",
+      "least": "the size of the compiled pipelines and routes, plus half of it per transform thread",
+      "each": "worker",
+      "what": "The regexes in pipelines and routes, other than regex tables, and a cache in which each transform thread remembers how to match them faster. A Grok pattern for an Apache log needs less than 1 MiB. Calling `parseUserAgent` needs 64 MiB, plus 32 MiB per transform thread."
+    },
+    {
       "id": "kafka",
       "part": "Fetch queue",
       "kinds": ["kafka", "eventHubs"],

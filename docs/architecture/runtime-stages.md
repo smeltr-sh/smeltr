@@ -392,6 +392,20 @@ worker has a regex table, even while the caches are small. When the bank is too
 small for every thread, some threads keep a full cache and the others empty
 theirs again and again. Those threads match many times slower.
 
+### The memory of other regexes
+
+Pipelines and routes run other regexes: Grok patterns, the language's regex
+functions and the rules of `parseUserAgent`. They need no bank, because the
+`regex` crate limits each of their caches. One thread loads and compiles a whole
+deployment, so a worker measures what that thread allocates. It sets that much
+aside, and adds half that for each transform thread's caches. A regex table's
+patterns are left out, because the regex table bank counts them.
+
+The half is an estimate. For one thread's caches, the measured regexes that need
+1 MB or more used 0.2 to 0.55 of their compiled size. A smaller regex can need a
+larger share, but less than 1 MiB. The cost is that a worker can set aside more
+than the caches ever use.
+
 ### How a worker divides its memory
 
 The columnar budget takes half of what is left after the reserves, up to a

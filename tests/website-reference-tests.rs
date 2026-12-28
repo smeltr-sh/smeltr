@@ -2353,6 +2353,7 @@ fn the_worker_sizing_table_matches_the_engine() {
         ),
         ("lanes", (Some(m::LEAST_BATCH_BYTES), Some(m::deploy::TICK_MAX_BYTES))),
         ("regexTables", (None, Some(smeltr::lookup::MOST_REGEX_CACHE_BYTES))),
+        ("pipelines", (None, None)),
         ("kafka", (Some(LEAST_FETCH_BYTES), Some(m::FETCH_BYTES_PER_THREAD))),
         ("receiver", (None, None)),
         ("objectRecord", (None, None)),

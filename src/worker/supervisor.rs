@@ -2427,8 +2427,10 @@ fn committer_time(repo_dir: &Path, commit: &str) -> Result<i64, String> {
 /// Load a commit and start running it, in the process that will run it. Every refusal here happens before
 /// anything is consumed, and the supervisor tries the latest target again.
 pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime) -> Result<Deployment, String> {
+    let before = crate::core::buffer::thread_allocated_bytes();
     let mut system = load_target(&spec.repo_dir, &spec.commit, &spec.group_id)?;
     let topology = system.compile_runnable();
+    let compiled = usize::try_from(crate::core::buffer::thread_allocated_bytes() - before).unwrap_or(0);
     // What differs between the workers of a group, which the bundle they all run cannot say.
     let zone = crate::startup_config::worker_zone();
     for source in &mut system.topology.sources {
@@ -2444,12 +2446,12 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     }
     let sources = system.topology.sources.len();
     let delivered = delivered(&system, &topology);
-    let regex = memory::RegexMemory::open(&topology.regex_tables(), spec.memory, spec.thread_limit);
+    let regex = memory::RegexMemory::open(&topology.regex_tables(), compiled, spec.memory, spec.thread_limit);
     let fitted = memory::fit(
         &mut system.topology,
         &delivered,
         sources * lane_depth(spec.thread_limit, sources),
-        spec.memory.saturating_sub(regex.most()),
+        spec.memory.saturating_sub(regex.most() + regex.pipelines),
         spec.thread_limit,
         crate::startup_config::stated_memory_budget_bytes(),
         spec.memory_weights,

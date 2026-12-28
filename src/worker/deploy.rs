@@ -744,6 +744,7 @@ pub(crate) fn deploy(
         ("table maintenance", maintenance_bytes),
         ("source shared memory", fit.sources),
         ("regex tables", deployment.regex.most()),
+        ("pipelines", deployment.regex.pipelines),
     ] {
         if bytes > 0 {
             ceilings.push(memory::Part::worker(part, part, bytes));
@@ -898,7 +899,7 @@ mod tests {
             memory_warning: None,
             banks: (MemoryBank::new(0), MemoryBank::new(0)),
             maintenance: MemoryBank::new(0).open(0),
-            regex: memory::RegexMemory::open(&[], 0, 0),
+            regex: memory::RegexMemory::open(&[], 0, 0, 0),
             registry: registry.clone(),
         });
 
@@ -1200,6 +1201,25 @@ mod tests {
         }
     }
 
+    /// Deploys `spec` and stops it. Returns its gauges, each by its name and its memory part.
+    fn deployed_gauges(spec: &child::StartSpec) -> impl Fn(&str, Option<&str>) -> Option<f64> {
+        let deployment = crate::worker::supervisor::start_deployment(spec, &child::Runtime::default()).unwrap();
+        deployment.note_banks();
+        let samples = deployment.registry.snapshot();
+        stop_deployment(deployment);
+        move |name, part| {
+            (samples.iter())
+                .find(|s| {
+                    s.key.name == name
+                        && part.is_none_or(|part| s.key.labels.iter().any(|(k, v)| *k == "part" && v == part))
+                })
+                .map(|s| match s.value {
+                    crate::metrics::MetricValue::Gauge(v) => v,
+                    ref other => panic!("{name} is {other:?}"),
+                })
+        }
+    }
+
     /// What a deployment's regex tables may hold is a memory part of its own, and a
     /// deployment with none has no such part.
     #[test]
@@ -1207,23 +1227,11 @@ mod tests {
         let route = r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#;
         let mut spec = unanswered("regex-memory", &format!("[{}]", idle_source()), route);
         let deploy = |spec: &child::StartSpec| {
-            let deployment = crate::worker::supervisor::start_deployment(spec, &child::Runtime::default()).unwrap();
-            deployment.note_banks();
-            let gauge = |name: &str, part: Option<&str>| {
-                (deployment.registry.snapshot().iter())
-                    .find(|s| {
-                        s.key.name == name
-                            && part.is_none_or(|part| s.key.labels.iter().any(|(k, v)| *k == "part" && v == part))
-                    })
-                    .map(|s| match s.value {
-                        crate::metrics::MetricValue::Gauge(v) => v,
-                        ref other => panic!("{name} is {other:?}"),
-                    })
-            };
-            let most = gauge("smeltr_memory_part_bytes", Some("regex tables"));
-            let holds = gauge("smeltr_regex_table_memory_bytes", None).unwrap();
-            stop_deployment(deployment);
-            (most, holds)
+            let gauge = deployed_gauges(spec);
+            (
+                gauge("smeltr_memory_part_bytes", Some("regex tables")),
+                gauge("smeltr_regex_table_memory_bytes", None).unwrap(),
+            )
         };
         assert_eq!(deploy(&spec), (None, 0.0));
 
@@ -1252,6 +1260,31 @@ mod tests {
         );
         spec.commit = commit(&spec.repo_dir, "a regex table looked up in a loop");
         assert_eq!(deploy(&spec), (most, compiled), "a lookup in a loop has a table too");
+    }
+
+    /// Memory is set aside for every regex a pipeline runs, whatever runs it, and for each thread's caches.
+    #[test]
+    fn a_deployment_sets_aside_memory_for_its_regexes() {
+        let route = r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#;
+        let mut spec = unanswered("regex-pipelines", &format!("[{}]", idle_source()), route);
+        let mut deploy = |body: &str| {
+            let step = serde_json::json!({"id": "c", "type": "code", "body": body});
+            let pipeline = serde_json::json!({"id": "p", "name": "p", "steps": [step]});
+            write(&spec.repo_dir, "groups/west/pipelines/p.json", &pipeline.to_string());
+            spec.commit = commit(&spec.repo_dir, body);
+            deployed_gauges(&spec)("smeltr_memory_part_bytes", Some("pipelines")).unwrap()
+        };
+        const MIB: f64 = 1024.0 * 1024.0;
+        let none = deploy("x = 1;");
+        assert!(none < MIB, "a pipeline with no regex uses {none} bytes");
+        for (body, least) in [
+            (r#"x = replaceAll(_raw, /[\w-]{1,100}@[\w.]{1,100}/, "x");"#, 10.0 * MIB),
+            (r#"x = grok(_raw, ["%{COMBINEDAPACHELOG}"]);"#, 5.0 * none),
+            ("x = parseUserAgent(_raw).name;", 90.0 * MIB),
+        ] {
+            let bytes = deploy(body);
+            assert!(bytes > least, "{body} sets aside {bytes} bytes");
+        }
     }
 
     /// A source that still has records to hand over, one to a batch.

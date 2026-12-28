@@ -44,6 +44,7 @@ const WORKER_PARTS = [
   'source shared memory',
   'table maintenance',
   'regex tables',
+  'pipelines',
 ];
 const SOURCE_PARTS = ['inbox', 'kafka client', 'requests', 'reserve', 'record', 'answer', 'result'];
 const DESTINATION_PARTS = ['buffer', 'reserve', 'senders', 'open files'];
