@@ -810,8 +810,8 @@
           /> elasticsearch</span
         >
         <span class="legend-item"
-          ><GlyphMark glyph={mapGlyph({ kind: 'destination', system: 'splunkHec' })} size={16} /> splunk
-          hec</span
+          ><GlyphMark glyph={mapGlyph({ kind: 'destination', system: 'splunkHec' })} size={16} /> Splunk
+          HEC</span
         >
         <span class="legend-item"
           ><GlyphMark glyph={mapGlyph({ kind: 'destination', system: 'http' })} size={16} /> http</span
@@ -827,11 +827,11 @@
           ><GlyphMark glyph={mapGlyph({ kind: 'destination', system: 'delta' })} size={16} /> delta</span
         >
         <span class="legend-item"
-          ><GlyphMark glyph={mapGlyph({ kind: 'source', system: 'metrics' })} size={16} /> smeltr's own
+          ><GlyphMark glyph={mapGlyph({ kind: 'source', system: 'metrics' })} size={16} /> Smeltr's own
           metrics</span
         >
         <span class="legend-item"
-          ><GlyphMark glyph={mapGlyph({ kind: 'source', system: 'logs' })} size={16} /> smeltr's own logs</span
+          ><GlyphMark glyph={mapGlyph({ kind: 'source', system: 'logs' })} size={16} /> Smeltr's own logs</span
         >
         <span class="legend-item"
           ><GlyphMark glyph={mapGlyph({ kind: 'pipeline' })} size={16} /> pipeline</span
