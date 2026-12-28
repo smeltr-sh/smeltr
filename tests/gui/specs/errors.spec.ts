@@ -396,7 +396,8 @@ test('an error in a page that nothing caught is in the error bar, and still thro
   await expect(errorBar(admin).getByRole('alert')).toHaveCount(1);
   await expect(errorBar(admin)).toContainText('Cannot read properties of null');
   await expect(admin.getByText('Loading…')).toBeHidden();
-  await expect.poll(() => threw).toHaveLength(1);
+  // The frame around the page and the page itself each read the groups.
+  await expect.poll(() => threw).toHaveLength(2);
 });
 
 test('an error in the reload after a group is renamed is in the error bar', async ({
