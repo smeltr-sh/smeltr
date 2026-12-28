@@ -202,6 +202,7 @@
 </script>
 
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import NewObject from './NewObject.svelte';
   import Field from './Field.svelte';
   import { suggestId } from './ids';
@@ -350,28 +351,34 @@
 
   /** Reads the CSV for its preview, with the columns chosen, or as its header names them. A type already chosen
    * stays; one the leader does not know is read as `str` until another is chosen. */
-  let previews = 0;
+  const previewing = new Latest();
   async function previewCsv(draft: SchemaDraft, columns?: CsvColumns) {
-    // Only the latest answers: a column picked while an earlier preview is out must not be undone by it.
-    const asked = ++previews;
-    const read = await readSchema({
-      id: draft.id,
-      format: 'csv',
-      text: draft.text,
-      preview: true,
-      ...(columns ? { columns } : {}),
-    }).catch((e: unknown) => ({ ok: false, errors: [{ message: String(e) }], preview: undefined }));
-    if (asked !== previews) return;
-    if (!read.ok || !read.preview) {
+    const failed = (why: string) => {
       draft.preview = null;
-      draft.previewError = read.errors.map((e) => e.message).join(' ');
-      return;
-    }
-    draft.preview = read.preview;
-    draft.previewError = '';
-    draft.columns = read.preview.columns;
-    draft.types = Object.fromEntries(
-      read.preview.types.map((t) => [t.value, draft.types[t.value] ?? t.readsAs ?? 'str']),
+      draft.previewError = why;
+    };
+    await previewing.ask(
+      () =>
+        readSchema({
+          id: draft.id,
+          format: 'csv',
+          text: draft.text,
+          preview: true,
+          ...(columns ? { columns } : {}),
+        }),
+      (read) => {
+        if (!read.ok || !read.preview) {
+          failed(read.errors.map((e) => e.message).join(' '));
+          return;
+        }
+        draft.preview = read.preview;
+        draft.previewError = '';
+        draft.columns = read.preview.columns;
+        draft.types = Object.fromEntries(
+          read.preview.types.map((t) => [t.value, draft.types[t.value] ?? t.readsAs ?? 'str']),
+        );
+      },
+      (e) => failed(String(e)),
     );
   }
 

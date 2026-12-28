@@ -7,7 +7,7 @@
   import type { Snippet } from 'svelte';
   import Field from './Field.svelte';
   import type { StartPosition } from './kafka';
-  import { fromLocalInput, toLocalInput } from './time';
+  import TimePicker from './TimePicker.svelte';
 
   let {
     start = $bindable(),
@@ -16,7 +16,7 @@
     time = {
       option: 'a time',
       label: 'from',
-      help: "The time is read in your browser's time zone.",
+      help: "Each partition starts at its first record whose Kafka timestamp is this time or later. A time written in the record's data is not used.",
     },
     help,
     note: said,
@@ -54,15 +54,9 @@
   </Field>
   {#if start?.type === 'timestamp'}
     <Field required label={time.label} help={time.help}>
-      <input
-        type="datetime-local"
-        value={toLocalInput(start.millis)}
-        oninput={(e) => {
-          const millis = fromLocalInput(e.currentTarget.value);
-          if (millis !== undefined) start = { type: 'timestamp', millis };
-          // A cleared field shows the time it still holds: what is sent is what is shown.
-          else if (start?.type === 'timestamp') e.currentTarget.value = toLocalInput(start.millis);
-        }}
+      <TimePicker
+        value={start.millis}
+        onchange={(millis) => (start = { type: 'timestamp', millis })}
       />
     </Field>
   {/if}

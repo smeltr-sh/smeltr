@@ -28,6 +28,7 @@
   their own.
 -->
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import SearchBox from './SearchBox.svelte';
   import Ticked from './Ticked.svelte';
   import Button, { BUSY } from './Button.svelte';
@@ -657,22 +658,21 @@
   // The deployed commit's message, so the card names the change and not only its hash. History's
   // first page: one deployed from further back shows its hash alone.
   let deployingSubject = $state('');
+  const subjectRead = new Latest();
   $effect(() => {
     const target = deploying;
     deployingSubject = '';
-    if (!target) return;
-    let current = true;
-    mainHistory(50)
-      .then((h) => {
-        const found = h.commits.find(
+    void subjectRead.ask(
+      async () => {
+        if (!target) return '';
+        const { commits } = await mainHistory(50);
+        const found = commits.find(
           (c) => c.commit.startsWith(target) || target.startsWith(c.commit),
         );
-        if (current) deployingSubject = found?.subject ?? '';
-      })
-      .catch(() => {});
-    return () => {
-      current = false;
-    };
+        return found?.subject ?? '';
+      },
+      (subject) => (deployingSubject = subject),
+    );
   });
   // Online and not yet running the commit being deployed.
   function behind(worker: WorkerRow): boolean {

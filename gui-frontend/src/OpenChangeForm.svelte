@@ -6,6 +6,7 @@
   The branch bar unfolds into this, so it renders on the bar's tint.
 -->
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import StateMark from './StateMark.svelte';
   import { unreported } from './errors.svelte';
@@ -86,31 +87,29 @@
     titleInput?.focus();
   }
 
-  /** Which summary is newest, so a slower earlier one cannot land over it. */
-  let summaries = 0;
+  const summary = new Latest();
 
   async function summarize() {
-    const mine = ++summaries;
     tests = null;
     testsError = '';
-    const [diff, run] = await Promise.allSettled([
-      branchDiff(entry.name),
-      runTests({ touched: true }, entry.name),
-    ]);
-    if (mine !== summaries) return;
-    if (diff.status === 'fulfilled' && diff.value.ok) {
-      const f = diff.value.files;
-      files = {
-        count: f.length,
-        added: f.reduce((n, x) => n + x.added, 0),
-        removed: f.reduce((n, x) => n + x.removed, 0),
-      };
-    }
-    if (run.status === 'fulfilled' && run.value.ok) {
-      tests = testsTally(run.value.results);
-    } else {
-      testsError = 'tests could not be run';
-    }
+    await summary.ask(
+      () => Promise.allSettled([branchDiff(entry.name), runTests({ touched: true }, entry.name)]),
+      ([diff, run]) => {
+        if (diff.status === 'fulfilled' && diff.value.ok) {
+          const f = diff.value.files;
+          files = {
+            count: f.length,
+            added: f.reduce((n, x) => n + x.added, 0),
+            removed: f.reduce((n, x) => n + x.removed, 0),
+          };
+        }
+        if (run.status === 'fulfilled' && run.value.ok) {
+          tests = testsTally(run.value.results);
+        } else {
+          testsError = 'tests could not be run';
+        }
+      },
+    );
   }
 
   $effect(() => {

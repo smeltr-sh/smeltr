@@ -4,6 +4,7 @@
   list narrowed to them. A name in another scope opens there.
 -->
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import Collapsible from './Collapsible.svelte';
   import {
     currentBranch,
@@ -28,21 +29,14 @@
   } = $props();
 
   let open = $state(false);
-  let failed = $state(false);
+  const reading = new Latest();
   $effect(() => {
-    const asked = { kind, id };
     answer = null;
-    failed = false;
     // A line that cannot be answered is left off: the editor works without it.
-    getConnections(asked.kind, asked.id)
-      .then((res) => {
-        if (asked.kind !== kind || asked.id !== id) return;
-        if (res.ok) answer = res;
-        else failed = true;
-      })
-      .catch(() => {
-        if (asked.kind === kind && asked.id === id) failed = true;
-      });
+    void reading.ask(
+      () => getConnections(kind, id),
+      (res) => (answer = res.ok ? res : null),
+    );
   });
 
   let all = $derived(answer ? rows(kind, answer) : []);
@@ -105,7 +99,7 @@
       {/if}
     </dl>
   </Collapsible>
-{:else if !failed}
+{:else if reading.running}
   <!-- Its room, held while it is asked: arriving later, it would move the editor below it under a click. -->
   <Collapsible fixed>
     {#snippet summary()}<span class="eyebrow">Connections</span>{/snippet}

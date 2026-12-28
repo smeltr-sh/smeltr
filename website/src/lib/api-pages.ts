@@ -26,5 +26,6 @@ export async function load({ params: { release } }: { params: { release?: string
     ...(await kept(release ?? unreleased)),
     newest: await kept(choices[0]),
     nav: '/docs/api/routes',
+    openapi: `/docs/api/${release ?? unreleased}/openapi.json`,
   };
 }

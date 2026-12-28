@@ -2595,6 +2595,56 @@ pub(crate) mod tests {
         data
     }
 
+    /// A shared pipeline reads a column that only `west`'s source gives. It is checked in `west`, whose route names
+    /// it, and is no problem in `shared/` or in `east`.
+    #[test]
+    fn a_shared_pipeline_is_checked_only_where_a_route_names_it() {
+        let data = a_repo("shared-pipeline-routed");
+        seed(&data, "east", serde_json::json!({"system.json": {"version": 1}}));
+        seed(
+            &data,
+            "west",
+            serde_json::json!({
+                "system.json": {"version": 1},
+                "sources.json": [{"id": "staff", "type": "postgres", "host": "db", "database": "d", "user": "u",
+                                  "query": "SELECT action_id FROM staff", "mode": {"type": "everyPoll"},
+                                  "fields": [{"name": "action_id", "type": "i64"}]}],
+                "routes.json": [{"id": "r", "source": "staff", "pipeline": "p"}],
+            }),
+        );
+        let save = |expr: &str| {
+            let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+            let edit = git::FileEdit {
+                path: "pipelines/p.json".to_string(),
+                content: Some(json_bytes(&pipeline_p(Some(expr)))),
+            };
+            let answer = added(&writing, std::slice::from_ref(&edit));
+            writing.commit(vec![edit], "edit p", &Actor::system()).expect("saved");
+            answer
+        };
+        let read = |area: &str| {
+            let reading = Reading::open_in(&data, "work", area).unwrap();
+            let said: Vec<String> = errors_of_read(&reading).into_iter().map(|e| e.message).collect();
+            said
+        };
+
+        assert_eq!(save("action_id + 1"), Ok(()));
+        for area in ["shared", "west", "east"] {
+            assert!(read(area).is_empty(), "{area}: {:?}", read(area));
+        }
+
+        let wrong = "`action_ids` is not a field";
+        assert_eq!(
+            save("action_ids + 1"),
+            Err(vec![format!("worker group \"west\": {wrong}")])
+        );
+        assert_eq!(read("west"), [wrong]);
+        for area in ["shared", "east"] {
+            assert!(read(area).is_empty(), "{area}: {:?}", read(area));
+        }
+        std::fs::remove_dir_all(&data).ok();
+    }
+
     /// Moves `id` from `from` to `to` with the least it takes.
     fn move_to(
         data: &Path,

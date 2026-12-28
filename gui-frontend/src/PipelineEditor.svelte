@@ -458,30 +458,28 @@
   let existedAtBase = $state(true);
   let undoBusy = $state(false);
   let undoError = $state('');
-  let compares = 0;
+  const comparing = new Latest();
 
   $effect(() => {
     const base = branchBase;
     const at = readAtCommit;
     const pipelineId = loadedId;
-    const mine = ++compares;
-    if (!base || !at || !pipelineId || loading) {
-      changedOnBranch = false;
-      return;
-    }
+    const ready = !loading;
     const scope = currentScope();
-    Promise.all([
-      pipelineAt(editingBranch, scope, pipelineId, base),
-      pipelineAt(editingBranch, scope, pipelineId, at),
-    ])
-      .then(([before, after]) => {
-        if (mine !== compares) return;
-        existedAtBase = before !== null;
-        changedOnBranch = canonicalJson(before) !== canonicalJson(after);
-      })
-      .catch(() => {
-        if (mine === compares) changedOnBranch = false;
-      });
+    void comparing.ask(
+      async () =>
+        base && at && pipelineId && ready
+          ? Promise.all([
+              pipelineAt(editingBranch, scope, pipelineId, base),
+              pipelineAt(editingBranch, scope, pipelineId, at),
+            ])
+          : null,
+      (versions) => {
+        if (versions) existedAtBase = versions[0] !== null;
+        changedOnBranch = !!versions && canonicalJson(versions[0]) !== canonicalJson(versions[1]);
+      },
+      () => (changedOnBranch = false),
+    );
   });
 
   async function undoPipeline() {
@@ -921,8 +919,9 @@
   );
   let warnings = $derived(result?.ok ? [...(result.warnings ?? []), ...sortWarnings] : []);
   let warningsByStep = $derived(errorsByStep(steps, warnings));
-  // A refused save's errors stay on the steps until the next save, over the preview's.
-  let stepListErrors = $derived(saveErrors.length > 0 ? saveErrorsByStep : compileErrorsByStep);
+  // A save's errors stay on the steps until the next save, over the preview's. When none of them is on a step here,
+  // the preview's show.
+  let stepListErrors = $derived(saveErrorsByStep.size > 0 ? saveErrorsByStep : compileErrorsByStep);
   /** The steps showing the preview's errors, which the box above the sample jumps to. */
   let brokenSteps = $derived(
     stepListErrors === compileErrorsByStep ? orderedStepErrors(steps, compileErrorsByStep) : [],
@@ -1463,16 +1462,14 @@
   // The sample's own types, as its source reads it before any step: what the
   // whole pipeline's "before" side declares.
   let sampleDeclared = $state<Declared | null>(null);
+  const declaring = new Latest();
 
   $effect(() => {
     const sample = lastSample;
     sampleDeclared = null;
-    if (!sample) return;
-    untrack(() => fetchPreview([], sample)).then(
-      (res) => {
-        if (lastSample === sample) sampleDeclared = res.ok ? declaredOf(res) : null;
-      },
-      () => {},
+    void declaring.ask(
+      async () => (sample ? untrack(() => fetchPreview([], sample)) : null),
+      (res) => (sampleDeclared = res?.ok ? declaredOf(res) : null),
     );
   });
 

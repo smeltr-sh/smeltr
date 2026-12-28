@@ -956,7 +956,18 @@ mod tests {
             {"id": "l", "type": "lookup", "input": "ip", "table": "hosts", "matchKind": "exact", "keyColumn": "ip",
              "outputs": ["host"]}]}"#;
         let data = a_repo("lookup-contents-break");
-        commit_to(&data, "work", &[("pipelines/p.json", pipeline.to_vec())]);
+        let files = [
+            ("pipelines/p.json", pipeline.to_vec()),
+            (
+                "sources.json",
+                br#"[{"id": "s", "type": "metrics", "bucketSeconds": 10}]"#.to_vec(),
+            ),
+            (
+                "routes.json",
+                br#"[{"id": "r", "source": "s", "pipeline": "p"}]"#.to_vec(),
+            ),
+        ];
+        commit_to(&data, "work", &files);
         let first = save_hosts(&data, "ip;host\n10.0.0.1;web\n").unwrap();
         assert!(first.succeeded(), "{first:?}");
 

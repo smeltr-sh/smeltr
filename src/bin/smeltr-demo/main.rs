@@ -825,6 +825,8 @@ mod tests {
             "shared": {
                 "version": 1,
                 "lookupTables": [{"id": "users", "type": "csv", "path": path, "delimiter": ","}],
+                "sources": [{"id": "in", "type": "metrics", "bucketSeconds": 10}],
+                "routes": [{"id": "r", "source": "in", "pipeline": "p"}],
                 "pipelines": [{"id": "p", "name": "p", "steps": [{
                     "id": "l", "type": "lookup", "input": "_raw", "table": "users", "matchKind": "exact",
                     "keyColumn": "user", "outputs": ["dept"]

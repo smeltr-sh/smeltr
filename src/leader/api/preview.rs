@@ -1223,7 +1223,8 @@ mod tests {
     }
 
     /// Commits to branch `work` under `data` a `shared/` bundle -- source `orders`, pipeline `enrich` (sets
-    /// `enriched`), table `geo` (`city_id` 1 is `US`) with its file -- and `group` with `sample` as `groups/west`.
+    /// `enriched`), pipeline `staff` that no route names (reads a field `orders` does not give), table `geo` (`city_id`
+    /// 1 is `US`) with its file -- and `group` with `sample` as `groups/west`.
     fn seed_west_over_shared(
         data: &std::path::Path,
         group: &crate::config_file::FileConfig,
@@ -1251,13 +1252,22 @@ mod tests {
                     delimiter: ",".to_string(),
                 },
             }],
-            pipelines: vec![PipelineDto {
-                folder: None,
-                id: "enrich".to_string(),
-                name: "enrich".to_string(),
-                steps: vec![eval_step("mark", "enriched", "true")],
-                produces: vec![],
-            }],
+            pipelines: vec![
+                PipelineDto {
+                    folder: None,
+                    id: "enrich".to_string(),
+                    name: "enrich".to_string(),
+                    steps: vec![eval_step("mark", "enriched", "true")],
+                    produces: vec![],
+                },
+                PipelineDto {
+                    folder: None,
+                    id: "staff".to_string(),
+                    name: "staff".to_string(),
+                    steps: vec![eval_step("next", "next", "action_id + 1")],
+                    produces: vec![],
+                },
+            ],
             ..empty_file()
         };
 

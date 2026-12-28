@@ -1366,6 +1366,12 @@ mod tests {
     fn a_bundle_with_an_expression_that_does_not_compile_is_rejected() {
         let dir = temp_dir("bad-expression");
         std::fs::write(dir.join("system.json"), br#"{"version":1}"#).unwrap();
+        std::fs::write(
+            dir.join("sources.json"),
+            br#"[{"id":"s","type":"metrics","bucketSeconds":10}]"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("routes.json"), br#"[{"id":"r","source":"s","pipeline":"p"}]"#).unwrap();
         std::fs::create_dir_all(dir.join("pipelines")).unwrap();
         std::fs::write(
             dir.join("pipelines").join("p.json"),

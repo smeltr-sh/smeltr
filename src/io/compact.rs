@@ -28,7 +28,7 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use roaring::RoaringTreemap;
 use tokio_util::bytes::Bytes;
 
-use crate::io::files::{self, DataFile, OpenFile, PART_BYTES, ParquetEncoder, Partition};
+use crate::io::files::{self, DataFile, OpenFile, PART_BYTES, ParquetEncoder, Partition, Upload};
 use crate::io::objects::{Objects, is_hex};
 use crate::io::parquet::{FileWriter, variant_group};
 use crate::io::parquet_variant;
@@ -1243,19 +1243,7 @@ impl Rewrite<'_> {
         let row_group = writer.row_group_room().min(most_in_progress);
         let parts = self.parts_in_flight.min(row_group / PART_BYTES).max(1);
         let upload = self.objects.upload(&path, parts, self.subject)?;
-        let encoder = Box::new(ParquetEncoder {
-            writer,
-            // Only a destination reads it, to size its buffer.
-            most_codec_bytes: Arc::default(),
-        });
-        Ok(OpenFile {
-            encoder,
-            upload,
-            path,
-            // Left empty here. Delta and Iceberg each fill in the partition of the files that the new one replaces.
-            partition: Partition::default(),
-            uploaded: 0,
-        })
+        Ok(OpenFile::new(writer, upload, path))
     }
 
     /// How `input` is read, of which `kept` says the rows to keep. The run's day counts its rows.
@@ -1299,10 +1287,32 @@ impl Files {
 }
 
 impl OpenFile<ParquetEncoder> {
+    /// Starts the file `path`, written through `writer` and sent to `upload`. Its partition is left empty. Delta and
+    /// Iceberg each fill in a data file's partition.
+    pub(crate) fn new(writer: FileWriter, upload: Upload, path: String) -> OpenFile<ParquetEncoder> {
+        let encoder = Box::new(ParquetEncoder {
+            writer,
+            // Only a destination reads it, to size its buffer.
+            most_codec_bytes: Arc::default(),
+        });
+        OpenFile {
+            encoder,
+            upload,
+            path,
+            partition: Partition::default(),
+            uploaded: 0,
+        }
+    }
+
     /// Writes `batch`. Returns whether it filled the row group in progress, which is full at `most_in_progress` bytes,
     /// or at the writer's own limit if that is lower. A full row group ends here, except when the writer sorts its rows:
     /// then the caller must end the whole file.
-    fn write(&mut self, batch: RecordBatch, threads: usize, most_in_progress: usize) -> Result<bool, String> {
+    pub(crate) fn write(
+        &mut self,
+        batch: RecordBatch,
+        threads: usize,
+        most_in_progress: usize,
+    ) -> Result<bool, String> {
         let writer = &mut self.encoder.writer;
         writer.check_shreds(&batch)?;
         writer.write_beside(batch, threads);
@@ -1324,7 +1334,7 @@ impl OpenFile<ParquetEncoder> {
     }
 
     /// Ends the file and its upload. The file is in the store once this returns.
-    fn finish(self) -> Result<DataFile, String> {
+    pub(crate) fn finish(self) -> Result<DataFile, String> {
         let (file, upload) = files::seal(self)?;
         upload.finish()?;
         Ok(file)
