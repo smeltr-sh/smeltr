@@ -12,6 +12,7 @@
     { id: 'example', title: 'Example' },
     { id: 'settings', title: 'Settings' },
     { id: 'how-it-works', title: 'How it works' },
+    { id: 'performance', title: 'Performance tips' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'see-also', title: 'See also' },
   ];
@@ -212,6 +213,41 @@
       <code>404</code>. A null or missing input is a miss.
     </li>
   </ul>
+
+  <h2 id="performance">Performance tips</h2>
+  <ul>
+    <li>
+      <strong>Use <code>exact</code> or <code>cidr</code> where either can make the match.</strong>
+      They take only a little longer on a large table than on a small one. A large
+      <code>regex</code> table can take much longer.
+    </li>
+    <li>
+      <strong
+        >Avoid limited repeats such as <code>{'.{0,100}'}</code> in the patterns of a large
+        <code>regex</code> table.</strong
+      >
+      In a table of 300 patterns, they can make the step many times slower than
+      <code>.*</code>
+      does. If you replace one with <code>.*</code>, the pattern can match more text.
+    </li>
+    <li>
+      <strong>Avoid <code>.*</code> in the patterns of a large <code>regex</code> table.</strong> In
+      a table of a thousand patterns, it can make the step several times slower. A pattern that
+      begins or ends with <code>.*</code> matches the same values without it.
+    </li>
+    <li>
+      <strong
+        >Start a <code>regex</code> pattern with <code>^</code> and end it with <code>$</code> where it
+        should match the whole value.</strong
+      > The step then takes less time on a large table.
+    </li>
+  </ul>
+  <p>
+    Run a sample after you change a pattern, before you deploy. When several patterns match a value, <code
+      >best</code
+    > uses the row with the longest pattern, so a longer or shorter pattern can change which row that
+    is.
+  </p>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>

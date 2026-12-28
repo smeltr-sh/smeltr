@@ -12,6 +12,7 @@
     { id: 'example', title: 'Example' },
     { id: 'settings', title: 'Settings' },
     { id: 'how-it-works', title: 'How it works' },
+    { id: 'performance', title: 'Performance tips' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'see-also', title: 'See also' },
   ];
@@ -75,6 +76,21 @@
     An assignment with a blank target or a blank expression is an error when you save. The editor
     shows each assignment's error on its own row.
   </p>
+
+  <h2 id="performance">Performance tips</h2>
+  <ul>
+    <li>
+      <strong>Use a filter to choose which records change, not to save time.</strong> Smeltr
+      computes most expressions for many records at once, including records the filter skips. Only
+      <a href="/docs/code-reference#parse">parse functions</a>,
+      <a href="/docs/code-reference#parse-lookup"><code>lookup</code></a>, <code>map</code> and
+      <code>filter</code> read just the records the filter selects.
+    </li>
+    <li>
+      <strong>Group assignments in the way that is easiest to read.</strong> Ten assignments take about
+      the same time in one Eval step as in ten.
+    </li>
+  </ul>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>

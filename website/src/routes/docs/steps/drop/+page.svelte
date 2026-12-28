@@ -12,6 +12,7 @@
     { id: 'example', title: 'Example' },
     { id: 'settings', title: 'Settings' },
     { id: 'how-it-works', title: 'How it works' },
+    { id: 'performance', title: 'Performance tips' },
     { id: 'see-also', title: 'See also' },
   ];
 </script>
@@ -54,6 +55,19 @@
     <code>level</code> passes the same step:
   </p>
   <StepExample example={examples.missing} />
+
+  <h2 id="performance">Performance tips</h2>
+  <p>
+    Put a Drop step as early as its condition allows. <a href="/docs/steps/parser">Parser</a> and
+    <a href="/docs/steps/unroll">Unroll</a> steps after it skip the dropped records, which saves the
+    most time. For example, a condition that reads only <code>_raw</code> can go before the Parser step.
+  </p>
+  <p>
+    Moving a Drop step ahead of an <a href="/docs/steps/eval">Eval step</a> saves little time,
+    unless the Eval step calls a <a href="/docs/code-reference#parse">parse function</a>,
+    <a href="/docs/code-reference#parse-lookup"><code>lookup</code></a>, <code>map</code> or
+    <code>filter</code>.
+  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>

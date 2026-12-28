@@ -12,6 +12,7 @@
     { id: 'example', title: 'Example' },
     { id: 'settings', title: 'Settings' },
     { id: 'how-it-works', title: 'How it works' },
+    { id: 'performance', title: 'Performance tips' },
     { id: 'see-also', title: 'See also' },
   ];
 </script>
@@ -75,6 +76,19 @@
     <code>status</code> does:
   </p>
   <StepExample example={examples.missing} />
+
+  <h2 id="performance">Performance tips</h2>
+  <p>
+    Put <a href="/docs/steps/parser">Parser steps</a> in the branch that needs them. A Parser step in
+    a branch reads only the records on that branch, so it takes less time.
+  </p>
+  <p>
+    Moving an <a href="/docs/steps/eval">Eval step</a> into a branch saves little time, unless it
+    calls a <a href="/docs/code-reference#parse">parse function</a>,
+    <a href="/docs/code-reference#parse-lookup"><code>lookup</code></a>, <code>map</code> or
+    <code>filter</code>. Smeltr computes other expressions for many records at once, including
+    records on the other branch.
+  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>

@@ -16,6 +16,7 @@
     { id: 'example', title: 'Example' },
     { id: 'settings', title: 'Settings' },
     { id: 'how-it-works', title: 'How it works' },
+    { id: 'performance', title: 'Performance tips' },
     { id: 'see-also', title: 'See also' },
   ];
 </script>
@@ -438,6 +439,44 @@
   <StepExample example={examples.failTag} />
   <p>Dropped, only the record that parsed goes on:</p>
   <StepExample example={examples.failDrop} />
+  <h2 id="performance">Performance tips</h2>
+  <ul>
+    <li>
+      <strong>Parse only the records you need.</strong> If you don't need the other records at all,
+      put a <a href="/docs/steps/drop">Drop step</a> before the Parser step. If you need them
+      unparsed, give the Parser step a filter. Either condition can read <code>_raw</code>, the text
+      before parsing.
+    </li>
+    <li>
+      <strong>Choose Key/value or CSV where the text fits one of them.</strong> Regex/Grok takes longer
+      to read the same text.
+    </li>
+    <li>
+      <strong>Declare each field that later steps read.</strong> Reading a declared field takes less time
+      than reading an undeclared one.
+    </li>
+  </ul>
+  <p>For Regex/Grok patterns:</p>
+  <ul>
+    <li>
+      <strong
+        >Replace limited repeats such as <code>{'.{0,100}'}</code> with <code>.*</code>.</strong
+      >
+      Two limited repeats next to each other can make a pattern many times slower.
+      <code>.*</code> can match more text, so run the new pattern on a sample before you deploy.
+    </li>
+    <li>
+      <strong>Leave out <code>.*</code> at the start of a pattern.</strong> A pattern can match
+      anywhere in the text unless it starts with <code>^</code>. If the text after <code>.*</code>
+      occurs more than once, the pattern without <code>.*</code> matches the first occurrence instead
+      of the last.
+    </li>
+    <li>
+      <strong>Remove patterns that no longer match any records.</strong> The step checks every pattern
+      on every record, so their order makes no difference to the time.
+    </li>
+  </ul>
+
   <h2 id="see-also">See also</h2>
   <ul>
     <li><a href="/docs/steps">Pipeline steps</a></li>
