@@ -356,6 +356,31 @@ fn an_idle_sender_past_the_start_ends_and_gives_its_memory_back() {
     }
 }
 
+/// Light, steady traffic keeps the one sender it needs, which may be an extra one. The others of a burst end, even
+/// while requests keep coming.
+#[test]
+fn steady_traffic_keeps_no_sender_it_does_not_need() {
+    const BETWEEN: Duration = Duration::from_millis(50);
+    let gate = Arc::new(AtomicBool::new(false));
+    let blocked = gate.clone();
+    let bank = MemoryBank::new(3);
+    let pool = Pool::made(8, move || Blocked(blocked.clone()), 1).charging(bank.open(0), 1);
+    for b in 0..4u64 {
+        pool.submit(b, vec![()]);
+    }
+    assert_eq!(pool.senders_held(), 3, "three more than it started with");
+    gate.store(true, Ordering::SeqCst);
+    answered(&pool, 4).unwrap();
+    let mut b = 4;
+    wait_until("the senders not needed to end", WITHIN, || {
+        pool.submit(b, vec![()]);
+        b += 1;
+        std::thread::sleep(BETWEEN);
+        pool.poll().unwrap();
+        pool.senders_held() <= 1
+    });
+}
+
 #[test]
 fn a_start_above_the_sender_count_is_clamped_to_it() {
     let pool = Pool::new((0..2).map(|_| Instant0).collect(), 99);

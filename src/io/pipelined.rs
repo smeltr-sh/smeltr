@@ -14,12 +14,12 @@
 //! Not for Kafka: librdkafka pipelines on its own threads.
 
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
-use crate::sync::{Condvar, Mutex};
+use crate::sync::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::thread::{JoinHandle, Thread};
+use std::time::{Duration, Instant};
 
 use crate::io::{BatchCompletion, BatchId, IoError, Rejection, Undelivered};
 
@@ -44,20 +44,22 @@ pub trait Sender: Send + 'static {
     fn send_one(&mut self, job: Self::Job) -> Delivered;
 }
 
-/// How long a sender waits for a job before it hands its free pages back or, if it is an extra one, ends. The wait gives
-/// what the last request freed, and the connection, a chance to be reused.
+/// How long a sender waits for a job before it hands its free pages back. The wait gives what the last request freed a
+/// chance to be reused.
 const IDLE: Duration = Duration::from_millis(100);
 
-/// Jobs waiting for a sender. A queue under a condvar rather than a channel, so every idle sender waits at once and
-/// each notices on its own that it has gone idle; a shared channel receiver lets one sender wait while the rest queue
-/// on its lock.
-struct Jobs<J> {
-    state: Mutex<JobsState<J>>,
-    arrived: Condvar,
-}
+/// How long an extra sender waits for a job before it ends. About every 10 seconds, pacing halves what a destination is
+/// sent for at least 200 ms. The wait is longer than that, so a sender does not end then only to connect again.
+const EXTRA_IDLE: Duration = Duration::from_secs(1);
+
+/// Jobs waiting for a sender.
+struct Jobs<J>(Mutex<JobsState<J>>);
 
 struct JobsState<J> {
     waiting: VecDeque<(BatchId, J)>,
+    /// Senders waiting for a job, in the order they began to wait. The last one takes the next job, so senders that the
+    /// traffic does not need stay idle.
+    idle: Vec<Thread>,
     /// Senders spawned that have not ended.
     senders: usize,
     closed: bool,
@@ -66,45 +68,44 @@ struct JobsState<J> {
 impl<J> Jobs<J> {
     /// Queues `job`, and returns how many senders there are to take it. None of them ends before the job is taken.
     fn push(&self, job: (BatchId, J)) -> usize {
-        let mut state = self.state.lock();
+        let mut state = self.0.lock();
         state.waiting.push_back(job);
-        self.arrived.notify_one();
+        if let Some(sender) = state.idle.pop() {
+            sender.unpark();
+        }
         state.senders
     }
 
     fn close(&self) {
-        self.state.lock().closed = true;
-        self.arrived.notify_all();
+        let mut state = self.0.lock();
+        state.closed = true;
+        state.idle.drain(..).for_each(|sender| sender.unpark());
     }
 
-    /// The next job, or `None` when the sender is to end: once closed, or once a `spare` sender is idle. Any other
+    /// The next job, or `None` when the sender is to end: once closed, or once an `extra` sender is idle. Any other
     /// sender hands its thread's free pages back once per idle stretch.
-    fn take(&self, spare: bool) -> Option<(BatchId, J)> {
-        let mut state = self.state.lock();
+    fn take(&self, extra: bool) -> Option<(BatchId, J)> {
+        let (me, since) = (std::thread::current(), Instant::now());
         let mut released = false;
         loop {
-            if let Some(job) = state.waiting.pop_front() {
-                return Some(job);
+            let idle = since.elapsed();
+            let mut state = self.0.lock();
+            if !state.waiting.is_empty() || state.closed || (extra && idle >= EXTRA_IDLE) {
+                state.idle.retain(|sender| sender.id() != me.id());
+                let job = state.waiting.pop_front();
+                state.senders -= usize::from(job.is_none());
+                return job;
             }
-            if state.closed {
-                return None;
+            // A sender that wakes without a job keeps its place.
+            if !state.idle.iter().any(|sender| sender.id() == me.id()) {
+                state.idle.push(me.clone());
             }
-            if released {
-                state = self.arrived.wait(state);
-                continue;
-            }
-            let (held, timeout) = self.arrived.wait_timeout(state, IDLE);
-            state = held;
-            if timeout.timed_out() && state.waiting.is_empty() {
-                if spare {
-                    state.senders -= 1;
-                    return None;
-                }
-                drop(state);
+            drop(state);
+            if idle >= IDLE && !released {
                 crate::core::buffer::release_idle();
                 released = true;
-                state = self.state.lock();
             }
+            std::thread::park_timeout(if released { EXTRA_IDLE } else { IDLE });
         }
     }
 }
@@ -174,14 +175,12 @@ impl<S: Sender> Pool<S> {
     /// spawned now, clamped into the pool.
     pub fn made(most: usize, make: impl FnMut() -> S + Send + 'static, start: usize) -> Pool<S> {
         assert!(most > 0, "a pool needs at least one sender");
-        let jobs = Arc::new(Jobs {
-            state: Mutex::new(JobsState {
-                waiting: VecDeque::new(),
-                senders: 0,
-                closed: false,
-            }),
-            arrived: Condvar::new(),
-        });
+        let jobs = Arc::new(Jobs(Mutex::new(JobsState {
+            waiting: VecDeque::new(),
+            idle: Vec::new(),
+            senders: 0,
+            closed: false,
+        })));
         let (done_tx, done_rx) = sync_channel(most * 4);
         let mut pool = PoolState {
             done: done_rx,
@@ -204,7 +203,7 @@ impl<S: Sender> Pool<S> {
     }
 
     /// The pool, each sender it spawns past those spawned at the start taking `bytes` of `account` first. Such a sender
-    /// ends once it is idle for `IDLE`, and gives them back.
+    /// ends once it is idle for `EXTRA_IDLE`, and gives them back.
     pub fn charging(mut self, account: Arc<MemoryAccount>, bytes: usize) -> Pool<S> {
         self.charge = Some(Charge {
             bytes,
@@ -220,7 +219,7 @@ impl<S: Sender> Pool<S> {
 
     /// Senders with a thread now.
     pub fn spawned(&self) -> usize {
-        self.jobs.state.lock().senders
+        self.jobs.0.lock().senders
     }
 
     /// Hand `jobs` over as `batch`, each to a sender of its own, without waiting: a sender is spawned for each request
@@ -268,10 +267,10 @@ impl<S: Sender> PoolState<S> {
     /// Makes one more sender and gives it its thread, taking from `jobs`, if the pool may have one more and `charge`,
     /// if there is one, is taken.
     fn spawn_one(&mut self, jobs: &Arc<Jobs<S::Job>>, charge: Option<&Charge>) {
-        if jobs.state.lock().senders >= self.most || charge.is_some_and(|c| !c.take()) {
+        if jobs.0.lock().senders >= self.most || charge.is_some_and(|c| !c.take()) {
             return;
         }
-        jobs.state.lock().senders += 1;
+        jobs.0.lock().senders += 1;
         self.handles.retain(|h| !h.is_finished());
         let mut s = (self.make)();
         let (jobs, done_tx, charge) = (jobs.clone(), self.done_tx.clone(), charge.cloned());
