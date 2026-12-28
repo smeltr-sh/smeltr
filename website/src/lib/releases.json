@@ -405,6 +405,10 @@
           {
             "text": "Writing to an object with a key held in a variable, such as `$.user[key] = 1`, no longer removes the object's other fields.",
             "prs": [2196]
+          },
+          {
+            "text": "An `if` or loop that writes with such a key no longer changes the records it skips.",
+            "prs": [2200]
           }
         ]
       },
