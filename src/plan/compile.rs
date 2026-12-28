@@ -1106,7 +1106,7 @@ pub(crate) fn compile_patterns(
                 .dot_matches_new_line(p.flags.dot_matches_newline)
                 .build()
                 .map_err(|e| CompileError::new(None, format!("invalid regex `/{}/`: {e}", p.source)))?;
-            Ok(crate::core::ctx::CompiledPattern { regex })
+            Ok(crate::core::ctx::CompiledPattern::new(regex))
         })
         .collect()
 }
