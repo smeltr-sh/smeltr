@@ -1,224 +1,148 @@
-//! What a stopping receiver still has, saved to a file so that its buffers survive a restart.
+//! What a closing receiver still has, saved to a file so that its buffers survive a restart.
 //!
 //! ```text
-//!   stop ──► every record it answered for on receipt and has not seen delivered ──► <id>.jsonl
-//!   next start ──► read back into the inbox, as from one more sender ──► file deleted
+//!   close ──► every request it answered on receipt and has not seen delivered ──► <id>.jsonl
+//!   next open ──► read back into the inbox, as if sent again ──► file deleted
 //! ```
 //!
-//! Each line is one record: each field the receiver read, its payload included, by name and as `values::Value` stores
-//! a value. The file is not synced: it carries memory from one runtime to the next, and a host that crashes loses it.
+//! The file is not synced: it carries memory from one runtime to the next, and a host that crashes loses it.
 
-use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Seek, SeekFrom, Write};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use super::*;
-use crate::core::column::DataType;
-use crate::core::variant::EncodedBuf;
-use crate::io::RecordChunkBuilder;
-use crate::io::chunk::SourceColumn;
-use crate::io::values::Value;
-use crate::plan::fields::SOURCE_BYTES;
+use serde::{Deserialize, Serialize};
+
+use super::{ChunkRows, Cutter, Framed, cut};
+use crate::io::values::{self, Value};
+use crate::io::{RecordChunk, elastic_receiver, hec, http::percent_encode};
+use crate::metrics::Metrics;
+use crate::ops::webops::percent_decode;
 
 /// The folder under a worker's state folder that its receivers save to.
 const FOLDER: &str = "undelivered";
 
 const EXTENSION: &str = ".jsonl";
 
-/// The suffix on a file's name until the file is written whole.
-const CUT_OFF: &str = ".new";
+/// One request, as its line holds it.
+#[derive(Serialize, Deserialize)]
+struct Line {
+    remote: String,
+    records: Vec<Record>,
+}
 
-/// One record, as its line holds it.
-type Line = BTreeMap<String, Value>;
+#[derive(Serialize, Deserialize)]
+struct Record {
+    #[serde(with = "values::base64")]
+    bytes: Vec<u8>,
+    /// What it is filed under, by [`hec::Filed`]'s keys.
+    filed: BTreeMap<String, Value>,
+}
 
 /// One receiver's file.
-pub(crate) struct Saved {
-    path: PathBuf,
-    /// How much of the file the inbox has taken. A stop before the end carries the rest over to the next file.
-    taken: AtomicU64,
-}
+pub(crate) struct Saved(PathBuf);
 
 impl Saved {
     /// The file of receiver `source`, under the worker's state folder.
     pub(in super::super) fn new(state: &Path, source: &str) -> Saved {
-        Saved {
-            path: state.join(FOLDER).join(file_name(source)),
-            taken: AtomicU64::new(0),
-        }
+        Saved(state.join(FOLDER).join(percent_encode(source) + EXTENSION))
     }
 
-    /// Notes that the inbox took the next `bytes` of the file.
-    pub(super) fn took(&self, bytes: u64) {
-        self.taken.fetch_add(bytes, Ordering::Relaxed);
+    pub(super) fn path(&self) -> &Path {
+        &self.0
     }
 
-    /// Replaces the file with the records of `chunks`, then those of the file that were not read back.
-    pub(super) fn write(&self, chunks: &[Arc<RecordChunk>]) -> std::io::Result<()> {
-        let unread = match std::fs::File::open(&self.path) {
-            Ok(file) => Some(file),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        if chunks.is_empty() && unread.is_none() {
+    /// Writes each of `requests` as a line. No request leaves no file.
+    pub(super) fn write(&self, requests: &[Arc<RecordChunk>]) -> std::io::Result<()> {
+        if requests.is_empty() {
             return Ok(());
         }
-        crate::disk::create_private_dir(self.path.parent().expect("a file in a folder"))?;
-        let beside = PathBuf::from(format!("{}{CUT_OFF}", self.path.display()));
-        drop(std::fs::remove_file(&beside));
-        let mut out = BufWriter::new(crate::disk::create(&beside)?);
-        for chunk in chunks {
-            let mut rows = ChunkRows::new(chunk.clone());
-            while !rows.is_done() {
-                serde_json::to_writer(&mut out, &line_of(&rows.take()))?;
-                out.write_all(b"\n")?;
-            }
+        crate::disk::create_private_dir(self.0.parent().expect("a file in a folder"))?;
+        let mut out = BufWriter::new(crate::disk::create(&self.0)?);
+        for request in requests {
+            serde_json::to_writer(&mut out, &line_of(request))?;
+            out.write_all(b"\n")?;
         }
-        if let Some(mut unread) = unread {
-            unread.seek(SeekFrom::Start(self.taken.load(Ordering::Relaxed)))?;
-            std::io::copy(&mut unread, &mut out)?;
-        }
-        out.flush()?;
-        drop(out);
-        std::fs::rename(beside, &self.path)
+        out.flush()
     }
 
-    /// The records of the next lines of `file`, as one chunk, and the bytes those lines take. `None` at its end. As much
-    /// as a connection reads at once, or one record, so that the receiver's reserve has room for it.
-    fn next(&self, file: &mut impl BufRead) -> std::io::Result<Option<(Arc<RecordChunk>, u64)>> {
-        let (mut lines, mut bytes, mut line) = (Vec::new(), 0, Vec::new());
-        while bytes < READ_STEP {
-            line.clear();
-            let read = file.read_until(b'\n', &mut line)?;
-            if read == 0 {
-                break;
-            }
-            bytes += read;
-            lines.push(serde_json::from_slice(&line)?);
-        }
-        Ok((!lines.is_empty()).then(|| (Arc::new(chunk_of(&lines)), bytes as u64)))
-    }
-}
-
-fn line_of(record: &SourceRecord) -> Line {
-    let values = record.metas().filter_map(|(name, meta)| {
-        let value = match meta {
-            Meta::Null => return None,
-            // A chunk holds text as UTF-8 (`Meta::Str`).
-            Meta::Str(text) => Value::Str(String::from_utf8_lossy(text).into_owned()),
-            Meta::Bytes(bytes) => Value::Bytes(bytes.to_vec()),
-            Meta::I64(n) => Value::Int(n),
-            Meta::Time(micros) => Value::Time(micros),
-            Meta::Variant(value, _) => Value::Json(EncodedBuf::check(value.to_vec())),
+    /// Gives `take` each request of the file with the bytes it uses, and deletes the file. Ends at a line it cannot
+    /// read, such as one a kill cut off.
+    pub(super) fn read(&self, mut take: impl FnMut(ChunkRows, usize)) -> std::io::Result<()> {
+        let file = match std::fs::File::open(&self.0) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            file => file?,
         };
-        Some((name.to_string(), value))
-    });
-    values.collect()
-}
-
-/// Field `name` of `line`, null where it has none.
-fn meta<'l>(line: &'l Line, name: &str) -> Meta<'l> {
-    match line.get(name) {
-        Some(Value::Str(text)) => Meta::Str(text.as_bytes()),
-        Some(Value::Bytes(bytes)) => Meta::Bytes(bytes),
-        Some(Value::Int(n)) => Meta::I64(*n),
-        Some(Value::Time(micros)) => Meta::Time(*micros),
-        Some(Value::Json(value)) => Meta::Variant(value.get().bytes(), false),
-        _ => Meta::Null,
+        let read = BufReader::new(file).split(b'\n').try_for_each(|line| {
+            let Line { remote, records } = serde_json::from_slice(&line?)?;
+            if let Some((request, bytes)) = cut(records_of(records), &remote) {
+                take(request, bytes);
+            }
+            Ok(())
+        });
+        std::fs::remove_file(&self.0)?;
+        read
     }
 }
 
-/// The records of `lines`, as `cut` made them.
-fn chunk_of(lines: &[Line]) -> RecordChunk {
-    let payloads = lines.iter().map(|line| match meta(line, SOURCE_BYTES) {
-        Meta::Bytes(payload) => payload,
-        _ => &[],
+fn line_of(request: &Arc<RecordChunk>) -> Line {
+    let mut rows = ChunkRows::new(request.clone());
+    let mut line = Line {
+        remote: String::new(),
+        records: Vec::with_capacity(rows.left()),
+    };
+    while !rows.is_done() {
+        let record = rows.take();
+        // One sender sent them all.
+        line.remote = record.text("__source.remote").unwrap_or_default().into_owned();
+        line.records.push(Record {
+            bytes: record.bytes().unwrap_or_default().to_vec(),
+            filed: hec::stored(&record),
+        });
+    }
+    line
+}
+
+fn records_of(records: Vec<Record>) -> Cutter {
+    let mut filed = Vec::with_capacity(records.len());
+    let framed = Framed::of(|out| {
+        for record in records {
+            out.push(&record.bytes);
+            hec::file_under(&mut filed, hec::restored(record.filed));
+        }
     });
-    let mut chunk = RecordChunkBuilder::new(&[], payloads.clone().map(<[u8]>::len).sum());
-    payloads.for_each(|payload| chunk.push(&[payload], &[]));
-    let read = hec::columns().chain([(REMOTE, DataType::Str)]);
-    read.filter(|(name, _)| lines.iter().any(|line| line.contains_key(*name)))
-        .fold(chunk.into_chunk(), |chunk, (name, data_type)| {
-            chunk.with_source(SourceColumn::of(
-                name,
-                data_type,
-                lines.iter().map(|line| meta(line, name)),
-            ))
-        })
+    Cutter::Documents(elastic_receiver::Documents { framed, filed })
 }
 
-/// The name of receiver `source`'s file.
-fn file_name(source: &str) -> String {
-    crate::io::http::percent_encode(source) + EXTENSION
-}
-
-/// Deletes each file under the worker's state folder that none of `receivers` will read back: its source is gone.
-/// Returns how many records each had, by its source.
-pub(crate) fn delete_others(state: &Path, receivers: &[&str]) -> std::io::Result<Vec<(String, u64)>> {
+/// Deletes each file under the worker's `state` folder whose source is none of `sources`, and counts and logs its
+/// records as lost.
+pub(crate) fn delete_others(state: &Path, sources: &[&str], metrics: &Metrics) -> std::io::Result<()> {
     let files = match std::fs::read_dir(state.join(FOLDER)) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         files => files?,
     };
-    let kept: Vec<String> = receivers.iter().map(|source| file_name(source)).collect();
-    let mut lost = Vec::new();
+    let kept: Vec<PathBuf> = sources.iter().map(|source| Saved::new(state, source).0).collect();
     for file in files {
-        let (path, name) = file.map(|f| (f.path(), f.file_name().to_string_lossy().into_owned()))?;
-        let whole = name.strip_suffix(CUT_OFF).unwrap_or(&name);
-        if kept.iter().any(|kept| kept == whole) {
+        let path = file?.path();
+        if kept.contains(&path) {
             continue;
         }
+        let source = path.file_stem().unwrap_or_default().to_string_lossy();
+        let source = percent_decode(source.as_bytes(), false, true).unwrap_or_default();
+        let source = String::from_utf8_lossy(&source);
         let mut records = 0;
-        let mut lines = BufReader::new(std::fs::File::open(&path)?);
-        while lines.skip_until(b'\n')? > 0 {
-            records += 1;
-        }
-        std::fs::remove_file(&path)?;
-        lost.push((whole.trim_end_matches(EXTENSION).to_string(), records));
+        let read = Saved(path).read(|request, _| records += request.left() as u64);
+        metrics.incr("smeltr_source_dropped_total", &[("source", &source)], records);
+        tracing::error!(name: "undelivered_deleted", target: "sources", %source, dropped = records, unreadable = read.is_err(), "a receiver was removed before its undelivered records were delivered, so they are lost");
     }
-    Ok(lost)
-}
-
-/// Reads back what the receiver's last runtime saved, waiting for memory as a connection does, and deletes the file. It
-/// ends early when the receiver stops, whose own save carries the rest. So does the save after a file that cannot be
-/// read, which stays for a build that can.
-pub(super) async fn read_back(shared: Arc<Shared>) {
-    let Some(saved) = &shared.saved else { return };
-    let read = async {
-        let mut file = match std::fs::File::open(&saved.path) {
-            Ok(file) => BufReader::new(file),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let mut held = shared.held(Arc::from("a file of undelivered records"));
-        let mut records = 0;
-        while let Some((chunk, bytes)) = saved.next(&mut file)? {
-            records += chunk.len();
-            let size = chunk.held();
-            if held.hold(size).await.is_err() || shared.queue_saved(chunk, held.part(size), bytes).is_err() {
-                return Ok(());
-            }
-        }
-        // Under the lock and only while open: a stop closes the inbox, then puts a file of its own in this one's place.
-        let inbox = shared.state.lock();
-        if !inbox.closed {
-            tracing::info!(name: "undelivered_read_back", target: "sources", records, "a receiver took back the records its last runtime had not delivered");
-            std::fs::remove_file(&saved.path)?;
-        }
-        Ok(())
-    };
-    let read: std::io::Result<()> = read.await;
-    if let Err(e) = read {
-        tracing::error!(
-            name: "undelivered_unreadable", target: "sources",
-            file = %saved.path.display(),
-            error = %e,
-            "a receiver could not read back the records its last runtime had not delivered"
-        );
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{BATCH, lines, remote, taken};
+    use super::super::*;
     use super::*;
 
     /// A folder of the test's own.
@@ -229,29 +153,19 @@ mod tests {
         dir
     }
 
-    /// Receiver `r` under `state`, as each start of it makes one, whose bank lends it `bank` bytes.
-    fn receiver(state: &Path, bank: usize) -> Arc<Shared> {
-        named("r", state, bank)
-    }
-
-    /// As [`receiver`], of source `source`.
-    fn named(source: &str, state: &Path, bank: usize) -> Arc<Shared> {
+    /// Receiver `source` under `state`, opened as each start of it is, whose bank lends it `bank` bytes.
+    fn receiver(source: &str, state: &Path, bank: usize) -> Arc<Shared> {
         let mut shared = Shared::new(MemoryBank::new(bank).open(0));
         shared.saved = Some(Saved::new(state, source));
+        shared.take_back();
         Arc::new(shared)
     }
 
     /// Offers `body`'s lines to `shared`, whose sender `waits` to hear them delivered or not.
     fn send(shared: &Shared, body: &str, waits: bool) -> Admitted {
         let charge = shared.account.growing_grant();
-        shared.admit(
-            lines(body.as_bytes().to_vec()),
-            body.len(),
-            remote(),
-            None,
-            waits,
-            charge,
-        )
+        let records = lines(body.as_bytes().to_vec());
+        shared.admit(records, body.len(), remote(), None, waits, charge)
     }
 
     /// Takes up to `rows` records as batch `batch`.
@@ -263,18 +177,16 @@ mod tests {
     }
 
     /// What the next start of receiver `r` takes back.
-    async fn after_restart(state: &Path) -> Vec<String> {
-        let shared = receiver(state, INBOX_BYTES);
-        read_back(shared.clone()).await;
-        take(&shared, BATCH, usize::MAX)
+    fn after_restart(state: &Path) -> Vec<String> {
+        take(&receiver("r", state, INBOX_BYTES), BATCH, usize::MAX)
     }
 
     /// What a receiver answered for and did not see delivered is what its next start hands over, whether it was
     /// queued or handed over already. What was delivered is not, and neither is what its sender sends again.
-    #[tokio::test]
-    async fn what_was_not_delivered_survives_a_restart_once() {
+    #[test]
+    fn what_was_not_delivered_survives_a_restart_once() {
         let state = state("restart");
-        let shared = receiver(&state, INBOX_BYTES);
+        let shared = receiver("r", &state, INBOX_BYTES);
         send(&shared, "delivered\n", false);
         assert_eq!(take(&shared, 1, 9), ["delivered"]);
         send(&shared, "handed over\n", false);
@@ -282,33 +194,29 @@ mod tests {
         shared.answer_done(&[1]);
         send(&shared, "queued\n", false);
         let _sender = send(&shared, "sent again\n", true);
-        assert_eq!(shared.save_undelivered(), 0);
+        shared.save();
 
-        assert_eq!(after_restart(&state).await, ["handed over", "queued"]);
-        assert_eq!(
-            after_restart(&state).await,
-            [""; 0],
-            "the file is deleted once read back"
-        );
+        assert_eq!(after_restart(&state), ["handed over", "queued"]);
+        assert_eq!(after_restart(&state), [""; 0], "the file is deleted once read back");
     }
 
     /// Nothing undelivered leaves no file.
     #[test]
     fn a_receiver_that_delivered_everything_saves_nothing() {
         let state = state("nothing");
-        let shared = receiver(&state, INBOX_BYTES);
+        let shared = receiver("r", &state, INBOX_BYTES);
         send(&shared, "a\n", false);
         take(&shared, 1, 9);
         shared.answer_done(&[1]);
-        assert_eq!(shared.save_undelivered(), 0);
+        shared.save();
         assert!(!state.join(FOLDER).exists());
     }
 
-    /// Records keep each field any receiver reads beside them, and bytes that are not text.
-    #[tokio::test]
-    async fn a_saved_record_keeps_every_field_its_receiver_read() {
+    /// Records keep who sent them, each key any receiver files a record under, and bytes that are not text.
+    #[test]
+    fn a_saved_record_keeps_all_it_is_filed_under() {
         let state = state("fields");
-        let shared = receiver(&state, INBOX_BYTES);
+        let shared = receiver("r", &state, INBOX_BYTES);
         let mut object = Vec::new();
         crate::io::chunk::text_object(&mut object, [("pod", &b"a"[..])].into_iter());
         let filed = vec![
@@ -323,61 +231,45 @@ mod tests {
         });
         let grant = shared.account.growing_grant();
         shared.admit(Cutter::Filed(framed, Arc::new(filed)), 8, remote(), None, false, grant);
-        // Another shape in the same file, whose records have none of those fields.
         send(&shared, "plain\n", false);
-        let shown = |shared: &Shared| -> Vec<Line> {
+        let shown = |shared: &Shared| -> Vec<_> {
             (shared.take(BATCH, 9, usize::MAX, Duration::ZERO).iter())
-                .map(line_of)
+                .map(|r| {
+                    let sender = r.text("__source.remote").unwrap().into_owned();
+                    (sender, r.bytes().unwrap().to_vec(), hec::stored(r))
+                })
                 .collect()
         };
         let before = shown(&shared);
-        assert_eq!(
-            before[0].len(),
-            6,
-            "the payload, its sender and what it is filed under: {before:?}"
-        );
-        assert_eq!(shared.save_undelivered(), 0);
-
-        let shared = receiver(&state, INBOX_BYTES);
-        read_back(shared.clone()).await;
-        assert_eq!(shown(&shared), before);
+        assert_eq!((before.len(), before[0].2.len()), (3, 4), "{before:?}");
+        shared.save();
+        assert_eq!(shown(&receiver("r", &state, INBOX_BYTES)), before);
     }
 
-    /// A receiver blocked with a full memory reads its file back as far as it has room, and a stop then carries the
-    /// rest over: each record is in the next file once.
-    #[tokio::test]
-    async fn a_stop_while_the_file_is_read_back_keeps_the_rest() {
-        let state = state("again");
-        let shared = receiver(&state, INBOX_BYTES);
+    /// A receiver takes back more than its memory, and nothing else until there is room again, so what it saves never
+    /// grows from one restart to the next.
+    #[test]
+    fn a_full_receiver_takes_back_everything_and_nothing_more() {
+        let state = state("full");
+        let shared = receiver("r", &state, INBOX_BYTES);
         let sent: Vec<String> = (0..4000).map(|n| format!("{n}-{}", "x".repeat(1000))).collect();
         for request in sent.chunks(50) {
             send(&shared, &(request.join("\n") + "\n"), false);
         }
-        assert_eq!(shared.save_undelivered(), 0);
+        shared.save();
 
-        let shared = receiver(&state, 8 * READ_STEP);
-        shared.state.lock().blocked = true;
-        let reading = tokio::spawn(read_back(shared.clone()));
-        let started = Instant::now();
-        while shared.full.load(Ordering::Relaxed) == 0 {
-            assert!(started.elapsed() < Duration::from_secs(10), "it never ran out of room");
-            tokio::task::yield_now().await;
-        }
-        let queued = shared.state.lock().queued.len();
-        assert!(queued > 0, "it read back what it had room for");
-        assert_eq!(shared.save_undelivered(), 0);
-        reading.await.unwrap();
-
-        let shared = receiver(&state, INBOX_BYTES);
-        read_back(shared.clone()).await;
+        let shared = receiver("r", &state, 1 << 20);
+        assert!(!shared.ready());
+        assert!(matches!(send(&shared, "more\n", false), Admitted::Busy));
         assert!(take(&shared, BATCH, usize::MAX) == sent, "every record once, in order");
+        assert!(matches!(send(&shared, "more\n", false), Admitted::Now));
     }
 
     /// A connection waiting for a blocked source has its request in the inbox, so a stop saves it, and it ends.
     #[tokio::test]
     async fn a_stop_saves_what_a_waiting_connection_read() {
         let state = state("waiting");
-        let shared = receiver(&state, INBOX_BYTES);
+        let shared = receiver("r", &state, INBOX_BYTES);
         shared.state.lock().blocked = true;
         let waiting = tokio::spawn({
             let shared = shared.clone();
@@ -394,117 +286,85 @@ mod tests {
         assert!(!waiting.is_finished(), "it reads no more while the source is blocked");
         shared.stop_taking();
         assert!(matches!(waiting.await.unwrap(), Err(Closed)));
-        assert_eq!(shared.save_undelivered(), 0);
-        assert_eq!(after_restart(&state).await, ["read already"]);
+        shared.save();
+        assert_eq!(after_restart(&state), ["read already"]);
     }
 
-    /// A receiver whose copies fill its memory with nothing left to hand over lets them go and reads on: a destination
-    /// may hold what it was handed for longer than the receiver has room for. A stop then counts them lost.
-    #[tokio::test]
-    async fn copies_give_way_to_what_arrives() {
-        let state = state("give-way");
-        // Room for one such record, not two.
-        let (a, b) = ("a".repeat(60_000), "b".repeat(60_000));
-        let shared = receiver(&state, 100_000);
-        assert!(matches!(send(&shared, &a, false), Admitted::Now));
-        assert!(
-            matches!(send(&shared, &b, false), Admitted::Busy),
-            "the first is still queued"
-        );
-        assert_eq!(take(&shared, 1, 9).len(), 1);
-        assert!(shared.account.held() > a.len(), "its copy holds its memory");
-        assert!(matches!(send(&shared, &b, false), Admitted::Now));
-        assert_eq!(shared.save_undelivered(), 1, "the first request's only record");
-        assert!(after_restart(&state).await == [b]);
-    }
-
-    /// What a receiver gives back to the others is not saved: what was queued is counted when it is given back, and what
-    /// was handed over when the receiver stops, if it is still not delivered.
-    #[tokio::test]
-    async fn what_was_given_back_is_not_saved() {
-        let state = state("given-back");
-        let shared = receiver(&state, INBOX_BYTES);
-        for body in ["delivered\n", "handed over\n", "queued\n"] {
-            send(&shared, body, false);
-        }
-        take(&shared, 1, 1);
-        take(&shared, 2, 1);
-        assert_eq!(shared.give_back(), 1, "the one still queued");
-        assert_eq!(shared.account.held(), 0);
-        shared.answer_done(&[1]);
-        assert_eq!(shared.save_undelivered(), 1);
-        assert_eq!(after_restart(&state).await, [""; 0]);
-    }
-
-    /// What no destination will take was counted lost when it was given up, so a stop neither saves nor counts it.
+    /// Copies take none of the memory requests arrive in, and what they have no room for is not kept: a destination may
+    /// keep what it was handed for hours.
     #[test]
-    fn what_was_given_up_is_neither_saved_nor_counted_again() {
-        let state = state("given-up");
-        let shared = receiver(&state, INBOX_BYTES);
+    fn copies_are_bounded_and_refuse_no_request() {
+        let state = state("bounded");
+        let shared = receiver("r", &state, INBOX_BYTES);
+        let record = "x".repeat(1 << 20) + "\n";
+        let batches = 40;
+        for batch in 0..batches {
+            assert!(matches!(send(&shared, &record, false), Admitted::Now), "batch {batch}");
+            assert_eq!(take(&shared, batch, 9).len(), 1);
+            assert_eq!(shared.account.held(), 0);
+        }
+        assert!(shared.copies.held() <= COPIES_BYTES);
+        send(&shared, "queued\n", false);
+        shared.save();
+        let kept = after_restart(&state).len();
+        assert!((4..=17).contains(&kept), "{kept} of {batches} kept");
+
+        let shared = receiver("r", &state, INBOX_BYTES);
+        send(&shared, &record, false);
+        take(&shared, 1, 9);
+        assert!(shared.copies.held() > record.len());
+        shared.answer_done(&[1]);
+        assert_eq!(shared.copies.held(), 0, "a delivered request's copy is freed");
+    }
+
+    /// What was given back or given up was counted lost then, so a stop does not save it.
+    #[test]
+    fn what_was_counted_lost_is_not_saved() {
+        let state = state("lost");
+        let shared = receiver("r", &state, INBOX_BYTES);
         send(&shared, "a\nb\n", false);
         take(&shared, 1, 9);
         assert_eq!(shared.give_up(&[(1, 2)]), 2);
-        assert_eq!(shared.save_undelivered(), 0);
+        send(&shared, "queued\n", false);
+        assert_eq!(shared.give_back(), 1);
+        shared.save();
         assert!(!state.join(FOLDER).exists());
     }
 
-    /// Records that cannot be saved are counted lost.
+    /// The file outlives the build that wrote it: a line as a release wrote it reads the same, and a key this build does
+    /// not know is ignored. A line a kill cut off ends the file, which is deleted all the same.
     #[test]
-    fn records_that_cannot_be_saved_are_lost() {
-        let state = state("unwritable");
-        std::fs::write(state.join(FOLDER), "a file where the folder goes").unwrap();
-        let shared = receiver(&state, INBOX_BYTES);
-        send(&shared, "a\nb\n", false);
-        assert_eq!(shared.save_undelivered(), 2);
+    fn a_file_an_earlier_build_wrote_is_read() {
+        let state = state("earlier");
+        let file = Saved::new(&state, "r");
+        crate::disk::create_private_dir(&state.join(FOLDER)).unwrap();
+        let line = r#"{"remote":"10.0.0.1","records":[{"bytes":"YQ==","filed":{"content-type":{"str":"application/json"},"fields":{"json":{"pod":"a"}},"host":{"str":"web-1"},"time":{"time":-1}}}]}"#;
+        let later = line.replace(r#""filed":{"#, r#""filed":{"added-later":{"int":1},"#);
+        std::fs::write(file.path(), format!("{later}\n{{\"remote\":\"10.")).unwrap();
+        let mut read = Vec::new();
+        let cut_off = file.read(|request, _| read.push(serde_json::to_string(&line_of(request.chunk())).unwrap()));
+        assert!(cut_off.is_err());
+        assert_eq!(read, [line]);
+        assert!(!file.path().exists());
     }
 
-    /// A file this build cannot read stays, and what arrives after it is delivered.
-    #[tokio::test]
-    async fn a_file_that_cannot_be_read_stays() {
-        let state = state("unreadable");
-        let folder = state.join(FOLDER);
-        crate::disk::create_private_dir(&folder).unwrap();
-        std::fs::write(folder.join("r.jsonl"), "not a record\n").unwrap();
-        let shared = receiver(&state, INBOX_BYTES);
-        read_back(shared.clone()).await;
-        send(&shared, "a\n", false);
-        assert_eq!(take(&shared, BATCH, 9), ["a"]);
-        shared.answer_done(&[BATCH]);
-        assert_eq!(shared.save_undelivered(), 0);
-        assert_eq!(
-            std::fs::read_to_string(folder.join("r.jsonl")).unwrap(),
-            "not a record\n"
-        );
-    }
-
-    /// The file outlives the build that wrote it: a line as a release wrote it reads the same, and a field this build
-    /// does not know is ignored.
-    #[test]
-    fn a_line_an_earlier_build_wrote_is_read() {
-        let line = r#"{"__source.bytes":{"bytes":"YQ=="},"__source.fields":{"json":{"pod":"a"}},
-            "__source.host":{"str":"web-1"},"__source.later":{"int":1},"__source.remote":{"str":"10.0.0.1"},
-            "__source.time":{"time":-1},"content-type":{"str":"application/json"}}"#;
-        let mut line: Line = serde_json::from_str(line).unwrap();
-        let read = ChunkRows::new(Arc::new(chunk_of(std::slice::from_ref(&line)))).take();
-        line.remove("__source.later");
-        assert_eq!(line_of(&read), line);
-    }
-
-    /// Only the files of receivers that are gone are deleted, and their records counted by the source they were of. A
-    /// file cut off as it was written is its receiver's, which writes it again.
+    /// Only the files of receivers that are gone are deleted, and their records counted by the source they were of.
     #[test]
     fn a_removed_receivers_file_is_deleted_and_its_records_counted() {
         let state = state("removed");
-        assert_eq!(delete_others(&state, &["r"]).unwrap(), [], "no receiver ever saved");
-        for source in ["r", "gone"] {
-            let shared = named(source, &state, INBOX_BYTES);
+        let metrics = Metrics::new();
+        delete_others(&state, &["r"], &metrics).unwrap();
+        for source in ["r", "gone for good"] {
+            let shared = receiver(source, &state, INBOX_BYTES);
             send(&shared, "a\nb\n", false);
-            assert_eq!(shared.save_undelivered(), 0);
+            shared.save();
         }
-        let folder = state.join(FOLDER);
-        std::fs::write(folder.join("r.jsonl.new"), "cut o").unwrap();
-        assert_eq!(delete_others(&state, &["r"]).unwrap(), [("gone".to_string(), 2)]);
-        assert!(folder.join("r.jsonl").exists());
-        assert!(!folder.join("gone.jsonl").exists());
+        delete_others(&state, &["r"], &metrics).unwrap();
+        let counted = metrics.snapshot();
+        assert_eq!(counted.len(), 1);
+        assert_eq!(counted[0].key.labels, [("source", "gone for good".to_string())]);
+        assert!(matches!(counted[0].value, crate::metrics::MetricValue::Counter(2)));
+        assert_eq!(after_restart(&state), ["a", "b"]);
+        assert_eq!(std::fs::read_dir(state.join(FOLDER)).unwrap().count(), 0);
     }
 }

@@ -3,8 +3,8 @@
 //! work (`Source`'s own rule).
 //!
 //! A sender drops what it sent once it hears success. A request is answered once it is in the inbox, so the sender
-//! never waits on a destination. A stop hands the inbox over before it ends and saves what is not delivered ([`saved`]),
-//! and a crash loses it. A receiver set to
+//! never waits on a destination. A stop hands the inbox over before it ends and saves what is not delivered
+//! ([`saved`]), and a crash loses it. A receiver set to
 //! answer after delivery answers only once every destination has its records. Until then the sender holds the only
 //! other copy, and it sends again when no answer comes: a worker that stops with a request held costs a duplicate,
 //! never a loss.
@@ -88,6 +88,9 @@ pub(crate) const HEALTH_PATH: &str = "/health";
 /// receiver's `max_request_bytes`, and borrows the rest from the sources' shared memory.
 pub const INBOX_BYTES: usize = 64 * 1024 * 1024;
 
+/// The most a receiver keeps in copies of the requests its reader took and no destination has yet.
+const COPIES_BYTES: usize = 16 * 1024 * 1024;
+
 /// How long a sender has to send a request's whole body. One that sends slower holds read budget other senders need.
 const BODY_READ_SECS: u64 = 30;
 
@@ -96,9 +99,19 @@ const RETRY_AFTER_SECS: &str = "1";
 
 /// What a receiver started from `config` keeps for its turn: one request, up to [`INBOX_BYTES`], decoded where its
 /// protocol decodes it, or for a receiver that streams, what framing one request holds and the room a connection takes
-/// before it reads on; and the inflater's state, which a gzip request holds while it is read.
+/// before it reads on; the inflater's state, which a gzip request holds while it is read; and its copies of what its
+/// reader took.
 pub(crate) fn reserve(config: &ReceiverConfig) -> usize {
-    holds(config, config.max_request_bytes.min(INBOX_BYTES)) + acks_held(config)
+    holds(config, config.max_request_bytes.min(INBOX_BYTES)) + acks_held(config) + copies_kept(config)
+}
+
+/// Returns the bytes a receiver started from `config` keeps for copies of what its reader took: none when it answers
+/// after delivery, since its senders send that again.
+fn copies_kept(config: &ReceiverConfig) -> usize {
+    match config.answer_after_delivery {
+        true => 0,
+        false => COPIES_BYTES,
+    }
 }
 
 /// Returns the bytes a receiver started from `config` keeps for its `ackId`s: none unless it acknowledges with them.
@@ -135,7 +148,8 @@ pub(crate) fn open(
 ) -> Result<Box<dyn Source>, IoError> {
     let shared = Shared::opened(config, bank, saved);
     let source = serve(config, tls, secrets, shared.clone())?;
-    receiver_runtime()?.spawn(saved::read_back(shared).in_current_span());
+    // Only once it serves: a receiver whose address is taken is opened again, and reads the file then.
+    shared.take_back();
     Ok(source)
 }
 
@@ -573,6 +587,7 @@ struct ReceiverSource {
 
 impl Drop for ReceiverSource {
     fn drop(&mut self) {
+        self.shared.save();
         self.shared.close();
         self.serving.take();
     }
@@ -607,10 +622,6 @@ impl Source for ReceiverSource {
     /// What a sender is already waiting on is delivered, so it hears success rather than sending it again.
     fn stop_taking(&mut self) -> bool {
         self.shared.stop_taking()
-    }
-
-    fn save_undelivered(&mut self) -> super::GivenBack {
-        super::GivenBack::Lost(self.shared.save_undelivered())
     }
 
     fn take_full(&mut self) -> u64 {
@@ -702,6 +713,8 @@ struct Shared {
     raw: OnceLock<Arc<dyn RawTap>>,
     /// The room the receiver's `ackId`s take, held for the receiver's life so that no request takes it.
     acks: MemoryGrant,
+    /// The memory the copies in [`Receipt`] use: an account of their own, so no request waits for them to be delivered.
+    copies: Arc<MemoryAccount>,
     /// Where what it alone has goes when it stops. A receiver with no next start, as a capture's, has none.
     saved: Option<Saved>,
 }
@@ -780,14 +793,10 @@ impl Inbox {
         self.next_request += 1;
         match answer {
             Some(answer) => self.answers.open(request.key, answer),
-            None => self.receipts.open(
-                request.key,
-                Receipt {
-                    rows: request.records.left() as u64,
-                    copy: Some(request.records.chunk().clone()),
-                    bytes: None,
-                },
-            ),
+            None => {
+                let copy = Some(request.records.chunk().clone());
+                self.receipts.open(request.key, Receipt { copy, _bytes: None });
+            }
         }
         let first = self.queued.is_empty();
         let before = self.queued_bytes;
@@ -795,25 +804,6 @@ impl Inbox {
         self.queued.push_back(request);
         let wake = self.wait.arrived(first, before, self.queued_bytes);
         wake.then(|| self.wait.left(self.queued_bytes))
-    }
-
-    /// Drops the copy of each request handed over and not yet delivered whose memory `drops` names. Its records are
-    /// lost only if the receiver stops before they are delivered. Returns whether any was dropped.
-    fn drop_copies(&mut self, drops: impl Fn(&mut MemoryGrant) -> bool) -> bool {
-        let mut dropped = false;
-        for receipt in self.receipts.carried_mut() {
-            if receipt.bytes.take_if(&drops).is_some() {
-                receipt.copy = None;
-                dropped = true;
-            }
-        }
-        dropped
-    }
-
-    /// Drops every such copy when nothing is queued: only the copies keep the receiver from reading then, as while a
-    /// destination builds a file larger than the receiver may hold.
-    fn drop_copies_in_the_way(&mut self) -> bool {
-        self.queued.is_empty() && self.drop_copies(|_| true)
     }
 }
 
@@ -826,12 +816,16 @@ struct Request {
 
 /// A request answered on receipt.
 struct Receipt {
-    rows: u64,
-    /// Its records, to save if the receiver stops before they are delivered. `None` once their memory was given back.
+    /// Its records, to save if the receiver stops before they are delivered. `None` when [`COPIES_BYTES`] had no room
+    /// for them as it left the queue.
     copy: Option<Arc<RecordChunk>>,
-    /// The memory they hold, once the request has left the queue.
-    bytes: Option<MemoryGrant>,
+    /// The memory the copy takes, once the request has left the queue.
+    _bytes: Option<MemoryGrant>,
 }
+
+/// What a kept copy uses beyond its chunk: the chunk's own allocations, its receipt and its place in each
+/// batch.
+const COPY_COST: usize = 1024;
 
 /// Who hears that a request is delivered.
 enum Answer {
@@ -840,9 +834,6 @@ enum Answer {
     /// A HEC sender given this `ackId` on its channel, which asks after it.
     Acked(Arc<str>, u64),
 }
-
-/// The field that holds the address of a record's sender.
-const REMOTE: &str = "__source.remote";
 
 /// What cuts a request's records from its body.
 pub(super) enum Cutter {
@@ -886,7 +877,9 @@ fn cut(records: Cutter, remote: &str) -> Option<(ChunkRows, usize)> {
     if out.is_empty() {
         return None;
     }
-    let chunk = out.into_chunk().with_constant(REMOTE, Meta::Str(remote.as_bytes()));
+    let chunk = out
+        .into_chunk()
+        .with_constant("__source.remote", Meta::Str(remote.as_bytes()));
     let chunk = hec::with_filed(chunk, &filed);
     let size = chunk.held();
     Some((ChunkRows::new(Arc::new(chunk)), size))
@@ -969,11 +962,7 @@ impl Shared {
         if !inbox.open() {
             return Admitted::Busy;
         }
-        let room = match resize(&mut charge, bytes.max(cut)) {
-            Ok(false) if inbox.drop_copies_in_the_way() => resize(&mut charge, bytes.max(cut)),
-            room => room,
-        };
-        match room {
+        match resize(&mut charge, bytes.max(cut)) {
             Ok(true) => {}
             Ok(false) => {
                 self.note_full();
@@ -1131,7 +1120,12 @@ impl Shared {
                 inbox.queued_bytes -= done.bytes.bytes();
                 inbox.answers.end(done.key);
                 if let Some(receipt) = inbox.receipts.get_mut(done.key) {
-                    receipt.bytes = Some(done.bytes);
+                    receipt._bytes = (receipt.copy.as_ref())
+                        .and_then(|copy| self.copies.try_take(copy.held() + COPY_COST).ok()?)
+                        .filter(|bytes| !bytes.borrows());
+                    if receipt._bytes.is_none() {
+                        receipt.copy = None;
+                    }
                 }
                 inbox.receipts.end(done.key);
                 freed = true;
@@ -1148,7 +1142,7 @@ impl Shared {
 
     /// Drops the queued requests that hold borrowed memory. The senders that wait for an answer hear busy, so they send
     /// them again. Returns how many records were lost: those whose senders do not wait, because this worker had the only
-    /// copy. The copies of requests handed over that hold borrowed memory go too.
+    /// copy.
     fn give_back(&self) -> u64 {
         let mut lost = 0;
         let mut inbox = self.state.lock();
@@ -1160,7 +1154,6 @@ impl Shared {
             }
             keeps
         });
-        inbox.drop_copies(|bytes| bytes.borrows());
         lost
     }
 
@@ -1194,7 +1187,8 @@ impl Shared {
             inbox.receipts.done(batch);
             inbox.unanswered.remove(&batch);
         }
-        let delivered = inbox.receipts.take_each();
+        // Freed once the inbox is unlocked.
+        let _delivered = inbox.receipts.take_each();
         let mut held = Vec::new();
         for (_, answer) in inbox.answers.take_each() {
             match answer {
@@ -1203,8 +1197,6 @@ impl Shared {
             }
         }
         drop(inbox);
-        // Their memory, which a connection may be waiting for.
-        drop(delivered);
         for answer in held {
             // A sender that hung up is not waiting for this.
             let _ = answer.send(());
@@ -1221,56 +1213,60 @@ impl Shared {
         !inbox.queued.is_empty()
     }
 
-    /// Queues records its last runtime saved, the next `read` bytes of its file, whether or not the source is blocked.
-    fn queue_saved(&self, records: Arc<RecordChunk>, bytes: MemoryGrant, read: u64) -> Result<(), Closed> {
-        let records = ChunkRows::new(records);
-        let inbox = self.state.lock();
-        if inbox.closed {
-            return Err(Closed);
+    /// Saves the requests answered on receipt that are not delivered, if it has anywhere to. A request is saved whole, so
+    /// what was delivered of it is delivered again.
+    fn save(&self) {
+        let Some(saved) = &self.saved else { return };
+        let mut inbox = self.state.lock();
+        // Its connections add nothing from here on.
+        inbox.closed = true;
+        let receipts = std::mem::take(&mut inbox.receipts);
+        drop(inbox);
+        let copies: Vec<_> = receipts.carried().filter_map(|receipt| receipt.copy.clone()).collect();
+        let not_kept = receipts.carried().count() - copies.len();
+        if not_kept > 0 {
+            tracing::error!(name: "undelivered_lost", target: "sources", requests = not_kept, "a receiver stopped with more undelivered requests than it keeps copies of, and the rest are lost");
         }
-        self.saved.iter().for_each(|saved| saved.took(read));
-        self.queue(inbox, Request { records, bytes, key: 0 }, None);
-        Ok(())
+        if let Err(e) = saved.write(&copies) {
+            tracing::error!(name: "undelivered_not_saved", target: "sources", file = %saved.path().display(), error = %e, "a receiver could not save the records it had not delivered, and they are lost");
+        }
     }
 
-    /// Closes, and saves the requests answered on receipt that are not delivered. A request is saved whole, so what was
-    /// delivered of it is delivered again. Returns how many records were lost.
-    fn save_undelivered(&self) -> u64 {
-        let (mut copies, mut saved, mut lost) = (Vec::new(), 0, 0);
-        for receipt in self.close().carried_mut() {
-            match receipt.copy.take() {
-                Some(copy) => {
-                    saved += receipt.rows;
-                    copies.push(copy);
-                }
-                None => lost += receipt.rows,
-            }
+    /// Queues what this receiver saved when it last closed, however much of the bank it takes: it was in the same
+    /// memory before, and nothing more is taken until there is room again.
+    fn take_back(&self) {
+        let Some(saved) = &self.saved else { return };
+        let mut records = 0;
+        let read = saved.read(|request, bytes| {
+            records += request.left();
+            let request = Request {
+                records: request,
+                bytes: self.account.take_anyway(bytes),
+                key: 0,
+            };
+            self.queue(self.state.lock(), request, None);
+        });
+        if records > 0 {
+            tracing::info!(name: "undelivered_read_back", target: "sources", records, "a receiver took back the records its last runtime had not delivered");
         }
-        if let Err(e) = self.saved.as_ref().map_or(Ok(()), |file| file.write(&copies)) {
-            lost += saved;
-            tracing::error!(name: "undelivered_not_saved", target: "sources", error = %e, "a receiver could not save the records it had not delivered");
+        if let Err(e) = read {
+            tracing::error!(name: "undelivered_unreadable", target: "sources", file = %saved.path().display(), error = %e, "a receiver could not read back all the records its last runtime had not delivered, and the rest are lost");
         }
-        if lost > 0 {
-            tracing::error!(name: "undelivered_lost", target: "sources", dropped = lost, "a receiver stopped before some records were delivered, and they are lost");
-        }
-        lost
     }
 
     /// Every held request is answered busy, and every new one too: its records were never delivered, and the sender
-    /// sends them again. An `ackId` given and not delivered is never delivered. Returns the requests
-    /// answered on receipt that are not delivered.
-    fn close(&self) -> Pending<u64, Receipt> {
+    /// sends them again. An `ackId` given and not delivered is never delivered.
+    fn close(&self) {
         let mut inbox = self.state.lock();
         inbox.closed = true;
         inbox.queued.clear();
         inbox.queued_bytes = 0;
         inbox.answers = Pending::default();
-        let undelivered = std::mem::take(&mut inbox.receipts);
+        inbox.receipts = Pending::default();
         inbox.acks = hec::Acks::default();
         drop(inbox);
         self.arrived.notify_all();
         self.room.notify_waiters();
-        undelivered
     }
 
     fn ready(&self) -> bool {
@@ -1280,10 +1276,11 @@ impl Shared {
 
     /// What a receiver started from `config` shares, with the room its `ackId`s take already held.
     fn opened(config: &ReceiverConfig, bank: &Arc<MemoryBank>, saved: Saved) -> Arc<Shared> {
-        let acks = acks_held(config);
-        let mut shared = Shared::new(bank.open(reserve(config) - acks));
+        let (acks, copies) = (acks_held(config), copies_kept(config));
+        let mut shared = Shared::new(bank.open(reserve(config) - acks - copies));
         // An account of its own, so requests are still measured against the reserve they had.
         let taken = bank.open(acks).try_take(acks).ok().flatten();
+        shared.copies = bank.open(copies);
         shared.saved = Some(saved);
         shared.acks = taken.expect("the account's own reserve holds the room");
         Arc::new(shared)
@@ -1301,6 +1298,7 @@ impl Shared {
             dropped: std::sync::atomic::AtomicU64::default(),
             refused: Mutex::default(),
             raw: OnceLock::default(),
+            copies: MemoryBank::new(COPIES_BYTES).open(COPIES_BYTES),
             saved: None,
         }
     }
@@ -1906,7 +1904,6 @@ fn budget(reading: &mut GrowingGrant, shared: &Shared, bytes: usize) -> Result<(
     match reading.try_grow(bytes) {
         Err(_) => Err(Outcome::TooLarge),
         Ok(true) => Ok(()),
-        Ok(false) if shared.state.lock().drop_copies_in_the_way() => budget(reading, shared, bytes),
         Ok(false) => {
             shared.note_full();
             Err(Outcome::Busy)
@@ -2956,9 +2953,18 @@ mod tests {
     fn a_receiver_keeps_at_most_the_inbox() {
         let inflate = crate::io::gzip::INFLATE_STATE_BYTES;
         let small = http_config(1 << 20);
-        assert_eq!(reserve(&small), (1 << 20) + inflate);
+        assert_eq!(reserve(&small), (1 << 20) + inflate + COPIES_BYTES);
         let large = http_config(4 * INBOX_BYTES);
-        assert_eq!(reserve(&large), INBOX_BYTES + inflate);
+        assert_eq!(reserve(&large), INBOX_BYTES + inflate + COPIES_BYTES);
+        let delivers_first = ReceiverConfig {
+            answer_after_delivery: true,
+            ..http_config(1 << 20)
+        };
+        assert_eq!(
+            reserve(&delivers_first),
+            (1 << 20) + inflate,
+            "its senders hold the copies"
+        );
     }
 
     /// A HEC receiver whose senders ask after their `ackId`s also keeps room for the most those IDs hold.
@@ -2983,7 +2989,7 @@ mod tests {
         );
         assert_eq!(
             acks.account.most(),
-            reserve(&hec(&[])),
+            reserve(&hec(&[])) - COPIES_BYTES,
             "requests do not keep the reserve they had"
         );
         assert_eq!(opened(&hec(&[])).acks.bytes(), 0);

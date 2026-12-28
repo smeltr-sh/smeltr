@@ -515,12 +515,6 @@ pub trait Source: Send {
         false
     }
 
-    /// Its deployment is over, and what it handed over and has not seen committed will not be delivered: save what only
-    /// this worker has, for the next deployment to take back. By default everything is read again, or sent again.
-    fn save_undelivered(&mut self) -> GivenBack {
-        GivenBack::Reopen
-    }
-
     /// Whether it holds memory borrowed from the sources' bank that another source wants, asked on every turn. `down` is
     /// whether this source is down now. The default is no: a source that borrows none keeps nobody waiting.
     fn wanted(&self, _down: bool) -> bool {

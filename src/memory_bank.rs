@@ -285,6 +285,18 @@ impl MemoryAccount {
         Ok(grant.take(bytes, None)?.then_some(grant))
     }
 
+    /// A grant of `bytes` whether or not there is room, for what cannot be refused. The bank then lends nothing until
+    /// enough is given back.
+    pub(crate) fn take_anyway(self: &Arc<Self>, bytes: usize) -> MemoryGrant {
+        let mut grant = self.grant();
+        let mut state = self.bank.state.lock();
+        grant.of_reserve = state.of_reserve(self.id, None, bytes);
+        grant.borrowed = bytes - grant.of_reserve;
+        state.hold(self.id, None, grant.of_reserve, grant.borrowed);
+        drop(state);
+        grant
+    }
+
     /// A grant of nothing yet, which takes its bytes whole.
     pub(crate) fn grant(self: &Arc<Self>) -> MemoryGrant {
         MemoryGrant {

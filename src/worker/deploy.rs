@@ -293,7 +293,9 @@ fn run_reader_loop(
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    reader.save_undelivered();
+    if !reader.drained() {
+        tracing::info!(name: "drain_incomplete", target: "pipelines", "a source stopped with some in-flight batches uncommitted, so they are read again by the next deployment");
+    }
     reader.report_in_flight();
 }
 
@@ -453,26 +455,6 @@ fn spawn_reader(
         },
         lane,
     ))
-}
-
-/// Deletes the files of receivers that are not in this deployment, and counts and logs their records as lost.
-fn delete_saved_of_removed(system: &LoadedSystem, state: &std::path::Path, registry: &Arc<Metrics>) {
-    let receivers: Vec<&str> = (system.topology.sources.iter())
-        .filter(|s| matches!(s.kind, crate::io::settings::SourceKind::Receiver(_)))
-        .map(|s| s.name.as_str())
-        .collect();
-    match crate::io::receiver::delete_others(state, &receivers) {
-        Ok(lost) => {
-            let metrics = MetricsHandle::new(registry.clone(), "deployment");
-            for (source, records) in lost {
-                metrics.incr("smeltr_source_dropped_total", &[("source", &source)], records);
-                tracing::error!(name: "undelivered_deleted", target: "sources", source, dropped = records, "a receiver was removed before its undelivered records were delivered, so they are lost");
-            }
-        }
-        Err(e) => {
-            tracing::warn!(name: "undelivered_not_deleted", target: "sources", error = %e, "the undelivered records of removed receivers could not be deleted, so they stay on the disk")
-        }
-    }
 }
 
 /// Returns the descriptions of the secrets destination `d` names, joined with " and ", or an empty string when it
@@ -780,7 +762,10 @@ pub(crate) fn deploy(
     record_memory_parts(registry, &ceilings);
     // Runs once nothing can refuse the deployment. Until then, the deployment before it may start again and need these
     // files.
-    delete_saved_of_removed(system, state, registry);
+    let sources: Vec<&str> = system.topology.sources.iter().map(|s| s.name.as_str()).collect();
+    if let Err(e) = crate::io::receiver::delete_others(state, &sources, registry) {
+        tracing::warn!(name: "undelivered_not_deleted", target: "sources", error = %e, "the undelivered records of removed receivers could not be deleted, so they stay on the disk");
+    }
     deployment.memory_warning = memory::check(ceilings, crate::resources::memory_limit_bytes());
     Ok(deployment)
 }

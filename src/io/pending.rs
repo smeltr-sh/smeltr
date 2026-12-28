@@ -69,8 +69,8 @@ impl<K: Ord + Copy, C> Pending<K, C> {
     }
 
     /// What each open piece carries, oldest first.
-    pub fn carried_mut(&mut self) -> impl Iterator<Item = &mut C> {
-        self.pieces.values_mut().map(|p| &mut p.carries)
+    pub fn carried(&self) -> impl Iterator<Item = &C> {
+        self.pieces.values().map(|p| &p.carries)
     }
 
     /// Rule 1: `batch` holds `key`, once however many of its records it has. A batch lists its pieces in the order it

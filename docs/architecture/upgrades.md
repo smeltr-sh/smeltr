@@ -58,8 +58,8 @@ flowchart TD
   worker one release apart still hear each other.
 - **What a receiver saves crosses builds.** An upgrade stops the worker, and
   the new build reads the file the old one [saved](runtime-stages.md#what-a-receiver-saves).
-  A build ignores a field whose name it does not know, and leaves a file it
-  cannot read where it is.
+  A build ignores a field whose name it does not know. Records it cannot read
+  are lost, and the loss is logged as an error.
 - **Config files are upgraded as they are read.** The leader never rewrites a
   file nobody saved.
 - **Each release is kept.** `just cut-release` stores the data directory

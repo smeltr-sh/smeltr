@@ -588,10 +588,6 @@ impl Source for DeployedSource {
         !paused && self.inner.as_mut().is_some_and(|s| s.stop_taking())
     }
 
-    fn save_undelivered(&mut self) -> GivenBack {
-        (self.inner.as_mut()).map_or(GivenBack::Reopen, |s| s.save_undelivered())
-    }
-
     fn wanted(&self, down: bool) -> bool {
         self.inner.as_ref().is_some_and(|s| s.wanted(down))
     }

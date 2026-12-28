@@ -139,15 +139,16 @@ next start takes the records back:
 
 ```text
   stop ──► drain ──► what is not delivered ──► file
-  next start ──► serve senders, and read the file back as one more sender ──► delete the file
+  next start ──► read the file back into the inbox ──► delete the file
 ```
 
 - **A request is saved whole**, so records of it already delivered are
   delivered again.
-- **A stop before the file is read back** saves the unread rest with what the
-  receiver has then.
-- **The file has the records as they arrived, unencrypted,** and only the
-  account the worker runs as can read it.
+- **The next start takes back the whole file**, even if that is more than its
+  memory. It then takes nothing from its senders until there is room again, so
+  a file never grows from one restart to the next.
+- **The file has the records as they arrived, unencrypted**
+  ([Security](security.md#what-a-receiver-leaves-on-disk)).
 - **The file is not synced.** It carries memory from one runtime to the next,
   and a host that crashes loses it.
 - **A removed receiver's file is deleted** by the first deployment without it.
@@ -155,10 +156,11 @@ next start takes the records back:
 - **What the operating system has is not saved:** what a connection carried
   and the receiver had not read is lost when it stops.
 
-The receiver keeps a copy of each request in memory until it is delivered.
-When the copies are the only thing that keeps it from reading, as while a
-destination builds a large file, it lets them go and reads on. Those records
-are lost only if it stops before they are delivered.
+Once a pipeline takes a request, the receiver keeps a copy of it until it is
+delivered. Copies have a small, fixed amount of memory of their own, so they
+never keep a receiver from taking more. A request taken while that memory is
+full is not copied. It is lost only if the receiver stops before the request is
+delivered, and the loss is logged as an error.
 
 ## Reader
 

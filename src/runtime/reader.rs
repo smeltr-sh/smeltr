@@ -389,33 +389,17 @@ impl Reader {
         Ok(())
     }
 
-    /// Has the source save what it holds and nothing else does, once its deployment has drained as far as it will.
-    pub(crate) fn save_undelivered(&mut self) {
-        let drained = self.drained();
-        match self.source.save_undelivered() {
-            GivenBack::Lost(records) => self.count_lost(records),
-            GivenBack::Reopen if !drained => {
-                tracing::info!(name: "drain_incomplete", target: "pipelines", "a source stopped with some in-flight batches uncommitted, so they are read again by the next deployment");
-            }
-            GivenBack::Reopen => {}
-        }
-    }
-
-    fn count_lost(&self, records: u64) {
+    /// Counts and reports the records the source lost giving back memory.
+    fn note_lost(&self, answer: GivenBack) {
+        let GivenBack::Lost(records @ 1..) = answer else {
+            return;
+        };
         let source_label = self.source_id.to_string();
         self.metrics.incr(
             "smeltr_source_dropped_total",
             &[("source", source_label.as_str())],
             records,
         );
-    }
-
-    /// Counts and reports the records the source lost giving back memory.
-    fn note_lost(&self, answer: GivenBack) {
-        let GivenBack::Lost(records @ 1..) = answer else {
-            return;
-        };
-        self.count_lost(records);
         tracing::error!(
             name: "undeliverable_dropped", target: "pipelines",
             dropped = records,

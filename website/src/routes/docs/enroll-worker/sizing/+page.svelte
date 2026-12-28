@@ -227,8 +227,9 @@
     The state directory holds the worker's credential, its clone of the configuration repository,
     the lookup tables that configuration names and the progress of the single-worker sources it
     holds. A new version of a lookup table, and the index built beside it, arrive before the old
-    ones are removed, so leave room for each table and its index twice. Once this volume is full,
-    the worker takes no new configuration, lookup table or source handoff.
+    ones are removed, so leave room for each table and its index twice. A receiver that stops saves
+    the records it has not delivered here, so also leave as much room as the worker has memory. Once
+    this volume is full, the worker takes no new configuration, lookup table or source handoff.
   </p>
 
   <h2 id="see-also">See also</h2>
