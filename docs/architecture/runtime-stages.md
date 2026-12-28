@@ -401,8 +401,11 @@ flowchart LR
   1 MB or more compiled, the largest cache measured was 0.55 of that size. A
   smaller regex can fill a cache many times its size, so the reserve has a least
   size.
-- The bank holds the reserves, and what large regex tables may borrow. It is
-  scaled to the compiled regex tables, up to a part of the worker's memory.
+- The bank holds the reserves, and what the accounts may borrow above them. That
+  is at most what their caches are expected to use, which is scaled to the size
+  of the compiled regexes. When a worker is short of memory,
+  [the regexes' weight](#how-a-worker-divides-its-memory) decides how much of
+  that the accounts may borrow.
 
 Memory by part shows all of this as one part. The costs are:
 
@@ -421,8 +424,13 @@ Memory by part shows all of this as one part. The costs are:
 ### How a worker divides its memory
 
 The columnar budget takes half of what is left after the reserves, up to a
-limit for each transform thread. A worker divides the rest by three weights:
-one for its sources, one for its destinations and one for table maintenance.
+limit for each transform thread. A worker divides the rest by four weights: one
+each for its sources, its destinations, table maintenance and what regexes may
+borrow. The weight of the regexes is fixed.
+
+Regex caches never borrow more than they are expected to use. When their weight
+would give them more, the other parts divide what is left by their own weights.
+So the regexes' weight counts only when a worker is short of memory.
 
 Within the sources' part:
 
@@ -433,7 +441,7 @@ Within the sources' part:
 - When memory is short, the fetches together and that bank each take half of
   the sources' part.
 
-An admin sets the weights in a worker's startup settings.
+An admin sets the other weights in a worker's startup settings.
 
 - They apply however many sources and destinations the worker runs, and a
   part it does not run takes nothing.

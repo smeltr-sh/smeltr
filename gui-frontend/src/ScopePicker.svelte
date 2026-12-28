@@ -11,7 +11,8 @@
 <script lang="ts">
   import ChipPicker from './ChipPicker.svelte';
   import LevelMark from './LevelMark.svelte';
-  import WorkerGroupIcon from './WorkerGroupIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import {
     SCOPE_EVENT,
     SHARED_SCOPE,
@@ -98,7 +99,7 @@
 >
   {#snippet face()}
     {#if scope === SHARED_SCOPE}<span class="scope-name ellipsis">Shared configuration</span
-      >{:else}<WorkerGroupIcon /><span class="scope-name ellipsis">{scope}</span
+      >{:else}<GlyphMark glyph={ICONS.workerGroup} /><span class="scope-name ellipsis">{scope}</span
       >{/if}{#if !administrator}{@const level = levelIn(scope)}{#if level}<LevelMark
           {level}
           named={false}

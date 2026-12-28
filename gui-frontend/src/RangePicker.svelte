@@ -4,7 +4,8 @@
 -->
 <script lang="ts">
   import ChipPicker from './ChipPicker.svelte';
-  import ClockIcon from './ClockIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import { CHART_RANGES, rememberChartRange } from './map';
 
   let {
@@ -20,7 +21,7 @@
 </script>
 
 <ChipPicker kind="row" compact ariaLabel="Chart range" title="Chart range" bind:open>
-  {#snippet face()}<ClockIcon />{/snippet}
+  {#snippet face()}<GlyphMark glyph={ICONS.timeRange} />{/snippet}
   {#each CHART_RANGES as r (r.range)}
     <button
       type="button"

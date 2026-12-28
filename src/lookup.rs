@@ -618,8 +618,9 @@ impl<'a> View<'a> {
             }
             MatchKind::Regex => {
                 let RegexInUse { regexes, caches } = self.regex.as_ref().expect("a regex table has its set");
+                let mut caches = caches.as_ref().map(|caches| caches.lock());
                 // The answer has a flag for each pattern.
-                let matches = regexes.matching_with(caches.as_deref(), |set| (set.matches(key), set.len()));
+                let matches = regexes.matching_with(caches.as_deref_mut(), |set| (set.matches(key), set.len()));
                 match multiplicity {
                     Multiplicity::All => out.extend(matches.iter()),
                     Multiplicity::First => out.extend(matches.iter().next()),
@@ -744,6 +745,11 @@ const MOST_REGEX_CACHE_BYTES: usize = 2 * REGEX_CACHE_BYTES;
 /// at up to 7 on six kinds of pattern, in tables of 1 to 1,000 patterns.
 const CACHE_PER_COMPILED_BYTE: usize = 8;
 
+/// The most one thread's caches are counted at, for regexes that use `compiled` bytes.
+pub(crate) fn most_cache_bytes(compiled: usize) -> usize {
+    (compiled.saturating_mul(CACHE_PER_COMPILED_BYTE)).min(MOST_REGEX_CACHE_BYTES)
+}
+
 /// A line of text like those a pipeline looks up.
 const USUAL_KEY: &str = "2026-01-01T00:00:00Z web-1 GET /index.html from 10.0.0.1 took 25 ms";
 
@@ -784,11 +790,6 @@ impl RegexTable {
         }
     }
 
-    /// The most one thread's cache is counted at.
-    pub(crate) fn cache_most(&self) -> usize {
-        (self.compiled.saturating_mul(CACHE_PER_COMPILED_BYTE)).min(MOST_REGEX_CACHE_BYTES)
-    }
-
     /// Measures what a thread's copy of the patterns uses after its first key. With less room, a thread would build its
     /// cache again for every key.
     pub(crate) fn cache_least(&self) -> usize {
@@ -812,7 +813,7 @@ impl RegexTable {
         let caches = self.account.get().map(|account| {
             let mut threads = self.threads.lock();
             let caches = threads.entry(std::thread::current().id());
-            caches.or_insert_with(|| ThreadCaches::charged_to(account)).clone()
+            (caches.or_insert_with(|| Arc::new(Mutex::new(ThreadCaches::charged_to(account))))).clone()
         });
         RegexInUse {
             regexes: &self.regexes,

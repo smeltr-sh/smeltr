@@ -4,7 +4,7 @@
 -->
 <script lang="ts">
   import Button, { BUSY } from './Button.svelte';
-  import { reported } from './errors.svelte';
+  import { Load } from './load.svelte';
   import UnreadableFiles from './UnreadableFiles.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
@@ -53,8 +53,7 @@
   /** `shared/`'s own, which this group runs too. Listed here and edited where they live: a pipeline in
    * `shared/` is every group's, and this page writes one scope. */
   let sharedPipelines: PipelineDto[] = $state([]);
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const pageLoad = new Load();
   // Something else in the bundle does not validate; the list is complete.
   let bundleProblems = $state<string[]>([]);
   let deletingId = $state('');
@@ -81,20 +80,13 @@
 
   async function load() {
     void loadTests();
-    loading = true;
-    loadFailed = false;
     bundleProblems = [];
-    try {
+    await pageLoad.run(async () => {
       const res = await listPipelines();
       pipelines = res.pipelines;
       if (!res.ok) bundleProblems = res.errors.map((e) => e.message);
       sharedPipelines = (await sharedConfig())?.pipelines ?? [];
-    } catch (e) {
-      loadFailed = true;
-      reported(e);
-    } finally {
-      loading = false;
-    }
+    });
   }
   load();
 
@@ -142,9 +134,9 @@
 
   <UnreadableFiles problems={bundleProblems} onchanged={load} />
 
-  {#if loading}
+  {#if pageLoad.loading}
     <p class="dim">Loading…</p>
-  {:else if !loadFailed}
+  {:else if !pageLoad.loadFailed}
     <ObjectList
       items={pipelines}
       shared={sharedPipelines}

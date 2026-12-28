@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::buffer::thread_allocated_bytes;
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
-use crate::sync::Mutex;
 
 /// The copies of regexes one thread matches with, whose caches are charged together and emptied together.
 #[derive(Debug)]
@@ -22,17 +21,17 @@ pub(crate) struct ThreadCaches {
 }
 
 impl ThreadCaches {
-    pub(crate) fn charged_to(account: &Arc<MemoryAccount>) -> Arc<Mutex<ThreadCaches>> {
-        Arc::new(Mutex::new(ThreadCaches {
+    pub(crate) fn charged_to(account: &Arc<MemoryAccount>) -> ThreadCaches {
+        ThreadCaches {
             charged: account.grant(),
             copies: HashMap::default(),
-        }))
+        }
     }
 }
 
 thread_local! {
     /// What [`CachedRegex::matching`] charges on this thread. None on a thread whose caches nothing counts.
-    static CHARGED: RefCell<Option<Arc<Mutex<ThreadCaches>>>> = const { RefCell::new(None) };
+    static CHARGED: RefCell<Option<ThreadCaches>> = const { RefCell::new(None) };
 }
 
 /// Charges to `account` the caches this thread fills from now on, except a regex table's.
@@ -63,17 +62,16 @@ impl<T: Clone + Send + 'static> CachedRegex<T> {
 
     /// Matches with `f` as [`CachedRegex::matching_with`] does, with this thread's caches.
     pub(crate) fn matching<R>(&self, f: impl FnOnce(&T) -> (R, usize)) -> R {
-        CHARGED.with_borrow(|caches| self.matching_with(caches.as_deref(), f))
+        CHARGED.with_borrow_mut(|caches| self.matching_with(caches.as_mut(), f))
     }
 
     /// Matches with `f`, which returns its answer and the bytes the answer has allocated. The rest of what it left
     /// allocated is the cache's: it is charged, and every cache in `caches` is emptied when there is no room for it.
     /// With no `caches`, nothing is charged.
-    pub(crate) fn matching_with<R>(&self, caches: Option<&Mutex<ThreadCaches>>, f: impl FnOnce(&T) -> (R, usize)) -> R {
-        let Some(caches) = caches else {
+    pub(crate) fn matching_with<R>(&self, caches: Option<&mut ThreadCaches>, f: impl FnOnce(&T) -> (R, usize)) -> R {
+        let Some(ThreadCaches { charged, copies }) = caches else {
             return f(&self.compiled).0;
         };
-        let ThreadCaches { charged, copies } = &mut *caches.lock();
         let before = thread_allocated_bytes();
         let copy = (copies.entry(self.id)).or_insert_with(|| Box::new(self.compiled.clone()));
         let (answer, allocated) = f(copy.downcast_ref().expect("an id is one regex's"));

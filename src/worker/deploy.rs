@@ -901,7 +901,7 @@ mod tests {
             memory_warning: None,
             banks: (MemoryBank::new(0), MemoryBank::new(0)),
             maintenance: MemoryBank::new(0).open(0),
-            regex: memory::RegexMemory::open(&[], 0, 0, 0),
+            regex: memory::RegexMemory::open(&[], &memory::RegexNeeds::of(&[], 0, 0), 0),
             registry: registry.clone(),
         });
 

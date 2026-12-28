@@ -11,7 +11,8 @@
   import { docs, follow, groupOf, partsOf, settingId, SITE } from './docs.svelte';
   import Markdown from './Markdown.svelte';
   import { firstLineText } from './markdown';
-  import MenuIcon from './MenuIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import SearchBox from './SearchBox.svelte';
   import { count } from './time';
   import { docsGroups, pagesOf, type Link } from '../../website/src/lib/docs-nav/nav';
@@ -143,7 +144,7 @@
       onclick={() => {
         docs.contents = !docs.contents || !!docs.query;
         docs.query = '';
-      }}><MenuIcon /></button
+      }}><GlyphMark glyph={ICONS.menu} /></button
     >
     {#if docs.trail.length}
       <button

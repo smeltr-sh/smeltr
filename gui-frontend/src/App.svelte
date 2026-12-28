@@ -54,8 +54,8 @@
   import DocsPanel from './DocsPanel.svelte';
   import { docs, docsFor, provideDocs } from './docs.svelte';
   import { mintPipelineId } from './ids';
-  import ChatIcon from './ChatIcon.svelte';
-  import PersonIcon from './PersonIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import {
     currentBranch,
     listBranches,
@@ -434,7 +434,8 @@
             class:on={agentPanel}
             aria-label="Agent panel"
             aria-pressed={agentPanel}
-            onclick={() => (agentPanel = !agentPanel)}><ChatIcon /><span>Agent</span></button
+            onclick={() => (agentPanel = !agentPanel)}
+            ><GlyphMark glyph={ICONS.agent} /><span>Agent</span></button
           >
         {/if}
 
@@ -454,7 +455,8 @@
           kind="identity"
           ariaLabel="signed in as {who.displayName}"
         >
-          {#snippet face()}<PersonIcon /><span class="who-face ellipsis">{who.displayName}</span
+          {#snippet face()}<GlyphMark glyph={ICONS.person} /><span class="who-face ellipsis"
+              >{who.displayName}</span
             >{#if administrator}<span class="dim"><LevelMark level="administrator" /></span
               >{/if}<span class="caret" aria-hidden="true">&#9662;</span>{/snippet}
 
