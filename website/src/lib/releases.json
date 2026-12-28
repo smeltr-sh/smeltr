@@ -441,6 +441,10 @@
             "prs": [2073, 2137]
           },
           {
+            "text": "Smeltr now counts all the memory that a destination's open files use, such as column dictionaries and data waiting to upload. When a worker is short of memory, a destination may write more, smaller files, most of all for tables with many columns of numbers. To get larger files, give the worker more memory. Before, the open files could use more than the destination's share of the memory, and the worker could be killed.",
+            "prs": [2137]
+          },
+          {
             "text": "A Delta destination now also writes a compacted commit for every 10 commits since the last checkpoint. These are `.compacted.json` files in `_delta_log/`. A reader that supports them can open the table from fewer files.",
             "prs": [1904, 2081]
           },
