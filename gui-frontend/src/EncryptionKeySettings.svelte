@@ -97,7 +97,7 @@
   </Setting>
 
   {#if !broken && key.unopenable.length > 0}
-    <Setting name="To enter again">
+    <Setting name="Items to re-enter">
       <ul>
         {#each key.unopenable as item (`${item.kind}|${item.name}`)}
           {@const place =

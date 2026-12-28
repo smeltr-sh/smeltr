@@ -1667,7 +1667,7 @@ const regenerateKey: Move = {
       .getByRole('dialog', { name: 'regenerate the encryption key' })
       .getByRole('button', { name: 'Regenerate key' })
       .click();
-    await expect(page.getByText('To enter again')).toBeVisible();
+    await expect(page.getByText('Items to re-enter')).toBeVisible();
     for (const name of world.secrets.keys())
       await expect(page.getByText(name, { exact: true })).toBeVisible();
     expect(fs.existsSync(keyFile(leader))).toBe(true);
