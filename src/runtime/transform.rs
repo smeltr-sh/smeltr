@@ -482,9 +482,7 @@ impl Transform {
     /// Hand again to each DLQ the refused rows it had no room for.
     fn retry_salvage(&mut self) {
         for s in std::mem::take(&mut self.salvage) {
-            if let Some(s) = self.offer_salvage(s) {
-                self.salvage.push(s);
-            }
+            self.offer_salvage(s);
         }
     }
 
@@ -622,15 +620,12 @@ impl Transform {
                         }
                     }
                 }
-                let s = Salvage {
+                self.offer_salvage(Salvage {
                     lane,
                     batch,
                     rows,
                     left: dlqs,
-                };
-                if let Some(s) = self.offer_salvage(s) {
-                    self.salvage.push(s);
-                }
+                });
             }
             // A destination that holds its own refusals reports them held, not done. One that does not cannot send them
             // again, so the delivery unit is never acknowledged and the source stays blocked until a redeploy. Load refuses
@@ -652,11 +647,12 @@ impl Transform {
     /// Hand `s`'s rows to each DLQ still left, and report the refusing destination's delivery unit acknowledged once
     /// every one has them. Each DLQ's delivery unit is reported first, on the same channel, so the reader never sees the
     /// batch done while a DLQ still has them. A DLQ answers for what it refuses with its own policy, so DLQs chain.
-    /// Answers what is left to try, if a DLQ's queue had no room.
-    fn offer_salvage(&mut self, mut s: Salvage) -> Option<Salvage> {
+    /// What a DLQ's queue had no room for is kept, to be offered again.
+    fn offer_salvage(&mut self, mut s: Salvage) {
         let reports = self.lanes[s.lane].reports.clone();
         let mut still = Vec::new();
-        for dlq in std::mem::take(&mut s.left) {
+        let mut left = std::mem::take(&mut s.left).into_iter();
+        while let Some(dlq) = left.next() {
             let payload = self.topology.payload(dlq);
             // Each row as this DLQ is to be sent it; a row a rule already sent here is not sent again.
             let mut rows: Vec<OwnedRecord> = Vec::new();
@@ -700,13 +696,27 @@ impl Transform {
                     still.push(dlq);
                     continue;
                 }
-                // Refused rows larger together than the DLQ could ever hold: they would wait for room forever.
+                // Larger together than the DLQ could ever hold: each half goes on by itself to every DLQ still left.
+                Err(_) if s.rows.len() > 1 => {
+                    drop(rows);
+                    still.push(dlq);
+                    still.extend(left);
+                    let second = Salvage {
+                        rows: s.rows.split_off(s.rows.len() / 2),
+                        left: still.clone(),
+                        ..s
+                    };
+                    reports.send(Report::Unit { batch: s.batch });
+                    self.offer_salvage(Salvage { left: still, ..s });
+                    return self.offer_salvage(second);
+                }
+                // A row larger alone than the DLQ could ever hold: it would wait for room forever.
                 Err(too_large) => {
                     tracing::error!(
                         name: "salvage_too_large", target: "pipelines",
                         destination = dest_name(&self.destinations, dlq),
                         %too_large,
-                        "refused records are larger than their dead-letter destination can hold, so they are lost"
+                        "a refused record is larger than its dead-letter destination can hold, so it is lost"
                     );
                     self.note_lost(dlq, offered);
                     continue;
@@ -721,10 +731,9 @@ impl Transform {
         }
         if still.is_empty() {
             self.acked(s.lane, s.batch);
-            return None;
+        } else {
+            self.salvage.push(Salvage { left: still, ..s });
         }
-        s.left = still;
-        Some(s)
     }
 
     /// Route `records`, run every matched pipeline, and put each route's rows in `out`. The records run in slices of

@@ -4002,6 +4002,50 @@ fn a_dlq_without_room_holds_the_refusing_destinations_acknowledgment() {
     assert_eq!(src.committed().last(), Some(&[(tp(0), 11i64)].into_iter().collect()));
 }
 
+/// Refused rows larger together than a DLQ could ever hold go to it in parts that fit. Only a row too large on its own
+/// is lost, a DLQ with room for them all takes each once, and the batch commits once every part has landed.
+#[test]
+fn refused_rows_too_large_together_for_a_dlq_go_in_parts() {
+    let big = "x".repeat(64 * 1024);
+    let rows = ["a", "b", &big, "d", "e"];
+    let src = FakeSource::new(rows.iter().zip(10..).map(|(text, offset)| record(text, offset, 0)));
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    let (main, small, roomy) = (FakeDestination::new(), AsyncDestination::new(), FakeDestination::new());
+    main.reject_next_sends(rows.len());
+    w.add_destination(target_with(
+        DestId::new(0),
+        main.clone(),
+        salvage_to(&[DestId::new(1), DestId::new(2)]),
+    ));
+    // Room for one refused row at a time.
+    let one_row = Egress::start(
+        DestId::new(1),
+        "d",
+        Box::new(small.clone()),
+        Duration::from_secs(5),
+        salvaged_unit_bytes("a"),
+        crate::harness::account(salvaged_unit_bytes("a")),
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    w.add_destination(Target::of(DestId::new(1), one_row));
+    w.add_destination(target(DestId::new(2), roomy.clone()));
+
+    turn(&mut w).unwrap();
+    for part in 1..=4 {
+        settle_until(&mut w, &format!("part {part} to reach the small DLQ"), || {
+            small.units().len() == part
+        });
+        assert!(src.committed().is_empty(), "part {part} is not acknowledged yet");
+        complete_held(&small);
+    }
+    settle_until(&mut w, "the batch to be committed", || !src.committed().is_empty());
+
+    assert_eq!(small.sent(), 4, "each row that fits, once");
+    assert_eq!(counter(&w, "smeltr_rows_lost_total", &[("destination", "1")]), Some(1));
+    assert_eq!(roomy.sent().len(), rows.len(), "each row, once");
+    assert_eq!(counter(&w, "smeltr_rows_lost_total", &[("destination", "2")]), None);
+}
+
 /// A destination set to block that keeps none of its own refusals cannot send them again: the batch stays owed and the
 /// source blocked. (Egress keeps them; this is a destination built without it.)
 #[test]
