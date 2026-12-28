@@ -28,6 +28,7 @@
     choiceLabel?: (v: string) => string;
     /** The heading a choice is listed under. Choices under one heading are next to each other in `choices`. */
     choiceSection?: (v: string) => string;
+    /** What a choice is, listed under its name. The search finds a choice by it too. */
     choiceDetail?: (v: string) => string;
     /** The blank choice's text, shown while nothing is picked. */
     placeholder?: string;
@@ -127,7 +128,7 @@
     color: var(--dim);
     font-size: 0.8em;
   }
-  /* An inert picker never opens, so it shows no sign of a list. */
+  /* An inert picker never opens, so it shows no sign of a list. One that only adds reads as its words alone. */
   :global([inert]) .caret,
   .adds .caret {
     visibility: hidden;

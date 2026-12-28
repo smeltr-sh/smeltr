@@ -243,12 +243,15 @@
 
   // -- the question -------------------------------------------------------------------------------------------------
 
+  /** The metrics the picker at `at` offers, in the website's reference groups: only those that can be drawn with the
+   * view's other metrics. */
   function offered(at: number): string[] {
     const others = view.metrics.filter((_, i) => i !== at).flatMap((n) => stored(n) ?? []);
     const fits = (metrics ?? []).filter((m) => fitsBeside(m, others)).map((m) => m.name);
     return [...Map.groupBy(fits, (name) => about(name).group).values()].flat();
   }
   const about = (name: string) => described(name, Object.keys(stored(name)?.labels ?? {}));
+  /** Draws `name` as the view's metric at `at`, or adds it where `at` is `metrics.length`. */
   function choose(at: number, name: string) {
     const names = [...view.metrics.slice(0, at), name, ...view.metrics.slice(at + 1)];
     const chosen = names.flatMap((n) => stored(n) ?? []);
@@ -807,6 +810,7 @@
     font-size: 1rem;
   }
 
+  /* Wide enough for the longest metric's name. */
   .picker :global(.metric) {
     width: 27rem;
     max-width: 90vw;
