@@ -919,8 +919,9 @@
   );
   let warnings = $derived(result?.ok ? [...(result.warnings ?? []), ...sortWarnings] : []);
   let warningsByStep = $derived(errorsByStep(steps, warnings));
-  // A refused save's errors stay on the steps until the next save, over the preview's.
-  let stepListErrors = $derived(saveErrors.length > 0 ? saveErrorsByStep : compileErrorsByStep);
+  // A save's errors stay on the steps until the next save, over the preview's. When none of them is on a step here,
+  // the preview's show.
+  let stepListErrors = $derived(saveErrorsByStep.size > 0 ? saveErrorsByStep : compileErrorsByStep);
   /** The steps showing the preview's errors, which the box above the sample jumps to. */
   let brokenSteps = $derived(
     stepListErrors === compileErrorsByStep ? orderedStepErrors(steps, compileErrorsByStep) : [],

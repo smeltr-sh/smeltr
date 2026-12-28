@@ -3278,6 +3278,10 @@ test('A4: after a refused save, a new compile error is still shown', async ({
     name: 'orders',
     steps: [{ type: 'code', id: 'code-1', filter: 'true', disabled: false, body: 'x = 1;' }],
   });
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'in', type: 'logs' }],
+    routes: [{ id: 'r', source: 'in', pipeline: 'orders', deliver: [] }],
+  });
   await api.put(`/api/areas/shared/samples/orders-sample${ON}`, {
     id: 'orders-sample',
     name: 'orders',
