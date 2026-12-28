@@ -236,8 +236,10 @@ impl SymbolTable {
     }
 
     pub(crate) fn new(ingest: &[(Place, DataType)]) -> SymbolTable {
-        let mut t = SymbolTable::default();
-        t.versions = Some(Versions::new());
+        let mut t = SymbolTable {
+            versions: Some(Versions::new()),
+            ..Default::default()
+        };
         for (i, (place, ty)) in ingest.iter().enumerate() {
             let slot = t.layout.push(ty.clone());
             match place {
@@ -321,9 +323,7 @@ impl SymbolTable {
     }
 
     pub(crate) fn open_scope(&mut self, name: &str) -> Scope {
-        let scope = Scope {
-            name: name.to_string(),
-        };
+        let scope = Scope { name: name.to_string() };
         self.open.push(scope.clone());
         scope
     }

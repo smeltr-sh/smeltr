@@ -2175,7 +2175,7 @@ fn an_empty_array_meets_nothing_but_an_array() {
         (
             "let xs: array<i64> = []; for (let e of items) { xs = e; } out = xs;",
             "`e` is i64, not array<i64>; to convert the value, write `e as array<i64>`; to change the type of `xs`, \
-             write `xs: i64 = e`",
+             write `xs := e`",
         ),
     ] {
         let e = err(vec![code(0, &json("items: array<i64>;")), code(1, body)]);
@@ -2701,7 +2701,10 @@ fn a_keyed_write_refuses_a_row_whose_field_the_value_does_not_fit() {
         r#"{"pairs": [{"key": "z", "value": ""}], "m": {"z": true}}"#,
         r#"{"pairs": [{"key": "y", "value": ""}], "m": {"z": true}}"#,
     ];
-    assert_eq!(cols(&run(&plan, &docs), &["m"]), rows![[{"z": true}], [{"z": true, "y": 5}]]);
+    assert_eq!(
+        cols(&run(&plan, &docs), &["m"]),
+        rows![[{"z": true}], [{"z": true, "y": 5}]]
+    );
     let errors = run_scoped_on(&plan, &docs, None);
     let refused: Vec<(u32, String)> = errors
         .entries()
@@ -2721,7 +2724,7 @@ fn an_object_keeps_its_type() {
     let decl = "o: {a: {x: i64}, b: i64, ...} = {a: {x: 1}, b: 2}; ";
     let e = err(vec![code(0, JSON), code(1, &format!("{decl}o.a = 5;"))]);
     assert!(
-        e.contains("`5` is i64, not {x: i64}; to change the type of `o.a`, write `o.a: i64 = 5`"),
+        e.contains("`5` is i64, not {x: i64}; to change the type of `o.a`, write `o.a := 5`"),
         "{e}"
     );
     let plan = ok(vec![code(0, &json("k: str;")), code(1, &format!("{decl}o[k] = $.v;"))]);
@@ -4024,7 +4027,7 @@ fn refused_constructs_are_compile_errors() {
             code(0, &json("items: array<{k: str, n: i64}>;")),
             code(1, "let acc = 0; for (let t of items) { acc = t; } out = acc;"),
         ],
-        "`t` is {k: str, n: i64}, not i64; to change the type of `acc`, write `acc: {k: str, n: i64} = t`",
+        "`t` is {k: str, n: i64}, not i64; to change the type of `acc`, write `acc := t`",
     )];
     for (steps, kind) in steps {
         let label = format!("{steps:?}");
@@ -4054,8 +4057,7 @@ fn a_pushed_value_meets_the_arrays_element_type() {
     assert_eq!(rows[0]["z"], json!([1.5, 1.0]));
     let e = err(vec![code(0, "x = [1]; x = push(x, 2.5);")]);
     assert!(
-        e.contains("`push(x, 2.5)` is array<f64>, not array<i64>")
-            && e.contains("write `x: array<f64> = push(x, 2.5)`"),
+        e.contains("`push(x, 2.5)` is array<f64>, not array<i64>") && e.contains("write `x := push(x, 2.5)`"),
         "{e}"
     );
 }
@@ -5300,7 +5302,7 @@ fn a_negation_is_bool_and_does_not_replace_an_object() {
     for body in ["q = !p;", "if (flag) { q = !p; }"] {
         let e = err(vec![declared(), code(1, body)]);
         assert!(
-            e.contains("is bool, not {a: i64, ...}; to change the type of `q`, write `q: bool = "),
+            e.contains("is bool, not {a: i64, ...}; to change the type of `q`, write `q := "),
             "{body}: {e}"
         );
     }
@@ -6494,7 +6496,7 @@ fn a_write_to_a_bound_leaf_keeps_its_type() {
             &[
                 "`\"a\"` is str, not i64",
                 "to convert the value, write `\"a\" as i64`",
-                "to change the type of `x`, write `x: str = \"a\"`",
+                "to change the type of `x`, write `x := \"a\"`",
             ][..],
         ),
         (
@@ -6502,7 +6504,7 @@ fn a_write_to_a_bound_leaf_keeps_its_type() {
             &[
                 "`\"5\"` is str, not i64",
                 "to convert the value, write `\"5\" as i64`",
-                "to change the type of `x`, write `x: str = \"5\"`",
+                "to change the type of `x`, write `x := \"5\"`",
             ][..],
         ),
         (
@@ -6510,7 +6512,7 @@ fn a_write_to_a_bound_leaf_keeps_its_type() {
             &[
                 "`v` is str, not i64",
                 "to convert the value, write `v as i64`",
-                "to change the type of `x`, write `x: str = v`",
+                "to change the type of `x`, write `x := v`",
             ][..],
         ),
         ("y: array<str>; y = \"x\";", &["`\"x\"` is str, not array<str>"][..]),
@@ -6518,7 +6520,7 @@ fn a_write_to_a_bound_leaf_keeps_its_type() {
             "x = 1; x = {a: 1};",
             &[
                 "`{a: 1}` is {a: i64}, not i64",
-                "to change the type of `x`, write `x: {a: i64} = {a: 1}`",
+                "to change the type of `x`, write `x := {a: 1}`",
             ][..],
         ),
         (
@@ -6526,7 +6528,7 @@ fn a_write_to_a_bound_leaf_keeps_its_type() {
             &[
                 "`2.5` is f64, not i64",
                 "to convert the value, write `2.5 as i64`",
-                "to change the type of `x`, write `x: f64 = 2.5`",
+                "to change the type of `x`, write `x := 2.5`",
             ][..],
         ),
         (

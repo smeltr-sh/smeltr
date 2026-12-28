@@ -800,10 +800,7 @@ impl<'s> Parser<'s> {
                     .iter()
                     .map(|a| Ok((self.name_arg(a, "delete")?, a.span)))
                     .collect::<Result<_, ParseError>>()?;
-                out.push(Stmt::Delete {
-                    names,
-                    span,
-                });
+                out.push(Stmt::Delete { names, span });
             }
             "drop" => {
                 if let Some(a) = args.first() {

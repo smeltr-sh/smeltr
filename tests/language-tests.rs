@@ -340,7 +340,7 @@ cases! {
     a_plain_write_of_another_type_names_as: r#"x: i64; x = "5";"#,
         ["{}"], Error(&["`x`", r#"`"5" as i64`"#]);
     a_value_that_fails_on_every_row_is_a_compile_error: r#"x: i64; x = "a";"#,
-        ["{}"], Error(&["`x`", r#"`x: str = "a"`"#]);
+        ["{}"], Error(&["`x`", r#"`x := "a"`"#]);
     a_bare_declaration_after_an_open_parse_is_a_compile_error: "Object.assign($, json(_raw)) x: i64;",
         [r#"{"v": "a"}"#], Error(&["`x`", "`x: i64 = x`"]);
     a_plain_assignment_does_not_change_a_type: r#"y: array<str>; y = "x";"#,
@@ -354,7 +354,7 @@ cases! {
     declaring_a_bound_leaf_names_the_conversion: "o = {a: 1}; o.a: str;",
         ["{}"], Error(&["`o.a`", "`o.a: str = o.a as str`"]);
     a_plain_assignment_keeps_the_first_type: r#"x = 1; x = "a";"#,
-        ["{}"], Error(&["`x`", r#"`x: str = "a"`"#]);
+        ["{}"], Error(&["`x`", r#"`x := "a"`"#]);
     a_float_name_takes_a_float_sum: "total: f64 = 0; total = total + 1.5;",
         ["{}"], Rows(&[(r#"{"total": 1.5}"#, None)]);
     a_null_first_write_takes_the_type_of_the_writes_after: "x = null; x = 5;",
@@ -875,6 +875,18 @@ cases! {
         ["{}"], Error(&["`a` is i64", "`$ := {a: \"x\"}`"]);
     a_root_write_drops_and_adds_fields: r#"a: i64 = 1; b = 2; $ = {a: 3, c: "x"};"#,
         ["{}"], Rows(&[(r#"{"a": 3, "c": "x"}"#, None)]);
+    an_object_over_a_value_in_an_if: r#"f: bool; Object.assign($, json(_raw)); o = {a: 1}; p = {a: {b: 1}}; if (f) { o := {a: {b: 2}}; x = o.a.b + 1; p := {a: 3}; y = p.a + 1; } delete(f);"#,
+        [r#"{"f": true}"#, r#"{"f": false}"#],
+        Rows(&[(r#"{"o": {"a": {"b": 2}}, "p": {"a": 3}, "x": 3, "y": 4}"#, None), (r#"{"o": {"a": 1}, "p": {"a": {"b": 1}}}"#, None)]);
+    an_object_that_every_branch_writes_over_a_value: r#"f: bool; Object.assign($, json(_raw)); o = 1; if (f) { o := {a: 1}; } else { o := {a: 2}; } x = o.a + 1; o.b = 3; delete(f);"#,
+        [r#"{"f": true}"#, r#"{"f": false}"#],
+        Rows(&[(r#"{"o": {"a": 1, "b": 3}, "x": 2}"#, None), (r#"{"o": {"a": 2, "b": 3}, "x": 3}"#, None)]);
+    an_object_over_a_value_in_a_loop: r#"o = {a: 1}; for (let i of [1, 2]) { o := {a: {b: i}}; }"#,
+        ["{}"], Rows(&[(r#"{"o": {"a": {"b": 2}}}"#, None)]);
+    a_spread_under_a_key_over_a_value_with_a_type: r#"Object.assign($, json(_raw)); o = {a: 1}; o = {a: {...$.v}};"#,
+        ["{}"], Error(&["`o.a` is i64", "an object", "write `o := "]);
+    null_in_an_object_keeps_the_fields_type: r#"o = {a: 1}; o = {a: null}; o.a = "x";"#,
+        ["{}"], Error(&["is str, not i64"]);
     a_root_write_with_new_types: r#"a: i64 = 1; $ := {a: "x"};"#,
         ["{}"], Rows(&[(r#"{"a": "x"}"#, None)]);
     an_object_write_keeps_the_type_of_each_field_it_keeps: r#"o = {a: 1}; o = {a: "x"};"#,
@@ -1131,7 +1143,7 @@ cases! {
         r#"x: {a: i64, ...} = {a: 5}; if (_raw != "") { x = json(_raw); }"#,
         [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"x": {"a": 1, "b": 2}}"#, None)]);
     a_parse_into_a_name_of_another_type_is_refused: r#"x: str = "s"; x = json(_raw);"#,
-        ["{}"], Error(&["`json(_raw)` is {...}, not str; to change the type of `x`, write `x: {...} = json(_raw)`"]);
+        ["{}"], Error(&["`json(_raw)` is {...}, not str; to change the type of `x`, write `x := json(_raw)`"]);
     a_spread_takes_a_key_only_the_record_knows: r#"Object.assign($, json(_raw)); t = {...v, k: 1};"#,
         [r#"{"v": {"a": 1}}"#, r#"{"b": 2}"#],
         Rows(&[(r#"{"v": {"a": 1}, "t": {"a": 1, "k": 1}}"#, None), (r#"{"b": 2, "t": {"k": 1}}"#, None)]);

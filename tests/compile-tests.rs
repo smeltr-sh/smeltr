@@ -352,7 +352,7 @@ fn a_scalar_written_over_its_dotted_child_is_a_compile_error() {
     assert!(
         e.iter().any(|e| e
             .message
-            .contains("is str, not {ip: str}; to change the type of `source`, write `source: str = ")),
+            .contains("is str, not {ip: str}; to change the type of `source`, write `source := ")),
         "{e:?}"
     );
 }
@@ -499,7 +499,10 @@ fn assigning_a_scalar_over_a_declared_object_is_a_compile_error() {
 fn a_path_under_a_declared_scalar_is_a_compile_error() {
     let e = err(vec![
         json(""),
-        code(1, r#"host: str = host; Object.assign($, grok(_raw, ["%{GREEDYDATA:host}"]));"#),
+        code(
+            1,
+            r#"host: str = host; Object.assign($, grok(_raw, ["%{GREEDYDATA:host}"]));"#,
+        ),
         code(2, "out = host.name;"),
     ]);
     assert!(
