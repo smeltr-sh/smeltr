@@ -56,6 +56,7 @@
     type Attention,
   } from './mapTerms';
   import { mapGlyph, SYSTEM_LABELS } from './systemGlyphs';
+  import GlyphMark from './GlyphMark.svelte';
   import { typeLabel as sourceTypeLabel } from './sources';
   import { typeLabel as destinationTypeLabel } from './destinations';
   import {
@@ -284,14 +285,6 @@
     if (node.kind === 'pipeline') return `#/build/pipelines/${encodeURIComponent(node.authorId)}`;
     if (node.kind === 'source') return `#/build/sources/${encodeURIComponent(node.authorId)}`;
     return `#/build/destinations/${encodeURIComponent(node.authorId)}`;
-  }
-
-  /** The node's glyph: the system behind a source or destination, a block for a pipeline. `px` is
-   * 30 on a card, where it is the mark the eye lands on, and 16 in the legend beside running text. */
-  function shapeGlyph(node: Pick<MapNode, 'kind' | 'system'>, px = 24): string {
-    const g = mapGlyph(node);
-    const rule = g.evenodd ? 'evenodd' : 'nonzero';
-    return `<svg viewBox="0 0 64 64" width="${px}" height="${px}" aria-hidden="true"><path d="${g.d}" fill="currentColor" fill-rule="${rule}"/></svg>`;
   }
 
   /** A card's second line: a source's or destination's type, as its own page names it, or how
@@ -808,34 +801,41 @@
       </p>
       <div class="legend">
         <span class="legend-item"
-          >{@html shapeGlyph({ kind: 'source', system: 'kafka' }, 16)} kafka</span
+          ><GlyphMark glyph={mapGlyph({ kind: 'source', system: 'kafka' })} size={16} /> kafka</span
         >
         <span class="legend-item"
-          >{@html shapeGlyph({ kind: 'destination', system: 'elasticsearch' }, 16)} elasticsearch</span
+          ><GlyphMark
+            glyph={mapGlyph({ kind: 'destination', system: 'elasticsearch' })}
+            size={16}
+          /> elasticsearch</span
         >
         <span class="legend-item"
-          >{@html shapeGlyph({ kind: 'destination', system: 'splunkHec' }, 16)} splunk hec</span
+          ><GlyphMark glyph={mapGlyph({ kind: 'destination', system: 'splunkHec' })} size={16} /> splunk
+          hec</span
         >
         <span class="legend-item"
-          >{@html shapeGlyph({ kind: 'destination', system: 'http' }, 16)} http</span
+          ><GlyphMark glyph={mapGlyph({ kind: 'destination', system: 'http' })} size={16} /> http</span
         >
         <span class="legend-item"
-          >{@html shapeGlyph({ kind: 'destination', system: 's3' }, 16)} object store: s3, sqs/s3, gcs,
-          azure blob</span
+          ><GlyphMark glyph={mapGlyph({ kind: 'destination', system: 's3' })} size={16} /> object store:
+          s3, sqs/s3, gcs, azure blob</span
         >
         <span class="legend-item"
-          >{@html shapeGlyph({ kind: 'destination', system: 'iceberg' }, 16)} iceberg</span
+          ><GlyphMark glyph={mapGlyph({ kind: 'destination', system: 'iceberg' })} size={16} /> iceberg</span
         >
         <span class="legend-item"
-          >{@html shapeGlyph({ kind: 'destination', system: 'delta' }, 16)} delta</span
+          ><GlyphMark glyph={mapGlyph({ kind: 'destination', system: 'delta' })} size={16} /> delta</span
         >
         <span class="legend-item"
-          >{@html shapeGlyph({ kind: 'source', system: 'metrics' }, 16)} smeltr's own metrics</span
+          ><GlyphMark glyph={mapGlyph({ kind: 'source', system: 'metrics' })} size={16} /> smeltr's own
+          metrics</span
         >
         <span class="legend-item"
-          >{@html shapeGlyph({ kind: 'source', system: 'logs' }, 16)} smeltr's own logs</span
+          ><GlyphMark glyph={mapGlyph({ kind: 'source', system: 'logs' })} size={16} /> smeltr's own logs</span
         >
-        <span class="legend-item">{@html shapeGlyph({ kind: 'pipeline' }, 16)} pipeline</span>
+        <span class="legend-item"
+          ><GlyphMark glyph={mapGlyph({ kind: 'pipeline' })} size={16} /> pipeline</span
+        >
         <span class="legend-item"
           ><StateMark state="warning" /><StateMark state="error" /> a warning names it</span
         >
@@ -1063,7 +1063,9 @@
                           .nodeW}px; height: {NODE_H}px"
                       >
                         <span class="node-head">
-                          <span class="node-shape">{@html shapeGlyph(p.node, 14)}</span>
+                          <span class="node-shape"
+                            ><GlyphMark glyph={mapGlyph(p.node)} size={14} /></span
+                          >
                           <span class="node-label ellipsis">{p.node.name}</span>
                           {#if mark}<StateMark state={mark} />{/if}
                         </span>

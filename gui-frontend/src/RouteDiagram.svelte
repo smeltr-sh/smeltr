@@ -3,7 +3,8 @@
   edges sized by how many records traveled them.
 -->
 <script lang="ts">
-  import SampleIcon from './SampleIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import { count } from './time';
   import type { RoutePreviewResult } from './api';
   import type { RouteCounts } from './routeCounts';
@@ -224,7 +225,7 @@
     {#each allNodes as n (n.key)}
       <div class="node" class:warn={n.warn} style="left: {n.x}px; top: {n.y}px">
         <div class="node-label">
-          {#if n === sampleNode}<SampleIcon />{/if}{n.label}
+          {#if n === sampleNode}<GlyphMark glyph={ICONS.sample} size={16} />{/if}{n.label}
         </div>
         <div class="node-sub mono">{n.sub}</div>
         {#if n.kind}<div class="node-kind uppercase-label">{n.kind}</div>{/if}

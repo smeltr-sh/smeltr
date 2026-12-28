@@ -44,7 +44,8 @@
   import SectionShell from './SectionShell.svelte';
   import SecondaryTabs from './SecondaryTabs.svelte';
   import PageHeader from './PageHeader.svelte';
-  import PencilIcon from './PencilIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import { ask } from './Confirm.svelte';
   import { deployAsking } from './deployAnyway';
   import Help from './Help.svelte';
@@ -438,7 +439,7 @@
                   aria-label="Rename this change"
                   title="Rename"
                 >
-                  <PencilIcon />
+                  <GlyphMark glyph={ICONS.edit} />
                 </button>
               </Locked>
             {/snippet}

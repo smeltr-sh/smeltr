@@ -129,7 +129,8 @@
   import { RECOMPUTE_MS } from './FindBox.svelte';
   import SampleMenu from './SampleMenu.svelte';
   import { SampleChoices, recordsOf } from './sampleChoices.svelte';
-  import PencilIcon from './PencilIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import { freeName } from './ids';
   import {
     announcePipelineNames,
@@ -1602,7 +1603,7 @@
         />
         {#if !readOnly}
           <label class="edit-name" for="pipeline-name" title="Edit pipeline name"
-            ><PencilIcon /></label
+            ><GlyphMark glyph={ICONS.edit} /></label
           >
         {/if}
         {#if changedOnBranch}<span class="changed-badge">changed on this branch</span>{/if}
