@@ -16,12 +16,11 @@ use regex_syntax::hir::{self, HirKind};
 
 use crate::format::grok_pattern::{self, GrokError, Holds};
 use crate::plan::config::{GrokConfig, GrokPatterns};
+use crate::regex_cache::{CachedRegex, captures_bytes};
 
 #[derive(Debug)]
 pub struct Matcher {
-    set: RegexSet,
-    /// Each candidate's head: the whole pattern, or everything before a trailing greedy capture.
-    patterns: Vec<Regex>,
+    regexes: CachedRegex<Regexes>,
     /// Per candidate, the name of a trailing greedy capture the head leaves off. Its value is whatever follows
     /// the head's match. The regex engine finds the same captures either way: the capture accepts every suffix,
     /// so the head's captures under the whole pattern are the head's own leftmost-first captures -- but
@@ -31,6 +30,14 @@ pub struct Matcher {
     /// What each capture holds: its pattern's type where every candidate that captures it gives it the same one, else
     /// text.
     holds: HashMap<String, Holds>,
+}
+
+/// What a matcher matches a row with.
+#[derive(Clone, Debug)]
+struct Regexes {
+    set: RegexSet,
+    /// Each candidate's head: the whole pattern, or everything before a trailing greedy capture.
+    patterns: Vec<Regex>,
 }
 
 /// Which part of a candidate holds a named capture.
@@ -197,8 +204,7 @@ impl Matcher {
             .build()
             .map_err(|e| GrokError(format!("pattern set failed to compile: {e}")))?;
         Ok(Matcher {
-            set,
-            patterns,
+            regexes: CachedRegex::new(Regexes { set, patterns }),
             tails,
             holds,
         })
@@ -228,7 +234,7 @@ impl Matcher {
     /// top-level text never names, so this reads the compiled regexes rather than the pattern strings.
     pub(crate) fn capture_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = Vec::new();
-        for (pattern, tail) in self.patterns.iter().zip(&self.tails) {
+        for (pattern, tail) in self.regexes.compiled().patterns.iter().zip(&self.tails) {
             for name in pattern.capture_names().flatten().chain(tail.as_deref()) {
                 if !names.contains(&name) {
                     names.push(name);
@@ -247,13 +253,15 @@ impl Matcher {
     /// The first candidate (declared order) that matches `text`, with its captures, or `None`. One pattern needs no
     /// set pass: its own capture search already answers whether it matches.
     pub(crate) fn match_row<'t>(&self, text: &'t str) -> Option<Matched<'_, 't>> {
-        let pattern = if self.patterns.len() == 1 {
-            0
-        } else {
-            let hits = self.set.matches(text);
-            (0..self.patterns.len()).find(|i| hits.matched(*i))?
-        };
-        let caps = self.patterns[pattern].captures(text)?;
+        let (pattern, caps) = self.regexes.matching(|Regexes { set, patterns }| {
+            let pattern = match patterns.len() {
+                1 => Some(0),
+                _ => set.matches(text).iter().next(),
+            };
+            let found = pattern.and_then(|pattern| Some((pattern, patterns[pattern].captures(text)?)));
+            let allocated = found.as_ref().map_or(0, |(_, caps)| captures_bytes(caps));
+            (found, allocated)
+        })?;
         let tail = self.tails[pattern].as_deref().map(|name| {
             let end = caps.get(0).expect("group 0 is the whole match").end();
             (name, &text[end..])
@@ -263,7 +271,7 @@ impl Matcher {
 
     /// How many candidate patterns there are.
     pub(crate) fn pattern_count(&self) -> usize {
-        self.patterns.len()
+        self.regexes.compiled().patterns.len()
     }
 
     /// Where candidate `pattern` keeps the capture `name`, if it captures it.
@@ -271,7 +279,7 @@ impl Matcher {
         if self.tails[pattern].as_deref() == Some(name) {
             return Some(Group::Tail);
         }
-        self.patterns[pattern]
+        self.regexes.compiled().patterns[pattern]
             .capture_names()
             .position(|n| n == Some(name))
             .map(Group::Capture)

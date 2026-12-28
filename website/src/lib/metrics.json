@@ -452,7 +452,7 @@
     "name": "smeltr_regex_memory_bytes",
     "kind": "gauge",
     "labels": [],
-    "what": "Bytes used now by the compiled regexes in pipelines, routes and lookup tables, and by the caches of lookup tables. The other caches are not measured. The `regexes` part of smeltr_memory_part_bytes is what the worker sets aside for all of them."
+    "what": "Bytes used now by the compiled regexes in pipelines, routes and lookup tables, and by the caches that the transform threads have filled for them. The `regexes` part of smeltr_memory_part_bytes is what the worker sets aside for all of them."
   },
   {
     "group": "Memory",

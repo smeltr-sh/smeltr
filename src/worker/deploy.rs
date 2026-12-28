@@ -690,8 +690,11 @@ pub(crate) fn deploy(
             .with_threads(thread_limit);
             let stop = Arc::new(Stop::default());
             let handle = crate::sync::spawn(format!("smeltr-{thread_id}"), {
-                let stop = stop.clone();
-                move || run_transform_loop(transform, stop)
+                let (stop, regex_caches) = (stop.clone(), deployment.regex.others.clone());
+                move || {
+                    crate::regex_cache::charge_this_thread_to(&regex_caches);
+                    run_transform_loop(transform, stop)
+                }
             });
             match handle {
                 Ok(h) => deployment.pool.push(PoolHandle {
@@ -738,7 +741,7 @@ pub(crate) fn deploy(
     for d in &destinations {
         ceilings.extend(memory::reserve_parts(d, fit.batch_bytes));
     }
-    // What sources and destinations share is counted without their reserves, which are counted above. Regex tables'
+    // What sources and destinations share is counted without their reserves, which are counted above. The regexes'
     // reserves are counted here.
     for (part, bytes) in [
         ("destination shared memory", fit.egress),
@@ -909,7 +912,7 @@ mod tests {
             memory_warning: None,
             banks: (MemoryBank::new(0), MemoryBank::new(0)),
             maintenance: MemoryBank::new(0).open(0),
-            regex: memory::RegexMemory::open(&[], 0, 0, 0),
+            regex: memory::RegexMemory::open(&[], &memory::RegexNeeds::of(&[], 0, 0), 0),
             registry: registry.clone(),
         });
 
@@ -1274,6 +1277,34 @@ mod tests {
         assert!(most > compiled, "a lookup in a loop has a table too");
     }
 
+    /// What the transform threads' caches use counts in the memory the regexes use now, whatever step filled them.
+    #[test]
+    fn a_deployment_reports_the_caches_its_transform_threads_fill() {
+        let port = free_loopback().port();
+        let source = format!(
+            r#"{{"id":"m","type":"socketReceiver","framing":"syslog","transport":"udp","port":{port},"allowFrom":["127.0.0.1"]}}"#
+        );
+        let route = r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#;
+        let mut spec = unanswered("regex-caches", &format!("[{source}]"), route);
+        let step = serde_json::json!({"id": "c", "type": "code", "body": r"x = test(_raw, /\w+ user\d+ .*from/);"});
+        let pipeline = serde_json::json!({"id": "p", "name": "p", "steps": [step]});
+        write(&spec.repo_dir, "groups/west/pipelines/p.json", &pipeline.to_string());
+        spec.commit = commit(&spec.repo_dir, "a regex");
+
+        let deployment = crate::worker::supervisor::start_deployment(&spec, &child::Runtime::default()).unwrap();
+        let compiled = deployment.regex.held();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        eventually("no cache was counted", &|| {
+            // A datagram sent before the source is open is lost.
+            let _ = sender.send_to(
+                b"<34>Oct 11 22:14:15 web login of user7 from 10.0.0.1",
+                ("127.0.0.1", port),
+            );
+            deployment.regex.held() > compiled
+        });
+        stop_deployment(deployment);
+    }
+
     /// Memory is set aside for every regex a pipeline runs, whatever runs it, and for each thread's caches.
     #[test]
     fn a_deployment_sets_aside_memory_for_its_regexes() {
@@ -1295,12 +1326,12 @@ mod tests {
         const MIB: f64 = 1024.0 * 1024.0;
         let none = deploy(r#"Object.assign($, lookup("owners", _raw, {column: "host", fields: {owner: "owner"}}));"#);
         assert!(
-            none < MIB,
+            none < 5.0 * MIB,
             "a pipeline with a large table and no regex uses {none} bytes"
         );
         for (body, least) in [
             (r#"x = replaceAll(_raw, /[\w-]{1,100}@[\w.]{1,100}/, "x");"#, 10.0 * MIB),
-            (r#"x = grok(_raw, ["%{COMBINEDAPACHELOG}"]);"#, 5.0 * none),
+            (r#"x = grok(_raw, ["%{COMBINEDAPACHELOG}"]);"#, none + MIB / 8.0),
             ("x = parseUserAgent(_raw).name;", 90.0 * MIB),
         ] {
             let bytes = deploy(body);

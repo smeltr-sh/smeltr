@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread::ThreadId;
 
 use ipnetwork::IpNetwork;
-use regex::{Regex, RegexSet, RegexSetBuilder, SetMatches};
+use regex::{Regex, RegexSet, RegexSetBuilder};
 
 use crate::config_file::LookupPath;
 use crate::core::batch::Batch;
@@ -31,11 +31,12 @@ use crate::core::id::SlotId;
 use crate::format::csv_scan;
 use crate::format::spread::sniff_scalar;
 use crate::format::tag::{Suggestion, Tag};
-use crate::memory_bank::{MemoryAccount, MemoryGrant};
+use crate::memory_bank::MemoryAccount;
 use crate::ops::convert::{parse_bool, parse_f64, parse_i64};
 use crate::ops::timeparse;
 use crate::plan::compile::Output;
 use crate::plan::config::{MatchKind, Multiplicity, TimeSource};
+use crate::regex_cache::{CachedRegex, ThreadCaches};
 use crate::sync::Mutex;
 
 #[derive(Debug)]
@@ -616,8 +617,10 @@ impl<'a> View<'a> {
                 }
             }
             MatchKind::Regex => {
-                let regex = self.regex.as_ref().expect("a regex table has its set");
-                let matches = regex.matches(key);
+                let RegexInUse { regexes, caches } = self.regex.as_ref().expect("a regex table has its set");
+                let mut caches = caches.as_ref().map(|caches| caches.lock());
+                // The answer has a flag for each pattern.
+                let matches = regexes.matching_with(caches.as_deref_mut(), |set| (set.matches(key), set.len()));
                 match multiplicity {
                     Multiplicity::All => out.extend(matches.iter()),
                     Multiplicity::First => out.extend(matches.iter().next()),
@@ -628,7 +631,7 @@ impl<'a> View<'a> {
                     Multiplicity::Best => out.extend(
                         matches
                             .iter()
-                            .max_by_key(|&i| (regex.table.regexes.patterns()[i].len(), std::cmp::Reverse(i))),
+                            .max_by_key(|&i| (regexes.compiled().patterns()[i].len(), std::cmp::Reverse(i))),
                     ),
                 }
             }
@@ -742,34 +745,30 @@ const MOST_REGEX_CACHE_BYTES: usize = 2 * REGEX_CACHE_BYTES;
 /// at up to 7 on six kinds of pattern, in tables of 1 to 1,000 patterns.
 const CACHE_PER_COMPILED_BYTE: usize = 8;
 
+/// The most one thread's caches are counted at, for regexes that use `compiled` bytes.
+pub(crate) fn most_cache_bytes(compiled: usize) -> usize {
+    (compiled.saturating_mul(CACHE_PER_COMPILED_BYTE)).min(MOST_REGEX_CACHE_BYTES)
+}
+
 /// A line of text like those a pipeline looks up.
 const USUAL_KEY: &str = "2026-01-01T00:00:00Z web-1 GET /index.html from 10.0.0.1 took 25 ms";
 
-/// A regex table's patterns, and the set each transform thread matches them with. What the threads' caches use is
-/// charged to a memory account. A thread with no room for more empties its own cache and starts again.
+/// A regex table's patterns. What the caches of the transform threads use is charged to a memory account of the
+/// table's own. A thread with no room for more empties its own cache and starts again.
 #[derive(Debug)]
 pub(crate) struct RegexTable {
     /// The bytes the compiled patterns use, whatever is matched.
     pub(crate) compiled: usize,
-    regexes: RegexSet,
+    regexes: CachedRegex<RegexSet>,
     /// None in a preview, whose caches have no limit.
     account: OnceLock<Arc<MemoryAccount>>,
-    /// The `regex` crate keeps a cache in each set for each thread that matches with it. So a thread has a set of its
-    /// own, and replacing it frees all that the thread's cache uses.
-    threads: Mutex<HashMap<ThreadId, Arc<Mutex<ThreadSet>>>>,
-}
-
-/// One thread's set, and what its cache is charged.
-#[derive(Debug)]
-struct ThreadSet {
-    regexes: RegexSet,
-    charged: Option<MemoryGrant>,
+    threads: Mutex<HashMap<ThreadId, Arc<Mutex<ThreadCaches>>>>,
 }
 
 /// A regex table while a thread looks up one batch.
 struct RegexInUse<'a> {
-    table: &'a RegexTable,
-    set: Arc<Mutex<ThreadSet>>,
+    regexes: &'a CachedRegex<RegexSet>,
+    caches: Option<Arc<Mutex<ThreadCaches>>>,
 }
 
 impl RegexTable {
@@ -785,22 +784,17 @@ impl RegexTable {
     pub(crate) fn new(regexes: RegexSet, compiled: usize) -> RegexTable {
         RegexTable {
             compiled,
-            regexes,
+            regexes: CachedRegex::new(regexes),
             account: OnceLock::new(),
             threads: Mutex::default(),
         }
     }
 
-    /// The most one thread's cache is counted at.
-    pub(crate) fn cache_most(&self) -> usize {
-        (self.compiled.saturating_mul(CACHE_PER_COMPILED_BYTE)).min(MOST_REGEX_CACHE_BYTES)
-    }
-
-    /// Measures what a thread's cache uses after its first key. With less room, a thread would build its cache again
-    /// for every key.
+    /// Measures what a thread's copy of the patterns uses after its first key. With less room, a thread would build its
+    /// cache again for every key.
     pub(crate) fn cache_least(&self) -> usize {
-        let regexes = self.regexes.clone();
         let before = thread_allocated_bytes();
+        let regexes = self.regexes.compiled().clone();
         // Every length, because the `regex` crate builds no cache for a key too long or too short to match.
         for end in 0..=USUAL_KEY.len() {
             regexes.is_match(&USUAL_KEY[..end]);
@@ -814,41 +808,17 @@ impl RegexTable {
         assert!(first, "a regex table is charged to one account");
     }
 
-    /// The table with this thread's set.
+    /// The table's patterns, with this thread's caches.
     fn in_use(&self) -> RegexInUse<'_> {
-        let mut threads = self.threads.lock();
-        let set = threads.entry(std::thread::current().id()).or_insert_with(|| {
-            Arc::new(Mutex::new(ThreadSet {
-                // A clone shares the compiled patterns and none of the caches.
-                regexes: self.regexes.clone(),
-                charged: self.account.get().map(|account| account.grant()),
-            }))
+        let caches = self.account.get().map(|account| {
+            let mut threads = self.threads.lock();
+            let caches = threads.entry(std::thread::current().id());
+            (caches.or_insert_with(|| Arc::new(Mutex::new(ThreadCaches::charged_to(account))))).clone()
         });
         RegexInUse {
-            table: self,
-            set: set.clone(),
+            regexes: &self.regexes,
+            caches,
         }
-    }
-}
-
-impl RegexInUse<'_> {
-    /// The patterns `key` matches. What this adds to the thread's cache is charged, and the cache is emptied when there
-    /// is no room for it.
-    fn matches(&self, key: &str) -> SetMatches {
-        let ThreadSet { regexes, charged } = &mut *self.set.lock();
-        let before = thread_allocated_bytes();
-        let matches = regexes.matches(key);
-        // One flag for each pattern, freed by the caller.
-        let answer = regexes.len().cast_signed();
-        let grew = thread_allocated_bytes() - before - answer;
-        if let Some(charged) = charged
-            && grew != 0
-            && charged.resize(charged.bytes().saturating_add_signed(grew)).is_err()
-        {
-            *regexes = self.table.regexes.clone();
-            drop(charged.split(charged.bytes()));
-        }
-        matches
     }
 }
 
@@ -1813,22 +1783,24 @@ mod tests {
         assert!(compiled > 1 << 20, "a thousand patterns compile to {compiled} bytes");
         let account = crate::memory_bank::ample();
         table.regex.as_ref().unwrap().charge_to(&account);
+        // What this thread charges, less what its copy of the patterns is charged before it matches.
         let grew = |table: &RowTable| {
-            // Gives the thread its set, which is not counted: only its cache is.
             drop(table.view());
+            let copied = account.held();
             let before = thread_allocated_bytes();
             match_200_keys(table, || ());
-            usize::try_from(thread_allocated_bytes() - before).unwrap()
+            let grew = usize::try_from(thread_allocated_bytes() - before).unwrap();
+            assert_eq!(account.held() - copied, grew);
+            grew
         };
         let first = grew(&table);
         assert!(first > 1 << 20, "the cache holds {first} bytes");
-        assert_eq!(account.held(), first);
         let second = std::thread::scope(|s| s.spawn(|| grew(&table)).join().unwrap());
         assert!(
             second > 1 << 20,
             "a second thread has a cache of its own: {second} bytes"
         );
-        assert_eq!(account.held(), first + second);
+        assert!(account.held() >= first + second);
         drop(table);
         assert_eq!(account.held(), 0);
     }

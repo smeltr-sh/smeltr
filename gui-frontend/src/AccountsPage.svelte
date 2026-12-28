@@ -12,6 +12,7 @@
   import SearchBox from './SearchBox.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { reported, unreported } from './errors.svelte';
+  import { Load } from './load.svelte';
   import InlineError from './InlineError.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
@@ -58,7 +59,7 @@
   ];
 
   let accounts = $state<AccountDto[]>([]);
-  let loading = $state(true);
+  const pageLoad = new Load();
 
   let open = $state<string | null>(null);
   let creating = $state(false);
@@ -146,13 +147,9 @@
   );
 
   async function refresh() {
-    try {
+    await pageLoad.run(async () => {
       accounts = await listAccounts();
-    } catch (e) {
-      reported(e);
-    } finally {
-      loading = false;
-    }
+    });
   }
 
   // Read each time Accounts opens, so someone who signed in since shows without a reload. The roles
@@ -653,8 +650,10 @@
     {/if}
   {:else}
     {#if message}<p class="message" role="status">{message}</p>{/if}
-    {#if loading}
+    {#if pageLoad.loading && accounts.length === 0}
       <p>Reading the roster…</p>
+    {:else if pageLoad.loadFailed && accounts.length === 0}
+      <!-- The error bar says why. -->
     {:else}
       <div class="tools">
         <span class="dim">Sign-in</span>
