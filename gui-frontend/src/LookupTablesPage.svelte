@@ -11,23 +11,18 @@
 -->
 <script lang="ts">
   import RowMenu from './RowMenu.svelte';
-  import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
+  import type { MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
   import Button from './Button.svelte';
   import { unreported } from './errors.svelte';
   import Connections from './Connections.svelte';
   import EditInShared from './EditInShared.svelte';
   import Locked from './Locked.svelte';
-  import UnreadableFiles from './UnreadableFiles.svelte';
   import { count } from './time';
   import { SvelteMap } from 'svelte/reactivity';
-  import SectionShell from './SectionShell.svelte';
-  import PageHeader from './PageHeader.svelte';
   import Help from './Help.svelte';
-  import SaveBar from './SaveBar.svelte';
+  import SectionPage from './SectionPage.svelte';
   import SecondaryTabs from './SecondaryTabs.svelte';
-  import SaveConflictPanel from './SaveConflict.svelte';
-  import HeldEdit from './HeldEdit.svelte';
   import LookupGrid from './LookupGrid.svelte';
   import MmdbFields from './MmdbFields.svelte';
   import SortButton from './SortButton.svelte';
@@ -36,7 +31,6 @@
   import { SectionEditor } from './sectionEditor.svelte';
   import { provideValidation } from './validation.svelte';
   import InlineError from './InlineError.svelte';
-  import JsonEditPage from './JsonEditPage.svelte';
   import { RESOURCES_TABS } from './nav';
   import { parseCsv, serializeCsv, stepsReading, withGuesses } from './lookups';
   import {
@@ -358,280 +352,235 @@
   </table>
 {/snippet}
 
-{#if showJson && editor.loaded}
-  <JsonEditPage
-    title="Edit JSON — Lookup Tables"
-    initialText={JSON.stringify(tables, null, 2)}
-    backHash="#/build/lookups"
-    onSave={(text) => editor.saveFromJson(text)}
-  />
-{:else}
-  <SectionShell>
-    {#if editor.loading}
-      <p class="dim">Loading…</p>
-    {:else if !editor.loadFailed}
-      <PageHeader title="Lookup Tables">
-        {#snippet help()}
-          A pipeline's Lookup step names a table by its id and reads values from the row that
-          matches a record's key.
-        {/snippet}
-      </PageHeader>
-      <SecondaryTabs tabs={RESOURCES_TABS} active="#/build/lookups" ariaLabel="Resources" />
+<SectionPage
+  title="Lookup Tables"
+  tabs={{ label: 'Resources', links: RESOURCES_TABS }}
+  hash="#/build/lookups"
+  {editor}
+  json={showJson && { value: tables, save: (text) => editor.saveFromJson(text) }}
+  bind:moving
+  bind:areas
+  dirty={isDirty}
+  {load}
+  {save}
+>
+  {#snippet help()}
+    A pipeline's Lookup step names a table by its id and reads values from the row that matches a
+    record's key.
+  {/snippet}
 
-      <UnreadableFiles problems={editor.bundleProblems} onchanged={load} />
-
-      {#if editor.moved}
-        <HeldEdit
-          what="lookup tables"
-          rows={editor.moved.rows}
-          onrestore={() => editor.restoreHeld()}
-          ondiscard={() => editor.dropHeld()}
-        />
+  <div class="layout lookups">
+    <aside class="list">
+      <div class="band">{inShared ? 'shared/' : 'this group'}</div>
+      {#each tables as t, i (i)}
+        <button type="button" class="item" class:on={i === sel} onclick={() => (sel = i)}>
+          {@render item(t, JSON.stringify(t) !== JSON.stringify(savedTables[i]) || rowsEdited(t))}
+        </button>
+      {/each}
+      {#if tables.length === 0}<p class="dim item">
+          {inShared ? 'No shared tables yet.' : "No tables of this group's own yet."}
+        </p>{/if}
+      {#if sharedTables.length > 0}
+        <div class="band">from shared/</div>
+        {#each sharedTables as t (t.id)}
+          <div class="item">
+            {@render item(t, false, true)}
+            <EditInShared hash="#/build/lookups" />
+          </div>
+        {/each}
       {/if}
-
-      {#if editor.conflict}
-        <SaveConflictPanel
-          conflict={editor.conflict}
-          onDiscard={() => location.reload()}
-          onRetry={() => save()}
-        />
+      {#if !readOnly}
+        <div class="list-foot">
+          <button type="button" class="primary" onclick={() => (adding = { draft: null })}
+            >+ Add table</button
+          >
+          <button type="button" onclick={() => (location.hash = '#/build/lookups/json')}>
+            Edit JSON&hellip;
+          </button>
+        </div>
       {/if}
+    </aside>
 
-      <div class="layout lookups">
-        <aside class="list">
-          <div class="band">{inShared ? 'shared/' : 'this group'}</div>
-          {#each tables as t, i (i)}
-            <button type="button" class="item" class:on={i === sel} onclick={() => (sel = i)}>
-              {@render item(
-                t,
-                JSON.stringify(t) !== JSON.stringify(savedTables[i]) || rowsEdited(t),
-              )}
-            </button>
-          {/each}
-          {#if tables.length === 0}<p class="dim item">
-              {inShared ? 'No shared tables yet.' : "No tables of this group's own yet."}
-            </p>{/if}
-          {#if sharedTables.length > 0}
-            <div class="band">from shared/</div>
-            {#each sharedTables as t (t.id)}
-              <div class="item">
-                {@render item(t, false, true)}
-                <EditInShared hash="#/build/lookups" />
-              </div>
-            {/each}
-          {/if}
+    <section class="detail">
+      {#if table}
+        {@const t = table}
+        <Connections kind="lookupTable" id={t.id} />
+        <div class="bar">
+          <input class="id" aria-label="table id" bind:value={t.id} disabled={readOnly} />
+          <select
+            disabled={readOnly}
+            aria-label="kind"
+            value={t.type}
+            onchange={(e) => setType(sel, e.currentTarget.value as 'csv' | 'inline' | 'mmdb')}
+          >
+            <option value="inline">Built by hand</option>
+            <option value="csv">CSV file</option>
+            <option value="mmdb">MaxMind DB (MMDB) file</option>
+          </select>
+          <span class="grow"></span>
           {#if !readOnly}
-            <div class="list-foot">
-              <button type="button" class="primary" onclick={() => (adding = { draft: null })}
-                >+ Add table</button
-              >
-              <button type="button" onclick={() => (location.hash = '#/build/lookups/json')}>
-                Edit JSON&hellip;
-              </button>
-            </div>
-          {/if}
-        </aside>
-
-        <section class="detail">
-          {#if table}
-            {@const t = table}
-            <Connections kind="lookupTable" id={t.id} />
-            <div class="bar">
-              <input class="id" aria-label="table id" bind:value={t.id} disabled={readOnly} />
-              <select
-                disabled={readOnly}
-                aria-label="kind"
-                value={t.type}
-                onchange={(e) => setType(sel, e.currentTarget.value as 'csv' | 'inline' | 'mmdb')}
-              >
-                <option value="inline">Built by hand</option>
-                <option value="csv">CSV file</option>
-                <option value="mmdb">MaxMind DB (MMDB) file</option>
-              </select>
-              <span class="grow"></span>
-              {#if !readOnly}
-                <RowMenu label="More actions for {t.id || 'unnamed'}">
-                  {#if areas.length > 1 && t.id}
-                    <button
-                      type="button"
-                      class="pick"
-                      onclick={() => (moving = { part: 'lookupTable', id: t.id })}
-                      >Move to&hellip;</button
-                    >
-                  {/if}
-                  <button type="button" class="pick remove" onclick={() => removeTable(sel)}
-                    >Remove</button
-                  >
-                </RowMenu>
-              {/if}
-            </div>
-            <div class="tabs">
-              <SecondaryTabs
-                {tabs}
-                active={shownTab}
-                onselect={(t) => (tab = t)}
-                ariaLabel="Table"
-              />
-            </div>
-
-            {@const cells =
-              t.type === 'inline' ? t : grid && !grid.error ? grid : { headers: [], rows: [] }}
-            {#if shownTab === 'Overview' && t.type === 'mmdb'}
-              {#if !t.path}
-                <p class="dim">No file uploaded yet. Upload one under File.</p>
-              {:else if mmdb?.error}
-                <InlineError message={mmdb.error} />
-              {:else if !mmdb?.facts}
-                <p class="dim">Reading the file&hellip;</p>
-              {:else}
-                {@render facts(MMDB_FACTS, [mmdbFacts])}
-                <form class="bar" onsubmit={(e) => lookUp(e, t.path)}>
-                  <input aria-label="IP address" placeholder="Try an IP" bind:value={ip} />
-                  <Button type="submit" disabled={!ip.trim() ? 'Enter an IP address first.' : ''}
-                    >Look up</Button
-                  >
-                </form>
-                {#if probe && probe.path === t.path}
-                  {#if probe.error}
-                    <InlineError message={probe.error} />
-                  {:else if probe.record === null}
-                    <p>No record for <code>{probe.ip}</code>.</p>
-                  {:else}
-                    <pre>{JSON.stringify(probe.record, null, 2)}</pre>
-                  {/if}
-                {/if}
-              {/if}
-            {:else if shownTab === 'Fields' && t.type === 'mmdb'}
-              <MmdbFields table={t} bind:fields={t.fields} {readOnly} />
-            {:else if shownTab === 'Rows'}
-              {#if t.type === 'csv' && !grid}
-                <p class="dim">Reading the file&hellip;</p>
-              {:else if grid?.error}
-                <InlineError message={grid.error} />
-              {:else}
-                {#key t}
-                  <LookupGrid
-                    bind:headers={cells.headers}
-                    bind:rows={cells.rows}
-                    bind:fields={t.fields}
-                    onedit={() => {
-                      if (grid) grid.edited = true;
-                      cellEdits++;
-                    }}
-                  />
-                {/key}
-              {/if}
-            {:else if shownTab === 'Used by'}
-              {@const readers = stepsReading(pipelines, t.id)}
-              {#if readers.length === 0}
-                <p class="dim">No step in this group's pipelines reads this table.</p>
-              {:else}
-                {@render facts(
-                  ['pipeline › step', 'input', 'key', 'reads → writes'],
-                  readers,
-                  readersSort,
-                )}
-              {/if}
-            {:else if t.type !== 'inline'}
-              {#if !readOnly}
-                <Locked refusedInDemo
-                  ><label class="bar">
-                    {t.type === 'csv' ? 'CSV file' : 'MMDB file'}
-                    <Help label={t.type === 'csv' ? 'CSV file' : 'MMDB file'}>
-                      Choosing a file uploads it and commits it to the branch at once; Discard does
-                      not undo it.
-                    </Help>
-                    <input
-                      type="file"
-                      accept={t.type === 'csv' ? '.csv,.tsv,text/csv' : '.mmdb'}
-                      disabled={uploading}
-                      onchange={(e) => {
-                        const f = e.currentTarget.files?.[0];
-                        if (f) void uploadFile(t, f);
-                      }}
-                    />
-                  </label></Locked
+            <RowMenu label="More actions for {t.id || 'unnamed'}">
+              {#if areas.length > 1 && t.id}
+                <button
+                  type="button"
+                  class="pick"
+                  onclick={() => (moving = { part: 'lookupTable', id: t.id })}
+                  >Move to&hellip;</button
                 >
               {/if}
-              {#if uploading}<p class="dim">uploading&hellip;</p>{/if}
-              <InlineError message={uploadError} />
-              <!-- The upload's path is the server's storage layout, not an
-                   operator's choice, so it is not shown or editable. -->
-              <p class="dim">
-                {#if t.path}
-                  Uploaded &mdash; <strong>{fileNameOf(t.path)}</strong>, already committed to the
-                  branch.
-                {:else}
-                  No file uploaded yet.
-                {/if}
-              </p>
-              {#if t.type === 'csv'}
-                <label class="bar">
-                  delimiter
-                  <input
-                    type="text"
-                    maxlength="1"
-                    size="2"
-                    bind:value={t.delimiter}
-                    disabled={readOnly}
-                  />
-                </label>
+              <button type="button" class="pick remove" onclick={() => removeTable(sel)}
+                >Remove</button
+              >
+            </RowMenu>
+          {/if}
+        </div>
+        <div class="tabs">
+          <SecondaryTabs {tabs} active={shownTab} onselect={(t) => (tab = t)} ariaLabel="Table" />
+        </div>
+
+        {@const cells =
+          t.type === 'inline' ? t : grid && !grid.error ? grid : { headers: [], rows: [] }}
+        {#if shownTab === 'Overview' && t.type === 'mmdb'}
+          {#if !t.path}
+            <p class="dim">No file uploaded yet. Upload one under File.</p>
+          {:else if mmdb?.error}
+            <InlineError message={mmdb.error} />
+          {:else if !mmdb?.facts}
+            <p class="dim">Reading the file&hellip;</p>
+          {:else}
+            {@render facts(MMDB_FACTS, [mmdbFacts])}
+            <form class="bar" onsubmit={(e) => lookUp(e, t.path)}>
+              <input aria-label="IP address" placeholder="Try an IP" bind:value={ip} />
+              <Button type="submit" disabled={!ip.trim() ? 'Enter an IP address first.' : ''}
+                >Look up</Button
+              >
+            </form>
+            {#if probe && probe.path === t.path}
+              {#if probe.error}
+                <InlineError message={probe.error} />
+              {:else if probe.record === null}
+                <p>No record for <code>{probe.ip}</code>.</p>
+              {:else}
+                <pre>{JSON.stringify(probe.record, null, 2)}</pre>
               {/if}
             {/if}
           {/if}
-        </section>
-      </div>
-
-      <Dialog
-        open={adding !== null}
-        title={adding?.draft ? `new ${KIND_LABEL[adding.draft.type]} table` : 'add table'}
-        wide
-        oncancel={() => (adding = null)}
-        onback={adding?.draft ? () => adding && (adding.draft = null) : undefined}
-        onsubmit={add}
-      >
-        {#if adding?.draft}
-          {@const draft = adding.draft}
-          <div class="form-body">
-            <Field required label="id" error={idProblem(draft.id, takenIds())}>
-              <input type="text" bind:value={draft.id} />
-            </Field>
-            {#if draft.type === 'csv'}
-              <Field optional label="delimiter">
-                <input type="text" maxlength="1" size="2" bind:value={draft.delimiter} />
-              </Field>
-            {/if}
-          </div>
-        {:else}
-          <TypeCatalog types={KINDS} onpick={(kind) => adding && (adding.draft = blank(kind))} />
-        {/if}
-        {#snippet actions()}
-          <button type="button" onclick={() => (adding = null)}>Cancel</button>
-          {#if adding?.draft}
-            <Button
-              type="submit"
-              class="primary"
-              disabled={idProblem(adding.draft.id, takenIds()) ?? ''}>Add</Button
+        {:else if shownTab === 'Fields' && t.type === 'mmdb'}
+          <MmdbFields table={t} bind:fields={t.fields} {readOnly} />
+        {:else if shownTab === 'Rows'}
+          {#if t.type === 'csv' && !grid}
+            <p class="dim">Reading the file&hellip;</p>
+          {:else if grid?.error}
+            <InlineError message={grid.error} />
+          {:else}
+            {#key t}
+              <LookupGrid
+                bind:headers={cells.headers}
+                bind:rows={cells.rows}
+                bind:fields={t.fields}
+                onedit={() => {
+                  if (grid) grid.edited = true;
+                  cellEdits++;
+                }}
+              />
+            {/key}
+          {/if}
+        {:else if shownTab === 'Used by'}
+          {@const readers = stepsReading(pipelines, t.id)}
+          {#if readers.length === 0}
+            <p class="dim">No step in this group's pipelines reads this table.</p>
+          {:else}
+            {@render facts(
+              ['pipeline › step', 'input', 'key', 'reads → writes'],
+              readers,
+              readersSort,
+            )}
+          {/if}
+        {:else if t.type !== 'inline'}
+          {#if !readOnly}
+            <Locked refusedInDemo
+              ><label class="bar">
+                {t.type === 'csv' ? 'CSV file' : 'MMDB file'}
+                <Help label={t.type === 'csv' ? 'CSV file' : 'MMDB file'}>
+                  Choosing a file uploads it and commits it to the branch at once; Discard does not
+                  undo it.
+                </Help>
+                <input
+                  type="file"
+                  accept={t.type === 'csv' ? '.csv,.tsv,text/csv' : '.mmdb'}
+                  disabled={uploading}
+                  onchange={(e) => {
+                    const f = e.currentTarget.files?.[0];
+                    if (f) void uploadFile(t, f);
+                  }}
+                />
+              </label></Locked
             >
           {/if}
-        {/snippet}
-      </Dialog>
-      <MoveDialog
-        bind:moving
-        bind:areas
-        dirty={isDirty}
-        readAt={editor.readAtCommit}
-        onmoved={() => void load()}
-      />
-      <SaveBar
-        dirty={isDirty}
-        saving={editor.saving}
-        onsave={() => void save()}
-        ondiscard={() => editor.discard()}
-      />
+          {#if uploading}<p class="dim">uploading&hellip;</p>{/if}
+          <InlineError message={uploadError} />
+          <!-- The upload's path is the server's storage layout, not an
+               operator's choice, so it is not shown or editable. -->
+          <p class="dim">
+            {#if t.path}
+              Uploaded &mdash; <strong>{fileNameOf(t.path)}</strong>, already committed to the
+              branch.
+            {:else}
+              No file uploaded yet.
+            {/if}
+          </p>
+          {#if t.type === 'csv'}
+            <label class="bar">
+              delimiter
+              <input
+                type="text"
+                maxlength="1"
+                size="2"
+                bind:value={t.delimiter}
+                disabled={readOnly}
+              />
+            </label>
+          {/if}
+        {/if}
+      {/if}
+    </section>
+  </div>
+
+  <Dialog
+    open={adding !== null}
+    title={adding?.draft ? `new ${KIND_LABEL[adding.draft.type]} table` : 'add table'}
+    wide
+    oncancel={() => (adding = null)}
+    onback={adding?.draft ? () => adding && (adding.draft = null) : undefined}
+    onsubmit={add}
+  >
+    {#if adding?.draft}
+      {@const draft = adding.draft}
+      <div class="form-body">
+        <Field required label="id" error={idProblem(draft.id, takenIds())}>
+          <input type="text" bind:value={draft.id} />
+        </Field>
+        {#if draft.type === 'csv'}
+          <Field optional label="delimiter">
+            <input type="text" maxlength="1" size="2" bind:value={draft.delimiter} />
+          </Field>
+        {/if}
+      </div>
+    {:else}
+      <TypeCatalog types={KINDS} onpick={(kind) => adding && (adding.draft = blank(kind))} />
     {/if}
-  </SectionShell>
-{/if}
+    {#snippet actions()}
+      <button type="button" onclick={() => (adding = null)}>Cancel</button>
+      {#if adding?.draft}
+        <Button
+          type="submit"
+          class="primary"
+          disabled={idProblem(adding.draft.id, takenIds()) ?? ''}>Add</Button
+        >
+      {/if}
+    {/snippet}
+  </Dialog>
+</SectionPage>
 
 <style>
   .layout {

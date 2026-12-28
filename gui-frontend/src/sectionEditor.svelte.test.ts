@@ -61,6 +61,11 @@ describe('SectionEditors', () => {
   /** A file whose save records the commit it is saved at, and succeeds or is refused as `ok` says. */
   function file(name: string, log: string[], ok = true) {
     const f = {
+      what: name,
+      bundleProblems: [],
+      moved: null,
+      restoreHeld: () => {},
+      dropHeld: () => {},
       loading: false,
       loadFailed: false,
       isDirty: true,
