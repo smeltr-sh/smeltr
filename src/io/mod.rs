@@ -690,7 +690,8 @@ pub struct OutgoingRecord<'a> {
     /// Every DLQ down its destination's chain, and how a refusal of this record reaches each. `None` sends it to
     /// every DLQ its destination names, keyed as here.
     salvage_to: Option<&'a [SalvageTarget]>,
-    /// The row in the forms the DLQs down its destination's chain write, but its own.
+    /// The row in the forms the DLQs down its destination's chain write. Its own form can be among them only after a
+    /// destination has refused the row.
     kept: &'a [(Payload, Arc<[u8]>)],
     /// Whose record type this record has. A destination that writes a schema writes the record against it. `None`
     /// for a record built by hand, which such a destination refuses.
