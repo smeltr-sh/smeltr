@@ -397,8 +397,8 @@ fn a_transient_failure_is_re_sent_from_here_not_re_run_upstream() {
 /// smaller refuses its readers sooner, on the same rows.
 #[test]
 fn each_destination_holds_its_own_budget() {
-    let budget = 1_000_000;
-    let big = vec![b'x'; budget / 2];
+    let big = vec![b'x'; 500_000];
+    let budget = 2 * smeltr::io::held_bytes(&[OwnedRecord::from(&OutgoingRecord::new(&big))]);
     let dest = AsyncDestination::new();
     let egress = Egress::start(
         DestId::new(0),
@@ -487,16 +487,16 @@ fn freed_room_wakes_the_pool() {
 /// Sent-but-unacknowledged rows stay charged against the budget.
 #[test]
 fn rows_sent_but_not_acknowledged_still_count_against_the_budget() {
-    // Half the budget each, from the constant itself: this is a test about the budget.
-    let big = vec![b'x'; BUDGET / 2];
+    let big = vec![b'x'; 500_000];
+    let budget = 2 * smeltr::io::held_bytes(&[OwnedRecord::from(&OutgoingRecord::new(&big))]);
     let dest = AsyncDestination::new();
     let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         Duration::from_millis(300),
-        BUDGET,
-        crate::harness::account(BUDGET),
+        budget,
+        crate::harness::account(budget),
         metrics(),
     );
     let mut h = Handle::of(&egress);

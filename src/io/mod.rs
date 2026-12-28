@@ -9,6 +9,7 @@ use std::fmt;
 
 use self::parquet::Columns;
 pub use self::settings::RecordOf;
+use crate::core::buffer::allocated;
 use crate::core::column::DataType;
 use crate::core::id::DestId;
 use crate::plan::config::{OtherKeys, Payload};
@@ -773,24 +774,6 @@ impl<'a> OutgoingRecord<'a> {
         self.key = key;
         self
     }
-
-    /// What this record holds once owned, less what it shares with other records. [`held_bytes`] counts the chunk its
-    /// columns point into and the source forms it kept. Its listed columns are not counted. An identity, a
-    /// placement or a salvage plan is held as long as the record is. A plan names every DLQ down the chain, so a long
-    /// chain can outweigh a small record.
-    fn bytes(&self) -> usize {
-        self.value.len()
-            + self.key.map_or(0, <[u8]>::len)
-            + self.placement.map_or(0, str::len)
-            + self.doc_id.map_or(0, str::len)
-            + self.unfit.as_deref().map_or(0, str::len)
-            + self
-                .salvage_to
-                .unwrap_or_default()
-                .iter()
-                .map(|t| std::mem::size_of::<SalvageTarget>() + t.doc_id.as_ref().map_or(0, String::len))
-                .sum::<usize>()
-    }
 }
 
 /// An [`OutgoingRecord`] held past the batch it borrows from: queued for a destination on another thread, or handed
@@ -886,9 +869,22 @@ impl OwnedRecord {
         })
     }
 
-    /// Everything the record owns, as [`OutgoingRecord::bytes`] counts it.
+    /// What this record holds, less what it shares with other records. [`held_bytes`] counts the chunk its columns point
+    /// into and the source forms it kept. Its listed columns are not counted. An identity, a placement or a salvage
+    /// plan is held as long as the record is. A plan names every DLQ down the chain, so a long chain can outweigh a
+    /// small record.
     fn bytes(&self) -> usize {
-        self.as_outgoing().bytes()
+        let salvage_to = self.salvage_to.as_deref().unwrap_or_default();
+        let salvage_texts = salvage_to.iter().flat_map(|target| [&target.doc_id, &target.placement]);
+        let texts = [&self.placement, &self.doc_id, &self.unfit]
+            .into_iter()
+            .chain(salvage_texts);
+        std::mem::size_of::<OwnedRecord>()
+            + allocated(self.value.capacity())
+            + self.key.as_ref().map_or(0, |key| allocated(key.capacity()))
+            + allocated(std::mem::size_of_val(self.kept.as_slice()))
+            + allocated(std::mem::size_of_val(salvage_to))
+            + texts.flatten().map(|text| allocated(text.capacity())).sum::<usize>()
     }
 
     /// What the record sends: its encoded bytes, or its row of columns.
@@ -948,6 +944,7 @@ impl RowSchemas {
 
 /// What `rows` hold in memory: each row's own bytes, and everything rows share -- a chunk their columns point into, a
 /// source form they kept -- whole and once. One row left in a queue holds all it shares, whoever else let go of it.
+/// Spare room in the list of rows is not counted, so a queue trims its lists.
 pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
     let mut chunks: Vec<&Arc<parquet::Chunk>> = Vec::new();
     // By address: most rows keep forms of their own, so a delivery unit can hold as many as it has rows.
@@ -960,7 +957,8 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
             chunks.push(&c.chunk);
         }
         for (_, form) in &r.kept {
-            kept.insert(form.as_ptr(), form.len());
+            // Shared bytes have two reference counts in front of them.
+            kept.insert(form.as_ptr(), allocated(2 * std::mem::size_of::<usize>() + form.len()));
         }
     }
     rows().map(OwnedRecord::bytes).sum::<usize>()
@@ -1141,6 +1139,41 @@ impl Rejection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `held_bytes` counts all that rows allocate, and at most a quarter more for what the allocator rounds up.
+    #[test]
+    fn rows_are_counted_at_what_they_allocate() {
+        let payload = Payload::source_bytes();
+        let plan = [SalvageTarget {
+            dlq: DestId::new(1),
+            doc_id: Some("identity".repeat(4)),
+            placement: Some("table".repeat(8)),
+            reached: false,
+        }];
+        for length in [0, 1, 100, 200, 500, 2_000, 40_000] {
+            let value = vec![b'x'; length];
+            let before = crate::core::buffer::thread_allocated_bytes();
+            let rows: Vec<OwnedRecord> = (0..100)
+                .map(|_| OwnedRecord {
+                    value: value.clone(),
+                    payload: payload.clone(),
+                    key: Some(vec![b'k'; 40]),
+                    placement: Some("place".repeat(5)),
+                    doc_id: Some("id".repeat(20)),
+                    unfit: Some("why".repeat(10)),
+                    salvage_to: Some(plan.to_vec()),
+                    kept: vec![(payload.clone(), value.as_slice().into())],
+                    ..OwnedRecord::default()
+                })
+                .collect();
+            let allocated = usize::try_from(crate::core::buffer::thread_allocated_bytes() - before).unwrap();
+            let held = held_bytes(&rows);
+            assert!(
+                (allocated..=allocated + allocated / 4).contains(&held),
+                "values of {length} bytes: {held} counted, {allocated} allocated"
+            );
+        }
+    }
 
     #[test]
     fn entra_signs_in_in_the_cloud_a_host_is_in() {
