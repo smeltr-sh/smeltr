@@ -6,6 +6,7 @@
 
 <script lang="ts">
   import { Baseline } from './baseline.svelte';
+  import { Load } from './load.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
@@ -79,8 +80,7 @@
   let sharedHue: number | null = $state(null);
   let workerRows: WorkerRow[] = $state([]);
   let codes = $state<EnrollmentCodeDto[]>([]);
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const pageLoad = new Load();
 
   /** The groups, the workers and their threads: what a worker's state is drawn from. */
   const readRoster = () => Promise.all([listWorkerGroups(true), listWorkers()]);
@@ -92,9 +92,7 @@
   }
 
   async function load() {
-    loading = true;
-    loadFailed = false;
-    try {
+    await pageLoad.run(async () => {
       const [, outstanding, settings] = await Promise.all([
         readRoster().then(adoptRoster),
         listEnrollmentCodes(),
@@ -102,12 +100,7 @@
       ]);
       codes = outstanding.codes;
       if (settings.settings) forgetForm.adopt(settings.settings);
-    } catch (e) {
-      loadFailed = true;
-      reported(e);
-    } finally {
-      loading = false;
-    }
+    });
   }
   // The page stays mounted across its tabs, so opening one is the moment to read the roster again.
   $effect(() => {
@@ -687,9 +680,9 @@
   {#if page === 'workers' && section === 'workers'}
     <section>
       <InlineError message={workerError} />
-      {#if loading}
+      {#if pageLoad.loading}
         <p>Loading…</p>
-      {:else if loadFailed && workerRows.length === 0}
+      {:else if pageLoad.loadFailed && workerRows.length === 0}
         <!-- The error bar says why. -->
       {:else if workerRows.length === 0}
         <p>No worker has ever enrolled.</p>
@@ -902,9 +895,9 @@
     {/if}
 
     <section>
-      {#if loading}
+      {#if pageLoad.loading}
         <p>Loading…</p>
-      {:else if loadFailed}
+      {:else if pageLoad.loadFailed}
         <!-- The error bar says why. -->
       {:else if codes.length === 0}
         <p>There are no enrollment codes to show.</p>
@@ -1049,7 +1042,7 @@
 
     <section>
       <h2>Groups</h2>
-      {#if loading}
+      {#if pageLoad.loading}
         <p>Loading…</p>
       {:else}
         <div class="table-wrap">
