@@ -491,6 +491,10 @@
           {
             "text": "A receiver can now admit a sender by the sender's own certificate, such as a self-signed one. Paste the certificate into trusted authorities.",
             "prs": [2103]
+          },
+          {
+            "text": "Date and time pickers now show your browser's time zone, and the time you pick in UTC. Pick the time in your own time zone. Before, some pickers did not say which time zone they used.",
+            "prs": []
           }
         ]
       },
