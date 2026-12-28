@@ -1549,9 +1549,10 @@ impl RegistryStore {
             }
         }
         // Best-effort: reclaiming the pages `DELETE` freed is bookkeeping, not correctness, and must not fail a
-        // heartbeat over it. Read to its last row: SQLite frees one page for each row, and `execute_batch` stops after
-        // the first row.
-        let _ = conn.pragma_query(None, "incremental_vacuum", |_| Ok(()));
+        // heartbeat over it. At most 2,000 pages, 8 MB, in each pass: every page moved goes through the write-ahead
+        // log, which keeps the size it grew to, so giving back a large file at once could fill the disk. Read to its
+        // last row: SQLite frees one page for each row, and `execute_batch` stops after the first row.
+        let _ = conn.pragma(None, "incremental_vacuum", 2_000, |_| Ok(()));
         Ok(())
     }
 
@@ -2061,9 +2062,9 @@ mod tests {
         );
     }
 
-    /// The pages of points that expired go back to the disk, all in the pass that freed them.
+    /// The pages of points that expired go back to the disk.
     #[test]
-    fn maintain_gives_back_every_page_it_frees() {
+    fn maintain_gives_back_the_pages_it_frees() {
         let store = memory_store();
         for bucket in 0..2_000 {
             store.record_delta("rows", "k", bucket * 10_000, 1.0).unwrap();
