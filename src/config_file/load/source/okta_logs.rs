@@ -1,5 +1,6 @@
 use super::super::shared::*;
 use super::SourceSpec;
+use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -22,11 +23,11 @@ pub struct OktaLogsSourceDto {
     key_id: Option<String>,
     #[serde(flatten)]
     tls: TlsDto,
-    #[serde(default, skip_serializing_if = "PollIntervalSecs::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     poll_interval_secs: PollIntervalSecs,
     /// `"everything"` (default) reads what Okta lists with no start, its last seven days; `"new"` reads what
     /// happens from the first poll on.
-    #[serde(default, skip_serializing_if = "ListStartDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) start: ListStartDto,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,

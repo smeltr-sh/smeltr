@@ -1,12 +1,13 @@
 use super::super::shared::*;
 use super::SourceSpec;
+use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LogsSourceDto {
     /// The lowest severity it carries. See [`LevelLabel`].
-    #[serde(default, skip_serializing_if = "LevelLabel::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) min_level: LevelLabel,
 }
 

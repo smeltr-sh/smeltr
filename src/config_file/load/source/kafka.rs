@@ -1,5 +1,6 @@
 use super::super::shared::*;
 use super::SourceSpec;
+use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -13,13 +14,13 @@ pub struct KafkaSourceDto {
     pub group_id: String,
     #[serde(flatten)]
     pub tls: TlsDto,
-    #[serde(default, skip_serializing_if = "StartPositionDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub start: StartPositionDto,
     /// `None` is an unbounded streaming source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<StopPositionDto>,
     /// How this source's record bytes become text. See [`EncodingLabel`].
-    #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub encoding: EncodingLabel,
     /// Where its payloads are Avro: the registry holding each writer's schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2,6 +2,7 @@ use super::super::clouds::AccessDto;
 use super::super::shared::*;
 use super::DestinationSpec;
 use crate::config_file::dto;
+use crate::config_file::dto::is_default;
 use crate::io::iceberg::metadata::{FORMAT_VERSION, FORMAT_VERSIONS};
 use crate::io::settings::IcebergTable;
 use serde::{Deserialize, Serialize};
@@ -218,15 +219,15 @@ pub struct IcebergDestinationDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compression_level: Option<u8>,
     /// Parts of one file uploading at once.
-    #[serde(default, skip_serializing_if = "InFlight::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) in_flight: InFlight,
-    #[serde(default, skip_serializing_if = "ObjectBytes::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) max_object_bytes: ObjectBytes,
     /// Seconds one store or catalog call, or one commit, may take before it is a stall.
-    #[serde(default, skip_serializing_if = "StallAfter::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) stall_after_secs: StallAfter,
     /// Seconds files stay open before they are committed and their batches acknowledged.
-    #[serde(default, skip_serializing_if = "FileInterval::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) file_interval_secs: FileInterval,
     /// What the table holds of an object's other keys. Absent is `"column"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

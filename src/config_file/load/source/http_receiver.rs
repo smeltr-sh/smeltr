@@ -1,5 +1,6 @@
 use super::super::shared::*;
 use super::receiver::{ReceiverKindDto, ReceiverSourceDto};
+use crate::config_file::dto::is_default;
 use crate::io::settings::{HttpReceiverConfig, Receiver};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,7 +15,7 @@ pub struct HttpReceiverDto {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     answer_after_delivery: bool,
     /// How a record's bytes become text. See [`EncodingLabel`].
-    #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     encoding: EncodingLabel,
     /// The path senders POST to.
     #[serde(default = "root_path", skip_serializing_if = "is_root_path")]

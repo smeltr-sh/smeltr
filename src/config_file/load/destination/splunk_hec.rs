@@ -1,5 +1,6 @@
 use super::super::shared::*;
 use super::DestinationSpec;
+use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -20,27 +21,27 @@ pub struct SplunkHecDestinationDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host: Option<String>,
     /// `"event"` (default) or `"raw"`; see `io::settings::Endpoint`.
-    #[serde(default, skip_serializing_if = "EndpointDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) endpoint: EndpointDto,
     /// `"json"` (default) or `"text"`; the raw endpoint also takes `"bytes"`.
-    #[serde(default, skip_serializing_if = "FormatDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) format: FormatDto,
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     field: Option<String>,
     /// `"indexer"` (default) or `"receipt"`; see `io::settings::Acknowledgement`.
-    #[serde(default, skip_serializing_if = "AcknowledgementDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) acknowledgement: AcknowledgementDto,
     #[serde(flatten)]
     tls: TlsDto,
     #[serde(flatten)]
     compression: GzipByDefaultDto,
-    #[serde(default, skip_serializing_if = "InFlight::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) in_flight: InFlight,
-    #[serde(default, skip_serializing_if = "RequestBytes::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) max_request_bytes: RequestBytes,
     /// Seconds one batch may take to deliver, its acknowledgement included, before it is a stall.
-    #[serde(default, skip_serializing_if = "StallAfter::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) stall_after_secs: StallAfter,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,

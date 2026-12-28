@@ -4,6 +4,7 @@ use super::super::clouds::{
 };
 use super::super::shared::*;
 use super::SourceSpec;
+use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 
 /// A source that reads objects as `Queue` announces them, from `Store` or from each store a message names, reached and
@@ -22,7 +23,7 @@ pub struct ObjectSourceDto<Store, Access, Queue> {
     #[serde(default, flatten)]
     read: ReadFormatDto,
     /// How this source's record bytes become text. See [`EncodingLabel`].
-    #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     encoding: EncodingLabel,
     #[serde(flatten)]
     queue: Queue,

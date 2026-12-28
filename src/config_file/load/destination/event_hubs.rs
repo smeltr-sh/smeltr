@@ -1,5 +1,6 @@
 use super::super::shared::*;
 use super::DestinationSpec;
+use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -15,19 +16,19 @@ pub struct EventHubsDestinationDto {
     connection_string: Option<SecretRefDto>,
     #[serde(flatten)]
     pub(crate) sign_in: EntraSignInDto,
-    #[serde(default, skip_serializing_if = "FormatDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) format: FormatDto,
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     field: Option<String>,
     /// None or gzip: Event Hubs refuses the other codecs.
-    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) compression: CompressionDto,
     /// When absent, the codec's default level is used (`CompressionDto::levels`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compression_level: Option<u8>,
     /// Seconds one batch may take to deliver before it is a stall.
-    #[serde(default, skip_serializing_if = "StallAfter::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) stall_after_secs: StallAfter,
     /// As a Kafka destination's.
     #[serde(default, skip_serializing_if = "Option::is_none")]

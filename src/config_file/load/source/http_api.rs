@@ -1,5 +1,6 @@
 use super::super::shared::*;
 use super::SourceSpec;
+use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -9,7 +10,7 @@ pub struct HttpApiSourceDto {
     /// The whole address asked, with any fixed query parameters.
     url: String,
     /// `"GET"` (default) or `"POST"`.
-    #[serde(default, skip_serializing_if = "ApiMethodDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) method: ApiMethodDto,
     /// The JSON every POST carries. Absent is a POST of nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,7 +27,7 @@ pub struct HttpApiSourceDto {
     #[serde(flatten)]
     pub(crate) framing: FramingSettingsDto,
     /// How a record's bytes become text. See [`EncodingLabel`].
-    #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     encoding: EncodingLabel,
     /// Whether a poll follows each answer's `Link: rel="next"` to the next page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -36,12 +37,12 @@ pub struct HttpApiSourceDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since_param: Option<String>,
     /// How many seconds before the last poll's start `sinceParam` asks from, for an API that records late.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_default")]
     since_overlap_secs: u64,
-    #[serde(default, skip_serializing_if = "PollIntervalSecs::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     poll_interval_secs: PollIntervalSecs,
     /// What the first poll asks for, with `sinceParam`.
-    #[serde(default, skip_serializing_if = "ListStartDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) start: ListStartDto,
     /// Signing in as an app for the token every request carries.
     #[serde(flatten)]

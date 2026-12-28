@@ -1,5 +1,6 @@
 use super::super::shared::*;
 use super::DestinationSpec;
+use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -9,7 +10,7 @@ pub struct KafkaDestinationDto {
     pub(crate) default_topic: String,
     #[serde(flatten)]
     pub(crate) tls: TlsDto,
-    #[serde(default, skip_serializing_if = "FormatDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) format: FormatDto,
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -19,13 +20,13 @@ pub struct KafkaDestinationDto {
     /// When absent, the codec's default level is used (`CompressionDto::levels`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) compression_level: Option<u8>,
-    #[serde(default, skip_serializing_if = "AcksDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) acks: AcksDto,
     /// librdkafka's `enable.idempotence`, which needs `acks` all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) idempotent: bool,
     /// Seconds one batch may take to deliver before it is a stall.
-    #[serde(default, skip_serializing_if = "StallAfter::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) stall_after_secs: StallAfter,
     /// Where `format` is `"avro"`: the registry each route's record is registered with.
     #[serde(default, skip_serializing_if = "Option::is_none")]

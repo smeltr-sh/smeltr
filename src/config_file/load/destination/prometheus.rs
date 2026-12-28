@@ -1,5 +1,6 @@
 use super::super::shared::*;
 use super::DestinationSpec;
+use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -10,7 +11,7 @@ pub struct PrometheusDestinationDto {
     #[serde(flatten)]
     address: AddressDto,
     /// `"1.0"` (default) or `"2.0"`.
-    #[serde(default, skip_serializing_if = "RemoteWriteVersionDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     version: RemoteWriteVersionDto,
     /// Header name -> its value, committed to the config repository.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -20,12 +21,12 @@ pub struct PrometheusDestinationDto {
     credentials: BTreeMap<String, SecretRefDto>,
     #[serde(flatten)]
     tls: TlsDto,
-    #[serde(default, skip_serializing_if = "InFlight::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     in_flight: InFlight,
-    #[serde(default, skip_serializing_if = "RequestBytes::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     max_request_bytes: RequestBytes,
     /// Seconds one batch may take to deliver before it is a stall.
-    #[serde(default, skip_serializing_if = "StallAfter::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     stall_after_secs: StallAfter,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,
