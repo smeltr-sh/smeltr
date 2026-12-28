@@ -66,6 +66,11 @@ describe('tokenize', () => {
     expect(kinds('duration(1, "s")')).toEqual(['function:duration', 'number:1', 'string:"s"']);
   });
 
+  it('a name that every JavaScript object has is not a keyword', () => {
+    expect(kinds('s = toString(n)')).toEqual(['function:toString']);
+    expect(kinds('constructor = __proto__')).toEqual([]);
+  });
+
   it('a string before a ternary colon is a string, not a key', () => {
     expect(kinds('a ? "ok" : "bad"')).toEqual(['string:"ok"', 'string:"bad"']);
     expect(kinds('{"a": 1}')).toEqual(['key:"a"', 'number:1']);
@@ -76,6 +81,8 @@ describe('tokenize', () => {
   it('a slash after a value divides; elsewhere it starts a regex', () => {
     expect(kinds('a / 2')).toEqual(['number:2']);
     expect(kinds('test(p, /^a\\//)')).toEqual(['function:test', 'regex:/^a\\//']);
+    // One still being typed runs to the end of its line.
+    expect(kinds('test(p, /^a\nb')).toEqual(['function:test', 'regex:/^a']);
   });
 });
 

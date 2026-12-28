@@ -141,13 +141,11 @@ export function tokenize(src: string): Token[] {
         else if (src[j] === '/' && !inClass) break;
         else j++;
       }
-      if (src[j] === '/') {
-        j++;
-        while (j < src.length && /[a-z]/.test(src[j])) j++;
-        push('regex', src.slice(i, j), true);
-        i = j;
-        continue;
-      }
+      if (src[j] === '/') j++;
+      while (j < src.length && /[a-z]/.test(src[j])) j++;
+      push('regex', src.slice(i, j), true);
+      i = j;
+      continue;
     }
     if (/[0-9]/.test(c) || (c === '-' && /[0-9]/.test(src[i + 1] ?? '') && !afterValue)) {
       const m = /^-?\d+(\.\d+)?([eE][+-]?\d+)?/.exec(rest);
@@ -163,7 +161,8 @@ export function tokenize(src: string): Token[] {
       const word = src.slice(i, j);
       const at = { prev, next: src.slice(j).trimStart(), inSwitch: !!top().switchBody };
       const kind: TokenKind =
-        KEYWORDS.has(word) || CONTEXTUAL_KEYWORDS[word]?.(at)
+        KEYWORDS.has(word) ||
+        (Object.hasOwn(CONTEXTUAL_KEYWORDS, word) && CONTEXTUAL_KEYWORDS[word](at))
           ? 'keyword'
           : LITERALS.has(word)
             ? 'literal'

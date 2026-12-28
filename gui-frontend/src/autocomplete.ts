@@ -3,6 +3,7 @@
 
 import type { StdFuncEntry } from './stdlib';
 import type { Completions } from './api';
+import { tokenize } from '../../website/src/lib/highlight/highlight';
 
 export interface CurrentWord {
   word: string;
@@ -16,6 +17,16 @@ export function currentWord(value: string, cursorPos: number): CurrentWord {
   let start = cursorPos;
   while (start > 0 && /[A-Za-z0-9_]/.test(value[start - 1])) start--;
   return { word: value.slice(start, cursorPos), start, pos: cursorPos };
+}
+
+/** What a word starting at `at` in `code` is part of: the code, the code in a template's `${}`, or the text of a string,
+ * a comment or a regex. */
+export function wordIn(code: string, at: number): 'code' | 'hole' | 'text' {
+  // A letter added here is a token of its own only in code.
+  const token = tokenize(code.slice(0, at) + 'a').at(-1)!.text;
+  if (token === 'a') return 'code';
+  const hole = token.startsWith('`') && /\$\{([^}]*)a$/.exec(token);
+  return hole && wordIn(hole[1], hole[1].length) !== 'text' ? 'hole' : 'text';
 }
 
 /** Where a name's words begin: its first letter, a capital after a lower-case
