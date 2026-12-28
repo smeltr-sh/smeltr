@@ -853,6 +853,9 @@ cases! {
     a_merge_writes_a_key_over_a_null_field:
         r#"Object.assign($, json(_raw)); s: str = $.s; x = null; Object.assign($, json(s)); delete(s);"#,
         [r#"{"s": "{\"x\": 5}"}"#], Rows(&[(r#"{"x": 5}"#, None)]);
+    a_value_merged_into_the_record_raises_an_exception_or_is_its_text:
+        r#"Object.assign($, json(_raw)); Object.assign($, v); delete(v);"#, [r#"{"v": 5, "k": 1}"#, r#"{"v": "bob"}"#],
+        Rows(&[(r#"{"k": 1}"#, Some("5, which could not convert to {...}")), (r##"{"#text": "bob"}"##, None)]);
     a_destination_key_under_an_object_is_like_any_other:
         r#"let v = json(_raw); p = {__destination: {topic: "old"}}; Object.assign(p, v);"#,
         [r#"{"__destination": {"topic": "new"}}"#], Rows(&[(r#"{"p": {"__destination": {"topic": "new"}}}"#, None)]);

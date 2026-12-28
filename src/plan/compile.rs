@@ -412,7 +412,7 @@ impl Plan {
         }
         // A value computed whole before its pieces are bound is named for the name it was computed for.
         for o in &self.provenance {
-            if !names.contains_key(&o.slot) && !o.name.starts_with('<') {
+            if !names.contains_key(&o.slot) && !o.name.is_empty() && !o.name.starts_with('<') {
                 names.insert(o.slot, o.name.clone());
             }
         }
