@@ -26,7 +26,7 @@ regex = "1"
 # `regex`'s own parser and engine, named directly: grok reads a pattern's structure to split it at its captures, and
 # matches each part from where the last one ended, which the `regex` crate has no call for.
 regex-syntax = "0.8"
-regex-automata = "0.4"
+regex-automata = { version = "0.4", default-features = false, features = ["meta"] }
 # The config file's DTOs. The hot-path JSON parser for `_raw` is hand-rolled.
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
