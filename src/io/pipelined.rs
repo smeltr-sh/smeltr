@@ -82,8 +82,8 @@ impl<J> Jobs<J> {
         state.idle.drain(..).for_each(|sender| sender.unpark());
     }
 
-    /// The next job, or `None` when the sender is to end: once closed, or once an `extra` sender is idle. Any other
-    /// sender hands its thread's free pages back once per idle stretch.
+    /// The next job, or `None` when the sender is to end: once closed, or once an `extra` sender has been idle for
+    /// `EXTRA_IDLE`. A sender hands its thread's free pages back once per idle stretch.
     fn take(&self, extra: bool) -> Option<(BatchId, J)> {
         let (me, since) = (std::thread::current(), Instant::now());
         let mut released = false;
