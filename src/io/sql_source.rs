@@ -2778,7 +2778,7 @@ mod tests {
         );
         poll(&mut s, 10);
         let (read, values) = driver.last_asked();
-        assert!(!read.sql.contains("WHERE"), "{}", read.sql);
+        assert!(read.sql.contains("\nWHERE q.\"id\" IS NOT NULL\nORDER"), "{}", read.sql);
         assert!(values.is_empty());
     }
 

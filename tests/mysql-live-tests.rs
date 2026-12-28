@@ -367,6 +367,24 @@ fn an_id_whose_transaction_commits_after_a_higher_one_is_read() {
     }
 }
 
+/// Each server orders a null first, so it would be the first row Run reads.
+#[test]
+fn a_row_whose_id_is_null_is_left_out() {
+    for server in servers("a_row_whose_id_is_null_is_left_out") {
+        let fields = [("id", DataType::I64)];
+        for settle in [None, Some(Settle::Noted(Duration::ZERO))] {
+            let mode = Mode::Incrementing(Position {
+                columns: vec!["id".to_string()],
+                settle,
+                start: Start::Beginning,
+            });
+            let query = "SELECT 2 AS id UNION ALL SELECT NULL UNION ALL SELECT 1";
+            let read = records(&mut source(&server, config(query, mode, &fields)));
+            assert_eq!(ids(&objects(&fields, &read)), [1, 2], "{}: {settle:?}", server.name);
+        }
+    }
+}
+
 #[test]
 fn a_source_starting_now_skips_the_rows_already_there() {
     for server in servers("a_source_starting_now_skips_the_rows_already_there") {

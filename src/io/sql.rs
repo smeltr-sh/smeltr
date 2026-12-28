@@ -192,8 +192,8 @@ pub struct Poll<'a> {
 pub enum Settle {
     /// A time: a poll reads the rows at least this many seconds behind the database's clock.
     Clock(u32),
-    /// An integer: a poll notes the largest value, waits this long, and reads up to it. The database gives a row its
-    /// value before the row commits, so a smaller value that commits later was already given when the poll noted.
+    /// An integer: a poll notes the largest value, waits this long, and reads up to it. Where the database gives values
+    /// in order, every smaller value was given before the poll noted, so its row has this long to commit.
     Noted(Duration),
 }
 
@@ -282,11 +282,7 @@ fn select(query: &Query, poll: &Poll<'_>, newest: bool) -> Statement {
         match poll.settle {
             Some(Settle::Clock(secs)) => conditions.push(settled(dialect, &first, secs)),
             Some(Settle::Noted(_)) if !newest => conditions.push(format!("{first} <= {}", binds.bind(Bind::Noted))),
-            Some(Settle::Noted(_)) | None => {}
-        }
-        if newest {
-            // PostgreSQL orders a null first here.
-            conditions.push(format!("{first} IS NOT NULL"));
+            Some(Settle::Noted(_)) | None => conditions.push(format!("{first} IS NOT NULL")),
         }
     }
     if !conditions.is_empty() {
@@ -810,7 +806,7 @@ mod tests {
             newest(&q, poll(&p, ReadFrom::Beginning, Some(Settle::Clock(30)))).sql,
             format!(
                 "SELECT q.\"occurred_at\" FROM (\n{EVENTS}\n) AS q\n\
-                 WHERE q.\"occurred_at\" <= now() - interval '30 seconds'\n  AND q.\"occurred_at\" IS NOT NULL\n\
+                 WHERE q.\"occurred_at\" <= now() - interval '30 seconds'\n\
                  ORDER BY q.\"occurred_at\" DESC\nLIMIT 1"
             ),
             "a row a late commit may still join does not move the start"
@@ -889,7 +885,8 @@ mod tests {
             s.sql,
             format!(
                 "SELECT * FROM (\n{EVENTS}\n) AS q\n\
-                 WHERE (q.`recorded_at` > ? OR (q.`recorded_at` = ? AND (q.`device_id` > ? OR (q.`device_id` = ? AND q.`metric` > ?))))\n\
+                 WHERE (q.`recorded_at` > ? OR (q.`recorded_at` = ? AND (q.`device_id` > ? OR (q.`device_id` = ? AND q.`metric` > ?))))\n  \
+                 AND q.`recorded_at` IS NOT NULL\n\
                  ORDER BY q.`recorded_at`, q.`device_id`, q.`metric`\nLIMIT 5000"
             )
         );
