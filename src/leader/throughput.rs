@@ -807,11 +807,11 @@ fn compute(store: &RegistryStore, ended_ms: i64, learning: &Marks, learned: &Lea
     out
 }
 
-/// Each watched sender's reading at `ended_ms`, from its rows since `oldest` where its field was counted, and from the
-/// buckets its source read no rows in, by `sources`, while its source is `below` or stopped. Only below normal is
-/// judged: a sender above it reads more of its source's rows, which its source is judged by. It is read through a stop,
-/// so the Senders tab shows which sender fell when its source warns, but it warns only where no window contains a stop
-/// and its source is not `below`.
+/// Each watched sender's reading at `ended_ms`, from its rows since `oldest` where its field was counted, and as 0 rows
+/// in each bucket where its source, by `sources`, dropped to no rows. Only below normal is judged: a sender above it
+/// reads more of its source's rows, which its source is judged by. It is read through a stop, so the Senders tab shows
+/// which sender fell when its source warns, but it warns only where no window contains a stop and its source is not
+/// `below`.
 fn sender_readings(
     store: &RegistryStore,
     ended_ms: i64,
