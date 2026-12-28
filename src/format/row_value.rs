@@ -466,3 +466,17 @@ pub(crate) fn variant_of(json: &str) -> crate::core::variant::EncodedBuf {
     (crate::format::json_scan::Reader::of_str(json).variant(&mut out)).expect("JSON a variant holds");
     crate::core::variant::EncodedBuf::check(out)
 }
+
+/// A variant column of `rows`, each JSON, for a test. `null` is a null row.
+#[cfg(test)]
+pub(crate) fn variants_of(rows: &[&str], pool: &mut crate::core::buffer::BufferPool) -> Column {
+    use crate::core::column::{StrBuilder, VarType};
+    let mut b = StrBuilder::new(pool, VarType::Variant, rows.len());
+    for row in rows {
+        match *row {
+            "null" => b.push_null(),
+            json => b.push_encoded(pool, variant_of(json).get()),
+        }
+    }
+    b.finish()
+}

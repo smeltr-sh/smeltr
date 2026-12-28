@@ -853,7 +853,7 @@ pub(crate) fn parse_batch<S: Scanner>(
 ) {
     let rows = batch.rows();
     // A scanner reads rows, and a `__source` field every record shares is one value.
-    batch.get_mut(input_slot).expand(ctx.pool);
+    batch.expand(input_slot, ctx.pool);
     let collapsed = {
         let mut spread = Spread::new(rows, outputs, objects, scanner.split_dots(), ctx);
         spread.sniffs = S::SNIFFS;
@@ -997,13 +997,16 @@ impl<'d> Stage<'d> {
         for (key, held) in self.keys.iter() {
             let mark = out.len();
             variant::put_key(out, key);
-            match held {
+            let holds = match held {
                 Held::Value(range) => {
                     out.extend_from_slice(&arena[range.clone()]);
-                    count += 1;
+                    arena[range.start] != variant::NULL
                 }
-                Held::Object(inner) if inner.write(arena, out) > 0 => count += 1,
-                Held::Object(_) => out.truncate(mark),
+                Held::Object(inner) => inner.write(arena, out) > 0,
+            };
+            match holds {
+                true => count += 1,
+                false => out.truncate(mark),
             }
         }
         variant::end(out, open, count);

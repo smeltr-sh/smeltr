@@ -905,7 +905,7 @@ fn a_literal_keeps_its_value_only_for_an_output_only_slot() {
     assert_eq!(folded.constant_value(), Some(&Scalar::Str("panwpanw".into())));
 
     for c in [kept, rows, inside, folded] {
-        c.reclaim(&mut env.pool);
+        std::sync::Arc::into_inner(c).unwrap().reclaim(&mut env.pool);
     }
     b.reclaim(&mut env.pool);
 }
