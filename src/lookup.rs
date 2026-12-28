@@ -789,8 +789,8 @@ impl RegexTable {
         (self.compiled.saturating_mul(CACHE_PER_COMPILED_BYTE)).min(MOST_REGEX_CACHE_BYTES)
     }
 
-    /// Measures what a thread's copy of the patterns uses after its first key. With less room, a thread would build its cache again
-    /// for every key.
+    /// Measures what a thread's copy of the patterns uses after its first key. With less room, a thread would build its
+    /// cache again for every key.
     pub(crate) fn cache_least(&self) -> usize {
         let before = thread_allocated_bytes();
         let regexes = self.regexes.compiled().clone();

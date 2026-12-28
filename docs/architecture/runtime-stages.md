@@ -368,50 +368,55 @@ a checkpoint that fits in the reserve. A larger checkpoint borrows the rest.
 Maintenance works on one table at a time, so one reserve serves every table. The
 cost is that no destination can use the reserve while no checkpoint is written.
 
-### The regex table bank
+### The regex bank
 
-A regex table's patterns are compiled when a deployment loads, and the
-transform threads share them. A worker measures them and sets that memory
-aside. Each transform thread also fills a cache for each regex table as it
-matches. A large table matches many times slower without it. A worker with a regex
-table has a bank for these caches, scaled to the size of the compiled patterns
-and limited to a part of the worker's memory.
+A worker counts the memory of its regex tables' patterns, and of the regexes its
+pipelines and routes match with: Grok patterns, the language's regex functions
+and the rules of `parseUserAgent`. They are compiled when a deployment loads,
+and the transform threads share them. One thread compiles a whole deployment, so
+a worker measures what compiling it allocates and sets that aside. A lookup
+table's cells are left out.
 
-- Each regex table has an account. Its reserve has room for a small table's
-  caches, so only a large table borrows. It always has room for what a first,
-  typical key adds on every transform thread. With less, a thread would build
-  its cache again for every key.
-- Each transform thread has a cache of its own for each regex table, charged as
-  it grows. A thread refused room empties its own cache and fills it again. It
-  never waits for this memory, nor for another thread.
+Each transform thread also fills a cache for each regex as it matches. Matching
+is many times slower without it. Every worker has a bank for these caches, because
+a capture's filter can have a regex where no pipeline does.
+
+```mermaid
+flowchart LR
+  T[one transform thread] -->|its cache for one regex table| A[that table's account]
+  T -->|its caches for all other regexes, together| O[one shared account]
+  A --> B[(regex bank)]
+  O --> B
+```
+
+- A cache is charged to its account as it grows. A thread that is refused room
+  empties the caches it charges to that account, and fills them again. It never
+  waits for this memory, nor for another thread.
+- A regex table's account has a reserve with room for a small table's caches, so
+  only a large table borrows. It always has room for what a first, typical key
+  adds on every transform thread. With less, a thread would build its cache
+  again for every key.
+- The other regexes' account reserves, for each transform thread, half of what
+  the deployment uses compiled, the regex tables left out. For regexes that need
+  1 MB or more compiled, the largest cache measured was 0.55 of that size. A
+  smaller regex can fill a cache many times its size, so the reserve has a least
+  size.
+- The bank holds the reserves, and what large regex tables may borrow. It is
+  scaled to the compiled regex tables, up to a part of the worker's memory.
+
+Memory by part shows all of this as one part. The costs are:
+
 - A cache is charged just after it grows. So the caches can hold more than the
-  bank, by what one key adds on each running thread.
-
-The cost is that the other banks and the columnar budget get less memory when a
-worker has a regex table, even while the caches are small. When the bank is too
-small for every thread, some threads keep a full cache and the others empty
-theirs again and again. Those threads match many times slower.
-
-### The memory of other regexes
-
-Pipelines and routes run other regexes: Grok patterns, the language's regex
-functions and the rules of `parseUserAgent`. They have no bank, and nothing
-measures their caches as they fill. One thread compiles a whole deployment, so a
-worker measures what compiling it allocates. It sets that much aside, and adds
-half that for each transform thread's caches. A regex table's patterns are left
-out of that half, because the regex table bank counts their caches. Memory by
-part shows the regexes of a worker's pipelines, routes and lookup tables as one
-part.
-
-The half is an estimate. For one thread's caches, the measured regexes that need
-1 MB or more used 0.2 to 0.55 of their compiled size. The costs are:
-
-- A worker can set aside more than the caches of a large regex ever use.
-- A worker sets aside too little for the caches of a small regex. A Grok parser
-  with an Apache and a syslog pattern is 0.26 MB compiled, but its caches use
-  3.4 MB on each transform thread. The most measured for one small regex is
-  5 MB on each transform thread. A worker with many of these can use more memory
-  than it counted.
+  bank, by what one match adds on each running thread. The first header a thread
+  reads with `parseUserAgent` adds 21 MiB in three matches. Most matches add far
+  less.
+- The other banks and the columnar budget get less memory when a worker has
+  regexes, even while the caches are small.
+- When an account is too small for every thread, some threads keep full caches
+  and the others empty theirs again and again. Those threads match many times
+  slower.
+- A regex that nothing uses any more, such as the filter of a capture that has
+  ended, keeps its cache until the thread next empties its caches.
 
 ### How a worker divides its memory
 
