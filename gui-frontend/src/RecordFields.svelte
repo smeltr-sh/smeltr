@@ -247,8 +247,9 @@
 {/snippet}
 
 {#snippet description(line: Exclude<RecordLine, { kind: 'more' }>)}
-  <!-- A field without a type is not one of the pipeline's record, and makes no column. -->
-  {@const field = line.type === null ? null : describedField(line.path)}
+  <!-- A field without a declared type is not one of the pipeline's record, and makes no column. -->
+  {@const declared = line.type !== null && line.type !== 'undeclared'}
+  {@const field = declared ? describedField(line.path) : null}
   {#if describing && field !== null}<FieldColumnDescription path={field} {describing} />{/if}
 {/snippet}
 
@@ -532,7 +533,8 @@
   /* The descriptions start at one place on every line, whatever the values' lengths. */
   .line:has(> :global(.described)) > :global(.clamp),
   .line:has(> :global(.described)) > .value,
-  .group-row:has(> :global(.described)) > .group {
+  .group-row:has(> :global(.described)) > .group,
+  .group-row:not(.differs) > .group {
     flex: 1 1 0;
   }
 

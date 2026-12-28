@@ -1,9 +1,16 @@
 // What a pipeline says of its own fields (`__destination.columnDescriptions`), which an opened record shows and writes.
 
 import type { PreviewResult } from './api';
+import { keySpans, pushKey } from './names';
 import { newStep, type Step } from './pipeline';
 
-const OBJECT = '__destination.columnDescriptions.';
+const OBJECT = '__destination.columnDescriptions';
+
+/** The keys of `name` joined with dots, which is how the preview and the schemas name a field. */
+const keysOf = (name: string) =>
+  keySpans(name)
+    .map((span) => span.key)
+    .join('.');
 
 /** One description a step gives a field. */
 export interface ColumnDescription {
@@ -26,16 +33,15 @@ export interface Describing {
 /** The field that a description of the record's line at `path` describes. An array's elements share their fields, which
  * its first element's lines describe. Null for a line that no description names. */
 export function describedField(path: string): string | null {
-  if (path.startsWith('[') || /\[\d+\]$/.test(path)) return null;
-  const field = path.replaceAll('[0]', '');
-  return /\[\d+\]/.test(field) ? null : field;
+  const field = path.replace(/\[0\](?!$)/g, '');
+  return /\[\d+\]/.test(field) ? null : keysOf(field);
 }
 
 /** The assignment that describes the field at `path` in the last eval step that does. */
 function assignmentOf(steps: Step[], path: string) {
   for (const step of steps.toReversed()) {
     if (step.type !== 'eval' || step.disabled) continue;
-    const at = step.assignments.findLastIndex((a) => a.target === OBJECT + path);
+    const at = step.assignments.findLastIndex((a) => keysOf(a.target) === `${OBJECT}.${path}`);
     if (at >= 0) return { step, at };
   }
   return undefined;
@@ -64,10 +70,12 @@ export function describeColumn(steps: Step[], path: string, text: string) {
     had.step.assignments.splice(had.at, 1);
     if (had.step.assignments.length === 0) steps.splice(steps.indexOf(had.step), 1);
   } else if (text) {
-    const assignment = { target: OBJECT + path, expr: JSON.stringify(text) };
+    const assignment = { target: pushKey(OBJECT, path), expr: JSON.stringify(text) };
     const step = steps.findLast(
       (s) =>
-        s.type === 'eval' && !s.disabled && s.assignments.some((a) => a.target.startsWith(OBJECT)),
+        s.type === 'eval' &&
+        !s.disabled &&
+        s.assignments.some((a) => keysOf(a.target).startsWith(`${OBJECT}.`)),
     );
     if (step?.type === 'eval') step.assignments.push(assignment);
     else steps.push({ ...newStep('eval'), assignments: [assignment] } as Step);

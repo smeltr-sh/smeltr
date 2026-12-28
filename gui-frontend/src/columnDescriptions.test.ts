@@ -38,11 +38,11 @@ test('only a description that an eval step assigns by itself can be changed besi
 
 test('a new description goes in the last step that describes a field, or in a new one', () => {
   const steps: Step[] = [];
-  describeColumn(steps, 'user.name', 'Who "signed" in');
-  expect(assigned(steps)).toEqual([[`${target('user.name')} = "Who \\"signed\\" in"`]]);
+  describeColumn(steps, 'user', 'Who "signed" in');
+  expect(assigned(steps)).toEqual([[`${target('user')} = "Who \\"signed\\" in"`]]);
   describeColumn(steps, 'risk', 'Risk');
   expect(assigned(steps)).toEqual([
-    [`${target('user.name')} = "Who \\"signed\\" in"`, `${target('risk')} = "Risk"`],
+    [`${target('user')} = "Who \\"signed\\" in"`, `${target('risk')} = "Risk"`],
   ]);
   // A disabled step describes nothing.
   const off = [evalStep('off', { a: 'x' }, true)];
@@ -50,7 +50,31 @@ test('a new description goes in the last step that describes a field, or in a ne
   expect(assigned(off)).toEqual([[`${target('a')} = "x"`], [`${target('a')} = "of a"`]]);
 });
 
-test('a description that a later step replaces cannot be changed in the menu', () => {
+test('an object and a field in it each have a description, however their targets are written', () => {
+  const steps: Step[] = [];
+  describeColumn(steps, 'user', 'Who');
+  describeColumn(steps, 'user.name', 'Name');
+  describeColumn(steps, 'labels.app.kubernetes.io/name', 'App');
+  const object = '__destination.columnDescriptions';
+  expect(assigned(steps)).toEqual([
+    [
+      `${object}.user = "Who"`,
+      `${object}["user.name"] = "Name"`,
+      `${object}["labels.app.kubernetes.io/name"] = "App"`,
+    ],
+  ]);
+  describeColumn(steps, 'user.name', '');
+  expect(assigned(steps)[0]).toHaveLength(2);
+  // A person may write the field's keys one by one.
+  const written = [evalStep('one', { 'user.name': 'x', 'labels["a.b"]': 'y' })];
+  describeColumn(written, 'user.name', 'Name');
+  describeColumn(written, 'labels.a.b', 'Label');
+  expect(assigned(written)).toEqual([
+    [`${target('user.name')} = "Name"`, `${target('labels["a.b"]')} = "Label"`],
+  ]);
+});
+
+test('a description that a later step replaces cannot be changed beside its field', () => {
   const steps: Step[] = [
     evalStep('own', { a: 'of a' }),
     { type: 'code', id: 'code', filter: '', disabled: false, body: '' },
@@ -77,11 +101,11 @@ test("a line's description is of its field, which an array's first element shows
     tags: 'tags',
     'users[0].name': 'users.name',
     'a[0].b[0].c': 'a.b.c',
-    'labels["app.kubernetes.io/name"]': 'labels["app.kubernetes.io/name"]',
+    'labels["app.kubernetes.io/name"]': 'labels.app.kubernetes.io/name',
     'tags[0]': null,
     'users[1].name': null,
     'a[0].b[2].c': null,
-    '["source.ip"]': null,
+    '["source.ip"]': 'source.ip',
   };
   for (const [path, field] of Object.entries(fields)) expect(describedField(path)).toBe(field);
 });

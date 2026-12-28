@@ -1471,6 +1471,55 @@ __destination.columnDescriptions.campus = "The campus of the sensor";`,
   expect(await assigned()).toEqual([]);
 });
 
+test('an opened record describes an object, the fields in it, and a field whose key needs quotes', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`${SHARED}/pipelines/nested${ON}`, {
+    id: 'nested',
+    name: 'Nested',
+    steps: [
+      {
+        type: 'code',
+        id: 'map',
+        disabled: false,
+        filter: 'true',
+        body: `$ = { user: { name: _raw, id: 7 }, labels: { "app.id": "a", tier: "web" } };
+extra: variant = { key: "x", more: "y" };
+__destination.columnDescriptions.extra = "Anything else";`,
+      },
+    ],
+  });
+  await api.put(`${SHARED}/samples/nested-sample${ON}`, {
+    id: 'nested-sample',
+    name: 'nested-sample',
+    ...pasted([{ _raw: 'ana' }]),
+  });
+  await goto(admin, leader, '#/build/pipelines/nested/for/nested-sample');
+  const record = admin.getByRole('row', { name: 'record 0' });
+  await expect(record.getByText('Anything else')).toBeVisible();
+  const given = [
+    ['user', 'Who signed in'],
+    ['user.name', 'The name'],
+    ['labels.app.id', 'The app'],
+  ];
+  for (const [path, text] of given) {
+    await record.getByRole('button', { name: `describe ${path}`, exact: true }).click();
+    await record.getByRole('textbox', { name: `description of ${path}`, exact: true }).fill(text);
+    await admin.keyboard.press('Enter');
+    await expect(record.getByRole('button', { name: text })).toBeVisible();
+  }
+  // Nothing declares a field in a variant, so it makes no column.
+  await expect(record.getByText('key', { exact: true })).toBeVisible();
+  await expect(record.getByRole('button', { name: 'describe extra.key' })).toHaveCount(0);
+
+  // An object's line folds from beside its name too.
+  const labels = record.getByRole('button', { name: /^labels/ });
+  await labels.click({ position: { x: 200, y: 5 } });
+  await expect(labels).toHaveAttribute('aria-expanded', 'false');
+});
+
 test('descriptions show once the pipeline reaches a table that takes them', async ({
   admin,
   leader,
