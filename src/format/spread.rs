@@ -1045,7 +1045,7 @@ fn keeps(mut ty: &DataType, path: &[Cow<'_, str>]) -> bool {
 /// This row's text, or `None` when the row is null.
 pub(crate) fn row_text(col: &Column, row: usize) -> Option<&str> {
     let text = col.str().ok()?;
-    text.rows().validity.is_valid(row).then(|| text.get(row))
+    text.validity.is_valid(row).then(|| text.get(row))
 }
 
 // -- sniffing ------------------------------------------------------------------
