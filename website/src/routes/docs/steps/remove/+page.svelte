@@ -12,6 +12,7 @@
     { id: 'example', title: 'Example' },
     { id: 'settings', title: 'Settings' },
     { id: 'how-it-works', title: 'How it works' },
+    { id: 'performance', title: 'Performance tips' },
     { id: 'see-also', title: 'See also' },
   ];
 </script>
@@ -79,6 +80,16 @@
     passes the step unchanged:
   </p>
   <StepExample example={examples.missing} />
+
+  <h2 id="performance">Performance tips</h2>
+  <p>
+    Remove the fields your destination does not need. Smeltr then writes less for each record, and
+    the destination receives less.
+  </p>
+  <p>
+    Start with <code>_raw</code>, which holds the whole original text. Remove it after the last step
+    that reads it. Keep it if your destination sends the original text.
+  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>
