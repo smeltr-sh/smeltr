@@ -400,7 +400,8 @@ measures their caches as they fill. One thread compiles a whole deployment, so a
 worker measures what compiling it allocates. It sets that much aside, and adds
 half that for each transform thread's caches. A regex table's patterns are left
 out of that half, because the regex table bank counts their caches. Memory by
-part shows all of a worker's regexes as one part.
+part shows the regexes of a worker's pipelines, routes and lookup tables as one
+part.
 
 The half is an estimate. For one thread's caches, the measured regexes that need
 1 MB or more used 0.2 to 0.55 of their compiled size. The costs are:

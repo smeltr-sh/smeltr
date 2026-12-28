@@ -2428,7 +2428,8 @@ fn committer_time(repo_dir: &Path, commit: &str) -> Result<i64, String> {
 /// anything is consumed, and the supervisor tries the latest target again.
 pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime) -> Result<Deployment, String> {
     let mut system = load_target(&spec.repo_dir, &spec.commit, &spec.group_id)?;
-    // After the load: the configuration it reads can have large tables, and has no compiled regex.
+    // After the load: the configuration it reads can have large tables, and its only compiled regexes are the sources'
+    // line breakers.
     let before = crate::core::buffer::thread_allocated_bytes();
     let topology = system.compile_runnable();
     let compiled = usize::try_from(crate::core::buffer::thread_allocated_bytes() - before).unwrap_or(0);
