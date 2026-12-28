@@ -338,6 +338,7 @@ async fn setup_leader(
         let state = state.clone();
         move || smeltr::leader::housekeeping::run(state.clone())
     });
+    smeltr::sync::keep_running("statistics", smeltr::leader::housekeeping::write_statistics);
     smeltr::sync::keep_running("git-push", {
         let state = state.clone();
         move || smeltr::leader::remote::push_saves(state.clone())

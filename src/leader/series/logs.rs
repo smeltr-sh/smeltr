@@ -821,7 +821,7 @@ mod tests {
         store.record_logs("w-1", 7, Some("prod"), &events).unwrap();
         assert_eq!(kept(&store), 10, "everything a heartbeat carried is written");
 
-        store.maintain(1).unwrap();
+        store.maintain(1, |_| ()).unwrap();
         assert_eq!(kept(&store), 4, "past the cap, oldest first");
 
         let newest: String = store

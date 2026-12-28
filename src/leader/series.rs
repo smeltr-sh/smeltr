@@ -32,7 +32,7 @@ use crate::core::time::millis;
 use crate::sync::Mutex;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::AtomicI64;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -45,8 +45,7 @@ mod streams;
 pub use logs::*;
 pub use streams::*;
 
-/// One fixed retention window. Ordered finest first; [`Tier::next`] is where a bucket goes once it ages out of
-/// this one.
+/// One fixed retention window. Ordered finest first; a bucket goes to the next one once it ages out of this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
     TenSeconds,
@@ -104,17 +103,6 @@ impl Tier {
             // 29 days and an hour: `throughput` learns as of an hour's start, from four weeks and a day before it.
             Tier::FiveMinutes => (29 * 24 + 1) * 60 * 60_000,
             Tier::OneHour => 30 * 24 * 60 * 60_000, // 30 days
-        }
-    }
-
-    /// The tier a bucket promotes into once it leaves this one's window. `None` for the last tier: past 30 days a
-    /// point has nowhere left to go, so it only expires.
-    fn next(self) -> Option<Tier> {
-        match self {
-            Tier::TenSeconds => Some(Tier::OneMinute),
-            Tier::OneMinute => Some(Tier::FiveMinutes),
-            Tier::FiveMinutes => Some(Tier::OneHour),
-            Tier::OneHour => None,
         }
     }
 
@@ -705,30 +693,44 @@ const FORGET_WORKER_ROWS: &str = "DELETE FROM latest_state WHERE worker_id = ?1"
 const HOLD_POINT: &str = "INSERT INTO held_points (series_id, tier, bucket_ms, value) VALUES (?1,?2,?3,?4)
      ON CONFLICT DO UPDATE SET value = CASE WHEN ?5 THEN value + excluded.value ELSE MAX(value, excluded.value) END";
 
-/// Moves every bucket of `tier` that starts before `before_ms` from `table` into `into`'s bucket that covers it in
-/// `series_points`: a counter adds to what that bucket has, and a gauge keeps the higher.
-fn move_buckets(tx: &Connection, table: &str, tier: Tier, into: Tier, before_ms: i64) -> rusqlite::Result<()> {
+/// The most series [`RegistryStore::maintain`] writes in one transaction. A heartbeat waits for the whole transaction,
+/// and the pages of one series are written together, so smaller transactions cost little more in total.
+const SERIES_AT_ONCE: usize = 1_000;
+
+/// Moves every bucket of `tier` that starts before `before_ms`, of the [`SERIES_AT_ONCE`] series from id `first` on,
+/// from `table` into `into`'s bucket that covers it in `series_points`: a counter adds to what that bucket has, and a
+/// gauge keeps the higher.
+fn move_buckets(
+    tx: &Connection,
+    first: i64,
+    table: &str,
+    tier: Tier,
+    into: Tier,
+    before_ms: i64,
+) -> rusqlite::Result<()> {
     // A CROSS JOIN reads each series' points by primary key.
     tx.prepare_cached(&format!(
         "INSERT INTO series_points (series_id, tier, bucket_ms, value) \
          SELECT s.id, ?2, p.bucket_ms / ?3 * ?3 AS covering, \
              CASE s.kind WHEN '{COUNTER}' THEN SUM(p.value) ELSE MAX(p.value) END \
          FROM series s CROSS JOIN {table} p ON p.series_id = s.id \
-         WHERE p.tier = ?1 AND p.bucket_ms < ?4 GROUP BY s.id, covering \
+         WHERE s.id >= ?5 AND s.id < ?5 + {SERIES_AT_ONCE} AND p.tier = ?1 AND p.bucket_ms < ?4 GROUP BY s.id, covering \
          ON CONFLICT DO UPDATE SET value = CASE (SELECT kind FROM series WHERE id = series_id) \
              WHEN '{COUNTER}' THEN value + excluded.value ELSE MAX(value, excluded.value) END"
     ))?
-    .execute(params![tier.code(), into.code(), into.bucket_ms(), before_ms])?;
-    delete_buckets(tx, table, tier, before_ms)
+    .execute(params![tier.code(), into.code(), into.bucket_ms(), before_ms, first])?;
+    delete_buckets(tx, first, table, tier, before_ms)
 }
 
-/// Deletes every bucket of `tier` that starts before `before_ms` from `table`.
-fn delete_buckets(tx: &Connection, table: &str, tier: Tier, before_ms: i64) -> rusqlite::Result<()> {
+/// Deletes every bucket of `tier` that starts before `before_ms`, of the [`SERIES_AT_ONCE`] series from id
+/// `first` on, from `table`.
+fn delete_buckets(tx: &Connection, first: i64, table: &str, tier: Tier, before_ms: i64) -> rusqlite::Result<()> {
     // Naming every series lets SQLite seek each one's old buckets by primary key rather than read the whole table.
     tx.prepare_cached(&format!(
-        "DELETE FROM {table} WHERE series_id IN (SELECT id FROM series) AND tier = ?1 AND bucket_ms < ?2"
+        "DELETE FROM {table} WHERE series_id IN (SELECT id FROM series WHERE id >= ?3 AND id < ?3 + {SERIES_AT_ONCE}) \
+             AND tier = ?1 AND bucket_ms < ?2"
     ))?
-    .execute(params![tier.code(), before_ms])?;
+    .execute(params![tier.code(), before_ms, first])?;
     Ok(())
 }
 
@@ -790,10 +792,6 @@ pub(crate) struct LatestState {
 pub struct RegistryStore {
     /// A panic that held this lock leaves the data consistent: a `Transaction` rolls back as it drops.
     conn: Mutex<Connection>,
-    /// When [`RegistryStore::maybe_maintain`] should next actually run `maintain` -- epoch milliseconds. Every
-    /// pass writes about one page for each series, however many buckets it moves, so it runs once in
-    /// [`WRITE_EVERY`].
-    next_maintenance_due_ms: AtomicI64,
     /// Logs kept, as [`LOGS_KEPT`] except where a test lowers it. A field rather than a constant so
     /// that `maintain` is what a test exercises, rather than a copy of its `DELETE`.
     logs_kept: i64,
@@ -844,7 +842,6 @@ impl RegistryStore {
         conn.execute_batch(HELD_POINTS)?;
         Ok(RegistryStore {
             conn: Mutex::new(conn),
-            next_maintenance_due_ms: AtomicI64::new(0),
             logs_kept: LOGS_KEPT,
             senders: Mutex::default(),
             streams: Mutex::default(),
@@ -1444,35 +1441,37 @@ impl RegistryStore {
     }
 
     /// Write what heartbeats brought and has ended, roll every bucket that has aged out of its tier into the next one,
-    /// then expire the last tier outright. One transaction: a bucket is folded into the one that covers it and deleted
-    /// together, so it moves exactly once no matter how many times `maintain` runs -- a later call finds nothing left
-    /// to re-process until more buckets age past the (moving) cutoff.
+    /// then expire the last tier outright, [`SERIES_AT_ONCE`] at a time. Between two transactions the connection is
+    /// free, and `rest` is given how long the last one took. A bucket is folded into the one that covers it and deleted
+    /// in one transaction, so it moves exactly once no matter how many times `maintain` runs -- a later call finds
+    /// nothing left to re-process until more buckets age past the (moving) cutoff.
     ///
-    /// Also trims the logs table to its row cap, since that is the other thing here that grows.
-    pub fn maintain(&self, now_ms: i64) -> Result<(), StoreError> {
+    /// Also trims the logs table to its row cap, and drops what else is too old to be read.
+    pub fn maintain(&self, now_ms: i64, rest: impl Fn(Duration)) -> Result<(), StoreError> {
         let _pass =
             tracing::trace_span!(target: "status", "a background pass", task = "trim the registry's logs and series")
                 .entered();
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        // The bucket still open stays in memory until it has ended.
-        move_buckets(
-            &tx,
-            "held_points",
-            Tier::TenSeconds,
-            Tier::TenSeconds,
-            Tier::TenSeconds.align(now_ms),
-        )?;
-        for tier in [Tier::TenSeconds, Tier::OneMinute, Tier::FiveMinutes] {
-            let next = tier.next().expect("every promoting tier has a next");
-            move_buckets(&tx, "series_points", tier, next, now_ms - tier.retention_ms())?;
+        let cutoff = now_ms - Tier::OneHour.retention_ms();
+        let last: i64 = (self.conn.lock()).query_row("SELECT coalesce(max(id), 0) FROM series", [], |r| r.get(0))?;
+        for first in (0..=last).step_by(SERIES_AT_ONCE) {
+            let mut conn = self.conn.lock();
+            let began = Instant::now();
+            let tx = conn.transaction()?;
+            // The bucket still open stays in memory until it has ended.
+            let open_ms = Tier::TenSeconds.align(now_ms);
+            move_buckets(&tx, first, "held_points", Tier::TenSeconds, Tier::TenSeconds, open_ms)?;
+            for (&tier, &next) in Tier::ALL.iter().zip(&Tier::ALL[1..]) {
+                move_buckets(&tx, first, "series_points", tier, next, now_ms - tier.retention_ms())?;
+            }
+            // The last tier has nowhere to roll to: past its window a point is simply gone.
+            delete_buckets(&tx, first, "series_points", Tier::OneHour, cutoff)?;
+            tx.commit()?;
+            drop(conn);
+            rest(began.elapsed());
         }
 
-        tx.execute(
-            "DELETE FROM swings WHERE bucket_ms < ?1",
-            params![now_ms - Tier::FiveMinutes.retention_ms()],
-        )?;
-
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
         // Past the cap, oldest first. `AUTOINCREMENT` makes `id` monotonic even across deletes, so this cannot
         // start keeping the wrong end.
         tx.execute(
@@ -1480,43 +1479,42 @@ impl RegistryStore {
             params![self.logs_kept],
         )?;
 
-        // The last tier has nowhere to roll to: past its window a point is simply gone.
-        let cutoff = now_ms - Tier::OneHour.retention_ms();
-        delete_buckets(&tx, "series_points", Tier::OneHour, cutoff)?;
         // A warning older than the last tier keeps is older than any chart. One about a source or one of its senders
         // is kept a year, because two things read that year: the source's gap learns from a year of quiet spells, less
         // the spells the source warned through; and an editor marks each warning of the past year Normal or Outage
         // (`throughput`).
+        let year = now_ms - YEAR_MS;
         let about_a_source: Vec<String> = super::warnings::SOURCE_SPANS
             .iter()
             .map(|(condition, _)| condition.name())
             .chain([super::warnings::Fact::SenderRowsBelow.name()])
             .map(|name| format!("'{name}'"))
             .collect();
+        let about_a_source = about_a_source.join(", ");
         tx.execute(
             &format!(
-                "DELETE FROM fact_history WHERE ended_ms < ?1 AND entry NOT IN ({})",
-                about_a_source.join(", ")
+                "DELETE FROM fact_history WHERE ended_ms < ?1 AND (ended_ms < ?2 OR entry NOT IN ({about_a_source}))"
             ),
-            params![cutoff],
+            params![cutoff, year],
         )?;
-        let year = now_ms - YEAR_MS;
-        tx.execute("DELETE FROM fact_history WHERE ended_ms < ?1", params![year])?;
-        tx.execute("DELETE FROM silences WHERE ended_ms < ?1", params![year])?;
-        // A source no worker has reported for a year has nothing left to learn from.
-        tx.execute("DELETE FROM silence_watch WHERE read_ms < ?1", params![year])?;
-        // What the fleet's streams have not shown for as long as the last tier keeps: a stream that stopped, or
-        // a field it stopped carrying, so a cap's room goes to what arrives now. A live step's declared fields are
-        // reported on every tallied batch and so never age.
-        for table in ["stream_fields", "stream_parsers", "stream_keys", "stream_unmatched"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE last_seen_ms < ?1"), params![cutoff])?;
-        }
-        // A day row older than the longest tier is older than any range a count is read over.
-        for table in ["stream_field_days", "stream_parser_days"] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE day_ms < ?1"),
-                params![super::senders::day_of(cutoff)],
-            )?;
+        let day = super::senders::day_of(cutoff);
+        for (table, at, before_ms) in [
+            ("swings", "bucket_ms", now_ms - Tier::FiveMinutes.retention_ms()),
+            ("silences", "ended_ms", year),
+            // A source no worker has reported for a year has nothing left to learn from.
+            ("silence_watch", "read_ms", year),
+            // What the fleet's streams have not shown for as long as the last tier keeps: a stream that stopped, or
+            // a field it stopped carrying, so a cap's room goes to what arrives now. A live step's declared fields are
+            // reported on every tallied batch and so never age.
+            ("stream_fields", "last_seen_ms", cutoff),
+            ("stream_parsers", "last_seen_ms", cutoff),
+            ("stream_keys", "last_seen_ms", cutoff),
+            ("stream_unmatched", "last_seen_ms", cutoff),
+            // A day row older than the longest tier is older than any range a count is read over.
+            ("stream_field_days", "day_ms", day),
+            ("stream_parser_days", "day_ms", day),
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE {at} < ?1"), [before_ms])?;
         }
         // A series whose last point just expired: a subject no longer reported, which would otherwise keep its
         // row for good as workers and subjects come and go.
@@ -1537,27 +1535,12 @@ impl RegistryStore {
                 );
             }
         }
-        // Best-effort: reclaiming the pages `DELETE` freed is bookkeeping, not correctness, and must not fail a
-        // heartbeat over it. At most 2,000 pages, 8 MB, in each pass: every page moved goes through the write-ahead
-        // log, which keeps the size it grew to, so giving back a large file at once could fill the disk. Read to its
-        // last row: SQLite frees one page for each row, and `execute_batch` stops after the first row.
+        // Best-effort: reclaiming the pages `DELETE` freed is bookkeeping, not correctness, and must not fail the write
+        // over it. At most 2,000 pages, 8 MB, in each pass: every page moved goes through the write-ahead log, which
+        // keeps the size it grew to, so giving back a large file at once could fill the disk. Read to its last row:
+        // SQLite frees one page for each row, and `execute_batch` stops after the first row.
         let _ = conn.pragma(None, "incremental_vacuum", 2_000, |_| Ok(()));
         Ok(())
-    }
-
-    /// `maintain`, throttled to once in [`WRITE_EVERY`]. Failure is reported and dropped: a heartbeat must not fail
-    /// because housekeeping did.
-    pub(crate) fn maybe_maintain(&self, now_ms: i64) {
-        if !super::registry::due(&self.next_maintenance_due_ms, now_ms, WRITE_EVERY) {
-            return;
-        }
-        if let Err(e) = self.maintain(now_ms) {
-            tracing::warn!(
-                name: "maintenance_failed", target: "status",
-                error = %e,
-                "registry series maintenance failed, so old points are not being rolled up or dropped"
-            );
-        }
     }
 }
 
@@ -2027,7 +2010,7 @@ mod tests {
                 swing(now - kept, 3.0),
             ])
             .unwrap();
-        store.maintain(now).unwrap();
+        store.maintain(now, |_| ()).unwrap();
         assert_eq!(
             store.swings_since("g", "s", 10_000, 0).unwrap(),
             vec![swing(now - kept, 3.0)]
@@ -2043,7 +2026,7 @@ mod tests {
         store
             .record_delta("smeltr_rows_polled_total", "k", now - 5_000, 5.0)
             .unwrap();
-        store.maintain(now).unwrap();
+        store.maintain(now, |_| ()).unwrap();
         assert_eq!(
             store.points("smeltr_rows_polled_total", "k", Tier::TenSeconds).unwrap(),
             vec![(Tier::TenSeconds.align(now - 5_000), 5.0)],
@@ -2058,10 +2041,10 @@ mod tests {
         for bucket in 0..2_000 {
             store.record_delta("rows", "k", bucket * 10_000, 1.0).unwrap();
         }
-        store.maintain(2_000 * 10_000).unwrap();
+        store.maintain(2_000 * 10_000, |_| ()).unwrap();
         let pragma = |name| -> i64 { store.conn.lock().pragma_query_value(None, name, |r| r.get(0)).unwrap() };
         let full = pragma("page_count");
-        store.maintain(2 * Tier::OneHour.retention_ms()).unwrap();
+        store.maintain(2 * Tier::OneHour.retention_ms(), |_| ()).unwrap();
         assert_eq!(on_disk(&store), 0);
         assert_eq!(pragma("freelist_count"), 0);
         assert!(pragma("page_count") < full - 1, "{} of {full}", pragma("page_count"));
@@ -2088,13 +2071,13 @@ mod tests {
         assert_eq!((read("rows"), read("lag")), (rows.clone(), lag.clone()));
         assert_eq!(on_disk(&store), 0, "nothing is written as it comes");
 
-        store.maintain(12_000).unwrap();
+        store.maintain(12_000, |_| ()).unwrap();
         assert_eq!(on_disk(&store), 2, "the bucket that ended, and not the open one");
         assert_eq!((read("rows"), read("lag")), (rows, lag));
 
         store.record_delta("rows", "k", 9_000, 1.0).unwrap();
         store.record_gauge_max("lag", "k", 9_000, 9.0).unwrap();
-        store.maintain(20_000).unwrap();
+        store.maintain(20_000, |_| ()).unwrap();
         assert_eq!(on_disk(&store), 4);
         assert_eq!(read("rows"), [(0, 11.0), (10_000, 5.0)]);
         assert_eq!(read("lag"), [(0, 2_500.0), (10_000, 11_000.0)]);
@@ -2118,21 +2101,64 @@ mod tests {
         assert!(store.points("rows", "k", Tier::TenSeconds).unwrap().is_empty());
     }
 
-    /// Heartbeats write once a minute, whatever the clock does, so a clock set back an hour does not delay every
-    /// write for that hour.
+    /// Between two transactions a heartbeat gets its turn, and together the transactions write every series.
     #[test]
-    fn a_clock_set_back_does_not_put_off_the_next_write() {
+    fn a_heartbeat_gets_its_turn_between_two_transactions() {
         let store = memory_store();
-        let hour = 60 * 60_000;
-        store.maybe_maintain(2 * hour);
-        store.record_delta("rows", "k", 2 * hour, 5.0).unwrap();
-        store.maybe_maintain(2 * hour + 59_999);
-        assert_eq!(on_disk(&store), 0, "a minute has not passed");
-        store.maybe_maintain(2 * hour + 60_000);
-        assert_eq!(on_disk(&store), 1);
-        store.record_delta("rows", "k", hour, 5.0).unwrap();
-        store.maybe_maintain(hour + 10_000);
-        assert_eq!(on_disk(&store), 2);
+        let subject = |n: usize| format!("s{n}");
+        for n in 0..=2 * SERIES_AT_ONCE {
+            store.record_delta("rows", &subject(n), 0, 5.0).unwrap();
+            store.record_delta("rows", &subject(n), 10_000, 7.0).unwrap();
+        }
+        let turns = std::cell::Cell::new(0);
+        store
+            .maintain(20_000, |_| {
+                turns.set(turns.get() + 1);
+                store.record_delta("beats", "k", 20_000, 1.0).unwrap();
+            })
+            .unwrap();
+        assert_eq!(turns.get(), 3);
+        assert_eq!(on_disk(&store), 2 * (2 * SERIES_AT_ONCE as i64 + 1));
+
+        store
+            .maintain(Tier::TenSeconds.retention_ms() + 30_000, |_| ())
+            .unwrap();
+        for n in [0, SERIES_AT_ONCE - 1, SERIES_AT_ONCE, 2 * SERIES_AT_ONCE] {
+            assert_eq!(store.points("rows", &subject(n), Tier::TenSeconds).unwrap(), vec![]);
+            assert_eq!(
+                store.points("rows", &subject(n), Tier::OneMinute).unwrap(),
+                vec![(0, 12.0)]
+            );
+        }
+        assert_eq!(store.points("beats", "k", Tier::OneMinute).unwrap(), vec![(0, 3.0)]);
+    }
+
+    /// A write that fails part way keeps what it had written, and the next one writes the rest, so every series is
+    /// written once.
+    #[test]
+    fn the_next_write_finishes_one_that_failed_part_way() {
+        let store = memory_store();
+        let series = 2 * SERIES_AT_ONCE;
+        for n in 0..series {
+            store.record_delta("rows", &format!("s{n}"), 0, 5.0).unwrap();
+        }
+        let sql = |sql: &str| store.conn.lock().execute_batch(sql).unwrap();
+        sql(&format!(
+            "CREATE TEMP TRIGGER refuse BEFORE INSERT ON series_points WHEN NEW.series_id > {SERIES_AT_ONCE}
+             BEGIN SELECT RAISE(ABORT, 'refused'); END"
+        ));
+        store.maintain(10_000, |_| ()).unwrap_err();
+        assert_eq!(on_disk(&store), SERIES_AT_ONCE as i64 - 1);
+
+        sql("DROP TRIGGER refuse");
+        store.maintain(10_000, |_| ()).unwrap();
+        assert_eq!(on_disk(&store), series as i64);
+        for n in 0..series {
+            assert_eq!(
+                store.points("rows", &format!("s{n}"), Tier::TenSeconds).unwrap(),
+                vec![(0, 5.0)]
+            );
+        }
     }
 
     #[test]
@@ -2146,7 +2172,7 @@ mod tests {
             .record_delta("smeltr_rows_polled_total", "k", coarse_bucket + 10_000, 7.0)
             .unwrap();
 
-        store.maintain(5_000_000).unwrap();
+        store.maintain(5_000_000, |_| ()).unwrap();
         assert_eq!(
             store
                 .points("smeltr_rows_polled_total", "k", Tier::TenSeconds)
@@ -2160,7 +2186,7 @@ mod tests {
         );
 
         // Nothing left in the fine tier to roll a second time.
-        store.maintain(5_000_000).unwrap();
+        store.maintain(5_000_000, |_| ()).unwrap();
         assert_eq!(
             store.points("smeltr_rows_polled_total", "k", Tier::OneMinute).unwrap(),
             vec![(coarse_bucket, 12.0)],
@@ -2182,7 +2208,7 @@ mod tests {
             .record_gauge_max("smeltr_source_lag", "k", coarse_bucket + 20_000, 4.0)
             .unwrap();
 
-        store.maintain(5_000_000).unwrap();
+        store.maintain(5_000_000, |_| ()).unwrap();
         assert_eq!(
             store.points("smeltr_source_lag", "k", Tier::OneMinute).unwrap(),
             vec![(coarse_bucket, 9.0)]
@@ -2234,7 +2260,9 @@ mod tests {
             }
             for bucket in 1..=BUCKETS {
                 step.wait();
-                store.maintain(Tier::TenSeconds.retention_ms() + bucket * ten).unwrap();
+                store
+                    .maintain(Tier::TenSeconds.retention_ms() + bucket * ten, |_| ())
+                    .unwrap();
             }
         });
         assert_eq!(read(), expected);
@@ -2281,7 +2309,7 @@ mod tests {
             .unwrap();
         assert_eq!(before, vec![("k".to_string(), vec![(old, 9.0), (new, 5.0)])]);
 
-        store.maintain(5_000_000).unwrap();
+        store.maintain(5_000_000, |_| ()).unwrap();
         assert!(
             store
                 .points("smeltr_source_lag", "k", Tier::TenSeconds)
@@ -2304,7 +2332,7 @@ mod tests {
         let store = memory_store();
         store.record_delta("smeltr_rows_polled_total", "k", 0, 42.0).unwrap();
 
-        store.maintain(Tier::TenSeconds.retention_ms() + 1).unwrap();
+        store.maintain(Tier::TenSeconds.retention_ms() + 1, |_| ()).unwrap();
         assert_eq!(
             store
                 .points("smeltr_rows_polled_total", "k", Tier::TenSeconds)
@@ -2318,7 +2346,10 @@ mod tests {
         );
 
         store
-            .maintain(Tier::OneMinute.retention_ms() + Tier::TenSeconds.retention_ms() + 1)
+            .maintain(
+                Tier::OneMinute.retention_ms() + Tier::TenSeconds.retention_ms() + 1,
+                |_| (),
+            )
             .unwrap();
         assert_eq!(
             store
@@ -2334,7 +2365,7 @@ mod tests {
             vec![(0, 42.0)]
         );
 
-        store.maintain(Tier::FiveMinutes.retention_ms() + 1).unwrap();
+        store.maintain(Tier::FiveMinutes.retention_ms() + 1, |_| ()).unwrap();
         assert_eq!(
             store
                 .points("smeltr_rows_polled_total", "k", Tier::FiveMinutes)
@@ -2348,7 +2379,7 @@ mod tests {
         );
 
         let far_future = Tier::OneHour.retention_ms() + 1;
-        store.maintain(far_future).unwrap();
+        store.maintain(far_future, |_| ()).unwrap();
         assert_eq!(
             store
                 .points("smeltr_rows_polled_total", "k", Tier::OneHour)
@@ -2546,7 +2577,9 @@ mod tests {
                 .is_empty(),
             "another entry"
         );
-        store.maintain(2_000 + Tier::OneHour.retention_ms() + 1).unwrap();
+        store
+            .maintain(2_000 + Tier::OneHour.retention_ms() + 1, |_| ())
+            .unwrap();
         assert_eq!(
             store.fact_spans(&["destinationRefusing"], "7", 0).unwrap(),
             vec![span(3_000, None)],
@@ -2583,9 +2616,11 @@ mod tests {
         let fact = || vec![("sourceBlocked".to_string(), "7".to_string())];
         store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
         store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
-        store.maintain(2_000 + Tier::OneHour.retention_ms() + 1).unwrap();
+        store
+            .maintain(2_000 + Tier::OneHour.retention_ms() + 1, |_| ())
+            .unwrap();
         assert_eq!(store.fact_spans(&["sourceBlocked"], "7", 0).unwrap().len(), 1);
-        store.maintain(2_000 + YEAR_MS + 1).unwrap();
+        store.maintain(2_000 + YEAR_MS + 1, |_| ()).unwrap();
         assert!(store.fact_spans(&["sourceBlocked"], "7", 0).unwrap().is_empty());
     }
 
@@ -2600,9 +2635,11 @@ mod tests {
         };
         store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
         store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
-        store.maintain(2_000 + Tier::OneHour.retention_ms() + 1).unwrap();
+        store
+            .maintain(2_000 + Tier::OneHour.retention_ms() + 1, |_| ())
+            .unwrap();
         assert_eq!(store.facts_started(&fact()[0].0, 1_000).unwrap(), ["7"]);
-        store.maintain(2_000 + YEAR_MS + 1).unwrap();
+        store.maintain(2_000 + YEAR_MS + 1, |_| ()).unwrap();
         assert!(store.facts_started(&fact()[0].0, 1_000).unwrap().is_empty());
     }
 
@@ -2632,10 +2669,10 @@ mod tests {
             store.source_silences("g", "s", 0).unwrap(),
             [(1_000, 500), (2_500, 1_000)]
         );
-        store.maintain(2_000 + YEAR_MS).unwrap();
+        store.maintain(2_000 + YEAR_MS, |_| ()).unwrap();
         assert_eq!(store.source_silences("g", "s", 0).unwrap(), [(2_500, 1_000)]);
         assert!(store.watches().unwrap().contains_key(&key));
-        store.maintain(4_000 + YEAR_MS + 1).unwrap();
+        store.maintain(4_000 + YEAR_MS + 1, |_| ()).unwrap();
         assert!(
             store.watches().unwrap().is_empty(),
             "a source no worker reported for a year has no watch"
@@ -2668,7 +2705,7 @@ mod tests {
             store
                 .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 1_000)
                 .unwrap();
-            store.maintain(Tier::TenSeconds.bucket_ms()).unwrap();
+            store.maintain(Tier::TenSeconds.bucket_ms(), |_| ()).unwrap();
         }
         let store = RegistryStore::open(&path).unwrap();
         assert_eq!(
@@ -2730,7 +2767,7 @@ mod tests {
             for bucket in 0..2_000 {
                 store.record_delta("rows", "k", bucket * 10_000, 1.0).unwrap();
             }
-            store.maintain(2_000 * 10_000).unwrap();
+            store.maintain(2_000 * 10_000, |_| ()).unwrap();
         }
         let conn = Connection::open(&path).unwrap();
         let (root, page): (u32, u32) = conn
@@ -2804,11 +2841,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(indexes, 0);
-        store.maintain(Tier::TenSeconds.retention_ms() + 20_000).unwrap();
+        store
+            .maintain(Tier::TenSeconds.retention_ms() + 20_000, |_| ())
+            .unwrap();
         assert_eq!(store.points("rows", "k", Tier::TenSeconds).unwrap(), vec![]);
         assert_eq!(store.points("rows", "k", Tier::OneMinute).unwrap(), vec![(0, 5.0)]);
         store
-            .maintain(Tier::OneHour.retention_ms() + 2 * Tier::OneHour.bucket_ms())
+            .maintain(Tier::OneHour.retention_ms() + 2 * Tier::OneHour.bucket_ms(), |_| ())
             .unwrap();
         assert_eq!(on_disk(&store), 0, "past the last tier it is gone");
         drop(store);

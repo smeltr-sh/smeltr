@@ -1890,7 +1890,7 @@ mod tests {
             }
         }
         // The first bucket's rows move up a tier, and the second's stay in the finest.
-        store.maintain(Tier::TenSeconds.retention_ms() + step).unwrap();
+        store.maintain(Tier::TenSeconds.retention_ms() + step, |_| ()).unwrap();
         let read = history(&store, BUCKET.and_finer(), BUCKET, 0).unwrap();
         let source = |id: &str| ("g".to_string(), id.to_string());
         assert_eq!(
