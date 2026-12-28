@@ -1377,14 +1377,13 @@ fn a_merge_into_the_record_reaches_its_destination() {
     }
 }
 
-/// A destination's topic is text, so it takes no field that is a variant.
+/// A field first written in an `if` has the type of that write in the rest of the `if`, so a topic takes it there.
 #[test]
-fn a_topic_refuses_a_field_first_written_in_an_if() {
-    case(
-        "f: bool; t: str; Object.assign($, json(_raw)); __destination = {topic: \"z\"}; if (f) { o = {__destination: {topic: t}}; Object.assign($, o); }",
-        &[],
-        Error(&["`topic` is str, and this merges variant into it"]),
-    );
+fn a_topic_takes_a_field_first_written_in_the_same_if() {
+    let code = "f: bool; t: str; Object.assign($, json(_raw)); __destination = {topic: \"z\"}; \
+                if (f) { o = {__destination: {topic: t}}; Object.assign($, o); }";
+    let rows = [r#"{"f": true, "t": "a"}"#, r#"{"f": false, "t": "a"}"#];
+    assert_eq!(topics(code, &rows), [Some("a"), Some("z")]);
 }
 
 /// The topic `code` sends each of `input` to, as its destination reads it.

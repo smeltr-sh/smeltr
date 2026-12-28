@@ -95,7 +95,12 @@ pub struct SymbolTable {
     pub(crate) unwritten: Option<Vec<String>>,
     /// The names of `unwritten` read since the compiler last took them.
     pub(crate) read_unwritten: Vec<String>,
+    /// The places the construct being compiled has written on every row that reaches here, each with the type it was
+    /// written with: a read of a variant there takes that type. `None` outside a construct, and where no row arrives.
+    pub(crate) known: Option<Known>,
 }
+
+pub(crate) type Known = std::collections::BTreeMap<Place, DataType>;
 
 /// A local's binding, opened before the local is bound and closed when its block ends. A local's name is its own
 /// (`inline::lexical`), so nothing outside the block is bound at it.
@@ -107,6 +112,23 @@ pub struct Scope {
 }
 
 impl SymbolTable {
+    /// The type of what `slot` holds on the rows that reach here.
+    pub(crate) fn known_type(&self, slot: SlotId) -> &DataType {
+        let known = (self.known.iter().flatten()).find(|(p, _)| self.slot_of(p) == Some(slot));
+        match (self.type_of(slot), known) {
+            (DataType::Variant, Some((Place::Leaf(_), ty))) if *ty != DataType::Null => ty,
+            (ty, _) => ty,
+        }
+    }
+
+    /// Notes that `target` was just written with `types`, on every row that reaches here.
+    pub(crate) fn learn(&mut self, target: &str, types: Known) {
+        if let Some(known) = &mut self.known {
+            known.retain(|p, _| !binding::at_or_under(p.name(), target));
+            known.extend(types);
+        }
+    }
+
     /// Notes a read of `name`, where it is one of `unwritten`.
     pub(crate) fn note_read(&mut self, name: &str) {
         let declared = (self.unwritten.iter().flatten())
@@ -1796,9 +1818,10 @@ fn unclaimed_less(unclaimed: Ir, keys: &[String], span: Span) -> Ir {
     Ir::new(DataType::Variant, span, IrKind::Merge(layers))
 }
 
-/// A plain slot reference, typed as the slot is.
-fn field_ir(slot: SlotId, span: Span, syms: &SymbolTable) -> Ir {
-    Ir::new(syms.type_of(slot).clone(), span, IrKind::Field(slot))
+/// A read of a slot, at the type it is known to hold here.
+pub(crate) fn field_ir(slot: SlotId, span: Span, syms: &SymbolTable) -> Ir {
+    let held = Ir::new(syms.type_of(slot).clone(), span, IrKind::Field(slot));
+    coerce_ir(held, syms.known_type(slot), span).expect("a variant takes any type")
 }
 
 /// `name` read through the leaf a path meets on its way to it: a variant gives a member, a variant, where the row's
