@@ -1,0 +1,5533 @@
+1
+00:00:00,160 --> 00:00:01,710
+It's three in the morning.
+
+2
+00:00:01,710 --> 00:00:03,250
+Your database just stopped.
+
+3
+00:00:03,250 --> 00:00:04,650
+Where are your records?
+
+4
+00:00:05,310 --> 00:00:07,590
+This is the Data Engineer
+course for smeltr,
+
+5
+00:00:07,590 --> 00:00:11,740
+which moves logs and other records from
+where they're made to where you need them.
+
+6
+00:00:12,070 --> 00:00:16,280
+You'll collect logs, files and database
+rows, put Kafka in the middle,
+
+7
+00:00:16,280 --> 00:00:17,950
+and deliver to three places.
+
+8
+00:00:17,950 --> 00:00:21,820
+Then you'll break nearly all of
+it, on purpose, and bring it back.
+
+9
+00:00:22,150 --> 00:00:25,830
+It's for data engineers, and anyone
+who looks after a data feed.
+
+10
+00:00:25,830 --> 00:00:26,910
+New to smeltr?
+
+11
+00:00:26,910 --> 00:00:28,570
+Take the Beginner course first.
+
+12
+00:00:28,570 --> 00:00:31,290
+It's at smeltr.sh/learn.
+
+13
+00:00:31,590 --> 00:00:34,100
+Your data comes from a small online shop.
+
+14
+00:00:34,100 --> 00:00:35,550
+It sells rubber ducks.
+
+15
+00:00:35,550 --> 00:00:38,270
+Programmers buy them to
+explain their bugs to.
+
+16
+00:00:38,630 --> 00:00:40,350
+We start with a promise.
+
+17
+00:00:40,350 --> 00:00:43,550
+When smeltr says a record is
+delivered, what does that mean?
+
+18
+00:00:43,880 --> 00:00:45,650
+Follow one login line.
+
+19
+00:00:45,650 --> 00:00:47,510
+The server sends it to a worker.
+
+20
+00:00:47,510 --> 00:00:49,680
+The worker sends it to Elasticsearch.
+
+21
+00:00:49,680 --> 00:00:52,400
+That's two hops, and each one can fail.
+
+22
+00:00:52,750 --> 00:00:56,320
+On the second hop, the worker sends
+a batch and waits for an answer.
+
+23
+00:00:56,320 --> 00:00:59,730
+The answer says the records are
+stored, so the worker can forget them.
+
+24
+00:01:00,510 --> 00:01:02,140
+Now lose the answer.
+
+25
+00:01:02,140 --> 00:01:04,230
+The network drops it on the way back.
+
+26
+00:01:04,230 --> 00:01:06,980
+The records are stored, but
+the worker doesn't know that.
+
+27
+00:01:07,310 --> 00:01:08,660
+Now play it again.
+
+28
+00:01:08,660 --> 00:01:12,950
+This time the batch itself is lost on
+the way out, so nothing was stored.
+
+29
+00:01:13,230 --> 00:01:15,410
+Look at both from where the worker stands.
+
+30
+00:01:15,410 --> 00:01:17,620
+It sent a batch, and it heard nothing.
+
+31
+00:01:17,620 --> 00:01:19,430
+They look exactly the same.
+
+32
+00:01:19,750 --> 00:01:21,920
+So the worker has two choices.
+
+33
+00:01:21,920 --> 00:01:24,770
+Send the batch again, and
+maybe store it twice.
+
+34
+00:01:24,770 --> 00:01:26,720
+Or don't, and maybe lose it.
+
+35
+00:01:27,030 --> 00:01:29,590
+The first choice is called at least once.
+
+36
+00:01:29,590 --> 00:01:31,870
+The second is at most once.
+
+37
+00:01:31,870 --> 00:01:35,070
+For logs you may need as
+evidence, choose at least once.
+
+38
+00:01:35,070 --> 00:01:36,690
+You can remove a copy later.
+
+39
+00:01:36,690 --> 00:01:39,140
+You can't bring back a record nobody kept.
+
+40
+00:01:39,470 --> 00:01:41,480
+smeltr makes that choice for you.
+
+41
+00:01:41,480 --> 00:01:44,110
+When no answer comes, it
+sends the batch again.
+
+42
+00:01:44,110 --> 00:01:46,370
+So sooner or later, you'll get a copy.
+
+43
+00:01:46,670 --> 00:01:49,660
+But all of this started
+with one lost answer.
+
+44
+00:01:49,660 --> 00:01:52,440
+Couldn't the two sides just
+agree on what arrived?
+
+45
+00:01:52,440 --> 00:01:54,170
+Then nobody would have to guess.
+
+46
+00:01:54,510 --> 00:01:56,040
+That's an old puzzle.
+
+47
+00:01:56,040 --> 00:01:58,920
+Two generals camp on opposite
+sides of a mountain.
+
+48
+00:01:58,920 --> 00:02:03,020
+They want the fort at the top, and it
+only falls if both attack together.
+
+49
+00:02:03,020 --> 00:02:05,200
+Whoever attacks alone, loses.
+
+50
+00:02:05,510 --> 00:02:08,270
+The mountain is in the way,
+so they can't see each other.
+
+51
+00:02:08,270 --> 00:02:12,400
+All they can do is send messengers
+around it, and some never arrive.
+
+52
+00:02:12,750 --> 00:02:15,350
+The first general writes, attack at dawn.
+
+53
+00:02:15,350 --> 00:02:17,360
+Send me a yes, and I'll confirm it.
+
+54
+00:02:17,360 --> 00:02:18,480
+Did that arrive?
+
+55
+00:02:18,480 --> 00:02:22,190
+There's no way to know, so the first
+general doesn't dare to attack.
+
+56
+00:02:22,550 --> 00:02:24,880
+It did arrive, and a yes comes back.
+
+57
+00:02:24,880 --> 00:02:26,560
+But did the yes arrive?
+
+58
+00:02:26,560 --> 00:02:28,620
+Now the second general can't know.
+
+59
+00:02:28,950 --> 00:02:33,290
+So the first general confirms the yes,
+and wonders whether that arrived.
+
+60
+00:02:33,290 --> 00:02:36,430
+Whoever sends the last
+message is never sure of it.
+
+61
+00:02:36,430 --> 00:02:39,640
+One more message only moves
+the doubt to the other side.
+
+62
+00:02:39,960 --> 00:02:42,350
+So how does anyone ever attack?
+
+63
+00:02:42,350 --> 00:02:43,850
+They settle for enough.
+
+64
+00:02:43,850 --> 00:02:47,090
+The first general hears a
+yes, so the plan arrived.
+
+65
+00:02:47,090 --> 00:02:47,920
+That will do.
+
+66
+00:02:48,270 --> 00:02:50,510
+And if the confirmation gets lost?
+
+67
+00:02:50,510 --> 00:02:52,940
+The second general was told to expect one.
+
+68
+00:02:52,940 --> 00:02:56,290
+When it doesn't come, the second
+general sends the yes again.
+
+69
+00:02:56,290 --> 00:02:57,630
+They're never certain.
+
+70
+00:02:57,630 --> 00:02:58,810
+They're sure enough.
+
+71
+00:02:59,150 --> 00:03:00,940
+Your computer does the same.
+
+72
+00:03:00,940 --> 00:03:04,030
+TCP opens every connection
+with these three messages,
+
+73
+00:03:04,030 --> 00:03:07,460
+and sends one again when the
+answer it expects doesn't come.
+
+74
+00:03:07,790 --> 00:03:10,330
+This is called the Two Generals problem.
+
+75
+00:03:10,330 --> 00:03:14,840
+In the paper that first described
+it, in 1975, they were gangsters.
+
+76
+00:03:14,840 --> 00:03:16,930
+The generals got a better publicist.
+
+77
+00:03:17,270 --> 00:03:20,370
+So can you have every record exactly once?
+
+78
+00:03:20,370 --> 00:03:22,860
+In the store, yes, eventually.
+
+79
+00:03:22,860 --> 00:03:26,810
+The worker sends the batch again
+and again until it hears a yes.
+
+80
+00:03:26,810 --> 00:03:30,420
+Sooner or later, the network
+comes back, or the database does.
+
+81
+00:03:30,420 --> 00:03:32,250
+That takes care of the losses.
+
+82
+00:03:32,550 --> 00:03:34,070
+That leaves the copies.
+
+83
+00:03:34,070 --> 00:03:36,530
+So make the second try harmless.
+
+84
+00:03:36,870 --> 00:03:39,030
+The word for that is idempotent.
+
+85
+00:03:39,030 --> 00:03:41,220
+An elevator button is idempotent.
+
+86
+00:03:41,220 --> 00:03:44,620
+Pressing it nine times
+still calls one elevator.
+
+87
+00:03:44,920 --> 00:03:47,160
+For a record, it takes an ID.
+
+88
+00:03:47,160 --> 00:03:51,590
+When a record arrives with an ID the
+store already has, the store refuses it.
+
+89
+00:03:51,920 --> 00:03:54,320
+So why isn't everything built this way?
+
+90
+00:03:54,320 --> 00:03:57,780
+Because the store has to look
+for that ID before it writes.
+
+91
+00:03:57,780 --> 00:04:00,170
+The more it holds, the more work that is.
+
+92
+00:04:00,170 --> 00:04:03,370
+Adding a line to the end of a
+log needs no looking at all.
+
+93
+00:04:03,710 --> 00:04:06,630
+So have the store look
+where a copy does harm.
+
+94
+00:04:06,630 --> 00:04:09,290
+A refund that counts twice is a problem.
+
+95
+00:04:09,290 --> 00:04:11,840
+A health check that's stored twice isn't.
+
+96
+00:04:12,150 --> 00:04:15,150
+Now let's see it happen, and
+follow along if you can.
+
+97
+00:04:15,150 --> 00:04:16,820
+First you'll make a duplicate.
+
+98
+00:04:16,820 --> 00:04:20,840
+By the end of this part, you can send
+the same line as often as you like,
+
+99
+00:04:20,840 --> 00:04:21,980
+and it's stored once.
+
+100
+00:04:22,590 --> 00:04:26,160
+This script sends the same three
+login lines each time it runs,
+
+101
+00:04:26,160 --> 00:04:28,900
+as a sender does when it
+isn't sure they arrived.
+
+102
+00:04:31,510 --> 00:04:35,190
+Run it, and count those
+logins in Elasticsearch.
+
+103
+00:04:36,950 --> 00:04:37,630
+Three.
+
+104
+00:04:40,550 --> 00:04:43,350
+Run it again, and count again.
+
+105
+00:04:46,360 --> 00:04:47,240
+Six.
+
+106
+00:04:47,240 --> 00:04:50,690
+Every search for failed logins
+now counts these twice.
+
+107
+00:04:51,110 --> 00:04:53,120
+Elasticsearch did nothing wrong.
+
+108
+00:04:53,120 --> 00:04:57,320
+Our records arrived without an
+ID, so each one got a new ID,
+
+109
+00:04:57,320 --> 00:04:59,660
+and a new ID means a new document.
+
+110
+00:05:01,230 --> 00:05:03,410
+So give each record an ID.
+
+111
+00:05:03,410 --> 00:05:05,460
+It has to pass two tests.
+
+112
+00:05:05,460 --> 00:05:10,900
+The same record always gets the same ID,
+and two different records never share one.
+
+113
+00:05:11,230 --> 00:05:13,870
+A random ID fails the first test.
+
+114
+00:05:13,870 --> 00:05:15,900
+The second copy gets a different one.
+
+115
+00:05:16,230 --> 00:05:18,470
+The best ID comes from the sender.
+
+116
+00:05:18,470 --> 00:05:21,010
+An order number, or a request ID.
+
+117
+00:05:21,010 --> 00:05:24,000
+The sender knows whether two
+records are the same thing.
+
+118
+00:05:24,320 --> 00:05:25,860
+Syslog has none.
+
+119
+00:05:25,860 --> 00:05:28,850
+So make one from the line
+itself, with a hash.
+
+120
+00:05:28,850 --> 00:05:31,710
+The same line always gives the same hash.
+
+121
+00:05:31,990 --> 00:05:33,690
+A hash has one limit.
+
+122
+00:05:33,690 --> 00:05:37,920
+Two real events that write exactly
+the same line become one record.
+
+123
+00:05:37,920 --> 00:05:43,950
+These sshd lines carry a time, a process
+ID and a port, so that's rare here.
+
+124
+00:05:43,950 --> 00:05:47,260
+For lines that say less,
+use an ID from the sender.
+
+125
+00:05:47,590 --> 00:05:49,870
+Open the pipeline linux-logins.
+
+126
+00:05:49,870 --> 00:05:53,920
+It's in shared, so switch Build to
+the shared configuration first.
+
+127
+00:05:56,400 --> 00:06:01,650
+Add an Eval step before the Rename step,
+while the line is still called _raw.
+
+128
+00:06:01,650 --> 00:06:06,150
+Set event.id to the sha256 of _raw.
+
+129
+00:06:07,990 --> 00:06:09,800
+Each row has its ID.
+
+130
+00:06:09,800 --> 00:06:13,500
+event.id is the name the
+Elastic Common Schema gives it.
+
+131
+00:06:14,270 --> 00:06:17,120
+Save it on a branch, called record-ids.
+
+132
+00:06:17,120 --> 00:06:21,000
+The saved test still passes, but
+it doesn't check the new field.
+
+133
+00:06:21,000 --> 00:06:22,050
+Lock it again.
+
+134
+00:06:36,150 --> 00:06:38,380
+Now tell Elasticsearch to use it.
+
+135
+00:06:38,380 --> 00:06:44,160
+Open the destination search, and under
+Advanced, set ID field to event.id.
+
+136
+00:06:46,510 --> 00:06:48,280
+Now look at Bulk action.
+
+137
+00:06:48,280 --> 00:06:50,280
+Create keeps the first copy.
+
+138
+00:06:50,280 --> 00:06:55,410
+When the second arrives, Elasticsearch refuses
+it, and smeltr counts that as delivered,
+
+139
+00:06:55,410 --> 00:06:56,220
+because it is.
+
+140
+00:06:57,030 --> 00:06:58,850
+The other choice is index.
+
+141
+00:06:58,850 --> 00:07:01,460
+It replaces the first
+copy with the new one.
+
+142
+00:07:01,460 --> 00:07:04,960
+You'll want that when a stored record
+is wrong and you have a better one.
+
+143
+00:07:04,960 --> 00:07:08,630
+Chapter four comes back to that,
+so leave it on create for now.
+
+144
+00:07:08,950 --> 00:07:11,790
+Save, open it for review, and deploy.
+
+145
+00:07:11,790 --> 00:07:13,620
+You know these clicks from Beginner.
+
+146
+00:07:13,620 --> 00:07:18,570
+From now on, I'll play them four times as
+fast, so pause the video whenever you need to.
+
+147
+00:07:29,830 --> 00:07:32,230
+Run the script twice more.
+
+148
+00:07:35,360 --> 00:07:37,950
+The count goes up by three, not six.
+
+149
+00:07:40,350 --> 00:07:42,330
+The earlier copies are still there.
+
+150
+00:07:42,330 --> 00:07:47,270
+An ID protects what you write from now
+on, so add it before the feed goes live.
+
+151
+00:07:51,230 --> 00:07:53,790
+The rule is the same
+everywhere in this course.
+
+152
+00:07:53,790 --> 00:07:56,470
+A database table can have a unique column.
+
+153
+00:07:56,470 --> 00:08:00,690
+A file has nothing like that, and
+chapter seven shows what it costs.
+
+154
+00:08:01,030 --> 00:08:05,750
+So, send until you hear a yes, and
+give every record a stable ID.
+
+155
+00:08:05,750 --> 00:08:10,380
+When somebody asks you for exactly once,
+tell them they can have it, eventually.
+
+156
+00:08:12,710 --> 00:08:16,730
+All of this works because the worker
+keeps the batch until it hears a yes.
+
+157
+00:08:16,730 --> 00:08:19,300
+But somebody sent those
+records to the worker.
+
+158
+00:08:19,300 --> 00:08:20,660
+When can they let go?
+
+159
+00:08:21,820 --> 00:08:23,940
+Your receiver said 200.
+
+160
+00:08:23,940 --> 00:08:25,260
+The sender moved on.
+
+161
+00:08:25,260 --> 00:08:26,840
+And the records are gone.
+
+162
+00:08:26,840 --> 00:08:27,920
+Who lost them?
+
+163
+00:08:27,920 --> 00:08:30,650
+One setting decides whether
+this can happen to you,
+
+164
+00:08:30,650 --> 00:08:32,750
+and most of this chapter leads up to it.
+
+165
+00:08:33,070 --> 00:08:34,130
+Chapter two.
+
+166
+00:08:34,130 --> 00:08:35,610
+Collect from the network.
+
+167
+00:08:35,950 --> 00:08:38,000
+There are two ways to collect data.
+
+168
+00:08:38,000 --> 00:08:40,790
+You go and get it, or
+somebody hands it to you.
+
+169
+00:08:40,790 --> 00:08:42,290
+Pull, and push.
+
+170
+00:08:42,630 --> 00:08:44,800
+When you pull, you set the pace.
+
+171
+00:08:44,800 --> 00:08:48,180
+If you're busy, you read later,
+and the data waits where it is.
+
+172
+00:08:48,590 --> 00:08:51,060
+When someone pushes, they set the pace.
+
+173
+00:08:51,060 --> 00:08:54,520
+It arrives the moment it happens,
+which is why alerts like it.
+
+174
+00:08:54,520 --> 00:08:57,360
+But you have to be there,
+and you have to keep up.
+
+175
+00:08:57,710 --> 00:09:01,170
+In smeltr, a source that
+others send to is a receiver.
+
+176
+00:09:01,170 --> 00:09:02,650
+Syslog was your first.
+
+177
+00:09:02,650 --> 00:09:05,340
+Now you'll add three that speak HTTP.
+
+178
+00:09:06,610 --> 00:09:07,600
+Follow along.
+
+179
+00:09:07,600 --> 00:09:12,260
+By the end of this part, your worker takes
+a line over HTTP, keeps strangers out,
+
+180
+00:09:12,260 --> 00:09:14,870
+and only says thank you
+once the line is safe.
+
+181
+00:09:15,230 --> 00:09:17,660
+The line comes from the
+shop's build server.
+
+182
+00:09:17,660 --> 00:09:20,770
+Each time the shop releases a
+new version, it should post one,
+
+183
+00:09:20,770 --> 00:09:23,440
+so you can see a release next
+to the errors it caused.
+
+184
+00:09:24,350 --> 00:09:27,840
+Choose HTTP receiver, and call it deploys.
+
+185
+00:09:29,630 --> 00:09:32,870
+Port 8088, and the path slash deploys.
+
+186
+00:09:33,190 --> 00:09:34,930
+Now, who may send?
+
+187
+00:09:34,930 --> 00:09:37,770
+Anyone a receiver lets in
+can write into your data.
+
+188
+00:09:37,770 --> 00:09:40,860
+So give it a token, from
+the secret deploy-token.
+
+189
+00:09:40,860 --> 00:09:43,580
+The sender has to show
+it with every request.
+
+190
+00:09:46,030 --> 00:09:49,390
+A token is a password, so
+never send it in the clear.
+
+191
+00:09:49,390 --> 00:09:52,690
+Under TLS, choose the certificate
+you made in Beginner.
+
+192
+00:09:53,310 --> 00:09:56,660
+One request can carry one
+record, or a thousand.
+
+193
+00:09:56,660 --> 00:09:58,920
+How does the worker know
+where each one ends?
+
+194
+00:09:59,230 --> 00:10:00,500
+That's framing.
+
+195
+00:10:00,500 --> 00:10:05,170
+HTTP marks where the request ends,
+but what's inside is up to you two.
+
+196
+00:10:05,170 --> 00:10:07,720
+A common deal is one record per line.
+
+197
+00:10:08,070 --> 00:10:12,550
+Lines work until a record contains a line
+break, like an error with its stack trace.
+
+198
+00:10:12,550 --> 00:10:18,300
+JSON hides line breaks inside its text, so
+one JSON object per line is a safe choice.
+
+199
+00:10:18,630 --> 00:10:20,390
+That's what the build server sends.
+
+200
+00:10:20,390 --> 00:10:23,190
+So set framing to lines,
+and add the source.
+
+201
+00:10:23,550 --> 00:10:27,560
+Now the most important setting, and
+it's tucked away under Advanced.
+
+202
+00:10:27,560 --> 00:10:29,690
+When should the receiver say thank you?
+
+203
+00:10:31,030 --> 00:10:33,510
+When it's off, the answer goes first.
+
+204
+00:10:33,510 --> 00:10:37,800
+The records arrive, the worker sends
+back a 200, and the sender forgets them.
+
+205
+00:10:37,800 --> 00:10:40,400
+Only then does the worker
+send them to the store.
+
+206
+00:10:40,750 --> 00:10:43,220
+Now the worker crashes after step two.
+
+207
+00:10:43,220 --> 00:10:46,920
+The sender has forgotten the records,
+and the worker's memory is empty.
+
+208
+00:10:46,920 --> 00:10:47,890
+They're gone.
+
+209
+00:10:47,890 --> 00:10:51,400
+A long outage can do the same, if
+the worker runs short of memory.
+
+210
+00:10:51,750 --> 00:10:54,240
+When it's on, the answer goes last.
+
+211
+00:10:54,240 --> 00:10:58,080
+The records arrive, and the worker
+sends them to every destination.
+
+212
+00:10:58,080 --> 00:10:59,750
+Each one says yes.
+
+213
+00:10:59,750 --> 00:11:02,770
+Only then does the 200
+go back to the sender.
+
+214
+00:11:03,070 --> 00:11:06,230
+Now the same crash, before
+the store says yes.
+
+215
+00:11:06,230 --> 00:11:11,310
+The sender never got its 200, so it still
+has the records, and it sends them again.
+
+216
+00:11:11,630 --> 00:11:14,110
+So turn it on when two things are true.
+
+217
+00:11:14,110 --> 00:11:16,730
+The sender tries again
+when it hears nothing,
+
+218
+00:11:16,730 --> 00:11:19,470
+and it waits longer than
+your destinations take.
+
+219
+00:11:19,470 --> 00:11:21,690
+The build server's script does both.
+
+220
+00:11:21,690 --> 00:11:22,600
+Turn it on.
+
+221
+00:11:25,230 --> 00:11:29,100
+It can also send a record twice,
+and you know what to do about that.
+
+222
+00:11:29,100 --> 00:11:34,350
+The build server gives each release an
+ID, and the pipeline puts it in event.id.
+
+223
+00:11:36,470 --> 00:11:37,370
+Connect it.
+
+224
+00:11:37,370 --> 00:11:41,580
+Add a route to search, through the
+pipeline deploys, which is already built.
+
+225
+00:11:45,070 --> 00:11:48,010
+Review it, deploy it, and post a release.
+
+226
+00:11:52,150 --> 00:11:53,250
+200.
+
+227
+00:11:53,250 --> 00:11:57,940
+Because the answer waits for delivery,
+that means more than received.
+
+228
+00:11:59,000 --> 00:12:01,040
+It means Elasticsearch has it.
+
+229
+00:12:03,830 --> 00:12:05,700
+Next, the shop itself.
+
+230
+00:12:05,700 --> 00:12:11,040
+Its developers use OpenTelemetry, a common
+standard for logs, metrics and traces.
+
+231
+00:12:11,040 --> 00:12:14,220
+It has a protocol of its own, called OTLP.
+
+232
+00:12:14,550 --> 00:12:17,720
+OTLP doesn't send text
+for you to take apart.
+
+233
+00:12:17,720 --> 00:12:21,180
+Each record arrives with its
+fields already named and typed.
+
+234
+00:12:21,180 --> 00:12:22,690
+The time is a time.
+
+235
+00:12:22,690 --> 00:12:24,370
+The severity is a number.
+
+236
+00:12:24,710 --> 00:12:26,830
+So this feed needs no parser.
+
+237
+00:12:26,830 --> 00:12:30,630
+With syslog, your pipeline had to
+find the time in a line of text,
+
+238
+00:12:30,630 --> 00:12:32,050
+and say that it's a time.
+
+239
+00:12:32,050 --> 00:12:36,060
+Here the sender has done that, and
+smeltr keeps the types it sent.
+
+240
+00:12:36,510 --> 00:12:40,000
+Add an OTLP receiver, called shop-otlp.
+
+241
+00:12:40,000 --> 00:12:43,250
+Port 4318, and the signal is logs.
+
+242
+00:12:45,380 --> 00:12:48,020
+Give it a token and the
+certificate, as before.
+
+243
+00:12:48,020 --> 00:12:49,980
+And turn on answer after delivery,
+
+244
+00:12:49,980 --> 00:12:54,020
+because the shop's collector is set
+to try again when it gets no answer.
+
+245
+00:12:55,510 --> 00:12:58,180
+Route it through shop-otlp to search.
+
+246
+00:13:00,830 --> 00:13:02,740
+The shop sends traces too.
+
+247
+00:13:02,740 --> 00:13:06,320
+A trace follows one request
+through the app, step by step.
+
+248
+00:13:06,630 --> 00:13:10,260
+So add a second OTLP
+receiver, called shop-traces.
+
+249
+00:13:10,260 --> 00:13:13,820
+Give it the same port, the same
+token and the same certificate.
+
+250
+00:13:13,820 --> 00:13:16,350
+Only the signal changes, to traces.
+
+251
+00:13:21,310 --> 00:13:23,910
+Two receivers on one port is fine here,
+
+252
+00:13:23,910 --> 00:13:27,450
+because OTLP sends logs and
+traces to different paths.
+
+253
+00:13:27,450 --> 00:13:29,940
+The shop's collector
+needs only one address,
+
+254
+00:13:29,940 --> 00:13:32,480
+and each signal still
+gets a route of its own.
+
+255
+00:13:32,790 --> 00:13:36,610
+Add a route for the traces too,
+through shop-traces, to search.
+
+256
+00:13:36,610 --> 00:13:39,230
+Deploy both, and start
+the shop's collector.
+
+257
+00:13:47,870 --> 00:13:49,910
+And here's the shop.
+
+258
+00:13:56,740 --> 00:13:59,420
+Page views, baskets, orders.
+
+259
+00:13:59,420 --> 00:14:01,800
+Somebody just bought forty ducks.
+
+260
+00:14:01,800 --> 00:14:04,790
+That's either a party or a very bad bug.
+
+261
+00:14:05,270 --> 00:14:06,550
+Everything runs.
+
+262
+00:14:06,550 --> 00:14:10,310
+So what happens when Elasticsearch
+stops, and the shop doesn't?
+
+263
+00:14:10,630 --> 00:14:14,370
+Stop it, and send far more than
+usual from the build server.
+
+264
+00:14:22,830 --> 00:14:26,490
+Elasticsearch takes nothing, so the
+worker holds on to its records,
+
+265
+00:14:26,490 --> 00:14:28,590
+and the requests wait for their answer.
+
+266
+00:14:28,910 --> 00:14:32,010
+The build server keeps sending,
+so the worker fills up.
+
+267
+00:14:32,010 --> 00:14:34,610
+Its memory has a limit,
+and you want it to.
+
+268
+00:14:34,610 --> 00:14:38,180
+A worker with no limit would keep
+taking more until it crashed.
+
+269
+00:14:38,510 --> 00:14:41,550
+Once it's full, new requests
+get a different answer.
+
+270
+00:14:41,550 --> 00:14:44,940
+503, with a header called Retry-After.
+
+271
+00:14:44,940 --> 00:14:45,990
+In plain words:
+
+272
+00:14:45,990 --> 00:14:48,980
+I'm busy, keep it, and
+try me again in a second.
+
+273
+00:14:49,390 --> 00:14:52,930
+That's backpressure from
+Beginner, in HTTP's words.
+
+274
+00:14:52,930 --> 00:14:56,080
+The records are still at the sender,
+which is the right place for them.
+
+275
+00:14:56,430 --> 00:14:58,030
+Start Elasticsearch.
+
+276
+00:14:58,030 --> 00:15:01,510
+The senders try again,
+and everything arrives.
+
+277
+00:15:06,900 --> 00:15:10,510
+Some of it arrives twice, and
+event.id takes care of that.
+
+278
+00:15:11,790 --> 00:15:14,330
+This only works while
+the sender can hold on.
+
+279
+00:15:14,330 --> 00:15:17,680
+A sender with little room
+runs out in a long outage.
+
+280
+00:15:17,680 --> 00:15:21,660
+For that you need somewhere bigger
+to wait, and chapter four builds it.
+
+281
+00:15:21,990 --> 00:15:25,130
+So, for each receiver, ask four things.
+
+282
+00:15:25,130 --> 00:15:26,230
+Who may send?
+
+283
+00:15:26,230 --> 00:15:27,820
+Where does a record end?
+
+284
+00:15:27,820 --> 00:15:29,420
+When do you say thank you?
+
+285
+00:15:29,420 --> 00:15:32,460
+And what does the sender
+do when you say not now?
+
+286
+00:15:32,460 --> 00:15:36,570
+With those four answers, you know where
+every record is when something breaks.
+
+287
+00:15:38,910 --> 00:15:40,830
+That's the data that comes to you.
+
+288
+00:15:40,830 --> 00:15:45,450
+But who brings you a file that's sitting
+in a bucket, or a row in somebody's table?
+
+289
+00:15:46,980 --> 00:15:49,180
+There's a refund in the shop's database.
+
+290
+00:15:49,180 --> 00:15:53,060
+Your feed read that table a second
+ago, and it reported no error.
+
+291
+00:15:53,060 --> 00:15:55,310
+And it will never see that refund.
+
+292
+00:15:55,310 --> 00:15:59,450
+By the end of this chapter, you'll know
+how that happens, and how to stop it.
+
+293
+00:15:59,780 --> 00:16:00,890
+Chapter three.
+
+294
+00:16:00,890 --> 00:16:03,370
+Collect from storage and databases.
+
+295
+00:16:03,370 --> 00:16:05,180
+Nobody brings you this data.
+
+296
+00:16:05,180 --> 00:16:06,500
+You go and get it.
+
+297
+00:16:06,830 --> 00:16:09,410
+The shop's pictures come
+from a delivery network.
+
+298
+00:16:09,410 --> 00:16:13,050
+Every few minutes, it writes a file
+of requests into a storage bucket.
+
+299
+00:16:13,050 --> 00:16:15,780
+You want those requests
+next to everything else.
+
+300
+00:16:16,070 --> 00:16:19,320
+The obvious way is to list the
+bucket and look for new names.
+
+301
+00:16:19,320 --> 00:16:20,940
+That works while it's small.
+
+302
+00:16:20,940 --> 00:16:25,680
+But each list reads every name again, and
+you only notice a file when you next look.
+
+303
+00:16:25,990 --> 00:16:30,740
+Constantly asking whether there's anything new
+works about as well here as it does in the
+
+304
+00:16:30,740 --> 00:16:31,750
+back seat of a car.
+
+305
+00:16:32,190 --> 00:16:34,160
+The better way is to be told.
+
+306
+00:16:34,160 --> 00:16:38,780
+The bucket puts a message on a queue for each
+new file, and a worker reads the message,
+
+307
+00:16:38,780 --> 00:16:39,520
+then the file.
+
+308
+00:16:39,520 --> 00:16:41,590
+Nobody has to look for anything.
+
+309
+00:16:41,910 --> 00:16:43,740
+Here's how the queue stays safe.
+
+310
+00:16:43,740 --> 00:16:46,680
+When a worker takes a message,
+the queue doesn't delete it.
+
+311
+00:16:46,680 --> 00:16:50,180
+It hides it for a while, so no
+other worker takes the same one.
+
+312
+00:16:50,790 --> 00:16:53,500
+The worker reads the file
+and delivers its records.
+
+313
+00:16:53,500 --> 00:16:56,700
+Only when all of them are delivered
+does it delete the message.
+
+314
+00:16:57,070 --> 00:17:00,340
+If the worker dies halfway,
+nobody deletes the message.
+
+315
+00:17:00,340 --> 00:17:03,760
+The time runs out, it appears
+again, and another worker takes it.
+
+316
+00:17:03,760 --> 00:17:06,040
+That's at least once, once more.
+
+317
+00:17:06,350 --> 00:17:10,640
+And if a file is so big that the time runs
+out while the worker is still reading?
+
+318
+00:17:10,640 --> 00:17:13,650
+smeltr asks the queue for
+more time, again and again,
+
+319
+00:17:13,650 --> 00:17:15,880
+for as long as it's working on the file.
+
+320
+00:17:15,880 --> 00:17:19,100
+A dead worker can't ask,
+so its message comes back.
+
+321
+00:17:19,450 --> 00:17:21,420
+Follow along, and in a few minutes,
+
+322
+00:17:21,420 --> 00:17:24,500
+a file dropped in a bucket
+shows up in search by itself.
+
+323
+00:17:24,500 --> 00:17:25,640
+Add a source.
+
+324
+00:17:25,640 --> 00:17:29,540
+Pull, all workers, because the queue
+shares the files out between them.
+
+325
+00:17:29,540 --> 00:17:33,100
+S3 via SQS, called shop-cdn.
+
+326
+00:17:33,430 --> 00:17:36,580
+Give it the queue's address, and
+the access key from the secrets.
+
+327
+00:17:36,580 --> 00:17:38,200
+You never name the bucket.
+
+328
+00:17:38,200 --> 00:17:39,370
+The messages do.
+
+329
+00:17:42,110 --> 00:17:47,190
+This demo runs a local copy of both services,
+so it needs an endpoint under Advanced.
+
+330
+00:17:47,190 --> 00:17:49,410
+On AWS, leave that empty.
+
+331
+00:17:50,750 --> 00:17:54,370
+The files hold one request per
+line, compressed with gzip.
+
+332
+00:17:54,370 --> 00:17:56,510
+smeltr unpacks them by itself.
+
+333
+00:17:57,030 --> 00:17:59,250
+One thing to set up on the queue itself.
+
+334
+00:17:59,250 --> 00:18:03,720
+Give it a dead-letter queue, a place
+for messages that fail again and again.
+
+335
+00:18:03,720 --> 00:18:08,410
+Without one, a message about a file nobody
+can read keeps coming back for days.
+
+336
+00:18:08,750 --> 00:18:13,730
+Route it to search through a pipeline that
+sets event.id from the request's own ID.
+
+337
+00:18:13,730 --> 00:18:16,630
+Then deploy it, and drop
+a file in the bucket.
+
+338
+00:18:29,190 --> 00:18:33,380
+On Map, the source's Backlog tab
+counts the messages still waiting.
+
+339
+00:18:38,370 --> 00:18:40,090
+The file is in search.
+
+340
+00:18:43,030 --> 00:18:44,460
+Now the database.
+
+341
+00:18:44,460 --> 00:18:49,700
+When someone on the shop's staff gives a refund
+or changes a price, the shop writes a row.
+
+342
+00:18:49,700 --> 00:18:53,370
+The security team wants those
+rows, and by the end of this part,
+
+343
+00:18:53,370 --> 00:18:55,690
+each new one reaches them within minutes.
+
+344
+00:18:59,310 --> 00:19:01,070
+A table has no queue.
+
+345
+00:19:01,070 --> 00:19:06,050
+So remember the last row you read, and
+next time ask only for the rows after it.
+
+346
+00:19:06,050 --> 00:19:08,210
+That bookmark is called a cursor.
+
+347
+00:19:08,510 --> 00:19:11,560
+Add a PostgreSQL source,
+called staff-actions.
+
+348
+00:19:11,560 --> 00:19:14,110
+This one is under Pull, one worker.
+
+349
+00:19:14,110 --> 00:19:17,270
+A bookmark is only useful
+if one reader moves it.
+
+350
+00:19:19,890 --> 00:19:21,230
+Fill in the connection.
+
+351
+00:19:21,230 --> 00:19:24,420
+The user can read this one
+table, and nothing else.
+
+352
+00:19:26,750 --> 00:19:29,690
+Write the query, with
+no order and no limit.
+
+353
+00:19:29,690 --> 00:19:31,130
+smeltr adds those.
+
+354
+00:19:31,130 --> 00:19:32,560
+Then press Run.
+
+355
+00:19:35,390 --> 00:19:37,140
+These are real rows.
+
+356
+00:19:37,140 --> 00:19:42,320
+Now smeltr asks how it should find new ones,
+and lists the ways with the cheapest first.
+
+357
+00:19:43,750 --> 00:19:46,800
+These rows are only ever
+added, never changed.
+
+358
+00:19:46,800 --> 00:19:49,110
+So choose By an incrementing column.
+
+359
+00:19:49,110 --> 00:19:52,180
+If rows changed, you'd
+choose By updated at.
+
+360
+00:19:52,750 --> 00:19:53,680
+Which column?
+
+361
+00:19:53,680 --> 00:19:54,630
+The ID.
+
+362
+00:19:54,630 --> 00:19:58,010
+It goes up by one each
+time, so it looks perfect.
+
+363
+00:19:58,010 --> 00:20:01,190
+But watch what happens when
+two people save at once.
+
+364
+00:20:02,870 --> 00:20:05,980
+Two people each give a
+refund at the same moment.
+
+365
+00:20:05,980 --> 00:20:08,420
+The database hands out the numbers first.
+
+366
+00:20:08,420 --> 00:20:11,420
+One refund gets seven,
+and the other gets eight.
+
+367
+00:20:11,790 --> 00:20:14,870
+But nobody else can see
+a row until it's saved.
+
+368
+00:20:14,870 --> 00:20:17,080
+Eight is quick, and it's saved.
+
+369
+00:20:17,080 --> 00:20:20,580
+Seven is slow, so for
+you, it isn't there yet.
+
+370
+00:20:20,910 --> 00:20:23,240
+Now a simple reader looks at the table.
+
+371
+00:20:23,240 --> 00:20:26,110
+It finds eight, and moves
+its bookmark to eight.
+
+372
+00:20:26,430 --> 00:20:28,970
+A moment later, seven is saved too.
+
+373
+00:20:28,970 --> 00:20:32,750
+The reader comes back, and asks
+for every row after eight.
+
+374
+00:20:32,750 --> 00:20:36,340
+It never gets seven, because
+seven is behind the bookmark.
+
+375
+00:20:36,340 --> 00:20:39,690
+No error, no warning, just
+a row that's missing.
+
+376
+00:20:39,990 --> 00:20:43,590
+So smeltr doesn't read up to
+the newest ID right away.
+
+377
+00:20:43,590 --> 00:20:48,180
+It notes that ID, waits thirty
+seconds, and only then reads up to it.
+
+378
+00:20:50,150 --> 00:20:51,150
+Play it again.
+
+379
+00:20:51,150 --> 00:20:54,390
+smeltr finds eight, notes it, and waits.
+
+380
+00:20:54,390 --> 00:20:56,770
+A few seconds later, seven is saved.
+
+381
+00:20:56,770 --> 00:21:01,510
+After thirty seconds, smeltr reads
+everything up to eight, and both are there.
+
+382
+00:21:01,860 --> 00:21:04,490
+Thirty seconds is a guess
+about your database.
+
+383
+00:21:04,490 --> 00:21:08,610
+If something there takes ten minutes to
+save, make the wait longer than that.
+
+384
+00:21:08,610 --> 00:21:13,800
+And if only one program writes the rows, and
+it saves each one before it starts the next,
+
+385
+00:21:13,800 --> 00:21:15,480
+you can set the wait to zero.
+
+386
+00:21:15,790 --> 00:21:17,300
+No ID in your table?
+
+387
+00:21:17,300 --> 00:21:19,530
+Use the time each row was added.
+
+388
+00:21:19,530 --> 00:21:21,270
+smeltr waits there too.
+
+389
+00:21:21,270 --> 00:21:23,930
+But two rows can have
+exactly the same time,
+
+390
+00:21:23,930 --> 00:21:26,770
+so choose a second column
+that tells them apart.
+
+391
+00:21:27,110 --> 00:21:30,700
+Start from the beginning, so the
+rows already there come too.
+
+392
+00:21:31,870 --> 00:21:35,560
+Press Run again, and smeltr checks
+how the database will answer.
+
+393
+00:21:35,560 --> 00:21:39,340
+Each poll uses an index, and
+reads only the new rows.
+
+394
+00:21:39,340 --> 00:21:42,510
+Without the index, every poll
+would read the whole table,
+
+395
+00:21:42,510 --> 00:21:45,350
+and the database's owner
+would come looking for you.
+
+396
+00:21:48,150 --> 00:21:50,190
+Add it, and route it to search.
+
+397
+00:21:50,190 --> 00:21:53,730
+Its pipeline sets event.id from action_id.
+
+398
+00:21:53,730 --> 00:21:54,950
+Then deploy.
+
+399
+00:22:00,830 --> 00:22:03,390
+The Routes page shows
+which worker reads it.
+
+400
+00:22:03,390 --> 00:22:07,070
+If that worker goes silent, the leader
+gives the source to another one,
+
+401
+00:22:07,070 --> 00:22:08,910
+and it carries on from the bookmark.
+
+402
+00:22:09,270 --> 00:22:11,630
+Now give someone a refund.
+
+403
+00:22:16,810 --> 00:22:19,360
+About a minute later,
+the row is in search.
+
+404
+00:22:21,670 --> 00:22:24,740
+So, for files, let a queue tell you.
+
+405
+00:22:24,740 --> 00:22:28,190
+For tables, keep a bookmark,
+and wait for the slow ones.
+
+406
+00:22:28,190 --> 00:22:33,360
+And when somebody shows you a feed that reads
+a table by its ID, ask how long it waits.
+
+407
+00:22:35,710 --> 00:22:39,000
+So now everything lands in
+search soon after it happens.
+
+408
+00:22:39,000 --> 00:22:42,410
+That's great, until the day
+you find out it landed wrong.
+
+409
+00:22:42,950 --> 00:22:45,820
+It's noon, and you find
+a mistake in a pipeline.
+
+410
+00:22:45,820 --> 00:22:48,200
+It's been writing wrong
+records since nine.
+
+411
+00:22:48,200 --> 00:22:52,420
+With what you've built so far, the shop's
+logs from this morning can't be read again.
+
+412
+00:22:52,420 --> 00:22:55,490
+By the end of this chapter, you'll
+go back and read them again.
+
+413
+00:22:55,790 --> 00:22:56,980
+Chapter four.
+
+414
+00:22:56,980 --> 00:22:58,590
+Put Kafka in the middle.
+
+415
+00:22:58,950 --> 00:23:01,640
+Right now, the shop
+waits for Elasticsearch.
+
+416
+00:23:01,640 --> 00:23:05,310
+When search is slow, the shop's
+collector has to hold its logs.
+
+417
+00:23:05,310 --> 00:23:07,780
+And you're about to add
+more places to send them.
+
+418
+00:23:08,110 --> 00:23:12,460
+With every new destination, there's one
+more thing the shop can end up waiting for.
+
+419
+00:23:12,460 --> 00:23:14,010
+The shop sells ducks.
+
+420
+00:23:14,010 --> 00:23:16,500
+It shouldn't have to care
+how your archive is doing.
+
+421
+00:23:16,830 --> 00:23:21,060
+So put something in the middle that takes
+the logs quickly, keeps them for days,
+
+422
+00:23:21,060 --> 00:23:23,260
+and lets each reader come at its own pace.
+
+423
+00:23:23,830 --> 00:23:27,240
+That's Kafka, and the idea
+at its center is a log.
+
+424
+00:23:27,240 --> 00:23:29,180
+Not a log file with errors in it.
+
+425
+00:23:29,180 --> 00:23:32,870
+A list you can only add to,
+where every record has a number.
+
+426
+00:23:33,190 --> 00:23:35,340
+The number is called an offset.
+
+427
+00:23:35,340 --> 00:23:37,270
+Reading doesn't remove anything.
+
+428
+00:23:37,270 --> 00:23:40,400
+A reader only remembers the
+last offset it finished.
+
+429
+00:23:40,710 --> 00:23:44,390
+Say search has finished seven, and
+the archive has finished four.
+
+430
+00:23:44,390 --> 00:23:48,330
+Neither one waits for the other, and
+neither takes anything out of the log.
+
+431
+00:23:48,330 --> 00:23:49,970
+Ten readers could share it.
+
+432
+00:23:50,310 --> 00:23:54,390
+Kafka deletes by age or size,
+not by who has read what.
+
+433
+00:23:54,390 --> 00:23:58,320
+If you keep seven days, you can be
+down for a weekend and miss nothing.
+
+434
+00:23:58,630 --> 00:24:03,370
+Jay Kreps, one of the people who built
+Kafka, wrote a whole essay about this list.
+
+435
+00:24:03,370 --> 00:24:07,600
+His point is that databases had been
+using it all along, on the inside.
+
+436
+00:24:07,600 --> 00:24:09,590
+Kafka put it on the outside.
+
+437
+00:24:09,950 --> 00:24:12,300
+One list can only be so busy.
+
+438
+00:24:12,300 --> 00:24:15,070
+So Kafka splits a topic into partitions.
+
+439
+00:24:15,070 --> 00:24:18,490
+Each is a log of its own, and they
+can live on different machines.
+
+440
+00:24:18,830 --> 00:24:22,750
+Each new record goes to one of the
+partitions, and only that one.
+
+441
+00:24:22,750 --> 00:24:27,790
+So each partition holds a part of the shop's
+logs, and counts its own offsets from zero.
+
+442
+00:24:28,110 --> 00:24:31,030
+Readers that work together
+form a consumer group.
+
+443
+00:24:31,030 --> 00:24:35,020
+Inside a group, Kafka gives each
+partition to one member only.
+
+444
+00:24:35,020 --> 00:24:38,570
+That way, they share the work
+instead of all doing the same work.
+
+445
+00:24:38,910 --> 00:24:40,650
+Take these four partitions.
+
+446
+00:24:40,650 --> 00:24:42,650
+Two workers read two each.
+
+447
+00:24:42,650 --> 00:24:44,720
+With four workers, it's one each.
+
+448
+00:24:44,720 --> 00:24:46,900
+And a fifth worker has nothing to read.
+
+449
+00:24:47,230 --> 00:24:49,270
+Splitting the log has a price.
+
+450
+00:24:49,270 --> 00:24:53,330
+Records are in order inside a
+partition, but not across all of them.
+
+451
+00:24:53,670 --> 00:24:56,550
+Say a customer fills a
+basket, and then pays.
+
+452
+00:24:56,550 --> 00:25:00,390
+The basket goes to partition one,
+and the payment to partition three.
+
+453
+00:25:00,390 --> 00:25:04,040
+If partition one is further behind,
+you read the payment first.
+
+454
+00:25:04,390 --> 00:25:09,000
+When the order matters, the sender can give
+each record a key, like the customer's number.
+
+455
+00:25:09,000 --> 00:25:13,310
+Records with the same key go to the
+same partition, so they stay in order.
+
+456
+00:25:13,600 --> 00:25:17,860
+The shop's topic is ready, with four
+partitions, and it keeps seven days.
+
+457
+00:25:22,200 --> 00:25:23,240
+Follow along.
+
+458
+00:25:23,240 --> 00:25:27,360
+By the end of this part, you can switch
+search off, and the shop won't notice.
+
+459
+00:25:27,360 --> 00:25:29,600
+First, the shop into Kafka.
+
+460
+00:25:29,600 --> 00:25:33,990
+Add a Kafka destination, called
+kafka-shop, with the broker's address,
+
+461
+00:25:33,990 --> 00:25:36,170
+and shop-logs as the default topic.
+
+462
+00:25:36,510 --> 00:25:40,140
+Under Delivery and client
+properties, acks is all.
+
+463
+00:25:40,140 --> 00:25:44,430
+Kafka confirms a record only when
+every copy that's keeping up has it.
+
+464
+00:25:44,430 --> 00:25:45,310
+Leave it there.
+
+465
+00:25:45,630 --> 00:25:49,650
+On the shop-otlp route, swap
+the pipeline for to-kafka,
+
+466
+00:25:49,650 --> 00:25:52,170
+and the destination for kafka-shop.
+
+467
+00:25:55,950 --> 00:25:58,590
+The receiver still answers after delivery.
+
+468
+00:25:58,590 --> 00:26:01,980
+But delivery now means Kafka
+has it, and that's quick.
+
+469
+00:26:01,980 --> 00:26:04,370
+The shop never waits for search again.
+
+470
+00:26:04,710 --> 00:26:07,550
+Then the second half, Kafka to search.
+
+471
+00:26:07,550 --> 00:26:10,320
+Add a Kafka source, called shop-logs.
+
+472
+00:26:10,320 --> 00:26:13,030
+The same broker, and the topic shop-logs.
+
+473
+00:26:14,790 --> 00:26:18,400
+Start at earliest, so it reads
+everything the topic has.
+
+474
+00:26:19,150 --> 00:26:20,990
+Leave the group ID empty.
+
+475
+00:26:20,990 --> 00:26:25,440
+smeltr names the group after the worker
+group, so its workers share the topic.
+
+476
+00:26:26,990 --> 00:26:30,660
+Route it through shop-logs to
+search, and deploy both halves.
+
+477
+00:26:38,430 --> 00:26:40,750
+Ask Kafka who's reading.
+
+478
+00:26:45,670 --> 00:26:48,910
+Four partitions and two
+workers, with two each.
+
+479
+00:26:49,350 --> 00:26:52,530
+Remember the second worker,
+the one no sender could reach?
+
+480
+00:26:52,530 --> 00:26:54,210
+Nobody has to reach it now.
+
+481
+00:26:54,210 --> 00:26:55,560
+It does the reaching.
+
+482
+00:26:55,560 --> 00:26:58,460
+It's been waiting since
+Beginner for something to do.
+
+483
+00:27:01,030 --> 00:27:03,710
+Now stop Elasticsearch again.
+
+484
+00:27:06,490 --> 00:27:10,180
+The shop keeps selling, and
+the receiver keeps saying 200.
+
+485
+00:27:11,350 --> 00:27:13,440
+Here's where everything is right now.
+
+486
+00:27:13,440 --> 00:27:17,020
+The shop sends, and the first
+worker hands it all to Kafka.
+
+487
+00:27:17,020 --> 00:27:21,750
+Only the last step has stopped, and the
+logs wait in Kafka until search is back.
+
+488
+00:27:22,070 --> 00:27:25,090
+On the source shop-logs, look at Backlog.
+
+489
+00:27:25,090 --> 00:27:26,710
+The lag is climbing.
+
+490
+00:27:26,710 --> 00:27:30,270
+That's the number of records in
+Kafka that smeltr hasn't read yet.
+
+491
+00:27:33,950 --> 00:27:36,870
+Start it again, and the
+lag drains to zero.
+
+492
+00:27:36,870 --> 00:27:38,610
+Nobody upstream noticed.
+
+493
+00:27:46,870 --> 00:27:50,050
+And since reading removes
+nothing, you can read it twice.
+
+494
+00:27:50,050 --> 00:27:51,500
+Why would you want to?
+
+495
+00:27:51,870 --> 00:27:54,170
+Because of that mistake you found at noon.
+
+496
+00:27:54,170 --> 00:27:57,960
+You've fixed the pipeline, but this
+morning's records went through the old one.
+
+497
+00:27:57,960 --> 00:27:59,440
+They're still in Kafka.
+
+498
+00:27:59,440 --> 00:28:01,750
+So go back, and run them through again.
+
+499
+00:28:02,070 --> 00:28:05,820
+Open the source's settings,
+and change start at to a time.
+
+500
+00:28:05,820 --> 00:28:07,080
+Pick nine o'clock.
+
+501
+00:28:09,990 --> 00:28:12,140
+smeltr warns you what this does.
+
+502
+00:28:12,140 --> 00:28:15,500
+Deploying moves the source,
+so records are read again.
+
+503
+00:28:16,270 --> 00:28:17,870
+Deploy it.
+
+504
+00:28:28,310 --> 00:28:32,060
+Rows per second jumps, as this
+morning's records come through again.
+
+505
+00:28:40,950 --> 00:28:43,860
+Then count the shop's records in search.
+
+506
+00:28:43,860 --> 00:28:45,270
+No more than there should be.
+
+507
+00:28:45,270 --> 00:28:50,140
+Each one carries the ID the shop gave
+it, and Elasticsearch already has them.
+
+508
+00:28:51,830 --> 00:28:54,440
+But remember Bulk action,
+from chapter one.
+
+509
+00:28:54,440 --> 00:28:57,220
+It's on create, which
+keeps the first copy.
+
+510
+00:28:57,220 --> 00:29:00,290
+Say one of this morning's
+records is wrong in search.
+
+511
+00:29:00,290 --> 00:29:04,620
+Now the corrected one arrives, with
+the same ID, and it's turned away.
+
+512
+00:29:04,950 --> 00:29:07,000
+This is what index is for.
+
+513
+00:29:07,000 --> 00:29:09,460
+It lets the corrected one take its place.
+
+514
+00:29:09,460 --> 00:29:14,990
+So to repair, set Bulk action to index
+first, and then read the records again.
+
+515
+00:29:14,990 --> 00:29:17,330
+Afterwards, set it back to create.
+
+516
+00:29:17,710 --> 00:29:19,410
+The move happens once.
+
+517
+00:29:19,410 --> 00:29:24,070
+A worker that restarts carries on from where
+it was, and doesn't jump back to nine.
+
+518
+00:29:24,430 --> 00:29:28,620
+So, Kafka takes the logs quickly
+and keeps them for days.
+
+519
+00:29:28,620 --> 00:29:32,870
+A group shares the partitions, and
+a slow reader only delays itself.
+
+520
+00:29:32,870 --> 00:29:36,480
+And a mistake from this morning is
+one you can go back and repair.
+
+521
+00:29:38,830 --> 00:29:41,710
+So Kafka carries whatever the shop sends.
+
+522
+00:29:41,710 --> 00:29:45,490
+But what if the shop changes what
+it sends, and nobody tells you?
+
+523
+00:29:45,810 --> 00:29:49,220
+On Monday, a developer at the
+shop tidies up some code.
+
+524
+00:29:49,220 --> 00:29:51,750
+The field order total
+becomes order amount.
+
+525
+00:29:51,750 --> 00:29:52,800
+It's a better name.
+
+526
+00:29:52,800 --> 00:29:54,720
+All the shop's tests pass.
+
+527
+00:29:55,070 --> 00:29:58,680
+On Tuesday, the sales dashboard
+says the shop earned nothing.
+
+528
+00:29:58,680 --> 00:29:59,970
+No error anywhere.
+
+529
+00:29:59,970 --> 00:30:03,200
+Every system did what it was
+told, and the number is zero.
+
+530
+00:30:03,510 --> 00:30:04,920
+Whose fault is that?
+
+531
+00:30:04,920 --> 00:30:07,970
+Nobody told the developer
+that anyone read that field.
+
+532
+00:30:07,970 --> 00:30:09,820
+And nobody had written it down.
+
+533
+00:30:10,140 --> 00:30:11,210
+Chapter five.
+
+534
+00:30:11,210 --> 00:30:12,570
+Data contracts.
+
+535
+00:30:12,910 --> 00:30:16,450
+Writing down what a feed promises
+is called a data contract.
+
+536
+00:30:16,450 --> 00:30:19,760
+It says which fields a feed
+carries, what type each one is,
+
+537
+00:30:19,760 --> 00:30:21,520
+and which ones are always there.
+
+538
+00:30:21,830 --> 00:30:23,950
+The idea is borrowed from programming.
+
+539
+00:30:23,950 --> 00:30:26,720
+Bertrand Meyer called
+it design by contract.
+
+540
+00:30:26,720 --> 00:30:30,420
+What's an obligation for one side
+is usually a benefit for the other.
+
+541
+00:30:30,750 --> 00:30:32,330
+So who should check it?
+
+542
+00:30:32,330 --> 00:30:35,010
+Checking everything on
+both sides sounds safe,
+
+543
+00:30:35,010 --> 00:30:37,760
+but Meyer argued that it
+mostly adds complexity.
+
+544
+00:30:38,120 --> 00:30:39,860
+For logs, check it in the middle.
+
+545
+00:30:39,860 --> 00:30:43,740
+Every record passes there, and it's
+the one place that knows both sides.
+
+546
+00:30:44,070 --> 00:30:46,680
+In smeltr, a contract is a schema.
+
+547
+00:30:46,680 --> 00:30:49,120
+Follow along, and by the
+end of this chapter,
+
+548
+00:30:49,120 --> 00:30:53,060
+smeltr tells you that a change breaks
+the dashboard, before you deploy it.
+
+549
+00:30:53,060 --> 00:30:55,970
+Open Resources, Schemas, and add one.
+
+550
+00:30:56,310 --> 00:30:59,700
+The shop's developers already
+wrote theirs, as a JSON Schema.
+
+551
+00:30:59,700 --> 00:31:00,240
+Good.
+
+552
+00:31:00,240 --> 00:31:03,840
+A contract works best when the people
+who have to keep it helped write it.
+
+553
+00:31:07,750 --> 00:31:09,080
+Here are its fields.
+
+554
+00:31:09,080 --> 00:31:13,400
+An ID, a time and the order's
+total, in cents, are required.
+
+555
+00:31:13,400 --> 00:31:15,190
+The number of items is optional.
+
+556
+00:31:17,790 --> 00:31:19,580
+Keep the required list short.
+
+557
+00:31:19,580 --> 00:31:24,280
+Each entry is a promise somebody has to
+keep, so only list what someone would miss.
+
+558
+00:31:26,390 --> 00:31:28,160
+Now hold the pipeline to it.
+
+559
+00:31:28,160 --> 00:31:31,560
+Open shop-logs, and in the
+Produces bar, add the schema.
+
+560
+00:31:34,750 --> 00:31:35,670
+The rows fit.
+
+561
+00:31:35,670 --> 00:31:38,880
+So this pipeline can write
+everything the contract asks for.
+
+562
+00:31:40,270 --> 00:31:41,710
+Save it and deploy.
+
+563
+00:31:41,710 --> 00:31:45,800
+The contract is now part of the
+configuration, in Git, with everything else.
+
+564
+00:31:46,150 --> 00:31:47,630
+Now it's Monday again.
+
+565
+00:31:47,630 --> 00:31:51,470
+This time the developer sends you ten
+lines from the new version first.
+
+566
+00:31:54,480 --> 00:31:58,280
+Add them as a sample on a new branch, and
+look at what the pipeline makes of them.
+
+567
+00:31:58,280 --> 00:32:00,990
+The order has an amount now, and no total.
+
+568
+00:32:06,950 --> 00:32:09,650
+The quick fix is to teach
+the parser the new name.
+
+569
+00:32:09,650 --> 00:32:12,500
+Change total to amount
+in its list of fields.
+
+570
+00:32:15,150 --> 00:32:16,230
+The numbers are back.
+
+571
+00:32:16,230 --> 00:32:18,450
+But the Produces bar isn't happy.
+
+572
+00:32:19,950 --> 00:32:22,270
+Say you miss that, and open it for review.
+
+573
+00:32:22,270 --> 00:32:24,240
+The Schemas tab says it plainly.
+
+574
+00:32:24,240 --> 00:32:27,860
+Shop order requires order
+total, and the rows lack it.
+
+575
+00:32:27,860 --> 00:32:30,550
+You fixed the pipeline,
+and broke the dashboard.
+
+576
+00:32:30,870 --> 00:32:32,520
+It won't stop you from deploying.
+
+577
+00:32:32,520 --> 00:32:35,090
+Sometimes breaking a contract is the plan.
+
+578
+00:32:35,090 --> 00:32:38,270
+But now it's a decision,
+and not a surprise.
+
+579
+00:32:39,830 --> 00:32:41,270
+So keep the promise.
+
+580
+00:32:41,270 --> 00:32:44,270
+Put the old name back in the
+parser, beside the new one.
+
+581
+00:32:44,270 --> 00:32:48,440
+Both versions of the shop run while
+the new one rolls out, so accept both.
+
+582
+00:32:50,270 --> 00:32:52,200
+Then add an Eval step.
+
+583
+00:32:52,200 --> 00:32:55,860
+Order total is the total, or
+if that's empty, the amount.
+
+584
+00:32:55,860 --> 00:32:59,220
+And remove amount, so there's
+one name for one thing.
+
+585
+00:33:03,270 --> 00:33:06,510
+The rows fit again, on the
+old lines and the new ones.
+
+586
+00:33:10,030 --> 00:33:12,310
+Save it and lock both as tests.
+
+587
+00:33:12,310 --> 00:33:14,220
+Then review it and deploy.
+
+588
+00:33:14,220 --> 00:33:18,070
+The developer gets the better name,
+and the dashboard never knows.
+
+589
+00:33:22,150 --> 00:33:23,380
+There's a limit here.
+
+590
+00:33:23,380 --> 00:33:25,810
+A schema checks what
+your pipeline can write.
+
+591
+00:33:25,810 --> 00:33:28,310
+It can't see what a sender really sent.
+
+592
+00:33:28,630 --> 00:33:30,730
+smeltr watches that separately.
+
+593
+00:33:30,730 --> 00:33:35,400
+When a field you declared in a parser stops
+arriving for an hour, Issues says so.
+
+594
+00:33:35,400 --> 00:33:38,330
+When it arrives as the wrong
+type, it says that too.
+
+595
+00:33:40,470 --> 00:33:45,030
+So even when nobody sends you ten lines
+first, you hear about it on Monday.
+
+596
+00:33:45,030 --> 00:33:48,350
+The dashboard would have told
+you on Tuesday, in the meeting.
+
+597
+00:33:52,470 --> 00:33:56,890
+So write the promise down, keep it
+short, and let every review check it.
+
+598
+00:33:56,890 --> 00:34:01,370
+When the producer changes, accept both,
+and keep the name your readers know.
+
+599
+00:34:03,670 --> 00:34:06,600
+Now the shop's logs arrive,
+and they keep their shape.
+
+600
+00:34:06,600 --> 00:34:08,890
+So it's time to ask who they're for.
+
+601
+00:34:10,150 --> 00:34:12,100
+Three teams want the shop's logs.
+
+602
+00:34:12,100 --> 00:34:15,610
+Support asks, what happened to
+this customer five minutes ago?
+
+603
+00:34:15,610 --> 00:34:18,440
+Finance asks, how much
+did we sell last month?
+
+604
+00:34:18,440 --> 00:34:21,340
+And the auditor asks for
+one day from last year.
+
+605
+00:34:21,670 --> 00:34:22,790
+Chapter six.
+
+606
+00:34:22,790 --> 00:34:25,120
+Deliver to search and databases.
+
+607
+00:34:25,470 --> 00:34:29,200
+Those are three different questions,
+so they get three different stores.
+
+608
+00:34:29,200 --> 00:34:31,720
+Search finds a few records among many.
+
+609
+00:34:31,720 --> 00:34:34,850
+A database adds up rows
+and never loses count.
+
+610
+00:34:34,850 --> 00:34:37,240
+Files keep everything, cheaply.
+
+611
+00:34:37,550 --> 00:34:39,630
+You could put everything in one store.
+
+612
+00:34:39,630 --> 00:34:43,930
+It would be good at one question, and somebody
+would be paying a lot for the other two.
+
+613
+00:34:44,830 --> 00:34:47,910
+Kafka already lets several
+readers share one topic.
+
+614
+00:34:47,910 --> 00:34:51,750
+So each store gets what suits it, and
+nothing here changes for the shop.
+
+615
+00:34:52,080 --> 00:34:53,480
+Start with search.
+
+616
+00:34:53,480 --> 00:34:56,330
+Up to now, every feed went into one index.
+
+617
+00:34:56,330 --> 00:34:58,810
+But a login and a duck order
+have little in common,
+
+618
+00:34:58,810 --> 00:35:01,140
+and you'll want to keep
+them for different times.
+
+619
+00:35:04,830 --> 00:35:07,230
+So give the shop its own data stream.
+
+620
+00:35:07,230 --> 00:35:10,560
+That's a name you write to, with
+a row of indexes behind it,
+
+621
+00:35:10,560 --> 00:35:12,360
+so old ones can be removed whole.
+
+622
+00:35:12,360 --> 00:35:14,840
+Follow along, and you'll
+have one in a few minutes.
+
+623
+00:35:15,550 --> 00:35:17,320
+The pipeline chooses the name.
+
+624
+00:35:17,320 --> 00:35:22,570
+In shop-logs, add an Eval step that
+sets destination index to logs-shop.
+
+625
+00:35:25,590 --> 00:35:27,840
+Now, who decides the types?
+
+626
+00:35:27,840 --> 00:35:31,780
+Left alone, a search engine has to
+guess from the first record it sees.
+
+627
+00:35:31,780 --> 00:35:36,040
+If the first order number arrives as a
+number, the field is a number from then on.
+
+628
+00:35:36,390 --> 00:35:40,880
+smeltr doesn't have to guess, because your
+pipeline already knows each field's type.
+
+629
+00:35:40,880 --> 00:35:43,860
+On the destination search,
+turn on auto-create.
+
+630
+00:35:45,640 --> 00:35:48,280
+Add the template that says
+how long to keep things.
+
+631
+00:35:48,280 --> 00:35:51,410
+smeltr puts your template together
+with the pipeline's types.
+
+632
+00:35:53,470 --> 00:35:54,450
+One more thing.
+
+633
+00:35:54,450 --> 00:35:57,030
+A data stream needs a
+time on every record.
+
+634
+00:35:57,030 --> 00:35:59,380
+So what about a record that has none?
+
+635
+00:35:59,710 --> 00:36:02,310
+Say a record arrives that no route takes.
+
+636
+00:36:02,310 --> 00:36:06,340
+Unmatched is set to deliver, so it
+goes to search just as it came in.
+
+637
+00:36:06,340 --> 00:36:09,450
+No pipeline has touched it,
+so nothing gave it a time.
+
+638
+00:36:09,790 --> 00:36:13,280
+While that can happen, smeltr
+won't accept auto-create.
+
+639
+00:36:13,280 --> 00:36:17,450
+The routes here take every record,
+so set Unmatched back to block.
+
+640
+00:36:17,450 --> 00:36:20,980
+If a stray ever does turn up,
+its feed stops and tells you.
+
+641
+00:36:21,350 --> 00:36:23,460
+Save it, review it and deploy.
+
+642
+00:36:32,170 --> 00:36:36,320
+There's the new data stream, with its
+types set before the first record arrived.
+
+643
+00:36:36,320 --> 00:36:39,810
+The total is a whole number,
+and the order ID is a keyword.
+
+644
+00:36:40,270 --> 00:36:43,260
+A type is easy to choose
+and hard to change.
+
+645
+00:36:43,260 --> 00:36:47,050
+Once a field has one, it keeps it
+for as long as that index lives.
+
+646
+00:36:47,050 --> 00:36:50,290
+So get the types right in the
+pipeline, where they're still free.
+
+647
+00:36:50,630 --> 00:36:53,080
+And a data stream only takes create.
+
+648
+00:36:53,080 --> 00:36:55,840
+It's made for adding,
+and that's the price.
+
+649
+00:36:55,840 --> 00:37:00,860
+So the repair from chapter four, with Bulk
+action set to index, doesn't work here.
+
+650
+00:37:01,190 --> 00:37:02,740
+Next, finance.
+
+651
+00:37:02,740 --> 00:37:04,620
+They don't want every page view.
+
+652
+00:37:04,620 --> 00:37:06,910
+They want one row for each order.
+
+653
+00:37:06,910 --> 00:37:08,540
+That's the next thing you'll build.
+
+654
+00:37:09,790 --> 00:37:13,190
+The table is there, with a
+user who can only add rows.
+
+655
+00:37:13,190 --> 00:37:15,880
+That user can't change one, or delete one.
+
+656
+00:37:15,880 --> 00:37:19,920
+If the password leaks, nobody can
+use it to change or delete a sale.
+
+657
+00:37:23,390 --> 00:37:26,390
+Add a PostgreSQL
+destination, called sales.
+
+658
+00:37:26,390 --> 00:37:28,380
+The connection, and the table.
+
+659
+00:37:41,470 --> 00:37:43,690
+The pipeline has to match the table.
+
+660
+00:37:43,690 --> 00:37:46,450
+Each field goes to the
+column with the same name.
+
+661
+00:37:46,450 --> 00:37:51,640
+If the pipeline names a field the table lacks,
+no row gets in until you fix one of them.
+
+662
+00:37:52,510 --> 00:37:55,640
+And for what nobody planned,
+there's the rest column.
+
+663
+00:37:55,640 --> 00:37:59,350
+When the shop adds a new key, and
+your pipeline doesn't name it yet,
+
+664
+00:37:59,350 --> 00:38:01,560
+it goes in there instead of getting lost.
+
+665
+00:38:01,560 --> 00:38:03,320
+The smeltr column is similar.
+
+666
+00:38:03,320 --> 00:38:07,560
+If something goes wrong while a record is
+processed, the note about it lands there.
+
+667
+00:38:07,870 --> 00:38:09,670
+And what about copies?
+
+668
+00:38:09,670 --> 00:38:11,870
+You still deliver at least once.
+
+669
+00:38:11,870 --> 00:38:16,260
+A sale that counts twice is a very
+nice bug, until the taxes are due.
+
+670
+00:38:16,600 --> 00:38:18,670
+The table has the answer already.
+
+671
+00:38:18,670 --> 00:38:20,520
+Order ID is unique.
+
+672
+00:38:20,520 --> 00:38:23,720
+The database refuses a second
+row with the same one.
+
+673
+00:38:24,790 --> 00:38:27,850
+But a refusal usually
+means something is wrong,
+
+674
+00:38:27,850 --> 00:38:31,060
+so by default smeltr stops
+the feed and tells you.
+
+675
+00:38:31,060 --> 00:38:34,870
+Here, a refusal is just a copy,
+and that's no reason to stop.
+
+676
+00:38:35,230 --> 00:38:40,040
+So on this destination, open
+Exceptions, and set Refused to drop.
+
+677
+00:38:42,390 --> 00:38:44,180
+But be careful with drop.
+
+678
+00:38:44,180 --> 00:38:46,070
+Say two rows are refused.
+
+679
+00:38:46,070 --> 00:38:47,360
+One is a copy.
+
+680
+00:38:47,360 --> 00:38:50,840
+The other is a real order,
+with a date that can't exist.
+
+681
+00:38:50,840 --> 00:38:53,820
+Drop can't tell them
+apart, so you lose both.
+
+682
+00:38:54,150 --> 00:38:58,580
+And if the pipeline ever names a field
+the table lacks, every row is gone.
+
+683
+00:38:58,580 --> 00:39:01,930
+So check the pipeline against
+the table before you deploy.
+
+684
+00:39:04,310 --> 00:39:05,420
+Now the route.
+
+685
+00:39:05,420 --> 00:39:08,380
+The same source, shop-logs, a second time.
+
+686
+00:39:08,380 --> 00:39:11,680
+This one takes only the
+lines that say order placed.
+
+687
+00:39:13,910 --> 00:39:16,110
+Send it through orders, to sales.
+
+688
+00:39:16,110 --> 00:39:20,300
+Every route that matches a record
+runs, so search still gets its copy.
+
+689
+00:39:20,300 --> 00:39:21,740
+Nobody has to share.
+
+690
+00:39:22,950 --> 00:39:26,020
+Deploy, buy some ducks,
+and ask the database.
+
+691
+00:39:32,310 --> 00:39:34,130
+One row for each order.
+
+692
+00:39:34,130 --> 00:39:38,480
+And finance gets its total in one
+line, without learning what a log is.
+
+693
+00:39:40,150 --> 00:39:43,750
+Now read the topic again from this
+morning, as you did in chapter four.
+
+694
+00:39:43,750 --> 00:39:46,110
+The table picks up the orders it missed.
+
+695
+00:39:46,110 --> 00:39:49,980
+The ones it already had come again,
+and the database refuses them.
+
+696
+00:39:49,980 --> 00:39:52,600
+So there's still one row for each order.
+
+697
+00:39:56,310 --> 00:39:59,490
+smeltr counts every row
+that's refused and dropped.
+
+698
+00:39:59,490 --> 00:40:03,400
+If that number grows faster than you'd
+expect from copies, go and look.
+
+699
+00:40:10,070 --> 00:40:11,390
+Search is different.
+
+700
+00:40:11,390 --> 00:40:14,700
+Look up one of this morning's
+orders, and it's there twice.
+
+701
+00:40:17,750 --> 00:40:20,390
+Chapter one said an ID prevents that.
+
+702
+00:40:20,390 --> 00:40:23,410
+It does, but only inside one index.
+
+703
+00:40:23,410 --> 00:40:26,520
+This morning, the shop's
+records went to the old index.
+
+704
+00:40:26,520 --> 00:40:29,720
+Now they go to the new one,
+which has never seen that ID.
+
+705
+00:40:30,030 --> 00:40:31,890
+One thing has changed, though.
+
+706
+00:40:31,890 --> 00:40:36,840
+Both routes share a source, so if the
+database stops, search waits as well.
+
+707
+00:40:36,840 --> 00:40:41,420
+When two stores must not wait for each
+other, give each its own Kafka source.
+
+708
+00:40:41,420 --> 00:40:42,860
+The next chapter does that.
+
+709
+00:40:43,190 --> 00:40:46,780
+So, ask what the question
+is, then choose the store.
+
+710
+00:40:46,780 --> 00:40:48,670
+Let the pipeline set the types.
+
+711
+00:40:48,670 --> 00:40:53,750
+And let the store refuse the copies, by
+a document's ID or by a unique column.
+
+712
+00:40:56,110 --> 00:40:58,390
+Support and finance have their answers.
+
+713
+00:40:58,390 --> 00:41:01,760
+That leaves the auditor, who
+wants one day from last year.
+
+714
+00:41:02,240 --> 00:41:04,620
+Search keeps the shop's logs for a month.
+
+715
+00:41:04,620 --> 00:41:07,000
+The auditor wants them for seven years.
+
+716
+00:41:07,000 --> 00:41:12,060
+Almost nobody will ever read them, but the one
+time somebody does, they have to be there.
+
+717
+00:41:12,350 --> 00:41:13,560
+Chapter seven.
+
+718
+00:41:13,560 --> 00:41:14,830
+Archive files.
+
+719
+00:41:15,150 --> 00:41:17,140
+So the archive has two jobs.
+
+720
+00:41:17,140 --> 00:41:21,290
+Cost little while it sits there, and
+answer in minutes when somebody asks.
+
+721
+00:41:21,290 --> 00:41:24,550
+Files in a storage bucket can do
+both, if you write them well.
+
+722
+00:41:24,870 --> 00:41:26,880
+Here's the usual way to write a file.
+
+723
+00:41:26,880 --> 00:41:30,120
+One record after another,
+each with all its fields.
+
+724
+00:41:30,120 --> 00:41:33,130
+This one holds four orders,
+with five fields each.
+
+725
+00:41:33,430 --> 00:41:34,890
+Now add up the totals.
+
+726
+00:41:34,890 --> 00:41:36,510
+You need four values.
+
+727
+00:41:36,510 --> 00:41:40,590
+But they're spread across the file, so you
+read past the other sixteen on the way.
+
+728
+00:41:40,910 --> 00:41:42,570
+Now turn it on its side.
+
+729
+00:41:42,570 --> 00:41:46,950
+Store all the times together, then all
+the customers, then all the totals.
+
+730
+00:41:46,950 --> 00:41:49,170
+The four totals sit side by side.
+
+731
+00:41:49,170 --> 00:41:51,100
+Read those, and skip the rest.
+
+732
+00:41:51,430 --> 00:41:54,640
+Now make it a million orders,
+with fifty fields each.
+
+733
+00:41:54,640 --> 00:41:57,500
+You still read one column,
+and skip forty-nine.
+
+734
+00:41:57,830 --> 00:41:59,320
+It gets smaller too.
+
+735
+00:41:59,320 --> 00:42:02,930
+A column holds values that look
+alike, and those compress well.
+
+736
+00:42:02,930 --> 00:42:06,120
+The page column of a duck
+shop is mostly the word duck.
+
+737
+00:42:06,460 --> 00:42:08,100
+Duck, duck, duck.
+
+738
+00:42:08,100 --> 00:42:11,140
+There's never a goose, so
+it compresses beautifully.
+
+739
+00:42:11,470 --> 00:42:16,330
+So could an ordinary database get the same
+speed, by storing its rows more cleverly?
+
+740
+00:42:16,330 --> 00:42:18,880
+Three researchers tried, in 2008.
+
+741
+00:42:18,880 --> 00:42:20,380
+The answer was no.
+
+742
+00:42:20,380 --> 00:42:23,700
+Much of the gain comes from how
+the query runs on whole columns,
+
+743
+00:42:23,700 --> 00:42:25,580
+and not only from how they're stored.
+
+744
+00:42:25,950 --> 00:42:29,360
+The common file format that works
+this way is called Parquet,
+
+745
+00:42:29,360 --> 00:42:31,390
+and a long list of tools can read it.
+
+746
+00:42:31,390 --> 00:42:34,590
+For a file you'll open in seven
+years, that's worth a lot.
+
+747
+00:42:35,070 --> 00:42:36,850
+smeltr works this way too.
+
+748
+00:42:36,850 --> 00:42:40,780
+A worker takes records in batches,
+and holds each batch as columns.
+
+749
+00:42:40,780 --> 00:42:44,510
+When your pipeline checks the status, it
+goes straight down the status column,
+
+750
+00:42:44,510 --> 00:42:46,680
+instead of opening each
+record to look for it.
+
+751
+00:42:46,990 --> 00:42:49,750
+So the pipelines you've
+built are already columnar.
+
+752
+00:42:49,750 --> 00:42:53,550
+And when a batch goes into a Parquet
+file, it's columns all the way.
+
+753
+00:42:53,870 --> 00:42:56,290
+Next, how big should a file be?
+
+754
+00:42:56,290 --> 00:42:58,720
+Every file costs a request to open.
+
+755
+00:42:58,720 --> 00:43:03,110
+A million tiny files means a million
+requests before anyone reads a word.
+
+756
+00:43:03,430 --> 00:43:05,630
+So write fewer, larger ones.
+
+757
+00:43:05,630 --> 00:43:10,630
+But a worker has to fill a file before it can
+store it, and a big file takes time to fill.
+
+758
+00:43:10,950 --> 00:43:12,940
+And this is the part people miss.
+
+759
+00:43:12,940 --> 00:43:16,050
+Until the file is stored,
+nothing in it is delivered.
+
+760
+00:43:16,050 --> 00:43:18,310
+So the source's bookmark can't move.
+
+761
+00:43:18,670 --> 00:43:19,970
+Watch one file.
+
+762
+00:43:19,970 --> 00:43:21,740
+At nine o'clock, it's empty.
+
+763
+00:43:21,740 --> 00:43:23,970
+The worker reads, and the file fills.
+
+764
+00:43:23,970 --> 00:43:26,030
+At five past nine, it's stored.
+
+765
+00:43:26,030 --> 00:43:28,390
+Only now does the bookmark jump forward.
+
+766
+00:43:28,750 --> 00:43:33,170
+If the worker crashes at four minutes
+past, those four minutes are read again.
+
+767
+00:43:33,170 --> 00:43:34,300
+Nothing's lost.
+
+768
+00:43:34,300 --> 00:43:37,260
+But the bigger the file, the
+longer the source is held,
+
+769
+00:43:37,260 --> 00:43:39,170
+and the more there is to read again.
+
+770
+00:43:39,470 --> 00:43:41,150
+Kafka doesn't mind waiting.
+
+771
+00:43:41,150 --> 00:43:42,370
+Search would.
+
+772
+00:43:42,370 --> 00:43:46,800
+So the archive gets a Kafka source of
+its own, and only the archive waits.
+
+773
+00:43:47,120 --> 00:43:48,170
+Follow along.
+
+774
+00:43:48,170 --> 00:43:49,490
+By the end of this part,
+
+775
+00:43:49,490 --> 00:43:53,130
+every order is in a file that the
+auditor can open without your help.
+
+776
+00:43:53,130 --> 00:43:56,690
+First, add that Kafka
+source, called shop-archive.
+
+777
+00:43:56,690 --> 00:43:59,030
+The same topic, starting at earliest.
+
+778
+00:43:59,830 --> 00:44:02,510
+This time, don't leave the group ID empty.
+
+779
+00:44:02,510 --> 00:44:07,230
+Two sources in one group would split the
+records between them, so smeltr won't allow it.
+
+780
+00:44:07,230 --> 00:44:08,920
+Call this one archive.
+
+781
+00:44:11,030 --> 00:44:12,570
+Then the destination.
+
+782
+00:44:12,570 --> 00:44:16,090
+S3, called archive, with
+its bucket and its key.
+
+783
+00:44:22,350 --> 00:44:25,640
+The format is Parquet,
+compressed with zstd.
+
+784
+00:44:28,470 --> 00:44:29,800
+Now the folders.
+
+785
+00:44:29,800 --> 00:44:33,560
+By default, smeltr names them
+after the hour it writes the file.
+
+786
+00:44:33,560 --> 00:44:37,860
+The auditor asks for the day it happened,
+and after an outage those can differ.
+
+787
+00:44:41,990 --> 00:44:45,280
+So the pipeline names the folder
+from the record's own time.
+
+788
+00:44:49,750 --> 00:44:52,710
+Under Endpoint and delivery
+is the file interval.
+
+789
+00:44:52,710 --> 00:44:56,850
+Five minutes, or 512 mebibytes,
+whichever comes first.
+
+790
+00:44:56,850 --> 00:44:58,730
+For the demo, make it one minute.
+
+791
+00:44:59,270 --> 00:45:02,400
+Route shop-archive to
+the archive, and deploy.
+
+792
+00:45:11,670 --> 00:45:15,230
+A minute later, there are files,
+in a folder for each day.
+
+793
+00:45:24,190 --> 00:45:25,670
+Now be the auditor.
+
+794
+00:45:25,670 --> 00:45:28,610
+How much did the shop
+sell on December 26th?
+
+795
+00:45:28,610 --> 00:45:32,620
+DuckDB reads the files where they
+are, with no database to set up.
+
+796
+00:45:34,670 --> 00:45:37,700
+It opened one day's folder,
+and read one column.
+
+797
+00:45:37,700 --> 00:45:39,650
+That's the shelf doing its job.
+
+798
+00:45:40,910 --> 00:45:43,550
+Files have limits, and
+it's fair to say so.
+
+799
+00:45:43,550 --> 00:45:47,920
+If a worker crashes after it stores a
+file but before it moves the bookmark,
+
+800
+00:45:47,920 --> 00:45:50,760
+those records are written
+again, in a second file.
+
+801
+00:45:50,760 --> 00:45:53,720
+A folder has no unique
+column to refuse them.
+
+802
+00:45:54,030 --> 00:45:58,330
+So a question about an archive
+should remove copies by event.id.
+
+803
+00:46:00,230 --> 00:46:05,160
+And when a customer asks you to delete their
+data, you have to find every file they're in,
+
+804
+00:46:05,160 --> 00:46:06,520
+and write each one again.
+
+805
+00:46:06,950 --> 00:46:10,040
+There's a cure for all of
+that, called a table format.
+
+806
+00:46:10,040 --> 00:46:14,000
+It keeps a list of which files count,
+so you can change them safely.
+
+807
+00:46:14,000 --> 00:46:18,200
+Two of them, Iceberg and Delta, have
+a course of their own after this one.
+
+808
+00:46:18,510 --> 00:46:21,130
+So, columns, not rows.
+
+809
+00:46:21,130 --> 00:46:24,570
+A few large files, in folders
+by the day it happened.
+
+810
+00:46:24,570 --> 00:46:28,340
+And a source of its own, because
+an archive is slow on purpose.
+
+811
+00:46:30,670 --> 00:46:34,040
+Now three stores fill up on
+their own, day and night.
+
+812
+00:46:34,040 --> 00:46:37,110
+If one of these feeds stopped
+tonight, how would you know?
+
+813
+00:46:38,180 --> 00:46:39,670
+Here's a bad day.
+
+814
+00:46:39,670 --> 00:46:41,400
+Every worker is running.
+
+815
+00:46:41,400 --> 00:46:45,840
+The processors are calm, the disks
+are fine, and every light is green.
+
+816
+00:46:45,840 --> 00:46:48,840
+And nothing has arrived from
+the shop since breakfast.
+
+817
+00:46:49,150 --> 00:46:50,280
+Chapter eight.
+
+818
+00:46:50,280 --> 00:46:51,620
+Observe a feed.
+
+819
+00:46:51,990 --> 00:46:54,300
+An idle machine looks very healthy.
+
+820
+00:46:54,300 --> 00:46:56,740
+So don't only ask how
+the machines are doing.
+
+821
+00:46:56,740 --> 00:46:58,550
+Ask how the data is doing.
+
+822
+00:46:58,870 --> 00:47:00,370
+There are three questions.
+
+823
+00:47:00,370 --> 00:47:01,510
+Is it fresh?
+
+824
+00:47:01,510 --> 00:47:03,050
+Is it the usual amount?
+
+825
+00:47:03,050 --> 00:47:04,550
+And did all of it arrive?
+
+826
+00:47:04,880 --> 00:47:06,240
+Fresh first.
+
+827
+00:47:06,240 --> 00:47:09,160
+How old is the newest
+record a reader can see?
+
+828
+00:47:09,160 --> 00:47:14,130
+If search is twenty minutes behind, support
+is giving out old news with a straight face.
+
+829
+00:47:14,470 --> 00:47:17,290
+Open Map, and choose the source shop-logs.
+
+830
+00:47:17,290 --> 00:47:20,320
+Last seen says when a record last arrived.
+
+831
+00:47:22,910 --> 00:47:26,540
+And Lag says how many records
+smeltr hasn't read yet.
+
+832
+00:47:26,540 --> 00:47:28,530
+But is four thousand a lot?
+
+833
+00:47:28,530 --> 00:47:31,080
+A busy feed gets through that in seconds.
+
+834
+00:47:31,080 --> 00:47:32,970
+A quiet one may need an hour.
+
+835
+00:47:35,350 --> 00:47:37,360
+So smeltr works that out for you.
+
+836
+00:47:37,360 --> 00:47:42,620
+It knows how fast it reads this feed, so it
+can show you how far behind it is, as a time.
+
+837
+00:47:43,430 --> 00:47:45,410
+And you don't have to sit and watch it.
+
+838
+00:47:45,410 --> 00:47:49,270
+A lag that goes up and comes down
+again is only a busy moment.
+
+839
+00:47:49,270 --> 00:47:54,220
+When it keeps climbing for half an hour,
+and the feed is at least a minute behind,
+
+840
+00:47:54,220 --> 00:47:55,710
+Issues says Lag climbing.
+
+841
+00:47:59,350 --> 00:48:01,400
+So write down what's good enough.
+
+842
+00:48:01,400 --> 00:48:03,800
+Google's engineers suggest a form for it.
+
+843
+00:48:03,800 --> 00:48:07,270
+A certain share of the data is
+processed within a certain time.
+
+844
+00:48:07,270 --> 00:48:11,060
+For example, 99 percent of orders
+are searchable within a minute.
+
+845
+00:48:11,390 --> 00:48:13,100
+And where do you measure it?
+
+846
+00:48:13,100 --> 00:48:15,130
+They warn about one mistake there.
+
+847
+00:48:15,130 --> 00:48:20,250
+If you check each stage by itself, every
+stage can pass while the whole thing is late.
+
+848
+00:48:20,590 --> 00:48:25,260
+Say each of three stages may take thirty
+seconds, and each takes twenty-five.
+
+849
+00:48:25,260 --> 00:48:26,460
+All three pass.
+
+850
+00:48:26,460 --> 00:48:30,160
+But the record took seventy-five
+seconds, and you promised a minute.
+
+851
+00:48:30,470 --> 00:48:32,800
+So measure from the shop to the reader.
+
+852
+00:48:32,800 --> 00:48:35,990
+Compare the time in the newest
+record with the time on the wall.
+
+853
+00:48:39,630 --> 00:48:40,970
+Now the amount.
+
+854
+00:48:40,970 --> 00:48:43,890
+Say one of the shop's two
+servers stops sending.
+
+855
+00:48:43,890 --> 00:48:46,620
+Records still arrive,
+so it all looks fresh.
+
+856
+00:48:46,620 --> 00:48:48,320
+There are only half as many.
+
+857
+00:48:48,630 --> 00:48:51,480
+You could set an alarm for
+less than a hundred a minute.
+
+858
+00:48:51,480 --> 00:48:55,610
+Then it wakes you every night, because
+ducks don't sell at four in the morning.
+
+859
+00:48:56,430 --> 00:48:59,690
+What you want to know is whether
+this is normal for this hour.
+
+860
+00:48:59,690 --> 00:49:02,170
+So smeltr learns that from your own feed.
+
+861
+00:49:02,170 --> 00:49:03,900
+Here it is, on History.
+
+862
+00:49:03,900 --> 00:49:05,580
+The line is what arrived.
+
+863
+00:49:05,580 --> 00:49:08,270
+The band is what's normal
+at that time of day.
+
+864
+00:49:08,670 --> 00:49:12,330
+It compares each moment with the
+same time of day on earlier days.
+
+865
+00:49:12,330 --> 00:49:14,200
+That takes a week of records.
+
+866
+00:49:14,200 --> 00:49:17,490
+After four weeks, it can tell
+your weekdays from your weekends.
+
+867
+00:49:17,830 --> 00:49:19,960
+And it looks at more than one span.
+
+868
+00:49:19,960 --> 00:49:25,150
+The last five minutes, the last
+thirty, six hours, and a whole day.
+
+869
+00:49:25,150 --> 00:49:27,650
+A sudden stop shows up in the short ones.
+
+870
+00:49:27,650 --> 00:49:30,770
+A small, steady loss shows
+up in the long ones.
+
+871
+00:49:31,110 --> 00:49:33,490
+Some feeds only send now and then.
+
+872
+00:49:33,490 --> 00:49:36,880
+For those, smeltr remembers
+the longest quiet spell.
+
+873
+00:49:36,880 --> 00:49:40,630
+After four weeks, it warns you
+when a new one goes far past that.
+
+874
+00:49:40,910 --> 00:49:43,860
+Now let's follow one warning
+from start to finish.
+
+875
+00:49:43,860 --> 00:49:46,660
+Stop the shop's second server, and wait.
+
+876
+00:49:59,340 --> 00:50:01,160
+There it is, on Issues.
+
+877
+00:50:01,160 --> 00:50:04,520
+Rows below normal, on shop-otlp.
+
+878
+00:50:04,520 --> 00:50:05,900
+Take a moment to read it.
+
+879
+00:50:05,900 --> 00:50:10,870
+It says how far below, how many rows arrived,
+and what's normal at this time of day.
+
+880
+00:50:11,310 --> 00:50:12,620
+When did it start?
+
+881
+00:50:12,620 --> 00:50:13,760
+Go to History.
+
+882
+00:50:13,760 --> 00:50:16,990
+The line drops out of its band
+right where the server stopped.
+
+883
+00:50:16,990 --> 00:50:18,950
+So this wasn't a slow decline.
+
+884
+00:50:18,950 --> 00:50:20,350
+Something stopped.
+
+885
+00:50:20,750 --> 00:50:21,860
+What stopped?
+
+886
+00:50:21,860 --> 00:50:23,060
+Go to Senders.
+
+887
+00:50:23,060 --> 00:50:25,260
+web-1 sends what it always does.
+
+888
+00:50:25,260 --> 00:50:27,320
+And web-2 sends nothing.
+
+889
+00:50:27,320 --> 00:50:29,320
+It's always the quiet ones.
+
+890
+00:50:29,870 --> 00:50:31,520
+Look at how much you know now.
+
+891
+00:50:31,520 --> 00:50:33,770
+The feed works, and smeltr works.
+
+892
+00:50:33,770 --> 00:50:37,130
+One server stopped, and you
+know which one, and when.
+
+893
+00:50:37,130 --> 00:50:38,360
+So start it again.
+
+894
+00:50:44,070 --> 00:50:47,030
+The line climbs back into its band.
+
+895
+00:50:56,700 --> 00:50:58,810
+Then the warning ends by itself.
+
+896
+00:50:58,810 --> 00:51:00,400
+You don't have to close anything.
+
+897
+00:51:00,870 --> 00:51:03,330
+On a normal morning, start with Status.
+
+898
+00:51:03,330 --> 00:51:07,420
+Furthest from normal lists the strangest
+feeds first, so you look at three,
+
+899
+00:51:07,420 --> 00:51:08,610
+and not three hundred.
+
+900
+00:51:08,950 --> 00:51:10,640
+How soon should it tell you?
+
+901
+00:51:10,640 --> 00:51:12,480
+Each source has a setting for that.
+
+902
+00:51:12,480 --> 00:51:15,940
+When a feed stops, Fast tells
+you after about five minutes,
+
+903
+00:51:15,940 --> 00:51:18,250
+but it also warns about more short dips.
+
+904
+00:51:18,250 --> 00:51:20,230
+Quiet takes about half an hour.
+
+905
+00:51:20,230 --> 00:51:23,370
+This one is on Balanced, which
+takes about twenty minutes.
+
+906
+00:51:23,370 --> 00:51:27,820
+Use Fast for orders, and Quiet for a
+feed nobody would miss before lunch.
+
+907
+00:51:31,230 --> 00:51:33,210
+But what if nothing is broken?
+
+908
+00:51:33,210 --> 00:51:35,480
+Say you switched that server off for good.
+
+909
+00:51:35,480 --> 00:51:39,150
+Then mark the warning Normal,
+and smeltr learns the new level.
+
+910
+00:51:39,150 --> 00:51:41,800
+If it was a real failure, mark it Outage.
+
+911
+00:51:41,800 --> 00:51:43,490
+That tells everyone it's known,
+
+912
+00:51:43,490 --> 00:51:46,930
+and smeltr never learns that failing
+is what you do on Saturdays.
+
+913
+00:51:47,270 --> 00:51:49,280
+And have it sent to where people are.
+
+914
+00:51:49,280 --> 00:51:54,550
+Under Admin, System, Alerts, add a
+channel, and choose which issues it gets.
+
+915
+00:51:54,550 --> 00:51:58,000
+It hears about each one when it
+starts, and again when it's over.
+
+916
+00:51:58,000 --> 00:52:01,400
+An alarm on a page nobody
+has open is a diary.
+
+917
+00:52:05,550 --> 00:52:08,230
+So the feed is fresh, and
+the amount is normal.
+
+918
+00:52:08,230 --> 00:52:10,940
+A handful of missing records
+wouldn't show in either.
+
+919
+00:52:10,940 --> 00:52:12,490
+Did all of it arrive?
+
+920
+00:52:12,490 --> 00:52:15,150
+The only way to know is
+to count at both ends.
+
+921
+00:52:15,470 --> 00:52:17,010
+Pick an hour that's over.
+
+922
+00:52:17,010 --> 00:52:21,650
+Ask the shop how many orders it took,
+and ask finance's table how many it has.
+
+923
+00:52:25,830 --> 00:52:27,060
+The same number.
+
+924
+00:52:27,060 --> 00:52:29,670
+Do that every day, for
+the feeds that matter.
+
+925
+00:52:32,470 --> 00:52:35,550
+If they differ, the direction
+tells you where to look.
+
+926
+00:52:35,550 --> 00:52:39,050
+Too few, and something
+was lost or is late.
+
+927
+00:52:39,050 --> 00:52:41,080
+Too many, and you have copies.
+
+928
+00:52:41,430 --> 00:52:46,190
+So, is it fresh, is it the usual
+amount, and did all of it arrive?
+
+929
+00:52:46,190 --> 00:52:48,370
+smeltr watches the first two for you.
+
+930
+00:52:48,370 --> 00:52:50,060
+The third one, you count.
+
+931
+00:52:52,390 --> 00:52:54,930
+So now you'll hear about
+it when something breaks.
+
+932
+00:52:54,930 --> 00:52:58,480
+Next, you'll break it
+yourself, with one bad record.
+
+933
+00:52:58,800 --> 00:53:00,270
+One bad record.
+
+934
+00:53:00,270 --> 00:53:01,550
+That's all it takes.
+
+935
+00:53:01,550 --> 00:53:05,040
+It's at the front of the line, and
+every good one is stuck behind it.
+
+936
+00:53:05,040 --> 00:53:09,190
+Follow along, and by the end of this
+chapter, you'll have caused that, fixed it,
+
+937
+00:53:09,190 --> 00:53:10,730
+and brought every record back.
+
+938
+00:53:11,030 --> 00:53:12,160
+Chapter nine.
+
+939
+00:53:12,160 --> 00:53:14,100
+When a destination fails.
+
+940
+00:53:14,430 --> 00:53:18,240
+A delivery can fail in two ways,
+and they need opposite treatment.
+
+941
+00:53:18,240 --> 00:53:21,560
+So before you do anything,
+ask one question.
+
+942
+00:53:21,560 --> 00:53:25,140
+If I send exactly the same thing
+again later, could it work?
+
+943
+00:53:25,430 --> 00:53:27,760
+If the destination is down, yes.
+
+944
+00:53:27,760 --> 00:53:29,300
+Nothing's wrong with the records.
+
+945
+00:53:29,300 --> 00:53:30,760
+Wait, and try again.
+
+946
+00:53:31,110 --> 00:53:34,860
+If the destination read the
+record and said no, then no.
+
+947
+00:53:34,860 --> 00:53:36,650
+It'll say no tomorrow, too.
+
+948
+00:53:36,650 --> 00:53:38,640
+Something has to change first.
+
+949
+00:53:38,990 --> 00:53:40,050
+Try three.
+
+950
+00:53:40,050 --> 00:53:41,380
+The network is down.
+
+951
+00:53:41,380 --> 00:53:43,810
+An order's date is February thirtieth.
+
+952
+00:53:43,810 --> 00:53:45,820
+The destination's disk is full.
+
+953
+00:53:46,150 --> 00:53:48,060
+The first and the last can wait.
+
+954
+00:53:48,060 --> 00:53:52,340
+Somebody repairs the network, or frees some
+disk, and the same records go through.
+
+955
+00:53:52,340 --> 00:53:55,590
+But February thirtieth will be
+wrong every time you send it.
+
+956
+00:53:55,910 --> 00:53:57,820
+Mix them up, and it hurts.
+
+957
+00:53:57,820 --> 00:54:00,490
+Give up on the first kind,
+and you lose good data.
+
+958
+00:54:00,490 --> 00:54:04,120
+Retry the second kind forever,
+and nothing else gets through.
+
+959
+00:54:04,470 --> 00:54:06,330
+You've seen the first kind already.
+
+960
+00:54:06,330 --> 00:54:10,970
+Stop Elasticsearch, and Issues says
+the destination is unreachable.
+
+961
+00:54:16,410 --> 00:54:19,290
+It names the destination,
+and it says since when.
+
+962
+00:54:21,390 --> 00:54:24,920
+smeltr keeps trying, and waits
+a little longer each time.
+
+963
+00:54:24,920 --> 00:54:28,760
+If you've ever pressed refresh on a
+website that was down, you know why.
+
+964
+00:54:28,760 --> 00:54:30,740
+Everyone else was pressing it too.
+
+965
+00:54:31,070 --> 00:54:33,750
+Meanwhile, Kafka holds the shop's records.
+
+966
+00:54:33,750 --> 00:54:36,520
+There's nothing to do here
+but fix Elasticsearch.
+
+967
+00:54:43,870 --> 00:54:46,030
+Start it, and it all drains.
+
+968
+00:54:59,310 --> 00:55:00,810
+Now the second kind.
+
+969
+00:55:00,810 --> 00:55:02,200
+The shop has a new partner,
+
+970
+00:55:02,200 --> 00:55:05,920
+and its orders arrive with the word
+none where a customer number should be.
+
+971
+00:55:09,070 --> 00:55:13,690
+The search index has that field as a whole
+number, and the word none isn't one.
+
+972
+00:55:13,690 --> 00:55:17,480
+So Elasticsearch refuses the
+record, and the feed stops.
+
+973
+00:55:17,480 --> 00:55:20,710
+Issues calls it Blocked
+by destination refusals.
+
+974
+00:55:21,950 --> 00:55:24,460
+One bad record stops everything?
+
+975
+00:55:24,460 --> 00:55:26,030
+By default, yes.
+
+976
+00:55:26,030 --> 00:55:29,150
+smeltr won't throw your data
+away unless you've told it to.
+
+977
+00:55:30,270 --> 00:55:31,380
+Read the rest of it.
+
+978
+00:55:31,380 --> 00:55:35,820
+It names the feed that stopped, and it gives
+the reason in Elasticsearch's own words.
+
+979
+00:55:35,820 --> 00:55:38,670
+That's the customer
+number, and the word none.
+
+980
+00:55:38,670 --> 00:55:39,730
+Copy that reason.
+
+981
+00:55:39,730 --> 00:55:41,150
+You'll need it for the fix.
+
+982
+00:55:43,390 --> 00:55:46,150
+Stopping is safe, and it's loud.
+
+983
+00:55:46,150 --> 00:55:49,830
+But it means one partner's typo
+holds up every duck in the shop.
+
+984
+00:55:49,830 --> 00:55:52,170
+For a busy feed, you
+want something better.
+
+985
+00:55:52,510 --> 00:55:54,540
+So set the bad ones aside.
+
+986
+00:55:54,540 --> 00:55:58,600
+Send each refused record to a place of
+its own, and let the others through.
+
+987
+00:55:58,600 --> 00:56:00,960
+Many people call that a dead letter queue.
+
+988
+00:56:01,280 --> 00:56:03,080
+The name comes from the post office.
+
+989
+00:56:03,080 --> 00:56:06,840
+A dead letter is one that can't be
+delivered and can't be sent back.
+
+990
+00:56:06,840 --> 00:56:08,510
+Somebody has to open it.
+
+991
+00:56:08,830 --> 00:56:11,470
+You have Kafka, so use a topic there.
+
+992
+00:56:11,470 --> 00:56:14,660
+Add a Kafka destination,
+called search-refused.
+
+993
+00:56:17,190 --> 00:56:19,060
+Leave its format on JSON.
+
+994
+00:56:19,060 --> 00:56:21,570
+Each record goes there as
+your pipeline left it.
+
+995
+00:56:21,570 --> 00:56:25,620
+This pipeline keeps the shop's field
+names, so it can read the record again.
+
+996
+00:56:25,620 --> 00:56:30,450
+The topic doesn't keep the reason for the
+refusal, so write that down before you deploy.
+
+997
+00:56:30,830 --> 00:56:36,430
+Then open search, and under Exceptions,
+set Refused to deliver to search-refused.
+
+998
+00:56:38,150 --> 00:56:40,330
+Deploy it, and the line moves again.
+
+999
+00:56:40,330 --> 00:56:42,810
+The lag drains, and the issue clears.
+
+1000
+00:56:51,070 --> 00:56:54,830
+The bad ones are in the topic,
+as your pipeline left them.
+
+1001
+00:57:00,170 --> 00:57:01,970
+Here they're all from the shop.
+
+1002
+00:57:01,970 --> 00:57:07,110
+If other feeds deliver to search too, give
+each its own destination for refused records,
+
+1003
+00:57:07,110 --> 00:57:08,900
+or sort them before you replay.
+
+1004
+00:57:09,340 --> 00:57:10,710
+Don't stop here, though.
+
+1005
+00:57:10,710 --> 00:57:14,410
+A side lane nobody looks at
+is a slow way of losing data.
+
+1006
+00:57:14,410 --> 00:57:16,820
+Watch its volume, like any other feed.
+
+1007
+00:57:17,190 --> 00:57:18,770
+Now fix the cause.
+
+1008
+00:57:18,770 --> 00:57:21,210
+In shop-logs, add an Eval step.
+
+1009
+00:57:21,210 --> 00:57:24,050
+If the customer number isn't
+a number, leave it out.
+
+1010
+00:57:26,310 --> 00:57:28,900
+Use one of the refused
+records as the sample.
+
+1011
+00:57:28,900 --> 00:57:32,540
+The mistake that got you once is
+the best test you'll ever have.
+
+1012
+00:57:32,540 --> 00:57:33,280
+Lock it.
+
+1013
+00:57:43,230 --> 00:57:45,720
+Then bring them back, on the same branch.
+
+1014
+00:57:45,720 --> 00:57:49,190
+Add a Kafka source that reads
+search-refused from the beginning,
+
+1015
+00:57:49,190 --> 00:57:50,630
+with a group ID of its own.
+
+1016
+00:57:55,310 --> 00:57:57,080
+What if your fix is wrong?
+
+1017
+00:57:57,080 --> 00:57:58,560
+Follow one record.
+
+1018
+00:57:58,560 --> 00:58:01,880
+The source reads it from the topic,
+and search refuses it again.
+
+1019
+00:58:01,880 --> 00:58:04,500
+So it's set aside, in the same topic.
+
+1020
+00:58:04,830 --> 00:58:07,570
+Now it's a new record at
+the end of the topic.
+
+1021
+00:58:07,570 --> 00:58:12,070
+So the source reads it, search refuses
+it, and round it goes, forever.
+
+1022
+00:58:12,390 --> 00:58:13,810
+So give it an end.
+
+1023
+00:58:13,810 --> 00:58:17,370
+Set stop at to a time, and
+enter the time it is now.
+
+1024
+00:58:17,370 --> 00:58:20,980
+It reads what's there already,
+and nothing it puts back itself.
+
+1025
+00:58:24,090 --> 00:58:25,510
+Follow the record again.
+
+1026
+00:58:25,510 --> 00:58:28,190
+It's read once, refused, and put back.
+
+1027
+00:58:28,190 --> 00:58:32,030
+But now it's newer than the stop
+time, so the source never reads it.
+
+1028
+00:58:32,030 --> 00:58:33,550
+The loop has an end.
+
+1029
+00:58:33,870 --> 00:58:37,590
+Route it through shop-logs, the
+pipeline you just fixed, to search.
+
+1030
+00:58:37,590 --> 00:58:39,180
+Deploy both together.
+
+1031
+00:58:45,370 --> 00:58:48,860
+Three were refused, and
+three are in search.
+
+1032
+00:58:51,720 --> 00:58:54,450
+The count is your proof, so always look.
+
+1033
+00:58:56,630 --> 00:58:59,390
+Then delete the replay
+route and its source.
+
+1034
+00:58:59,390 --> 00:59:02,210
+Next time, make a new one,
+with a new stop time.
+
+1035
+00:59:08,150 --> 00:59:10,100
+There's a third setting, drop.
+
+1036
+00:59:10,100 --> 00:59:13,850
+You used it for finance, where
+nearly every refusal is a copy.
+
+1037
+00:59:13,850 --> 00:59:17,790
+Everywhere else, think of dropping as
+a decision you'll have to explain.
+
+1038
+00:59:21,710 --> 00:59:23,550
+So, could it work later?
+
+1039
+00:59:23,550 --> 00:59:24,530
+Then wait.
+
+1040
+00:59:24,530 --> 00:59:29,580
+If not, read the reason, set the record
+aside, fix the cause, and play it back.
+
+1041
+00:59:29,580 --> 00:59:30,790
+Then count.
+
+1042
+00:59:30,790 --> 00:59:33,930
+That's a bad day, and you
+know every step of it.
+
+1043
+00:59:36,280 --> 00:59:40,250
+So now every record has
+somewhere to go, even a bad one.
+
+1044
+00:59:40,250 --> 00:59:44,340
+But what if every record is fine,
+and there are just too many of them?
+
+1045
+00:59:45,100 --> 00:59:46,630
+The shop is having a sale.
+
+1046
+00:59:46,630 --> 00:59:48,640
+Half price on every duck.
+
+1047
+00:59:48,640 --> 00:59:51,230
+Marketing told everyone, except you.
+
+1048
+00:59:56,350 --> 00:59:57,450
+Chapter ten.
+
+1049
+00:59:57,450 --> 00:59:58,770
+Scale a feed.
+
+1050
+00:59:59,070 --> 01:00:02,390
+Within a few minutes, the lag is climbing.
+
+1051
+01:00:11,720 --> 01:00:13,480
+That tells you something is slow.
+
+1052
+01:00:13,480 --> 01:00:14,920
+It doesn't tell you what.
+
+1053
+01:00:16,670 --> 01:00:19,200
+The first idea is always to add a worker.
+
+1054
+01:00:19,200 --> 01:00:20,430
+Sometimes that's right.
+
+1055
+01:00:20,430 --> 01:00:23,770
+Sometimes it's a very expensive
+way to change nothing.
+
+1056
+01:00:24,070 --> 01:00:26,140
+A feed is a line of stages.
+
+1057
+01:00:26,140 --> 01:00:28,310
+Read, transform, write.
+
+1058
+01:00:28,310 --> 01:00:30,550
+It goes as fast as its slowest one.
+
+1059
+01:00:30,550 --> 01:00:35,420
+And whichever one that is, the lag climbs,
+because the records wait in Kafka either way.
+
+1060
+01:00:35,750 --> 01:00:37,790
+So look at the processors first.
+
+1061
+01:00:37,790 --> 01:00:40,050
+If they're busy, the
+workers are the limit.
+
+1062
+01:00:40,050 --> 01:00:42,860
+Then more workers can help, or more cores.
+
+1063
+01:00:43,150 --> 01:00:45,950
+If they're calm, more of
+them won't change anything.
+
+1064
+01:00:45,950 --> 01:00:48,030
+The workers are waiting for something.
+
+1065
+01:00:48,030 --> 01:00:51,170
+Usually the destination can't
+take the records any faster,
+
+1066
+01:00:51,170 --> 01:00:53,620
+or the source can't hand
+them over any faster.
+
+1067
+01:00:53,950 --> 01:00:55,350
+Or it's memory.
+
+1068
+01:00:55,350 --> 01:00:58,820
+If that's tight, Issues says
+so, and then more memory helps.
+
+1069
+01:00:58,820 --> 01:01:01,730
+If it isn't, more memory
+sits there doing nothing.
+
+1070
+01:01:02,070 --> 01:01:03,980
+Now find it on a real feed.
+
+1071
+01:01:03,980 --> 01:01:08,200
+You'll fix the limit, and then find the next
+one, because there's always a next one.
+
+1072
+01:01:08,830 --> 01:01:10,630
+Round one.
+
+1073
+01:01:14,220 --> 01:01:17,700
+Issues says CPU near its
+limit, on both workers.
+
+1074
+01:01:17,700 --> 01:01:19,330
+So the workers are the limit.
+
+1075
+01:01:19,830 --> 01:01:21,190
+Can more workers help?
+
+1076
+01:01:21,190 --> 01:01:23,020
+Ask Kafka.
+
+1077
+01:01:27,330 --> 01:01:30,280
+Four partitions, and two
+workers with two each.
+
+1078
+01:01:30,280 --> 01:01:32,500
+So there are partitions left to share out.
+
+1079
+01:01:32,950 --> 01:01:36,110
+Start two more workers in the same group.
+
+1080
+01:01:48,950 --> 01:01:52,830
+Kafka shares the partitions out
+again, and now each worker has one.
+
+1081
+01:01:53,780 --> 01:01:55,400
+And the lag turns around.
+
+1082
+01:02:10,750 --> 01:02:12,310
+But you can't do that again.
+
+1083
+01:02:12,310 --> 01:02:16,300
+Each partition goes to one worker in
+the group, and all four are taken.
+
+1084
+01:02:16,300 --> 01:02:19,530
+A fifth worker would have the
+best view and nothing to do.
+
+1085
+01:02:19,870 --> 01:02:20,900
+Round two.
+
+1086
+01:02:20,900 --> 01:02:25,620
+The sale reaches the front page of
+the news, and the lag climbs again.
+
+1087
+01:02:30,970 --> 01:02:32,770
+Same question.
+
+1088
+01:02:37,320 --> 01:02:40,690
+The processors are near their
+limit, on all four workers.
+
+1089
+01:02:42,230 --> 01:02:45,900
+There are no partitions left,
+so give each worker more cores.
+
+1090
+01:02:45,900 --> 01:02:49,010
+A worker shares its records out
+among all the cores it has,
+
+1091
+01:02:49,010 --> 01:02:51,190
+even if they come from a single partition.
+
+1092
+01:02:51,510 --> 01:02:53,580
+And again, the lag turns around.
+
+1093
+01:03:08,350 --> 01:03:09,430
+Round three.
+
+1094
+01:03:09,430 --> 01:03:12,120
+The lag climbs once more.
+
+1095
+01:03:30,870 --> 01:03:33,220
+But this time, the processors are calm.
+
+1096
+01:03:33,220 --> 01:03:34,700
+So put your money away.
+
+1097
+01:03:34,700 --> 01:03:37,580
+More cores won't help, and
+neither will more workers.
+
+1098
+01:03:38,110 --> 01:03:40,310
+Look at the destination.
+
+1099
+01:03:45,200 --> 01:03:47,350
+On Map, its buffer is full.
+
+1100
+01:03:47,350 --> 01:03:50,920
+The workers have records ready, and
+search can't take them any faster.
+
+1101
+01:03:50,920 --> 01:03:53,050
+The limit has moved out of smeltr.
+
+1102
+01:03:53,510 --> 01:03:55,370
+So the fix is over there.
+
+1103
+01:03:55,370 --> 01:03:58,510
+This Elasticsearch is short
+of processors itself.
+
+1104
+01:03:58,510 --> 01:04:00,530
+Give it more, and the lag falls.
+
+1105
+01:04:16,590 --> 01:04:19,870
+And if the destination had room
+too, you'd go to the other end,
+
+1106
+01:04:19,870 --> 01:04:21,570
+and ask what holds up the source.
+
+1107
+01:04:22,550 --> 01:04:24,360
+So here's the whole of it.
+
+1108
+01:04:24,360 --> 01:04:27,000
+Workers help until the partitions run out.
+
+1109
+01:04:27,000 --> 01:04:30,660
+Cores help until the source or
+the destination can't keep up.
+
+1110
+01:04:30,660 --> 01:04:33,570
+Memory helps when it's
+tight, and not after that.
+
+1111
+01:04:33,910 --> 01:04:37,390
+We started with workers, so you'd
+see where they stop helping.
+
+1112
+01:04:37,390 --> 01:04:39,780
+On your own system, start with cores.
+
+1113
+01:04:39,780 --> 01:04:42,540
+It's simpler, and there's
+nothing new to look after.
+
+1114
+01:04:42,540 --> 01:04:45,540
+Add workers when a machine
+has no more cores to give,
+
+1115
+01:04:45,540 --> 01:04:47,870
+or when you want to lose one and carry on.
+
+1116
+01:04:48,190 --> 01:04:52,260
+You can add partitions later, but
+remember the keys from chapter four.
+
+1117
+01:04:52,260 --> 01:04:56,390
+A key can move to a different partition,
+and its records can lose their order.
+
+1118
+01:04:56,390 --> 01:04:59,010
+So start with more
+partitions than you need.
+
+1119
+01:04:59,310 --> 01:05:02,450
+And before you buy anything,
+look at the pipeline.
+
+1120
+01:05:02,450 --> 01:05:06,780
+On Map, its Steps tab shows how
+much of the time each step takes.
+
+1121
+01:05:06,780 --> 01:05:08,420
+Find the slowest one.
+
+1122
+01:05:08,420 --> 01:05:11,660
+If it's a Grok parser, try
+a simpler pattern first.
+
+1123
+01:05:11,660 --> 01:05:15,040
+And if only some records need
+that parser, give it a filter.
+
+1124
+01:05:15,040 --> 01:05:16,900
+Then the parser skips the rest.
+
+1125
+01:05:19,990 --> 01:05:21,470
+And leave room.
+
+1126
+01:05:21,470 --> 01:05:26,330
+Say a thousand records arrive each second,
+and a thousand is all your workers can do.
+
+1127
+01:05:26,330 --> 01:05:30,960
+After an hour's outage, they're an hour
+behind, and they stay an hour behind.
+
+1128
+01:05:31,310 --> 01:05:33,400
+Now say they can do two thousand.
+
+1129
+01:05:33,400 --> 01:05:35,660
+Half of that keeps up
+with the new records.
+
+1130
+01:05:35,660 --> 01:05:39,610
+The other half works through the old ones,
+and an hour later, you've caught up.
+
+1131
+01:05:40,110 --> 01:05:43,540
+The sizing page on the smeltr
+site does the arithmetic for you.
+
+1132
+01:05:43,540 --> 01:05:47,930
+Give it your data per day and the size of
+a record, and it suggests the workers,
+
+1133
+01:05:47,930 --> 01:05:49,290
+the cores and the memory.
+
+1134
+01:05:49,290 --> 01:05:52,260
+It adds no spare room, so add your own.
+
+1135
+01:05:52,590 --> 01:05:56,110
+There's one more reason to add
+workers, and it isn't speed.
+
+1136
+01:05:56,110 --> 01:05:59,170
+The sale shares its workers
+with the login records.
+
+1137
+01:05:59,170 --> 01:06:01,770
+When the shop is busy, security waits.
+
+1138
+01:06:02,070 --> 01:06:04,480
+So give the shop workers of its own.
+
+1139
+01:06:04,480 --> 01:06:08,130
+Under Admin, Worker groups,
+add one, called shop.
+
+1140
+01:06:18,430 --> 01:06:22,180
+Then make an enrollment code for it,
+and start a worker with that code,
+
+1141
+01:06:22,180 --> 01:06:23,370
+as you did in Beginner.
+
+1142
+01:06:39,790 --> 01:06:42,780
+Now, before you move the
+source, there's a trap.
+
+1143
+01:06:42,780 --> 01:06:45,560
+Kafka keeps your bookmark
+under the group ID.
+
+1144
+01:06:45,560 --> 01:06:49,340
+You left that empty, so smeltr
+uses the worker group's name,
+
+1145
+01:06:49,340 --> 01:06:51,830
+and that makes it smeltr dot standalone.
+
+1146
+01:06:52,190 --> 01:06:56,400
+Once the source moves to shop,
+that name becomes smeltr dot shop,
+
+1147
+01:06:56,400 --> 01:06:59,080
+and Kafka has no bookmark under that name.
+
+1148
+01:06:59,080 --> 01:07:03,060
+So the source would start over,
+from the time you set in start at,
+
+1149
+01:07:03,060 --> 01:07:04,670
+and read all of that again.
+
+1150
+01:07:04,990 --> 01:07:09,060
+So write the old name in
+first, smeltr dot standalone.
+
+1151
+01:07:09,060 --> 01:07:10,830
+Now the bookmark moves with it.
+
+1152
+01:07:11,200 --> 01:07:14,970
+In the source's menu, choose
+Move to, and pick shop.
+
+1153
+01:07:14,970 --> 01:07:16,370
+Its routes go with it.
+
+1154
+01:07:18,990 --> 01:07:21,680
+The pipelines and destinations
+don't have to move.
+
+1155
+01:07:21,680 --> 01:07:24,580
+They're in shared, so both
+groups use the same ones.
+
+1156
+01:07:24,580 --> 01:07:26,850
+That's why we put them there on day one.
+
+1157
+01:07:29,910 --> 01:07:33,470
+Review it, deploy it, and ask Kafka.
+
+1158
+01:07:55,410 --> 01:07:59,600
+The new worker has the partitions, and
+the lag carries on from where it was.
+
+1159
+01:08:00,310 --> 01:08:03,380
+The ducks have their own lane,
+and the logins have theirs.
+
+1160
+01:08:06,070 --> 01:08:09,310
+So when the lag climbs,
+look before you add.
+
+1161
+01:08:09,310 --> 01:08:12,870
+Processors, then partitions,
+then the destination.
+
+1162
+01:08:12,870 --> 01:08:15,640
+Fix the one that's holding
+you back, and look again.
+
+1163
+01:08:17,990 --> 01:08:19,410
+That's the whole system.
+
+1164
+01:08:19,410 --> 01:08:22,280
+Before you go, here are
+eight questions about it.
+
+1165
+01:08:22,280 --> 01:08:24,450
+Pick your answer before the time runs out.
+
+1166
+01:08:24,750 --> 01:08:27,830
+Search stores a batch,
+but its answer gets lost,
+
+1167
+01:08:27,830 --> 01:08:30,790
+so the worker sends it
+again with the same IDs.
+
+1168
+01:08:30,790 --> 01:08:32,800
+How many copies does search hold?
+
+1169
+01:08:32,800 --> 01:08:34,850
+None, one or two?
+
+1170
+01:08:41,390 --> 01:08:42,140
+One.
+
+1171
+01:08:42,140 --> 01:08:45,840
+The ID is already there, so
+create refuses the second.
+
+1172
+01:08:46,510 --> 01:08:48,720
+Answer after delivery is on.
+
+1173
+01:08:48,720 --> 01:08:53,440
+A worker takes a request from the build server,
+and crashes before it delivers anything.
+
+1174
+01:08:53,440 --> 01:08:55,190
+Who still has the records?
+
+1175
+01:08:55,190 --> 01:08:57,990
+The worker, the build server, or nobody?
+
+1176
+01:09:04,270 --> 01:09:05,420
+The build server.
+
+1177
+01:09:05,420 --> 01:09:09,330
+It never got its 200, so it kept
+them, and it sends them again.
+
+1178
+01:09:11,710 --> 01:09:13,490
+Refund eight is saved.
+
+1179
+01:09:13,490 --> 01:09:16,310
+Ten seconds later, refund seven is saved.
+
+1180
+01:09:16,310 --> 01:09:19,610
+smeltr waits thirty seconds
+before it reads up to eight.
+
+1181
+01:09:19,610 --> 01:09:20,840
+What does it send?
+
+1182
+01:09:20,840 --> 01:09:23,410
+Only eight, both, or neither?
+
+1183
+01:09:30,750 --> 01:09:31,500
+Both.
+
+1184
+01:09:31,500 --> 01:09:34,030
+By the time it reads, seven is there too.
+
+1185
+01:09:35,510 --> 01:09:37,550
+Search has been down for an hour.
+
+1186
+01:09:37,550 --> 01:09:39,440
+Where are the shop's logs waiting?
+
+1187
+01:09:39,440 --> 01:09:42,950
+At the shop, in the worker's
+memory, or in Kafka?
+
+1188
+01:09:48,830 --> 01:09:49,880
+In Kafka.
+
+1189
+01:09:49,880 --> 01:09:53,070
+They stay there until search is
+back and the worker has read them.
+
+1190
+01:09:55,510 --> 01:10:00,440
+The shop renames total to amount, and
+for a day, both versions are running.
+
+1191
+01:10:00,440 --> 01:10:02,500
+Which one should your pipeline accept?
+
+1192
+01:10:02,500 --> 01:10:04,750
+Total, amount, or both?
+
+1193
+01:10:09,190 --> 01:10:09,900
+Both.
+
+1194
+01:10:09,900 --> 01:10:12,780
+And it writes them out under
+the name the dashboard knows.
+
+1195
+01:10:14,710 --> 01:10:17,180
+One of the shop's two servers stops.
+
+1196
+01:10:17,180 --> 01:10:19,930
+The newest record in
+search is two seconds old.
+
+1197
+01:10:19,930 --> 01:10:21,510
+Which check notices?
+
+1198
+01:10:21,510 --> 01:10:23,290
+Freshness, or volume?
+
+1199
+01:10:28,630 --> 01:10:29,550
+Volume.
+
+1200
+01:10:29,550 --> 01:10:33,330
+The other server keeps the feed fresh,
+but half the records are missing.
+
+1201
+01:10:34,910 --> 01:10:38,710
+Search refuses an order, because
+its date is February thirtieth.
+
+1202
+01:10:38,710 --> 01:10:40,110
+What do you do first?
+
+1203
+01:10:40,110 --> 01:10:43,350
+Wait, send it again, or fix the pipeline?
+
+1204
+01:10:49,240 --> 01:10:50,560
+Fix the pipeline.
+
+1205
+01:10:50,560 --> 01:10:53,880
+Without that, search gives
+the same answer every time.
+
+1206
+01:10:54,750 --> 01:10:55,680
+Last one.
+
+1207
+01:10:55,680 --> 01:10:57,280
+The lag is climbing.
+
+1208
+01:10:57,280 --> 01:11:01,820
+Four partitions, and four workers with
+busy processors and memory to spare.
+
+1209
+01:11:01,820 --> 01:11:03,310
+Search has room too.
+
+1210
+01:11:03,310 --> 01:11:04,330
+What helps?
+
+1211
+01:11:04,330 --> 01:11:07,550
+A fifth worker, more
+cores, or more memory?
+
+1212
+01:11:14,550 --> 01:11:15,720
+More cores.
+
+1213
+01:11:15,720 --> 01:11:19,720
+A fifth worker has no partition to
+read, and memory isn't what's short.
+
+1214
+01:11:21,240 --> 01:11:24,360
+However many you got, look
+at what you've built.
+
+1215
+01:11:24,360 --> 01:11:28,090
+Logs come in from the network,
+from storage and from a database.
+
+1216
+01:11:28,090 --> 01:11:29,460
+Kafka holds them.
+
+1217
+01:11:29,460 --> 01:11:33,960
+Search, finance and the archive each
+get what they need, at their own pace.
+
+1218
+01:11:34,270 --> 01:11:36,690
+And you know what happens
+when each part fails,
+
+1219
+01:11:36,690 --> 01:11:39,220
+because you've broken nearly
+all of them yourself.
+
+1220
+01:11:39,550 --> 01:11:41,910
+So when a feed stops, you won't guess.
+
+1221
+01:11:41,910 --> 01:11:44,300
+Is it late, or is some of it missing?
+
+1222
+01:11:44,300 --> 01:11:47,120
+Could it work later, or does
+something have to change?
+
+1223
+01:11:47,120 --> 01:11:48,320
+What's holding it up?
+
+1224
+01:11:48,320 --> 01:11:50,450
+You know how to find each answer.
+
+1225
+01:11:50,790 --> 01:11:54,340
+There's a self-test on the smeltr site,
+so you can check what stayed with you.
+
+1226
+01:11:55,390 --> 01:11:59,870
+And if the archive made you curious, there's
+a course on tables, with Iceberg and Delta.
+
+1227
+01:12:00,230 --> 01:12:01,330
+Thanks for watching.
+
+1228
+01:12:01,330 --> 01:12:05,210
+And if something still doesn't
+make sense, explain it to a duck.
+
