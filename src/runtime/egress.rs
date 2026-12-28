@@ -827,7 +827,6 @@ fn hand_over(queue: &Queue, destination: &dyn Destination, mut delivery_unit: De
                 rows[rejection.doc] = row;
             }
         }
-        crate::io::own_sources(&mut rows);
         queue.release(&mut delivery_unit, &rows);
         delivery_unit.rows = rows;
     }
@@ -1579,7 +1578,9 @@ mod tests {
 
     impl Destination for Files {
         fn send(&self, _: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
-            Ok(vec![Rejection::of(rows, 0, "no such column")])
+            let mut refused = Rejection::of(rows, 0, "no such column");
+            crate::io::own_sources(&mut refused.record);
+            Ok(vec![refused])
         }
 
         fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {

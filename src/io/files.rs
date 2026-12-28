@@ -746,9 +746,9 @@ struct Group {
 struct Job {
     batch: BatchId,
     groups: Vec<Group>,
-    /// What the egress queue's account holds for the batch while it is in flight: its rows (`held_bytes`), the refused
-    /// rows and the whole chunk included, since the queue lets none of it go before the batch completes, and as much
-    /// again for the files that encode them (`sending_cost`).
+    /// What the egress queue's account counts for the batch while it is in flight: its rows, the refused rows and the
+    /// whole chunk included, since the queue lets none of it go before the batch completes, as much again for the files
+    /// that encode them (`sending_cost`), and the refused rows' source records.
     bytes: usize,
     /// The destination's generation when the job was handed over. A failure ends a generation: egress hands every
     /// batch of it over again, so a job of that generation still in the inbox is one the writer must not write.
@@ -881,7 +881,6 @@ impl Destination for FileDestination {
         let mut refused = Vec::new();
         let mut groups: Vec<Group> = Vec::new();
         let mut at: HashMap<Partition, usize> = HashMap::new();
-        let bytes = 2 * encoded(rows);
         // Each table the rows name, its target and the layout they are admitted in.
         let mut tables = HashMap::new();
         let mut unfit = None;
@@ -944,6 +943,8 @@ impl Destination for FileDestination {
             });
             groups[group].rows.push(admitted);
         }
+        // Out of their polls, so that each refused row keeps no more than its own.
+        super::own_sources(refused.iter_mut().flat_map(|r| &mut r.record));
         // Nothing for the table, so nothing to wait for: the refusals go back now.
         if groups.is_empty() && unfit.is_none() {
             self.ready.lock().push(BatchCompletion::answered(batch, Vec::new()));
@@ -954,7 +955,7 @@ impl Destination for FileDestination {
         jobs.send(Job {
             batch,
             groups,
-            bytes,
+            bytes: 2 * encoded(rows) + super::source_bytes(refused.iter().flat_map(|r| &r.record)),
             generation,
             unfit,
         })
@@ -2370,6 +2371,83 @@ mod tests {
         assert_eq!(commit_at(512 * mib), 512 * mib - COMMIT_ROOM);
         // A buffer smaller than twice the room commits at half of it.
         assert_eq!(commit_at(4 * mib), 2 * mib);
+    }
+
+    /// Commits any files, under names of their ids.
+    struct Anything;
+
+    impl Committer for Anything {
+        fn file_path(&self, _: &Partition, id: &str) -> String {
+            id.to_string()
+        }
+
+        fn commit(&mut self, _: &[DataFile]) -> Result<(), CommitError> {
+            Ok(())
+        }
+    }
+
+    /// A refused row keeps its source record until its batch completes, so the source records of refused rows bring on
+    /// a commit as the rows do. Each is copied out of its poll, which the other rows let go of.
+    #[test]
+    fn the_source_records_of_refused_rows_force_a_commit_before_the_interval() {
+        const SOURCE: usize = 4096;
+        let mut poll = crate::io::RecordChunkBuilder::new(&[], 10 * SOURCE);
+        for _ in 0..10 {
+            poll.push(&[&[b'x'; SOURCE]], &[]);
+        }
+        let chunk = Arc::new(poll.into_chunk());
+        let mut rows: Vec<OwnedRecord> = (0..10)
+            .map(|row| OwnedRecord {
+                value: b"row".to_vec(),
+                source: Some(crate::io::SourceRow {
+                    record: crate::io::SourceRecord {
+                        chunk: chunk.clone(),
+                        row,
+                    },
+                    nth: 0,
+                }),
+                ..OwnedRecord::default()
+            })
+            .collect();
+        rows[3].unfit = Some("it is not a record".into());
+        let format = Arc::new(crate::io::lines::LineFormat::new(
+            crate::io::settings::ObjectFormat::Ndjson,
+            crate::io::settings::Compression::None,
+        ));
+        let layout = Layout {
+            format,
+            partitioner: Arc::new(Unpartitioned),
+        };
+        let store = Arc::new(object_store::memory::InMemory::new());
+        // Committed at half the share: the size of the rows, and half of one source record.
+        let share = 2 * (2 * encoded(&rows) + SOURCE / 2);
+        let destination = FileDestination::new(
+            "files",
+            "d",
+            FileConfig {
+                commit_interval: Duration::from_secs(600),
+                head_start: Duration::ZERO,
+                stall_after: Duration::from_secs(30),
+                attributes: Attributes::new(),
+                encoders: 1,
+                parts_in_flight: 1,
+            },
+            Writes::One(Target::new(layout, None, store, Box::new(Anything), 1 << 20)),
+            crate::io::objects::runtime().unwrap(),
+            crate::memory_bank::MemoryBank::new(share).open(share),
+        );
+        let refused = destination.send(1, &rows).unwrap();
+        assert_eq!(refused.len(), 1);
+        let kept = refused[0].record.as_ref().unwrap().source.as_ref().unwrap();
+        assert!(
+            !Arc::ptr_eq(&kept.record.chunk, &chunk),
+            "the refusal keeps the whole poll"
+        );
+        let done = crate::wait::wait_for("the commit", Duration::from_secs(10), || {
+            Some(destination.poll_completions().unwrap()).filter(|done| !done.is_empty())
+        })
+        .unwrap();
+        assert_eq!(done[0].batch, 1);
     }
 
     #[test]

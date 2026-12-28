@@ -992,10 +992,10 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
 }
 
 /// The part of [`held_bytes`] that is the source records of `rows`: their chunks, each counted once.
-pub(crate) fn source_bytes(rows: &[OwnedRecord]) -> usize {
+pub(crate) fn source_bytes<'a>(rows: impl IntoIterator<Item = &'a OwnedRecord>) -> usize {
     let mut chunks: FoldHashMap<*const chunk::RecordChunk, usize> = FoldHashMap::default();
     for source in rows
-        .iter()
+        .into_iter()
         .flat_map(|r| std::iter::once(r).chain(&r.riders))
         .filter_map(|r| r.source.as_ref())
     {
@@ -1006,13 +1006,13 @@ pub(crate) fn source_bytes(rows: &[OwnedRecord]) -> usize {
 }
 
 /// The `source` of each of `rows` and their riders.
-fn sources(rows: &mut [OwnedRecord]) -> impl Iterator<Item = &mut Option<SourceRow>> {
-    rows.iter_mut()
+fn sources<'a>(rows: impl IntoIterator<Item = &'a mut OwnedRecord>) -> impl Iterator<Item = &'a mut Option<SourceRow>> {
+    rows.into_iter()
         .flat_map(|r| std::iter::once(&mut r.source).chain(r.riders.iter_mut().map(|rider| &mut rider.source)))
 }
 
 /// Copies the source records of `rows` out of their polls, as [`own_rows`] does for records.
-pub(crate) fn own_sources(rows: &mut [OwnedRecord]) {
+pub(crate) fn own_sources<'a>(rows: impl IntoIterator<Item = &'a mut OwnedRecord>) {
     own_rows(sources(rows).flatten().map(|source| &mut source.record));
 }
 
