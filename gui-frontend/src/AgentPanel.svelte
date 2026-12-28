@@ -5,6 +5,7 @@
 -->
 <script lang="ts">
   import Conversation from './Conversation.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import CrossButton from './CrossButton.svelte';
   import Divider from './Divider.svelte';
   import { Polled } from './poll.svelte';
@@ -68,10 +69,14 @@
     }}
   />
   <div class="bar">
-    <select aria-label="Conversation" bind:value={open} disabled={!conversations.length}>
-      <option value="">New conversation</option>
-      {#each conversations as c (c.id)}<option value={c.id}>{firstLineText(c.title)}</option>{/each}
-    </select>
+    <PickOrNew
+      label="Conversation"
+      value={open}
+      choices={conversations.map((c) => c.id)}
+      choiceLabel={(id) => firstLineText(conversations.find((c) => c.id === id)?.title ?? '')}
+      none="New conversation"
+      onpick={(id) => (open = id)}
+    />
     <span class="spacer"></span>
     <a href={open ? `#/me/agent/${open}` : '#/me/agent'} onclick={onclose}>Open on the Agent page</a
     >
@@ -113,7 +118,7 @@
     font-size: var(--text-note);
     border-bottom: 1px solid var(--border);
   }
-  .bar select {
+  .bar :global(.pick-or-new) {
     flex: 0 1 28rem;
     min-width: 0;
     padding-block: 0.1rem;

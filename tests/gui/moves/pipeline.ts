@@ -5,6 +5,7 @@ import { expect, type Page, type Locator } from '@playwright/test';
 import type { Api, Leader } from '../fleet';
 import { goto } from '../fleet';
 import type { Rng } from '../fuzz';
+import { pick } from '../pick';
 
 /** Seeds a run takes when nothing asks for more. */
 export const PIPELINE_SEEDS = 1;
@@ -374,7 +375,7 @@ const add: Move = {
         break;
       case 'call':
         step = { type, id, pipeline: rng.pick(free), disabled: false };
-        await card.getByRole('combobox').selectOption(step.pipeline);
+        await pick(card.getByRole('combobox'), step.pipeline);
         break;
       case 'if':
         step = { type, id, condition: 'true', then: [], else: [] };
@@ -396,8 +397,8 @@ const add: Move = {
       case 'lookup':
         step = { type, id, input: '_raw', table: TABLE.id, into: '', disabled: false };
         await card.getByRole('textbox', { name: 'input field' }).fill(step.input);
-        await card.getByRole('combobox', { name: 'lookup table' }).selectOption(step.table);
-        await card.getByRole('combobox', { name: 'key / match column' }).selectOption('key');
+        await pick(card.getByRole('combobox', { name: 'lookup table' }), step.table);
+        await pick(card.getByRole('combobox', { name: 'key / match column' }), 'key');
         break;
       case 'parser':
         step = { type, id, kind: 'xml', into: '', disabled: false };

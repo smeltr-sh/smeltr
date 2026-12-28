@@ -291,6 +291,10 @@ definition, not a page's own rule.
   on a 1px `--border`, `--text-body`, 1rem on a phone so it does not zoom.
   A value field may set the mono face. One whose value does not hold
   (`aria-invalid`) takes an `--error` border.
+- **Picker.** `PickOrNew.svelte`: a dropdown that is searched by typing, for
+  a list that grows with what people add, such as pipelines, or that is long,
+  such as a schema's classes. A few fixed choices are a `select`. A chip's
+  menu of such a list (`ChipPicker.svelte`) has a search, named by its `find`.
 - **Field.** `Field.svelte`: the label, a `?` when the label leaves
   something out, the control, then its note or its error. `required` or
   `optional` says whether it may be left empty; a toggle or a select that

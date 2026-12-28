@@ -44,6 +44,7 @@
   import Confirm from './Confirm.svelte';
   import { confirmContextSwitch } from './unsavedGuard';
   import ChipPicker from './ChipPicker.svelte';
+  import { finds } from './finds';
   import LevelMark from './LevelMark.svelte';
   import BranchBar from './BranchBar.svelte';
   import DemoBar from './DemoBar.svelte';
@@ -224,6 +225,7 @@
 
   let branch = $state(currentBranch());
   let picking = $state(false);
+  let branchQuery = $state('');
   /** Null until read. */
   let branches = $state<BranchDto[] | null>(null);
 
@@ -386,6 +388,8 @@
       <div class="nav-end">
         <ChipPicker
           bind:open={picking}
+          bind:query={branchQuery}
+          find="Find a branch"
           kind="branch"
           title={branch}
           ariaLabel="Branch: {branch}{branch === 'main' ? ' · read-only' : ''}"
@@ -395,16 +399,18 @@
             <span class="dim">Branch</span>
             {branch}{#if branch === 'main'}<span class="branch-note"> &middot; read-only</span>{/if}
           {/snippet}
-          <button
-            type="button"
-            class="pick"
-            class:on={branch === 'main'}
-            onclick={() => switchTo('main')}
-          >
-            <span class="mono">main</span>
-            <span class="dim">what the fleet runs &mdash; read-only</span>
-          </button>
-          {#each branches ?? [] as b (b.name)}
+          {#if finds(branchQuery, 'main')}
+            <button
+              type="button"
+              class="pick"
+              class:on={branch === 'main'}
+              onclick={() => switchTo('main')}
+            >
+              <span class="mono">main</span>
+              <span class="dim">what the fleet runs &mdash; read-only</span>
+            </button>
+          {/if}
+          {#each (branches ?? []).filter((b) => finds(branchQuery, b.name)) as b (b.name)}
             <button
               type="button"
               class="pick"

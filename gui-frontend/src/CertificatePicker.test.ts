@@ -3,6 +3,10 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import CertificatePicker, { type Use } from './CertificatePicker.svelte';
 
+// happy-dom has no popovers; these empty stand-ins let the suggestion list open.
+HTMLElement.prototype.showPopover ??= function () {};
+HTMLElement.prototype.hidePopover ??= function () {};
+
 const listed = (
   name: string,
   forServers: boolean,
@@ -54,10 +58,12 @@ async function options(usableAs: Use, value?: string): Promise<string[]> {
     target: document.body,
     props: { value, usableAs, optional: true },
   });
-  await vi.waitFor(() => expect(document.querySelectorAll('option').length).toBeGreaterThan(1));
+  const box = document.querySelector<HTMLInputElement>('[role="combobox"]')!;
+  await vi.waitFor(() => expect(box.disabled).toBe(false));
   await tick();
+  box.click();
   flushSync();
-  return [...document.querySelectorAll('option')].map((o) => o.textContent!.trim());
+  return [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent!.trim());
 }
 
 const error = () => document.querySelector('.error')?.textContent?.trim();
@@ -66,6 +72,15 @@ const error = () => document.querySelector('.error')?.textContent?.trim();
 it('offers every certificate, whatever it is used for', async () => {
   expect(await options('client')).toEqual(['none', 'web', 'mtls', 'both', 'encrypts', 'mldsa']);
   expect(error()).toBeUndefined();
+});
+
+it('keeps a certificate that is no longer listed, and says so', async () => {
+  expect(await options('server', 'gone')).not.toContain('gone');
+  await vi.waitFor(() =>
+    expect(document.querySelector<HTMLInputElement>('[role="combobox"]')!.value).toBe(
+      'gone (not listed)',
+    ),
+  );
 });
 
 it('says why a chosen certificate cannot be used for what it is picked for', async () => {

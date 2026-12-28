@@ -4,6 +4,7 @@ import { test, expect, goto, signInThroughGui, ADMIN_PASSWORD } from '../fleet';
 import type { Page } from '@playwright/test';
 import { openRowMenu } from '../moves/admin';
 import { openSettings, pill, pillDests } from '../moves/routes';
+import { pick } from '../pick';
 
 /** The error bar, which shows what every call refused or failed. */
 function errorBar(page: Page) {
@@ -339,7 +340,7 @@ test('a move the leader cannot preview says why in place of its rows', async ({
   await expect(dialog.getByText('Loading…')).toBeHidden();
   await expect(dialog.getByRole('button', { name: 'Move', exact: true })).toBeDisabled();
 
-  await dialog.getByRole('combobox', { name: 'move to' }).selectOption('west');
+  await pick(dialog.getByRole('combobox', { name: 'move to' }), 'west');
   await expect(dialog).not.toContainText('the branch moved on');
   await expect(dialog.locator('.exception')).toHaveCount(1);
   await expect(dialog.getByText('Loading…')).toBeHidden();

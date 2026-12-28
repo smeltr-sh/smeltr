@@ -577,7 +577,7 @@ test('a schema is imported by a pipeline of the bundle run over an uploaded file
   const dialog = admin.getByRole('dialog');
   await dialog.getByRole('button', { name: 'Import', exact: true }).click();
   await dialog.getByLabel('id', { exact: true }).fill('ecs');
-  await dialog.getByRole('combobox', { name: 'Importer' }).selectOption('ecs-importer');
+  await pick(dialog.getByRole('combobox', { name: 'Importer' }), 'ecs-importer');
   await dialog
     .getByLabel(/^File/)
     .setInputFiles(fileURLToPath(new URL('../fixtures/ecs-fields-excerpt.csv', import.meta.url)));
@@ -717,14 +717,14 @@ test('ECS and an OCSF class come in from the releases the leader carries', async
   // The id follows the class, by its name; the class is listed by its caption, under its category.
   dialog = await addBuiltIn(admin, leader, 'OCSF');
   const klass = dialog.getByRole('combobox', { name: 'Class' });
-  await expect(klass).toHaveValue('authentication');
+  await expect(klass).toHaveValue('Authentication');
   await expect(dialog.getByLabel('id', { exact: true })).toHaveValue('authentication-1');
-  await expect(
-    klass.locator('optgroup[label="Identity & Access Management"] option', {
-      hasText: 'Authentication',
-    }),
-  ).toHaveAttribute('value', 'authentication');
-  await klass.selectOption({ label: 'Process Activity' });
+  await klass.click();
+  await klass.fill('authenticat');
+  await expect(dialog.getByRole('listbox')).toContainText(
+    /Identity & Access Management\s*Authentication/,
+  );
+  await pick(klass, { label: 'Process Activity' });
   await expect(dialog.getByLabel('id', { exact: true })).toHaveValue('process_activity-1');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
@@ -738,7 +738,7 @@ test('ECS and an OCSF class come in from the releases the leader carries', async
   await expect(
     dialog.getByRole('link', { name: 'github.com/ocsf/ocsf-schema/tree/1.3.0' }),
   ).toBeVisible();
-  await expect(dialog.getByRole('combobox', { name: 'Class' })).toHaveValue('authentication');
+  await expect(dialog.getByRole('combobox', { name: 'Class' })).toHaveValue('Authentication');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   field = await saved(admin, api, 'auth-13');
@@ -766,7 +766,7 @@ test('an OCSF class comes in with only the profiles ticked, and then names them 
   api,
 }) => {
   let dialog = await addBuiltIn(admin, leader, 'OCSF', 'bare');
-  await dialog.getByRole('combobox', { name: 'Class' }).selectOption({ label: 'Network Activity' });
+  await pick(dialog.getByRole('combobox', { name: 'Class' }), { label: 'Network Activity' });
   const profiles = dialog.getByRole('group', { name: /^Profiles/ });
   await expect(profiles.getByRole('checkbox', { name: 'Host', exact: true })).not.toBeChecked();
   await expect(profiles.getByRole('checkbox', { checked: true })).toHaveCount(0);
@@ -782,10 +782,10 @@ test('an OCSF class comes in with only the profiles ticked, and then names them 
 
   // A profile ticked stays ticked on a class that takes it too.
   dialog = await addBuiltIn(admin, leader, 'OCSF', 'host');
-  await dialog.getByRole('combobox', { name: 'Class' }).selectOption({ label: 'Network Activity' });
+  await pick(dialog.getByRole('combobox', { name: 'Class' }), { label: 'Network Activity' });
   await dialog.getByRole('checkbox', { name: 'Host', exact: true }).check();
   await shoot(admin, 'ocsf-profiles');
-  await dialog.getByRole('combobox', { name: 'Class' }).selectOption({ label: 'HTTP Activity' });
+  await pick(dialog.getByRole('combobox', { name: 'Class' }), { label: 'HTTP Activity' });
   await expect(dialog.getByRole('checkbox', { name: 'Host', exact: true })).toBeChecked();
   // One 1.3.0 does not have is left out when the release changes.
   await dialog.getByRole('checkbox', { name: 'AI Operation', exact: true }).check();
@@ -965,7 +965,7 @@ test('an OCSF class comes in as deep and with the requirements chosen', async ({
     'auth',
     fixture('../../fixtures/ocsf-authentication.json'),
   );
-  await expect(dialog.getByRole('combobox', { name: 'Class' })).toHaveValue('authentication');
+  await expect(dialog.getByRole('combobox', { name: 'Class' })).toHaveValue('Authentication');
   await expect(dialog.getByRole('spinbutton', { name: 'Depth' })).toHaveValue('2');
   await expect(dialog.getByRole('checkbox', { name: 'required' })).toBeChecked();
   await expect(dialog.getByRole('checkbox', { name: 'recommended' })).toBeChecked();

@@ -8,6 +8,7 @@
   import { Busy } from './busy.svelte';
   import Panel from './Panel.svelte';
   import Field from './Field.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import CrossButton from './CrossButton.svelte';
   import Button, { BUSY } from './Button.svelte';
   import InlineSaveBar from './InlineSaveBar.svelte';
@@ -22,7 +23,7 @@
   /** An absent default, shown as a choice of its own: each process keeps its startup log level. */
   const STARTUP = '';
 
-  /** What an override names, as one value a select can hold: `class:sources` or `service:kafka`. */
+  /** What an override names, as one value a picker can take: `class:sources` or `service:kafka`. */
   type Named = string;
 
   const form = new Baseline<LogLevelsDto>(show, () => same(shown));
@@ -149,15 +150,18 @@
           <tr>
             <td>
               <div class="for">
-                <select bind:value={adding} aria-label="class or service">
-                  <option value="" disabled>choose…</option>
-                  <optgroup label="Classes">
-                    {#each classes as c (c)}<option value="class:{c}">{c}</option>{/each}
-                  </optgroup>
-                  <optgroup label="Services">
-                    {#each services as s (s)}<option value="service:{s}">{s}</option>{/each}
-                  </optgroup>
-                </select>
+                <PickOrNew
+                  label="class or service"
+                  value={adding}
+                  choices={[
+                    ...classes.map((c) => `class:${c}`),
+                    ...services.map((s) => `service:${s}`),
+                  ]}
+                  choiceLabel={(named) => named.split(':')[1]}
+                  choiceSection={(named) => (named.startsWith('class:') ? 'Classes' : 'Services')}
+                  placeholder="choose…"
+                  onpick={(named) => (adding = named)}
+                />
                 {#if adding.startsWith('class:')}
                   <input bind:value={addingType} placeholder="type (optional)" aria-label="type" />
                 {/if}

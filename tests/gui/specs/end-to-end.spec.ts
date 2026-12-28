@@ -82,7 +82,7 @@ test('W12: a fresh leader is set up, changed, reviewed and deployed from the GUI
   await expect(page.getByRole('combobox', { name: 'from source' })).toHaveValue('own-metrics');
   await pick(page.getByRole('combobox', { name: 'pipeline' }), { label: 'pass through' });
   await page.getByRole('button', { name: 'add a destination' }).click();
-  await page.locator('.menu').getByRole('button', { name: 'search', exact: true }).click();
+  await pick(page.locator('.menu').getByRole('combobox'), 'search');
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await saved();
 
