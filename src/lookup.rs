@@ -721,7 +721,7 @@ fn index(
 /// this, because the crate does not count the spare room in its lists. Patterns that need more fall back to a search
 /// many times slower, and a thousand can outgrow the crate's default of 2 MiB. The cache grows only as the text being
 /// matched needs it. `worker::memory::fit` does not count it.
-const REGEX_CACHE_BYTES: usize = 16 << 20;
+const REGEX_CACHE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 
 /// A regex table's set, row `i`'s key as pattern `i`.
 fn regex_set(view: &View<'_>) -> Result<RegexSet, LookupError> {
