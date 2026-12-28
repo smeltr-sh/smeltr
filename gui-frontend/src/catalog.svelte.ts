@@ -5,6 +5,7 @@
  */
 
 import { listCertificates, listSecrets, type CertificateDto, type SecretDto } from './api';
+import { Latest } from './latest.svelte';
 
 export interface Catalog<T> {
   /** The list, `undefined` until the first read answers, so a name it does not hold is not shown as missing early. */
@@ -18,12 +19,9 @@ export interface Catalog<T> {
 function catalog<T>(list: () => Promise<T[]>): Catalog<T> {
   let listed = $state.raw<T[] | undefined>();
   let pickers = 0;
-  /** The newest read, so an older one answering late does not replace it. */
-  let reads = 0;
-  async function read() {
-    const at = ++reads;
-    const fresh = await list().catch(() => undefined);
-    if (fresh && at === reads) listed = fresh;
+  const reading = new Latest();
+  function read() {
+    return reading.ask(list, (fresh) => (listed = fresh));
   }
   return {
     listed: () => listed,

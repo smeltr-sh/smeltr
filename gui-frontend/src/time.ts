@@ -84,8 +84,30 @@ export function localDateTime(unixMillis: number): string {
 /** Milliseconds as a `datetime-local` input takes them: the operator's own
  * clock, since that is the clock they read a time off. */
 export function toLocalInput(millis: number): string {
-  const d = new Date(millis - new Date(millis).getTimezoneOffset() * 60_000);
-  return d.toISOString().slice(0, 16);
+  const d = new Date(millis);
+  const pad = (n: number, width = 2) => String(n).padStart(width, '0');
+  // Read off the local clock, not worked out from `getTimezoneOffset`: that drops the seconds an old offset had, so a
+  // year half typed, such as 0002, would come back a minute off and overwrite what is being typed.
+  return `${pad(d.getFullYear(), 4)}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${clockTime(millis)}`;
+}
+
+/** The browser's offset from UTC at `millis`, such as `UTC-5` or `UTC+5:30`, and `UTC` for none. */
+export function utcOffset(millis: number): string {
+  const east = -new Date(millis).getTimezoneOffset();
+  if (east === 0) return 'UTC';
+  const minutes = Math.abs(east) % 60;
+  const hours = Math.floor(Math.abs(east) / 60);
+  return `UTC${east < 0 ? '-' : '+'}${hours}${minutes ? `:${String(minutes).padStart(2, '0')}` : ''}`;
+}
+
+/** `millis` on UTC's clock, such as `14:00 UTC`, with its date when that differs from the browser's
+ * date: `Dec 2, 02:00 UTC`. */
+export function utcTime(millis: number): string {
+  const utc = new Date(millis);
+  const clock = `${utc.toISOString().slice(-13, -8)} UTC`;
+  if (utc.getUTCDate() === utc.getDate()) return clock;
+  const day = utc.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  return `${day}, ${clock}`;
 }
 
 /** What a `datetime-local` input holds, as milliseconds; `undefined` while it holds no whole time. */

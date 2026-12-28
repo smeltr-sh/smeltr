@@ -736,12 +736,13 @@ fn resolve_object_op(
         )),
         ObjectOp::Undeclared => {
             let (_, unclaimed) = object_parts(ir);
+            let names: Vec<String> = fields.into_iter().map(|(name, _)| name).collect();
             Ok(Ir::new(
                 DataType::Struct(Vec::new(), true),
                 span,
                 IrKind::Object {
                     fields: Vec::new(),
-                    unclaimed: unclaimed.map(Box::new),
+                    unclaimed: unclaimed.map(|u| Box::new(unclaimed_less(u, &names, span))),
                 },
             ))
         }
@@ -1718,18 +1719,17 @@ fn object_ir(
 
 /// The unclaimed fields in `slot`, less the keys `removed` takes out of them (`tree::Object::removed`).
 pub(crate) fn unclaimed_ir(slot: SlotId, removed: &[String], span: Span) -> Ir {
-    let column = Ir::new(DataType::Variant, span, IrKind::Field(slot));
-    if removed.is_empty() {
-        return column;
-    }
-    unclaimed_less(column, removed.iter().map(|k| str_ir(k, span)), span)
+    unclaimed_less(Ir::new(DataType::Variant, span, IrKind::Field(slot)), removed, span)
 }
 
 /// Unclaimed fields `unclaimed` with each of `keys` laid over them as null, which takes it out.
-fn unclaimed_less(unclaimed: Ir, keys: impl Iterator<Item = Ir>, span: Span) -> Ir {
+fn unclaimed_less(unclaimed: Ir, keys: &[String], span: Span) -> Ir {
+    if keys.is_empty() {
+        return unclaimed;
+    }
     let null = Ir::new(DataType::Null, span, IrKind::Literal(Value::Null));
     let layers = std::iter::once(Layer::Spread(unclaimed))
-        .chain(keys.map(|k| Layer::Key(k, null.clone())))
+        .chain(keys.iter().map(|k| Layer::Key(str_ir(k, span), null.clone())))
         .collect();
     Ir::new(DataType::Variant, span, IrKind::Merge(layers))
 }
