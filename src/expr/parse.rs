@@ -972,7 +972,8 @@ impl<'s> Parser<'s> {
             Token::Ident(n) => Err(ParseError::new(
                 s.span,
                 format!(
-                    "`throw {n}`: `throw` can only re-raise an exception bound by an enclosing `catch`; `{n}` is not one"
+                    "`throw {n}`: `throw` can only re-raise an exception bound by an enclosing `catch`; `{n}` is \
+                     not one"
                 ),
             )),
             _ => unreachable!("`stmt_inner` reads `throw` before a name"),

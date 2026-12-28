@@ -496,8 +496,8 @@ impl<'a> Lexer<'a> {
         c
     }
 
-    /// The character the escape `\` then `esc` names, for the escapes that strings and templates share, or `None` for any
-    /// other.
+    /// The character the escape `\` then `esc` names, for the escapes that strings and templates share, or `None` for
+    /// any other.
     fn escaped(&mut self, esc: u8, start: usize) -> Result<Option<char>, ParseError> {
         Ok(Some(match esc {
             b'n' => '\n',
