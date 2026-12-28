@@ -46,7 +46,7 @@
   time={{
     option: 'an ingest timestamp',
     label: 'ingest timestamp',
-    help: "When the rows were committed to the table, not a time in the rows. It is in your browser's time zone.",
+    help: 'When the rows were committed to the table, not a time in the rows.',
   }}
 >
   {#snippet help()}

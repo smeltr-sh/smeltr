@@ -860,6 +860,8 @@ fn a_relative_lookup_path_with_no_bundle_says_so() {
     let json = r#"{
       "version": 1,
       "lookupTables": [{"id":"t1","type":"csv","path":"lookups/geo.csv","delimiter":","}],
+      "sources": [{"id":"s","type":"metrics","bucketSeconds":10}],
+      "routes": [{"id":"r","source":"s","pipeline":"p1"}],
       "pipelines": [{
         "id":"p1","name":"p1",
         "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
@@ -4649,7 +4651,7 @@ fn a_parquet_destination_writes_each_routes_own_record() {
         .unwrap()
         .id;
     let n = |route: u32| {
-        let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(route)] else {
+        let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(route)].record else {
             panic!("{:?}", compiled.records[&lake]);
         };
         fields.iter().find(|(name, _)| name == "n").map(|(_, t)| t.clone())
@@ -4700,7 +4702,7 @@ fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
         .unwrap()
         .id;
     let expected = DataType::Struct(vec![("exception".into(), DataType::Variant)], true);
-    let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(0)] else {
+    let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(0)].record else {
         panic!("{:?}", compiled.records[&lake]);
     };
     assert_eq!(
@@ -4738,7 +4740,7 @@ fn a_parquet_destination_only_the_group_answer_reaches_writes_each_source_s_reco
         .find(|d| d.name == "lake")
         .unwrap()
         .id;
-    let of = |name: &str| &compiled.records[&lake][&smeltr::io::RecordOf::Source(id(name))];
+    let of = |name: &str| &compiled.records[&lake][&smeltr::io::RecordOf::Source(id(name))].record;
     assert_eq!(*of("s"), DataType::Struct(vec![("_raw".into(), DataType::Str)], false));
     assert_eq!(
         *of("pg"),

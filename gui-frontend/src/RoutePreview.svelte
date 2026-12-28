@@ -170,14 +170,13 @@
 
   // The sample's records, the side of each row before its route ran.
   let sampleRecords = $state<SampleRecordDto[]>([]);
+  const sampleRead = new Latest();
   $effect(() => {
     const id = ran;
     sampleRecords = [];
-    if (!id) return;
-    recordsOf(id).then(
-      (records) => {
-        if (id === ran) sampleRecords = records;
-      },
+    void sampleRead.ask(
+      async () => (id ? recordsOf(id) : []),
+      (records) => (sampleRecords = records),
       (e) => (preview.error = unreported(e)),
     );
   });

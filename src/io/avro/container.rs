@@ -443,6 +443,7 @@ impl FileFormat for AvroFormat {
         let header = header(schema, self.codec.name(), &[], &sync);
         Box::new(AvroEncoder {
             codec: self.codec,
+            codec_bytes: self.codec_bytes,
             compression: self.compression,
             sync,
             header: Some(header),
@@ -453,17 +454,15 @@ impl FileFormat for AvroFormat {
         })
     }
 
-    fn codec_bytes(&self) -> crate::io::files::CodecBytes {
-        crate::io::files::CodecBytes {
-            file: 0,
-            encoder: self.codec_bytes,
-        }
+    fn codec_bytes(&self) -> usize {
+        self.codec_bytes
     }
 }
 
 /// One container file being written: the header until the first `take`, and the values of the block under way.
 struct AvroEncoder {
     codec: Codec,
+    codec_bytes: usize,
     compression: Compression,
     sync: [u8; 16],
     header: Option<Vec<u8>>,
@@ -490,9 +489,8 @@ impl FileEncoder for AvroEncoder {
         self.values.len()
     }
 
-    /// A block is compressed when it is taken, on the encoder's thread (`AvroFormat::codec_bytes`).
-    fn codec_bytes(&self) -> usize {
-        0
+    fn take_bytes(&self) -> usize {
+        self.values.len() + self.codec_bytes
     }
 
     fn take(&mut self) -> Vec<u8> {

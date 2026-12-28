@@ -273,7 +273,7 @@ pub(crate) struct Fit {
 /// What table maintenance keeps to write a Delta table's checkpoint, whatever the destinations hold. It maintains one
 /// table at a time, so one reserve serves every table. The checkpoint of a table of 100,000 files and 32 columns fits
 /// in it, and a larger one borrows the rest.
-pub const CHECKPOINT_RESERVE: usize = 128 * 1024 * 1024;
+pub const CHECKPOINT_RESERVE: usize = 160 * 1024 * 1024;
 
 /// The least a batch may be cut to when memory is short: below it the work per batch outweighs the batch.
 pub const LEAST_BATCH_BYTES: usize = 512 * 1024;

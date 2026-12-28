@@ -54,10 +54,6 @@ const READER_STALL_AFTER: Duration = Duration::from_secs(300);
 /// buckets: one bucket, one sample.
 const LAG_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// A stale-commit burst this soon after the last one is a warning: one rebalance is a deploy, two this close are a
-/// group that keeps moving.
-const STALE_BURST_REPEAT: Duration = Duration::from_secs(10 * 60);
-
 /// Budget for one lag query. The sampler runs on its own thread, so a slow broker costs one late sample and nothing
 /// on the reader. Dropping a source waits for the query in flight, so this also bounds that.
 const LAG_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -503,13 +499,8 @@ pub struct KafkaSource {
     place_retry_at: Instant,
     /// Placing the waiting partitions failing.
     place_failing: crate::logs::Relog,
-    /// Commits dropped because the group had moved on (`is_stale_commit`). Logged once per burst rather than per
-    /// commit.
-    stale_commits: u64,
-    stale_commit_logged: bool,
-    /// When the last burst began. A deploy rebalances the group once, which is the at-least-once path working; a burst
-    /// soon after another means the group keeps rebalancing.
-    stale_burst_at: Option<Instant>,
+    /// Commits dropped because the group had moved on (`is_stale_commit`).
+    stale_commits: crate::logs::Relog,
     /// The broker's latest word on this source's commits: `Ok` once one landed or was dropped as stale, the refusal
     /// otherwise. `commit` answers with it, so a refusal is reported on every call until a later commit lands.
     commit_verdict: Result<(), KafkaError>,
@@ -656,9 +647,7 @@ impl KafkaSource {
             stop: config.stop,
             place_retry_at: Instant::now(),
             place_failing: crate::logs::Relog::new(),
-            stale_commits: 0,
-            stale_burst_at: None,
-            stale_commit_logged: false,
+            stale_commits: crate::logs::Relog::new(),
             commit_verdict: Ok(()),
         })
     }
@@ -740,57 +729,33 @@ impl KafkaSource {
         }
     }
 
-    /// One commit's answer. A landed commit ends a stale burst; a stale one is dropped and counted; anything else
-    /// is a refusal, kept as the verdict and handed back to the call that read it.
-    /// `count` commits dropped because the group moved these partitions away, logged once per burst.
-    fn note_stale_commits(&mut self, count: u64, cause: &str) {
-        self.stale_commits += count;
-        if !self.stale_commit_logged {
-            self.stale_commit_logged = true;
-            let repeated = self.stale_burst_at.is_some_and(|at| at.elapsed() < STALE_BURST_REPEAT);
-            self.stale_burst_at = Some(Instant::now());
-            if repeated {
-                tracing::warn!(
-                    name: "commit_stale", target: "sources",
-                    topic = %self.topic,
-                    error = cause,
-                    "dropping an offset commit, in the second rebalance within ten minutes: the group is \
-                     rebalancing often. Their new owner resumes from the last committed offset, so records between \
-                     it and here are redelivered rather than lost. Look at session.timeout.ms and how long startup \
-                     takes."
-                );
-            } else {
-                tracing::info!(
-                    name: "commit_stale", target: "sources",
-                    topic = %self.topic,
-                    error = cause,
-                    "dropping an offset commit: the consumer group rebalanced and these partitions are no \
-                     longer this consumer's. Their new owner resumes from the last committed offset, so \
-                     records between it and here are redelivered rather than lost."
-                );
-            }
-        }
-    }
-
+    /// One commit's answer. A landed commit ends a stale burst; a stale one is dropped and goes to the stale-commit
+    /// log; anything else is a refusal, kept as the verdict and handed back to the call that read it.
     fn settle_commit(&mut self, answer: Result<(), KafkaError>) -> Option<KafkaError> {
         self.commit_verdict = match answer {
             Ok(()) => {
-                if self.stale_commit_logged {
-                    tracing::info!(
-                        name: "commit_current", target: "sources",
-                        topic = %self.topic,
-                        dropped = self.stale_commits,
-                        "commits are landing again after some were dropped while the consumer group rebalanced"
-                    );
-                    self.stale_commit_logged = false;
-                }
+                crate::recovered!(
+                    self.stale_commits.clear(),
+                    name: "commit_current", target: "sources",
+                    "commits are landing again after some were dropped while the consumer group rebalanced",
+                    topic = %self.topic
+                );
                 Ok(())
             }
             // Dropped, not failed: the group moved on and these partitions are no longer this consumer's. Failing would
             // pause the source over an ordinary rebalance and gain nothing: these batches are already gone from the
             // source's books, so the commit cannot be tried again.
             Err(e) if is_stale_commit(&e) => {
-                self.note_stale_commits(1, &e.to_string());
+                if let Some(due) = self.stale_commits.fail_due(e.to_string()) {
+                    tracing::info!(
+                        name: "commit_stale", target: "sources",
+                        topic = %self.topic,
+                        error = due.error,
+                        "dropping an offset commit: the consumer group rebalanced and these partitions are no \
+                         longer this consumer's. Their new owner resumes from the last committed offset, so \
+                         records between it and here are redelivered rather than lost."
+                    );
+                }
                 Ok(())
             }
             Err(e) => Err(e),
@@ -3468,7 +3433,8 @@ mod tests {
         };
         let records = HashMap::from([(
             crate::io::RecordOf::Route(0),
-            crate::core::column::DataType::Struct(vec![("id".into(), crate::core::column::DataType::I64)], false),
+            crate::core::column::DataType::Struct(vec![("id".into(), crate::core::column::DataType::I64)], false)
+                .into(),
         )]);
         let dest = KafkaDestination::new(
             &destination(KafkaDestinationConfig {
@@ -4454,8 +4420,9 @@ mod tests {
     }
 
     /// A commit is answered from `poll`, and the answer is read by the next `commit`: a landed one is what the broker
-    /// then reports as committed; a stale one is dropped and counted; a refusal reaches the caller one call late. The
-    /// stale and refused answers are pushed by hand, since a mock broker rebalances nobody and refuses nothing.
+    /// then reports as committed; a stale one is dropped and goes to the stale-commit log; a refusal reaches the caller
+    /// one call late. The stale and refused answers are pushed by hand, since a mock broker rebalances nobody and
+    /// refuses nothing.
     #[test]
     fn a_commit_is_answered_from_poll_and_read_by_the_next_commit() {
         let mock = mock_cluster_with_topic("commit-topic");
@@ -4520,8 +4487,7 @@ mod tests {
         );
         // An empty map sends nothing, so no real answer can land between the injected ones.
         source.commit(&[]).expect("a stale commit is dropped, not failed");
-        assert_eq!(source.stale_commits, 1);
-        assert!(source.stale_commit_logged);
+        assert!(source.stale_commits.why().is_some());
 
         source.client.routes.commit_callback(
             Err(KafkaError::ConsumerCommit(RDKafkaErrorCode::GroupAuthorizationFailed)),
@@ -4537,7 +4503,10 @@ mod tests {
         source
             .commit(&[])
             .expect("nothing to commit, and the last answer landed");
-        assert!(!source.stale_commit_logged, "a landed commit ends the stale burst");
+        assert!(
+            source.stale_commits.why().is_none(),
+            "a landed commit ends the stale burst"
+        );
 
         // Two answers in one window. A refusal is this call's whichever side of a landing it came, and the
         // landing is the word for the calls after.
