@@ -60,15 +60,8 @@
   import TokenListInput from './TokenListInput.svelte';
   import CertificatePicker from './CertificatePicker.svelte';
   import CopyButton from './CopyButton.svelte';
-  import {
-    countdown,
-    expiringSoon,
-    expiry,
-    fromLocalInput,
-    listed,
-    localDateTime,
-    toLocalInput,
-  } from './time';
+  import { countdown, expiringSoon, expiry, listed, localDateTime } from './time';
+  import TimePicker from './TimePicker.svelte';
   import { NOT_IN_DEMO } from './access';
   import { Polled } from './poll.svelte';
 
@@ -93,23 +86,22 @@
   });
   /** The certificate from the list to serve. */
   let chosen = $state<string | undefined>(undefined);
-  /** The deadline as the switch's picker holds it, local time, while somebody is changing it. */
-  let cutOverBy = $state('');
+  /** The deadline as the switch's picker shows it, while somebody is changing it. */
+  let cutOverBy = $state(0);
   // Follows the deadline in force when it moves, and only then: the page re-reads it every few seconds, which
   // must not undo a change somebody is making.
   const deadlineInForce = $derived(certificates?.rotation?.deadlineMillis ?? null);
   $effect(() => {
-    if (deadlineInForce !== null) cutOverBy = toLocalInput(deadlineInForce);
+    if (deadlineInForce !== null) cutOverBy = deadlineInForce;
   });
   function deadlineDirty(rotation: RotationDto): boolean {
-    return cutOverBy !== toLocalInput(rotation.deadlineMillis);
+    return cutOverBy !== rotation.deadlineMillis;
   }
   /** Why the picked deadline cannot be saved, or ''. */
   function deadlineProblem(rotation: RotationDto): string {
-    const picked = fromLocalInput(cutOverBy);
-    if (!deadlineDirty(rotation) || picked === undefined) return '';
-    if (picked <= now) return 'That time has passed. To cut over now, use Cut over now.';
-    if (picked > rotation.latestDeadlineMillis)
+    if (!deadlineDirty(rotation)) return '';
+    if (cutOverBy <= now) return 'That time has passed. To cut over now, use Cut over now.';
+    if (cutOverBy > rotation.latestDeadlineMillis)
       return `The latest it can wait is ${localDateTime(rotation.latestDeadlineMillis)}, 10 minutes before a certificate expires.`;
     return '';
   }
@@ -488,20 +480,18 @@
     class="setting"
     onsubmit={(e) => {
       e.preventDefault();
-      const picked = fromLocalInput(cutOverBy);
       const incoming = rotation.incoming.fingerprint;
-      if (picked !== undefined) rotationAct(() => setRotationDeadline(incoming, picked), '');
+      rotationAct(() => setRotationDeadline(incoming, cutOverBy), '');
     }}
   >
     <p class="deadline">
       Cuts over as soon as every worker holds the incoming authority, or at
-      <input
-        class="when"
-        type="datetime-local"
-        aria-label="Cut over by"
-        bind:value={cutOverBy}
-        min={toLocalInput(now)}
-        max={toLocalInput(rotation.latestDeadlineMillis)}
+      <TimePicker
+        ariaLabel="Cut over by"
+        value={cutOverBy}
+        onchange={(millis) => (cutOverBy = millis)}
+        min={now}
+        max={rotation.latestDeadlineMillis}
       />, whichever comes first.
     </p>
     <p class="countdown">
@@ -515,7 +505,7 @@
       dirty={deadlineDirty(rotation)}
       label="Save"
       disabled={rotationBusy ? BUSY : (problem ?? '')}
-      ondiscard={() => (cutOverBy = toLocalInput(rotation.deadlineMillis))}
+      ondiscard={() => (cutOverBy = rotation.deadlineMillis)}
     />
   </form>
 
@@ -1114,11 +1104,6 @@
   .mono {
     font-family: var(--mono);
     color: var(--dim);
-  }
-
-  .when {
-    width: auto;
-    margin: 0 0.25rem;
   }
 
   .countdown strong {

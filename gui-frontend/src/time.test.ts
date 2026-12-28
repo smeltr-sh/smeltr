@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   expiringSoon,
   ago,
@@ -12,6 +12,10 @@ import {
   shortCommit,
   shortPath,
   expiry,
+  toLocalInput,
+  fromLocalInput,
+  utcOffset,
+  utcTime,
 } from './time';
 
 const NOW = 1_700_000_000_000;
@@ -68,6 +72,47 @@ describe('clockTime', () => {
     expect(clockTime(new Date(2024, 0, 1, 9, 5).getTime())).toBe('09:05');
     expect(clockTime(new Date(2024, 0, 1, 23, 59).getTime())).toBe('23:59');
     expect(clockTime(new Date(2024, 0, 1, 0, 0).getTime())).toBe('00:00');
+  });
+});
+
+describe('a picked time', () => {
+  const zone = process.env.TZ;
+  const inZone = (tz: string) => (process.env.TZ = tz);
+  afterEach(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  const said = (local: string) => {
+    const millis = fromLocalInput(local)!;
+    expect(toLocalInput(millis)).toBe(local);
+    return `${utcOffset(millis)} · ${utcTime(millis)}`;
+  };
+
+  it('names the zone on the day picked and the same moment in UTC', () => {
+    inZone('America/New_York');
+    expect(said('2026-12-01T09:00')).toBe('UTC-5 · 14:00 UTC');
+    expect(said('2026-07-01T09:00')).toBe('UTC-4 · 13:00 UTC');
+  });
+
+  it('dates the UTC time where it falls on another day', () => {
+    inZone('America/New_York');
+    expect(said('2026-12-31T21:00')).toBe('UTC-5 · Jan 1, 02:00 UTC');
+    inZone('Asia/Tokyo');
+    expect(said('2026-12-01T08:30')).toBe('UTC+9 · Nov 30, 23:30 UTC');
+  });
+
+  it('holds a year half typed as it was typed', () => {
+    inZone('America/New_York');
+    expect(toLocalInput(fromLocalInput('0002-12-01T09:00')!)).toBe('0002-12-01T09:00');
+  });
+
+  it('names an offset that is not a whole hour, and UTC itself', () => {
+    inZone('Asia/Kolkata');
+    expect(said('2026-12-01T09:00')).toBe('UTC+5:30 · 03:30 UTC');
+    inZone('America/St_Johns');
+    expect(said('2026-12-01T09:00')).toBe('UTC-3:30 · 12:30 UTC');
+    inZone('UTC');
+    expect(said('2026-12-01T09:00')).toBe('UTC · 09:00 UTC');
   });
 });
 
