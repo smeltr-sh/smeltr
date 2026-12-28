@@ -658,6 +658,9 @@ impl super::Fill for Filler {
     }
 }
 
+/// How often a connection waiting on a blocked source looks for a capture of the receiver as sent.
+const CAPTURE_LOOK: Duration = Duration::from_secs(1);
+
 /// What the server and the reader share.
 struct Shared {
     state: Mutex<Inbox>,
@@ -935,8 +938,11 @@ impl Shared {
     }
 
     /// Offers a request held for its answer, whose `bytes` its connection already took, and waits while the source is
-    /// blocked. What it returns fires once every batch holding the request's records is done, as [`Admitted::Later`]'s
-    /// does. A sender that `waits` for no answer has none to hear.
+    /// blocked and nobody captures the receiver as sent. Taking the request lets its connection read on, so the capture
+    /// is shown what still arrives. The inbox keeps the request until the source is released.
+    ///
+    /// What it returns fires once every batch holding the request's records is done, as [`Admitted::Later`]'s does. A
+    /// sender that `waits` for no answer has none to hear.
     async fn admit_waiting(
         &self,
         records: Cutter,
@@ -955,12 +961,13 @@ impl Shared {
             // Enabled before the inbox is looked at, so room made between the look and the wait still wakes it.
             let mut room = std::pin::pin!(self.room.notified());
             room.as_mut().enable();
+            let captured = self.watching();
             {
                 let mut inbox = self.state.lock();
                 if inbox.closed {
                     return Err(Closed);
                 }
-                if inbox.open() {
+                if inbox.open() || (captured && !inbox.stopping) {
                     let wake = inbox.queue(request, waits.then_some(Answer::Held(answer)));
                     drop(inbox);
                     if let Some(after) = wake {
@@ -969,7 +976,8 @@ impl Shared {
                     return Ok(delivered);
                 }
             }
-            room.await;
+            // Nothing wakes it when a capture opens, so it looks again.
+            let _ = tokio::time::timeout(CAPTURE_LOOK, room).await;
         }
     }
 
