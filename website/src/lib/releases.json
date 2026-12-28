@@ -189,10 +189,6 @@
           {
             "text": "Receivers that admit senders by fingerprint: the receiver now refuses a sender whose certificate has expired. With `senderNames` set, it also refuses a sender whose certificate is issued to none of those names. Before you upgrade, check those senders' certificates. Renew the expired ones, and replace their fingerprints.",
             "prs": [2103]
-          },
-          {
-            "text": "If a worker uses large `regex` lookup tables and runs close to its memory limit, raise the limit before you upgrade. Each large table can now use more memory. In our tests with 1,000 patterns, a table used up to 17 MB for each of a worker's transform threads, where it used up to 3 MB before. In return, Lookup steps match large `regex` tables faster, most of all tables whose patterns contain `.*`.",
-            "prs": []
           }
         ]
       },
