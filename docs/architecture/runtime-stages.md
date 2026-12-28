@@ -163,6 +163,9 @@ keep a source from taking more. Once a source borrows that memory, receivers let
 go of their oldest copies. A request with no copy is lost only if the receiver
 stops before the request is delivered, and the loss is logged as an error.
 
+A UDP receiver keeps no copies, because the network can lose a datagram too. It
+saves only what no pipeline has taken.
+
 ## Reader
 
 A reader blocks when its queue is full: it stops its source, stays connected,

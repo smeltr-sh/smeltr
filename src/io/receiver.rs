@@ -705,6 +705,9 @@ struct Shared {
     acks: MemoryGrant,
     /// Where what it alone has goes when it stops. A receiver with no next start, as a capture's, has none.
     saved: Option<Saved>,
+    /// Whether a request answered on receipt is saved once it leaves the queue. A datagram is not: the network can lose
+    /// datagrams anyway, so they are not worth copying.
+    keeps_copies: bool,
 }
 
 impl Default for Shared {
@@ -747,7 +750,7 @@ struct Inbox {
     next_request: u64,
     /// Each request a sender waits on, until it is answered, carrying its answer.
     answers: Pending<u64, Answer>,
-    /// Each request answered on receipt, until it is delivered: this worker's is the only copy.
+    /// Each request answered on receipt with records in a batch, until it is delivered: this worker's is the only copy.
     receipts: Pending<u64, Receipt>,
     /// For each batch in flight, the request key of each record whose sender waits for no answer. This worker has the
     /// only copy of those records.
@@ -797,12 +800,8 @@ impl Inbox {
     fn queue(&mut self, mut request: Request, answer: Option<Answer>) -> Option<Duration> {
         request.key = self.next_request;
         self.next_request += 1;
-        match answer {
-            Some(answer) => self.answers.open(request.key, answer),
-            None => {
-                let copy = request.records.chunk().clone();
-                self.receipts.open(request.key, Receipt { copy, taken: None });
-            }
+        if let Some(answer) = answer {
+            self.answers.open(request.key, answer);
         }
         let first = self.queued.is_empty();
         let before = self.queued_bytes;
@@ -820,8 +819,8 @@ struct Request {
     key: u64,
 }
 
-/// A request answered on receipt. When it leaves the queue and the bank has no spare room for its copy, its receipt is
-/// dropped.
+/// A request answered on receipt, from when a batch takes its first record. When it leaves the queue and the bank has no
+/// spare room for its copy, its receipt is dropped.
 struct Receipt {
     /// Its records, to save if the receiver stops before they are delivered.
     copy: Arc<RecordChunk>,
@@ -1110,17 +1109,27 @@ impl Shared {
         let mut bytes = 0usize;
         let mut freed = false;
         let mut unanswered = Vec::new();
-        while taken.len() < max_rows.max(1) {
-            let Some(front) = inbox.queued.front_mut() else { break };
-            let size = front.records.next_size();
-            if !taken.is_empty() && bytes + size > max_bytes {
+        while let Some(front) = inbox.queued.front_mut() {
+            let before = taken.len();
+            while !front.records.is_done() && taken.len() < max_rows.max(1) {
+                let size = front.records.next_size();
+                if !taken.is_empty() && bytes + size > max_bytes {
+                    break;
+                }
+                bytes += size;
+                taken.push(front.records.take());
+            }
+            let records = taken.len() - before;
+            if records == 0 {
                 break;
             }
-            bytes += size;
-            taken.push(front.records.take());
             if !inbox.answers.hold(batch, front.key) {
-                inbox.receipts.hold(batch, front.key);
-                unanswered.push(front.key);
+                if self.keeps_copies {
+                    let copy = front.records.chunk().clone();
+                    inbox.receipts.open(front.key, Receipt { copy, taken: None });
+                    inbox.receipts.hold(batch, front.key);
+                }
+                unanswered.extend(std::iter::repeat_n(front.key, records));
             }
             if front.records.is_done() {
                 let done = inbox.queued.pop_front().expect("the front was there");
@@ -1223,13 +1232,16 @@ impl Shared {
         // Its connections add nothing from here on.
         inbox.closed = true;
         let lost = inbox.uncopied();
-        let receipts = std::mem::take(&mut inbox.receipts);
+        let queued = (inbox.queued.iter())
+            .filter(|request| !inbox.answers.is_open(request.key) && !inbox.receipts.is_open(request.key))
+            .map(|request| request.records.chunk().clone());
+        let in_flight = inbox.receipts.carried().map(|receipt| receipt.copy.clone());
+        let undelivered: Vec<_> = in_flight.chain(queued).collect();
         drop(inbox);
-        let copies: Vec<_> = receipts.carried().map(|receipt| receipt.copy.clone()).collect();
         if lost > 0 {
-            tracing::error!(name: "undelivered_lost", target: "sources", lost, "a receiver stopped with undelivered records it had no memory to keep copies of, and they are lost");
+            tracing::error!(name: "undelivered_lost", target: "sources", lost, "a receiver stopped with undelivered records that it had no copies of, and they are lost");
         }
-        if let Err(e) = saved.write(&copies) {
+        if let Err(e) = saved.write(&undelivered) {
             tracing::error!(name: "undelivered_not_saved", target: "sources", file = %saved.path().display(), error = %e, "a receiver could not save the records it had not delivered, and they are lost");
         }
     }
@@ -1283,6 +1295,7 @@ impl Shared {
         // An account of its own, so requests are still measured against the reserve they had.
         let taken = bank.open(acks).try_take(acks).ok().flatten();
         shared.saved = Some(saved);
+        shared.keeps_copies = config.listens().transport != Transport::Udp;
         shared.acks = taken.expect("the account's own reserve holds the room");
         Arc::new(shared)
     }
@@ -1300,6 +1313,7 @@ impl Shared {
             refused: Mutex::default(),
             raw: OnceLock::default(),
             saved: None,
+            keeps_copies: true,
         }
     }
 

@@ -222,6 +222,28 @@ mod tests {
         assert_eq!(after_restart(&state), [""; 0], "the file is deleted once read back");
     }
 
+    /// A UDP receiver saves the datagrams in its queue. One that a batch has taken is logged as lost.
+    #[test]
+    fn a_udp_receiver_saves_only_its_queue() {
+        let state = state("udp");
+        let datagrams = crate::io::settings::SocketReceiverConfig {
+            transport: Transport::Udp,
+            ..Default::default()
+        };
+        let config = ReceiverConfig {
+            receiver: Receiver::Socket(datagrams),
+            ..http_config(1024)
+        };
+        let shared = Shared::opened(&config, &MemoryBank::new(INBOX_BYTES), Saved::new(&state, "r"));
+        send(&shared, "taken\n", false);
+        send(&shared, "queued\n", false);
+        assert_eq!(take(&shared, 1, 1), ["taken"]);
+        assert!(shared.state.lock().receipts.is_empty());
+        assert_eq!(shared.state.lock().uncopied(), 1);
+        shared.save();
+        assert_eq!(after_restart(&state), ["queued"]);
+    }
+
     /// Nothing undelivered leaves no file.
     #[test]
     fn a_receiver_that_delivered_everything_saves_nothing() {
@@ -336,8 +358,7 @@ mod tests {
             matches!(send(&shared, &large, false), Admitted::Now),
             "copies take no room from a request"
         );
-        // The request's own receipt is not a copy yet.
-        let left = kept(&shared) - 1;
+        let left = kept(&shared);
         assert!((1..most - 1).contains(&left), "{left} left");
         assert!(!shared.account.spare_wanted());
         assert_eq!(
