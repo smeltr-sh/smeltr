@@ -92,6 +92,7 @@
 
   let {
     node,
+    system,
     tab,
     reading,
     nowMillis,
@@ -113,6 +114,8 @@
     onroute,
   }: {
     node: MapNode;
+    /** A source's or destination's type, as its card names it. */
+    system: string;
     tab: FocusTab;
     /** The map's current reading for this node; absent when nothing reported one. */
     reading?: NodeReadingDto;
@@ -457,10 +460,8 @@
     <a class="btn icon" href={editHash} onclick={onedit} title="Edit {node.name}"><PencilIcon /></a>
   {/snippet}
   <div class="sub dim">
-    {#if node.system}<span>{node.system}</span>{/if}
-    {#if pipeline}<span
-        >{pipeline.steps.length} {pipeline.steps.length === 1 ? 'step' : 'steps'}</span
-      >{/if}
+    {#if node.kind !== 'pipeline'}<span>{system}</span>{/if}
+    {#if pipeline}<span>{count(pipeline.steps.length, 'step')}</span>{/if}
     {#if node.shared}<span class="tag">shared</span>{/if}
   </div>
   {#if alsoIn.length > 0}

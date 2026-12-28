@@ -1230,6 +1230,58 @@ test('sources of one system into the same pipeline are one stack, whose panel li
   await expect(focus(admin, 'metrics-* · 3 sources')).toBeVisible();
 });
 
+test("a source's and a destination's panel names its type as its card does", async ({
+  admin,
+  api,
+  leader,
+}) => {
+  // The leader draws the receiver and the OTLP destination as `http`, and the queue source as `s3Sqs`.
+  const types = {
+    firewalls: 'Syslog receiver',
+    trails: 'S3 via SQS',
+    collector: 'OTLP',
+  };
+  await deploy(api, 'named', ['east'], {
+    east: {
+      destinations: [{ id: 'collector', type: 'otlp', url: 'http://127.0.0.1:9' }],
+      pipelines: [PASS],
+      sources: [
+        {
+          id: 'firewalls',
+          type: 'socketReceiver',
+          framing: 'syslog',
+          port: await freePort(),
+          allowFrom: ['127.0.0.1'],
+        },
+        {
+          id: 'trails',
+          type: 's3Sqs',
+          queueUrl: 'https://sqs.us-east-1.amazonaws.com/123456789012/trails',
+        },
+      ],
+      routes: ['firewalls', 'trails'].map((id) => ({
+        id,
+        source: id,
+        pipeline: PASS.id,
+        deliver: [{ to: ['collector'] }],
+      })),
+    },
+  });
+
+  await goto(admin, leader, '#/map');
+  for (const [id, type] of Object.entries(types)) {
+    const card = band(admin, 'east').getByRole('link', { name: id });
+    await expect(card.getByText(type, { exact: true })).toBeVisible();
+    await card.click();
+    await expect(focus(admin, id).getByText(type, { exact: true })).toBeVisible();
+    await shoot(admin, focus(admin, id), `panel-${id}`);
+  }
+  // A pipeline's card counts its routes, and its panel its steps.
+  await band(admin, 'east').getByRole('link', { name: PASS.name }).click();
+  await expect(focus(admin, PASS.name).getByText(/^\d+ steps?$/)).toBeVisible();
+  await expect(focus(admin, PASS.name).getByText('2 routes', { exact: true })).toHaveCount(0);
+});
+
 test('logic shared by several groups is written once and a change to it reaches each', async ({
   admin,
   api,
