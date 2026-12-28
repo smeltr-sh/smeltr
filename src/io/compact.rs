@@ -1037,7 +1037,7 @@ impl Rewrite<'_> {
             };
             let row_group_full = file.write(batch, threads, most_in_progress)?;
             let held = file_held.bytes().max(file.holds_at_take());
-            if files.resize(&mut file_held, held).is_err() {
+            if file_held.resize(held).is_err() {
                 file.upload.land_parts()?;
                 let held = file_held.bytes().max(file.holds_at_take());
                 files.resize(&mut file_held, held)?;
@@ -2659,9 +2659,10 @@ mod tests {
         let schema = Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Binary, false)]));
         let order = crate::io::sort::tests::ascending(1, &["v"]);
         // The bytes of each file written, and the most files that were uploading at once.
-        let sorted = |inputs: &[&[u8]], deletes: usize, bank: usize, stall_after| {
+        let sorted = |inputs: &[&[u8]], deletes: usize, bank: usize, stall_after, first_fails: bool| {
             let mut store = FakeStore::default();
             store.part_takes = PART_TAKES;
+            store.fail_next_upload = first_fails.into();
             let store = Arc::new(store);
             let objects = Objects {
                 store: store.clone(),
@@ -2711,33 +2712,40 @@ mod tests {
         };
         let patient = 20 * PART_TAKES;
         let even: Vec<&[u8]> = random[..2 * FILE + (1 << 20)].chunks(FILE).collect();
-        let (alone, at_once) = sorted(&even, 0, 1 << 30, patient).unwrap();
+        let (alone, at_once) = sorted(&even, 0, 1 << 30, patient, false).unwrap();
         assert_eq!((alone.len(), at_once), (3, 1));
 
         crate::resources::tests::free_a_core();
-        let (beside, at_once) = sorted(&even, 0, 1 << 30, patient).unwrap();
+        let (beside, at_once) = sorted(&even, 0, 1 << 30, patient, false).unwrap();
         assert!(beside == alone);
         assert_eq!(at_once, 2);
 
         crate::resources::tests::free_a_core();
-        let (short, at_once) = sorted(&even, 0, 5 * FILE, patient).unwrap();
+        let (short, at_once) = sorted(&even, 0, 5 * FILE, patient, false).unwrap();
         assert!(short == alone);
         assert_eq!(at_once, 1, "no memory was free for a second file");
 
         // An input's deletes fit beside one file, and not beside two.
         crate::resources::tests::free_a_core();
-        let (deleting, _) = sorted(&even, 6 * FILE, 9 * FILE, patient).unwrap();
+        let (deleting, _) = sorted(&even, 6 * FILE, 9 * FILE, patient, false).unwrap();
         assert!(deleting == alone);
 
         // Its second input needs the memory that the first file holds until it is finished.
         let (first, larger) = random.split_at(FILE);
         crate::resources::tests::free_a_core();
-        let (waited, _) = sorted(&[first, larger], 0, 16 * FILE, patient).unwrap();
+        let (waited, _) = sorted(&[first, larger], 0, 16 * FILE, patient, false).unwrap();
         assert_eq!(waited.len(), 2);
+
+        // The first file's upload fails while the second input waits for its memory. The rewrite must return that error.
+        crate::resources::tests::free_a_core();
+        let failed = sorted(&[first, larger], 0, 16 * FILE, patient, true)
+            .map(drop)
+            .unwrap_err();
+        assert!(failed.contains("the connection reset"), "{failed}");
 
         // Its one file is finished on the other thread.
         crate::resources::tests::free_a_core();
-        let failed = sorted(&[first], 0, 1 << 30, PART_TAKES / 2).unwrap_err();
+        let failed = sorted(&[first], 0, 1 << 30, PART_TAKES / 2, false).unwrap_err();
         assert!(failed.contains("uploading t/"), "{failed}");
     }
 

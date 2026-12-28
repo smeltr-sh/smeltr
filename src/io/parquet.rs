@@ -1649,8 +1649,7 @@ fn columns_of(file: &ArrowSchema, props: &WriterProperties) -> SchemaDescriptor 
 }
 
 /// The memory that a file of `schema` uses for its columns' codecs, dictionaries and bloom filters from a row group's
-/// first encoded row,
-/// and for its sketches while the file is open.
+/// first encoded row, and for its sketches while the file is open.
 pub(crate) fn codec_bytes(schema: &Schema, props: &WriterProperties) -> usize {
     let file = file_schema(schema);
     let spreading = schema.sort_order().and_then(|order| Spreading::new(order, None));
