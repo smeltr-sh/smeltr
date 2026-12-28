@@ -489,8 +489,6 @@ struct Compiler<'p> {
     /// ahead of: the record's before that loop, not an accumulator of it or of any loop inside it.
     hoisted: HashMap<SlotId, usize>,
     pass: Pass,
-    /// The names written on every row that has reached this point, as the outermost construct's typing pass sees it.
-    written: Vec<String>,
     /// How many `try` bodies are being compiled: an `unroll` inside one would renumber the rows its exceptions are on.
     tries: usize,
     /// The regions open where the compiler is, innermost last: what a `drop()`, a `break`, a `continue` or a `return`
@@ -634,7 +632,6 @@ impl<'p> Compiler<'p> {
             catch_scopes: Vec::new(),
             hoisted: HashMap::new(),
             pass: Pass::Outside,
-            written: Vec::new(),
             probe,
             chosen: Vec::new(),
         }
@@ -2059,7 +2056,7 @@ impl Compiler<'_> {
                     return;
                 };
                 self.bind_writes(target, writes, true, Here { guard: None, ..here });
-                self.written.push(target.to_string());
+                self.syms.written.push(target.to_string());
                 return self.note_write(target, stated, self.bound_type(target));
             }
         }
@@ -2995,9 +2992,9 @@ impl Compiler<'_> {
         let Here { guard, id } = here;
         let span = Span::default();
         let entered = guard.filter(|_| !finally.is_empty()).map(|g| self.copy_guard(g, id));
-        let written = self.written.clone();
+        let written = self.syms.written.clone();
         let mut mask = self.tried(!catches.is_empty(), guard, body, id);
-        let mut arms_written = vec![std::mem::replace(&mut self.written, written.clone())];
+        let mut arms_written = vec![std::mem::replace(&mut self.syms.written, written.clone())];
         if catches.is_empty() {
             self.end(mask, id);
         }
@@ -3075,7 +3072,7 @@ impl Compiler<'_> {
                 self.catch_scopes.pop();
             }
             self.end(mask, id);
-            let mut arm_written = std::mem::replace(&mut self.written, written.clone());
+            let mut arm_written = std::mem::replace(&mut self.syms.written, written.clone());
             // A row that throws again leaves the `catch` part-way.
             if throws {
                 arm_written.clone_from(&written);
@@ -3095,11 +3092,13 @@ impl Compiler<'_> {
         if catches.iter().all(|(_, kinds, _)| !kinds.is_empty()) {
             arms_written.push(written);
         }
-        self.written = in_each(arms_written);
+        self.syms.written = in_each(arms_written);
         // An exception stops a `finally` where it happens, as it stops a body.
         if !finally.is_empty() {
+            let written = self.syms.written.clone();
             let mask = self.tried(false, entered, finally, id);
             self.end(mask, id);
+            self.syms.written = written;
         }
     }
 
@@ -3878,27 +3877,35 @@ impl Compiler<'_> {
     fn construct(&mut self, written: &[String], loops: bool, here: Here, f: impl Fn(&mut Self)) {
         let outermost = matches!(self.pass, Pass::Outside);
         if outermost {
-            self.written.clear();
+            self.syms.written.clear();
+            self.syms.read_first.clear();
             let saved = self.snapshot();
             self.pass = Pass::Typing(Vec::new());
             f(self);
             let Pass::Typing(found) = std::mem::replace(&mut self.pass, Pass::Outside) else {
                 unreachable!("the typing pass just ran")
             };
-            let written = std::mem::take(&mut self.written);
+            let written = std::mem::take(&mut self.syms.written);
+            let read_first = std::mem::take(&mut self.syms.read_first);
             self.restore(saved);
-            self.written = written;
+            (self.syms.written, self.syms.read_first) = (written, read_first);
             self.pass = Pass::Compiling {
                 declared: Vec::new(),
                 found,
             };
             self.syms.unwritten = Some(Vec::new());
         }
-        self.declare_ahead(outermost, written, loops, here);
+        let settled = self.declare_ahead(outermost, written, loops, here);
         f(self);
         if outermost {
             self.syms.unwritten = None;
             self.pass = Pass::Outside;
+            for (name, ty) in settled {
+                if self.syms.node(&name).is_some() {
+                    let value = Box::new(Expr::new(Span::default(), ExprKind::Field(name.clone())));
+                    self.declare_as(&name, ty.clone(), ExprKind::Coerce { ty, value }, here);
+                }
+            }
         }
     }
 
@@ -3906,9 +3913,16 @@ impl Compiler<'_> {
     /// A path under a local waits for the construct that writes it, which `written`, the names assigned in this
     /// construct, shows. Any other name is declared ahead of the outermost. `loops` says whether the construct is a
     /// loop.
-    fn declare_ahead(&mut self, outermost: bool, written: &[String], loops: bool, here: Here) {
+    fn declare_ahead(
+        &mut self,
+        outermost: bool,
+        written: &[String],
+        loops: bool,
+        here: Here,
+    ) -> Vec<(String, DataType)> {
+        let mut settled = Vec::new();
         let Pass::Compiling { found, .. } = &self.pass else {
-            return;
+            return settled;
         };
         let mut ahead: VecDeque<_> = (found.iter())
             .filter(|(n, _)| self.syms.node(n).is_none())
@@ -3942,7 +3956,16 @@ impl Compiler<'_> {
                 declared.push(name.clone());
             }
             // Where every row takes a write, none keeps its old value, so the name has the type of the writes.
-            let kept = keyed && first.declared == 0 && !self.written.contains(&name);
+            let every = self.syms.written.contains(&name);
+            let kept = keyed
+                && if every {
+                    self.syms.is_read_first(&name)
+                } else {
+                    first.declared == 0
+                };
+            if kept && every && outermost && !self.syms.is_local(&name) {
+                settled.push((name.clone(), first.ty.clone()));
+            }
             let ty = match (first.ty, first.declared) {
                 // An object is opened, as a write by name opens it, and each field it is written with is declared.
                 (DataType::Struct(fields, _), _) if kept => {
@@ -3957,28 +3980,31 @@ impl Compiler<'_> {
                 (ty, 0 | 1) => ty,
                 _ => DataType::Variant,
             };
-            let span = Span::default();
             // Where the record may hold a key of the name, a row no write runs on keeps it: the name is declared from
             // the key, `name: T = name`, which converts it to the type the construct states.
-            let prior = match self.record_key(&name, span) {
-                Some(_) => ExprKind::Field(name.clone()),
-                None => ExprKind::Literal(Value::Null),
+            let prior = match keyed && (kept || !every) {
+                true => ExprKind::Field(name.clone()),
+                false => ExprKind::Literal(Value::Null),
             };
-            let decl = Expr::new(
-                span,
-                ExprKind::Check {
-                    ty,
-                    value: Box::new(Expr::new(span, prior)),
-                    site: Site::Declaration(name.clone()),
-                    time: None,
-                },
-            );
-            self.assign(&name, &decl, false, true, here);
+            self.declare_as(&name, ty, prior, here);
             if !keyed && !self.syms.is_local(&name) {
                 null_ahead.push(name);
             }
         }
         self.syms.unwritten.get_or_insert_default().extend(null_ahead);
+        settled
+    }
+
+    /// `name: ty = value`.
+    fn declare_as(&mut self, name: &str, ty: DataType, value: ExprKind, here: Here) {
+        let span = Span::default();
+        let check = ExprKind::Check {
+            ty,
+            value: Box::new(Expr::new(span, value)),
+            site: Site::Declaration(name.to_string()),
+            time: None,
+        };
+        self.assign(name, &Expr::new(span, check), false, true, here);
     }
 
     /// A `while`'s loop, on the rows its condition held on before it.
@@ -4050,7 +4076,16 @@ impl Compiler<'_> {
                 });
             }
             Stmt::If { cond, then, else_ } => self.if_stmt(cond, [then, else_], "an `if` condition", here),
-            Stmt::Body(body) => self.region(Region::Body, guard, None, body, id),
+            Stmt::Body(body) => {
+                let written = self.syms.written.clone();
+                self.region(Region::Body, guard, None, body, id);
+                // A row that returns early runs only part of the body.
+                if Stmt::any(body, &|_| true, &mut |s| {
+                    matches!(s, Stmt::Leave { to: Region::Body, .. })
+                }) {
+                    self.syms.written = written;
+                }
+            }
             Stmt::For {
                 var, iterable, body, ..
             } => {
@@ -4079,7 +4114,7 @@ impl Compiler<'_> {
                 // Every place the body binds outside the loop variable is an accumulator. Each trip reads the
                 // element's leaves from it first.
                 self.unshare_assigned(body, Some(var), id);
-                let written = self.written.clone();
+                let written = self.syms.written.clone();
                 let mut stay = None;
                 let (body_instrs, (acc_names, accumulators)) = self.loop_body(Some(var), |c| {
                     for (slot, ir) in &leaves {
@@ -4088,7 +4123,7 @@ impl Compiler<'_> {
                     stay = c.trip(None, body, id);
                 });
                 // A row whose array is empty takes no trip.
-                self.written = written;
+                self.syms.written = written;
                 self.syms.close_scope(&scope);
 
                 let compiled = Loop {
@@ -4395,7 +4430,7 @@ impl Compiler<'_> {
         // `if`, a name some arm wrote holds a value on some rows.
         let start = self.syms.unwritten.clone();
         let mut left = start.clone();
-        let written = self.written.clone();
+        let written = self.syms.written.clone();
         let mut arms_written = Vec::new();
         for (arm, cond) in [(0, cond.clone()), (1, negate(cond))] {
             if arms[arm] {
@@ -4408,9 +4443,9 @@ impl Compiler<'_> {
                     left.retain(|n| after.contains(n));
                 }
             }
-            arms_written.push(std::mem::replace(&mut self.written, written.clone()));
+            arms_written.push(std::mem::replace(&mut self.syms.written, written.clone()));
         }
-        self.written = in_each(arms_written);
+        self.syms.written = in_each(arms_written);
         self.syms.unwritten = left;
     }
 
@@ -4518,7 +4553,7 @@ impl Compiler<'_> {
                         );
                     } else {
                         self.construct(&[], false, Here { guard, id: f.id }, |c| {
-                            let written = c.written.clone();
+                            let written = c.syms.written.clone();
                             c.function(
                                 &f.kind,
                                 Here {
@@ -4528,7 +4563,7 @@ impl Compiler<'_> {
                                 guard,
                             );
                             // The rows the filter leaves out take none of the step's writes.
-                            c.written = written;
+                            c.syms.written = written;
                         });
                     }
                     if let Some(field) = text_field(&f.kind) {

@@ -95,6 +95,10 @@ pub struct SymbolTable {
     pub(crate) unwritten: Option<Vec<String>>,
     /// The names of `unwritten` read since the compiler last took them.
     pub(crate) read_unwritten: Vec<String>,
+    /// The names written on every row that has reached this point, as the outermost construct's typing pass sees it.
+    pub(crate) written: Vec<String>,
+    /// The names read where `written` did not have them.
+    pub(crate) read_first: HashSet<String>,
 }
 
 /// A local's binding, opened before the local is bound and closed when its block ends. A local's name is its own
@@ -115,6 +119,19 @@ impl SymbolTable {
         if let Some(u) = declared.filter(|u| !self.read_unwritten.contains(u)) {
             self.read_unwritten.push(u);
         }
+        if !self
+            .written
+            .iter()
+            .any(|w| w == name || tree::ancestors(name).any(|a| a == w))
+        {
+            self.read_first.insert(name.to_string());
+        }
+    }
+
+    pub(crate) fn is_read_first(&self, name: &str) -> bool {
+        self.read_first
+            .iter()
+            .any(|r| r == tree::ROOT || tree::overlaps(r, name))
     }
 
     /// A table over a *compiled pipeline's output*, for resolving an expression that runs after the pipeline rather
@@ -1932,6 +1949,7 @@ fn resolve_element_access(
     if let ExprKind::Field(name) = &base.kind
         && let (at, Some(Node::Object(o))) = syms.named(name)
     {
+        syms.note_read(name);
         let key = resolve(index, syms, res)?;
         return computed_key_read(object_ir(&o, at, span, syms, res)?, key, index, syms, span);
     }
