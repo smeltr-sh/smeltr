@@ -111,6 +111,20 @@
       it first started until it changes. If a listing fails, check the assigned worker’s log for the
       cause, such as a missing role.
     </dd>
+    <dt>
+      <strong
+        >listing takes longer than the source's poll interval, so new objects or files are read late</strong
+      >
+    </dt>
+    <dd>
+      Raise <code>listConnections</code>. If the objects may be read later, raise
+      <code>pollIntervalSecs</code>
+      instead. You can also list less with a longer <code>prefix</code>, or with
+      <code>afterCommit</code>
+      set to <code>delete</code> or <code>move</code>. After either change, the source can read
+      again an object it has already read.
+      <a href="/docs/sources/gcs-pubsub">Google Cloud Storage via Pub/Sub</a> does not list the bucket.
+    </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>
       Check that at least one worker in the group is running the deployment that includes this

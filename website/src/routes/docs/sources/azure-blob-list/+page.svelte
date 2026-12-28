@@ -130,6 +130,18 @@
       <code>prefix</code>, which does not start with <code>/</code>, and the worker log for a
       listing that failed.
     </dd>
+    <dt>
+      <strong
+        >listing takes longer than the source's poll interval, so new objects or files are read late</strong
+      >
+    </dt>
+    <dd>
+      If the blobs may be read later, raise <code>pollIntervalSecs</code>. You can also list less
+      with a longer <code>prefix</code>, or with <code>afterCommit</code> set to <code>delete</code>
+      or <code>move</code>. After either change, the source can read again a blob it has already
+      read. <a href="/docs/sources/azure-blob-queue">Azure Blob Storage via Storage Queue</a> does not
+      list the container.
+    </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>
       No worker of the group runs the source, or none has reported it to the leader. Check that the

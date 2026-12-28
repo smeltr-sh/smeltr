@@ -117,6 +117,10 @@ struct State {
     /// The last listing started.
     generation: Generation,
     last_listing: Option<Instant>,
+    /// How long the listing under way has been walked, without the time it paused for its objects to be read.
+    walked: Duration,
+    /// Set from when a listing has been walked for longer than the poll interval until one ends within it.
+    slow: Option<crate::logs::Repeat>,
     /// The total number of keys that all listings so far have found.
     listed: usize,
     /// One key in [`MARK_EVERY`] of the last listing, or of the ledger the source resumed from. The next listing is
@@ -416,6 +420,9 @@ impl Listing {
                 }
                 state.generation = state.generation.next();
                 state.last_listing = Some(Instant::now());
+                if std::mem::take(&mut state.walked) <= self.settings.poll_interval {
+                    state.slow = None;
+                }
                 state.found.clear();
                 state.empty.clear();
                 let marks = std::mem::take(&mut state.marks);
@@ -424,7 +431,10 @@ impl Listing {
             (pages, state.generation)
         };
         let walked = self.runtime.block_on(async {
+            let mut since = Instant::now();
             loop {
+                self.walked(since.elapsed());
+                since = Instant::now();
                 if self.state().stopping {
                     return Err("the source is closing".to_string());
                 }
@@ -461,6 +471,19 @@ impl Listing {
             }
         }
         Ok(more)
+    }
+
+    /// Adds `took` to the time of the listing under way, and warns while listings take longer than the poll interval.
+    fn walked(&self, took: Duration) {
+        let mut state = self.state();
+        state.walked += took;
+        if state.walked > self.settings.poll_interval {
+            state.slow.get_or_insert_default();
+        }
+        if state.slow.as_mut().is_some_and(|slow| slow.due()) {
+            tracing::warn!(name: "listing_slow", target: "sources", bucket = %self.bucket, prefix = %self.prefix,
+                "listing takes longer than the source's poll interval, so new objects or files are read late; for S3 or GCS, raise list connections");
+        }
     }
 
     /// Err says why the ledger could not be read.
@@ -1753,6 +1776,57 @@ mod tests {
             assert_eq!(receive_for(&listing, Duration::ZERO), ["a"]);
         }
         assert!(receive(&listing).is_empty());
+    }
+
+    /// How many times `f` warns of a slow listing.
+    fn slow_warnings(f: impl FnOnce()) -> usize {
+        let said = crate::logs::said(f);
+        said.iter().filter(|(_, _, name, _)| name == "listing_slow").count()
+    }
+
+    #[test]
+    fn a_listing_longer_than_the_poll_interval_is_warned_of_until_one_is_not() {
+        const KEYS: usize = 20;
+        const PER_OBJECT: Duration = Duration::from_millis(25);
+        let s = Setup::new();
+        for at in 0..KEYS {
+            s.put(&format!("{at:02}"), "1");
+        }
+        let mut listing = slow(&s, PER_OBJECT, ListStart::Everything, PER_OBJECT * 10);
+        assert_eq!(slow_warnings(|| assert_eq!(receive(&listing).len(), KEYS)), 1);
+        assert_eq!(
+            slow_warnings(|| while listing.pull(100).unwrap() {}),
+            0,
+            "warned already"
+        );
+        listing.state().slow.as_mut().unwrap().clear();
+        listing.store = s.store.clone();
+        assert_eq!(
+            slow_warnings(|| while listing.pull(100).unwrap() {}),
+            1,
+            "the last one was slow"
+        );
+        assert_eq!(slow_warnings(|| while listing.pull(100).unwrap() {}), 0);
+        assert_eq!(listing.state().slow, None);
+    }
+
+    #[test]
+    fn a_listing_that_waits_for_its_objects_to_be_read_is_not_slow() {
+        const POLL_INTERVAL: Duration = Duration::from_secs(1);
+        let s = Setup::new();
+        for key in ["a", "b", "c"] {
+            s.put(key, "1");
+        }
+        let mut listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
+        listing.settings.poll_interval = POLL_INTERVAL;
+        let warned = slow_warnings(|| {
+            for key in ["a", "b", "c"] {
+                assert_eq!(listing.receive(1, Duration::ZERO, HOUR).unwrap()[0].handle, key);
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            assert!(receive(&listing).is_empty());
+        });
+        assert_eq!(warned, 0);
     }
 
     /// The poll interval of a settled listing in these tests.
