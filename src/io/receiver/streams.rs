@@ -132,7 +132,8 @@ pub(in super::super) struct Inlet {
 impl Inlet {
     /// Offers a request this connection read, whose `bytes` it took of what the connection held (`Held::part`),
     /// waiting while the source is blocked and nobody captures the receiver as sent. `waits` says the sender waits to
-    /// hear it delivered, and sends it again if it is not. `Closed` ends the connection.
+    /// hear it delivered, and sends it again if it is not. Otherwise the inbox keeps the request while the connection
+    /// waits. `Closed` ends the connection.
     pub(in super::super) fn admit(
         &self,
         records: Cutter,
@@ -146,10 +147,17 @@ impl Inlet {
 
     /// What the connection holds between requests, taken of the receiver's account.
     pub(in super::super) fn held(&self) -> Held {
+        self.shared.held(self.remote.clone())
+    }
+}
+
+impl Shared {
+    /// The memory a connection from `remote` uses, taken from the receiver's account: none yet.
+    pub(super) fn held(self: &Arc<Self>, remote: Arc<str>) -> Held {
         Held {
-            grant: self.shared.account.growing_grant(),
-            shared: self.shared.clone(),
-            remote: self.remote.clone(),
+            grant: self.account.growing_grant(),
+            shared: self.clone(),
+            remote,
         }
     }
 }
@@ -196,6 +204,7 @@ impl Held {
                     );
                     return Err(Closed);
                 }
+                Ok(false) if self.shared.state.lock().drop_copies_in_the_way() => continue,
                 Ok(false) => {}
             }
             if !waited {

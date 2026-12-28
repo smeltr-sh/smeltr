@@ -58,6 +58,11 @@ const FILED_AS: [(&str, &str, DataType); 13] = [
     (CONTENT_TYPE, CONTENT_TYPE, DataType::Str),
 ];
 
+/// Each column [`with_filed`] may give a chunk.
+pub(crate) fn columns() -> impl Iterator<Item = (&'static str, DataType)> {
+    FILED_AS.iter().map(|(_, name, data_type)| (*name, data_type.clone()))
+}
+
 /// `chunk` with what each of its rows is filed under, `filed`, as its `__source` fields: a field for each key any row
 /// is filed under, null in a row filed under no such key.
 pub(crate) fn with_filed(mut chunk: RecordChunk, filed: &[Arc<Filed>]) -> RecordChunk {

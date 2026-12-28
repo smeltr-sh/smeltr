@@ -285,7 +285,7 @@ fn run_reader_loop(
             break;
         }
         // A source blocked by a route or a refusal commits nothing more until a new config or the destination takes the
-        // rows, so waiting out the drain would only delay the deployment. What is left is read again.
+        // rows, so waiting out the drain would only delay the deployment. What is left is read again, or saved.
         if matches!(reader.block_cause, Some(BlockCause::Held | BlockCause::Refused)) {
             break;
         }
@@ -293,9 +293,7 @@ fn run_reader_loop(
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    if !reader.drained() {
-        tracing::info!(name: "drain_incomplete", target: "pipelines", "a source stopped with some in-flight batches uncommitted, so they are read again by the next deployment");
-    }
+    reader.save_undelivered();
     reader.report_in_flight();
 }
 
@@ -353,8 +351,8 @@ struct Shared {
     assigned: Arc<assigned::Assigned>,
     /// What the deployment's sources borrow from above their reserves (`memory::fit`).
     sources: Arc<MemoryBank>,
-    /// The folder the deployment's sources keep their ledgers in.
-    ledgers: std::path::PathBuf,
+    /// The worker's state folder, which the deployment's sources keep files under.
+    state: std::path::PathBuf,
     /// Every destination's egress queue.
     queues: Vec<(DestId, EgressHandle)>,
     /// The Kafka clients the deployment's Kafka sources share: one for each client configuration.
@@ -394,7 +392,7 @@ fn spawn_reader(
                     &shared.subjects,
                     &secrets,
                     &shared.sources,
-                    &shared.ledgers,
+                    &shared.state,
                 )?,
             };
             source.tap_raw(shared.captures.raw_tap(&config.name));
@@ -457,6 +455,26 @@ fn spawn_reader(
     ))
 }
 
+/// Deletes the files of receivers that are not in this deployment, and counts and logs their records as lost.
+fn delete_saved_of_removed(system: &LoadedSystem, state: &std::path::Path, registry: &Arc<Metrics>) {
+    let receivers: Vec<&str> = (system.topology.sources.iter())
+        .filter(|s| matches!(s.kind, crate::io::settings::SourceKind::Receiver(_)))
+        .map(|s| s.name.as_str())
+        .collect();
+    match crate::io::receiver::delete_others(state, &receivers) {
+        Ok(lost) => {
+            let metrics = MetricsHandle::new(registry.clone(), "deployment");
+            for (source, records) in lost {
+                metrics.incr("smeltr_source_dropped_total", &[("source", &source)], records);
+                tracing::error!(name: "undelivered_deleted", target: "sources", source, dropped = records, "a receiver was removed before its undelivered records were delivered, so they are lost");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(name: "undelivered_not_deleted", target: "sources", error = %e, "the undelivered records of removed receivers could not be deleted, so they stay on the disk")
+        }
+    }
+}
+
 /// Returns the descriptions of the secrets destination `d` names, joined with " and ", or an empty string when it
 /// names none.
 fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -> String {
@@ -486,7 +504,7 @@ pub(crate) fn deploy(
         registry,
         assigned,
         sender_fields,
-        ledgers,
+        state,
     } = runtime;
     let registry = registry.clone();
     let refusals = Arc::new(crate::runtime::refusals::RefusalRing::default());
@@ -624,7 +642,7 @@ pub(crate) fn deploy(
         subjects: subjects.clone(),
         assigned: assigned.clone(),
         sources: source_bank.clone(),
-        ledgers: ledgers.clone(),
+        state: state.clone(),
         queues: egress.iter().map(|e| (e.id(), e.handle())).collect(),
         // Each Kafka source has a fill queue for each transform thread that fills its batches.
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
@@ -760,6 +778,9 @@ pub(crate) fn deploy(
         ceilings.push(memory::Part::worker("columnar budget", "columnar", limit));
     }
     record_memory_parts(registry, &ceilings);
+    // Runs once nothing can refuse the deployment. Until then, the deployment before it may start again and need these
+    // files.
+    delete_saved_of_removed(system, state, registry);
     deployment.memory_warning = memory::check(ceilings, crate::resources::memory_limit_bytes());
     Ok(deployment)
 }

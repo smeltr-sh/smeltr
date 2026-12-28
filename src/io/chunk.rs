@@ -79,6 +79,11 @@ impl SourceRecord {
             .is_some_and(|f| f.column.is_valid(self.row as usize))
     }
 
+    /// Each field its source read beside the record, by name, and its value: the payload is `__source.bytes`.
+    pub(crate) fn metas(&self) -> impl Iterator<Item = (&'static str, Meta<'_>)> {
+        (self.chunk.source.iter()).map(|field| (field.name, field.meta_at(self.row as usize)))
+    }
+
     /// Its `__source` field `name` as text, when its source read one.
     pub fn text(&self, name: &str) -> Option<std::borrow::Cow<'_, str>> {
         (self.chunk.source_column(name)?.column.bytes_at(self.row as usize)).map(String::from_utf8_lossy)
@@ -533,11 +538,13 @@ pub(crate) struct ChunkRows {
 }
 
 impl ChunkRows {
-    pub(crate) fn new(chunk: RecordChunk) -> ChunkRows {
-        ChunkRows {
-            chunk: Arc::new(chunk),
-            at: 0,
-        }
+    pub(crate) fn new(chunk: Arc<RecordChunk>) -> ChunkRows {
+        ChunkRows { chunk, at: 0 }
+    }
+
+    /// The chunk, including the rows already taken.
+    pub(crate) fn chunk(&self) -> &Arc<RecordChunk> {
+        &self.chunk
     }
 
     pub(crate) fn is_done(&self) -> bool {

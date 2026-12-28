@@ -266,8 +266,10 @@ EOF`;
   </p>
   <ul>
     <li>
-      Delivery is best-effort. What a connection carries when it is cut is lost, and so is what a
-      worker holds and has not yet delivered when it stops.
+      Delivery is best-effort. What a connection carries when it is cut is lost. When a worker
+      restarts or deploys a new configuration, it saves the records it has not delivered to its
+      disk, and delivers them afterward. Those records are lost if the worker crashes, if it has to
+      free their memory, or if you delete the source before they are delivered.
     </li>
     <li>
       A receiver that is full, or <a href="/docs/delivery#hold">blocked</a>, stops reading from its

@@ -443,7 +443,14 @@ mod tests {
         };
         let (logs, metrics) = (of(Signal::Logs), of(Signal::Metrics));
         let open = |config: &ReceiverConfig| {
-            super::super::open(config, None, &HeldSecrets::default(), &MemoryBank::new(INBOX_BYTES)).unwrap()
+            super::super::open(
+                config,
+                None,
+                &HeldSecrets::default(),
+                &MemoryBank::new(INBOX_BYTES),
+                Saved::new(&std::env::temp_dir(), "r"),
+            )
+            .unwrap()
         };
         let sent = |signal| {
             ureq::post(format!("http://{address}{}", otlp::http_path(signal)))

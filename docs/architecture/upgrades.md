@@ -56,6 +56,10 @@ flowchart TD
 - **Messages between builds only grow.** Heartbeat and enrollment messages
   gain optional fields and ignore ones they do not know, so a leader and a
   worker one release apart still hear each other.
+- **What a receiver saves crosses builds.** An upgrade stops the worker, and
+  the new build reads the file the old one [saved](runtime-stages.md#what-a-receiver-saves).
+  A build ignores a field whose name it does not know, and leaves a file it
+  cannot read where it is.
 - **Config files are upgraded as they are read.** The leader never rewrites a
   file nobody saved.
 - **Each release is kept.** `just cut-release` stores the data directory

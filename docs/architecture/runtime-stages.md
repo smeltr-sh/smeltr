@@ -110,12 +110,13 @@ read again from its start.
 ### A receiver
 
 A receiver answers a request once it is in the inbox, so a sender never waits
-on a destination. What the inbox holds then has no other copy:
+on a destination. The worker then has the only copy, and keeps it in memory
+until it is delivered:
 
-- a stop delivers it;
+- a stop delivers it, or [saves it](#what-a-receiver-saves);
 - a crash loses it;
-- a destination that is down loses it when it [gives back its
-  memory](#giving-memory-back).
+- a receiver blocked by a destination that is down loses it when the
+  receiver [gives back its memory](#giving-memory-back).
 
 Set to answer after delivery, a receiver answers once every batch holding the
 request's records is done. A protocol whose answer is its acknowledgement
@@ -129,6 +130,35 @@ line ends. It is also lost if, before the line is delivered, the receiver
 crashes or a destination gives back its memory.
 
 A receiver counts everything it holds against one ceiling.
+
+#### What a receiver saves
+
+A receiver's buffers survive a restart. What it answered for on receipt and
+has not delivered when it stops goes to a file on the worker's disk, and its
+next start takes the records back:
+
+```text
+  stop ──► drain ──► what is not delivered ──► file
+  next start ──► serve senders, and read the file back as one more sender ──► delete the file
+```
+
+- **A request is saved whole**, so records of it already delivered are
+  delivered again.
+- **A stop before the file is read back** saves the unread rest with what the
+  receiver has then.
+- **The file has the records as they arrived, unencrypted,** and only the
+  account the worker runs as can read it.
+- **The file is not synced.** It carries memory from one runtime to the next,
+  and a host that crashes loses it.
+- **A removed receiver's file is deleted** by the first deployment without it.
+  Its records are lost, counted, and logged as an error.
+- **What the operating system has is not saved:** what a connection carried
+  and the receiver had not read is lost when it stops.
+
+The receiver keeps a copy of each request in memory until it is delivered.
+When the copies are the only thing that keeps it from reading, as while a
+destination builds a large file, it lets them go and reads on. Those records
+are lost only if it stops before they are delivered.
 
 ## Reader
 
@@ -343,8 +373,7 @@ What happens to records given up depends on who else has them:
 | smeltr's own metrics | their counts go in a later bucket, because the source kept them |
 | receiver that answers on receipt, and smeltr's own logs | they are lost, counted, and logged as an error |
 
-A record is lost only when the worker held the only copy, which a restart
-would lose too. There are two costs:
+A record is lost only when the worker held the only copy. There are two costs:
 
 - A source reads again everything it had not committed, so a destination that
   is up can get a record twice.
