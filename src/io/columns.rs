@@ -388,16 +388,12 @@ impl DecodedBatch {
     }
 
     /// Puts the record's fields and each `__source` field `wanted` names into `batch`, a route's. The record and
-    /// `batch` share each column. When `last` says nothing reads the record here again, the column moves instead,
-    /// except each record field `kept` names, whose bytes a destination reads here. Returns what was noted against the
-    /// slots it put.
+    /// `batch` share each column. Returns what was noted against the slots it put.
     pub(crate) fn give(
-        &mut self,
+        &self,
         batch: &mut Batch,
         meta: &SourceMeta,
         wanted: impl Fn(usize) -> bool,
-        last: bool,
-        kept: &[bool],
         pool: &mut crate::core::buffer::BufferPool,
     ) -> Vec<Noted> {
         let record = (0..meta.record_len()).map(record_slot);
@@ -405,13 +401,8 @@ impl DecodedBatch {
             .filter(|field| wanted(*field))
             .map(|field| meta.source_slot(field));
         let slots: Vec<crate::core::id::SlotId> = record.chain(source).collect();
-        for (at, &slot) in slots.iter().enumerate() {
-            let column = if last && !kept.get(at).copied().unwrap_or(false) {
-                self.batch.take_dead(slot)
-            } else {
-                self.batch.share(slot).clone()
-            };
-            batch.put(slot, column, pool);
+        for &slot in &slots {
+            batch.put(slot, self.batch.share(slot).clone(), pool);
         }
         let put = |note: &&Noted| slots.contains(&note.1);
         self.noted.iter().filter(put).cloned().collect()

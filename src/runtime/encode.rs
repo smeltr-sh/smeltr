@@ -128,12 +128,7 @@ impl EncodedRecord {
 pub(crate) struct Ingest<'a> {
     pub(crate) meta: &'a SourceMeta,
     /// The records' columns, as routing read them.
-    pub(crate) decoded: &'a mut DecodedBatch,
-    /// Whether nothing reads `decoded` after this route, so it takes its columns: no later route, and no row left
-    /// unmatched.
-    pub(crate) last: bool,
-    /// By the record's field, whether a destination writes it as bytes: it stays in `decoded`, which it is read from.
-    pub(crate) kept: &'a [bool],
+    pub(crate) decoded: &'a DecodedBatch,
     /// What `now()` reads for every row and every route of these records. See [`Ctx::now`].
     pub(crate) now: DateTime,
     /// Where each Parser tallies the fields it produces, for the one batch an interval describes to the leader
@@ -656,9 +651,7 @@ fn run_plan(
     let watched = !egress.taps.is_empty();
     let wanted =
         |i: usize| watched || plan.reads_meta[i] || egress.id_fields.iter().any(|(_, field)| field == fields[i].0);
-    let noted = ingest
-        .decoded
-        .give(&mut batch, meta, wanted, ingest.last, ingest.kept, pool);
+    let noted = ingest.decoded.give(&mut batch, meta, wanted, pool);
 
     let mut ctx = Ctx::at(pool, errors, ingest.now);
     ctx.fields = ingest.tally.take();

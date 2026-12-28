@@ -167,7 +167,7 @@ pub(crate) fn preview_routes_at(
                 };
                 (decoded, masks)
             });
-            let (mut decoded, masks) = match masks {
+            let (decoded, masks) = match masks {
                 Ok(routed) => routed,
                 Err(over) => {
                     entry.refused = Some(over.to_string());
@@ -199,9 +199,7 @@ pub(crate) fn preview_routes_at(
                         plan,
                         Ingest {
                             meta: &meta,
-                            decoded: &mut decoded,
-                            last: false,
-                            kept: &[],
+                            decoded: &decoded,
                             now,
                             tally: None,
                             senders: None,
