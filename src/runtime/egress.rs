@@ -74,8 +74,8 @@ struct DeliveryUnit {
     /// Set on the rows of a batch this destination refused and keeps, being sent again. Boxed: a delivery unit is
     /// handed over by value, and most delivery units are never held.
     held: Option<Box<Held>>,
-    /// Refusals of the batch's other rows, which are not sent again, reported with the batch once it completes: the
-    /// ones a held delivery unit's transport kept no record for, and the ones answered before part of the batch failed.
+    /// Refusals of the batch's other rows, answered once these rows are: the ones a held delivery unit's transport kept
+    /// no record for, and the ones answered before part of the batch failed.
     carried: Vec<Rejection>,
     /// Set once the delivery unit was not delivered: the wait before this attempt, doubling up to [`RETRY_MAX`]. The
     /// destination is not recovered while any delivery unit has one.
@@ -354,13 +354,14 @@ impl Queue {
         }
     }
 
-    /// Give back what `delivery_unit` holds past what its rows `keep` hold: on acknowledgment, never merely on send.
-    /// Every lane waiting for room is woken, since a lane parked on another queue of the same bank may be waiting on
-    /// these bytes too.
+    /// Give back what `delivery_unit` takes beyond what its `keep` rows and its carried refusals need: on
+    /// acknowledgment, never merely on send. Every lane waiting for room is woken, since a lane parked on another queue
+    /// of the same bank may be waiting on these bytes too.
     fn release(&self, delivery_unit: &mut DeliveryUnit, keep: &[OwnedRecord]) {
-        let kept = self.charged(keep).min(delivery_unit.grant.bytes());
+        let kept =
+            (delivery_unit.carried.iter()).fold(self.charged(keep), |sum, r| sum + self.charged(r.record.as_slice()));
         // The kept bytes take the reserve first, so rows kept for a long time borrow no more than they must.
-        delivery_unit.grant = delivery_unit.grant.split(kept);
+        delivery_unit.grant = delivery_unit.grant.split(kept.min(delivery_unit.grant.bytes()));
         self.wake_for_room();
     }
 
@@ -1689,6 +1690,35 @@ mod tests {
             rest.carried[0].reason,
             "HTTP 401. The destination signed in with the environment variable ES_AUTH"
         );
+    }
+
+    /// A refusal answered beside rows that did not land keeps its bytes counted while they are sent again, and while it
+    /// is then held.
+    #[test]
+    fn a_refusal_answered_beside_a_failure_stays_counted() {
+        const LARGE: usize = 1 << 16;
+        let q = queue(1000, &bank(1000), 1000);
+        q.holds_refusals.store(true, Ordering::Relaxed);
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test");
+        let mut unit = delivery_unit(&q, 0);
+        unit.rows = rows(2);
+        unit.rows[0].value = vec![b'x'; LARGE];
+        unit.grant = q.try_take(&unit.rows).unwrap().expect("there is room");
+        let both = unit.grant.bytes();
+        let refused = Rejection {
+            record: None,
+            ..Rejection::of(&[], 0, "no such column")
+        };
+
+        let rest = remainder(&q, &metrics, DestId::new(0), unit, vec![refused], &[1]);
+        assert_eq!(rest.rows.len(), 1);
+        assert_eq!(rest.grant.bytes(), both);
+
+        let mut again = Vec::new();
+        finish(&q, &metrics, (DestId::new(0), "d"), rest, Vec::new(), &mut again);
+        let (_, held) = &again[0];
+        assert_eq!(held.rows[0].value.len(), LARGE);
+        assert_eq!(held.grant.bytes(), both - ROW);
     }
 
     /// `queue`'s destination first failed its stall threshold ago.
