@@ -60,10 +60,10 @@
         "prometheusReceiver",
         "elasticReceiver"
       ],
-      "least": "one request, plus 16 MiB unless `answerAfterDelivery` is on",
+      "least": "one request",
       "most": "the shared memory for sources",
       "each": "source",
-      "what": "Bodies being read and bodies admitted. One request as large as its `maxRequestBytes` is reserved for it. A receiver that answers before delivery also reserves 16 MiB, for copies of records on their way to a destination. More borrows from the shared memory for sources, and a request larger than the worker can hold is refused."
+      "what": "Bodies being read and bodies admitted. One request as large as its `maxRequestBytes` is reserved for it. More borrows from the shared memory for sources, and a request larger than the worker can hold is refused."
     },
     {
       "id": "objectRecord",

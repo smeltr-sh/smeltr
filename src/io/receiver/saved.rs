@@ -295,47 +295,39 @@ mod tests {
         assert_eq!(after_restart(&state), ["read already"]);
     }
 
-    /// Copies take none of the memory requests arrive in, and what they have no room for is not kept: a destination may
-    /// keep what it was handed for hours.
+    /// Copies use only memory nobody else wants, so they refuse no request and are let go for one, oldest first.
     #[test]
-    fn copies_are_bounded_and_refuse_no_request() {
-        let state = state("bounded");
-        let shared = receiver("r", &state, INBOX_BYTES);
-        let record = "x".repeat(1 << 20) + "\n";
-        let batches = 40;
-        for batch in 0..batches {
-            assert!(matches!(send(&shared, &record, false), Admitted::Now), "batch {batch}");
+    fn copies_give_way_to_requests() {
+        let state = state("give-way");
+        let shared = receiver("r", &state, 32 << 20);
+        let record = |n: u64| format!("{n}{}\n", "x".repeat(1 << 20));
+        let kept = |shared: &Shared| shared.state.lock().receipts.carried().count();
+        for batch in 0..40 {
+            assert!(
+                matches!(send(&shared, &record(batch), false), Admitted::Now),
+                "batch {batch}"
+            );
             assert_eq!(take(&shared, batch, 9).len(), 1);
-            assert_eq!(shared.account.held(), 0);
         }
-        assert!(shared.copies.held() <= COPIES_BYTES);
-        send(&shared, "queued\n", false);
-        shared.save();
-        let kept = after_restart(&state).len();
-        assert!((4..=17).contains(&kept), "{kept} of {batches} kept");
+        let most = kept(&shared);
+        assert!((8..=31).contains(&most), "{most} kept");
+        shared.answer_done(&[0]);
+        assert_eq!(kept(&shared), most - 1, "a delivered request's copy is freed");
 
-        let shared = receiver("r", &state, INBOX_BYTES);
-        send(&shared, &record, false);
-        take(&shared, 1, 9);
-        assert!(shared.copies.held() > record.len());
-        shared.answer_done(&[1]);
-        assert_eq!(shared.copies.held(), 0, "a delivered request's copy is freed");
-    }
-
-    /// A receiver changed to answer after delivery keeps no room for copies, but still answers for what it took back.
-    #[test]
-    fn what_was_taken_back_survives_another_restart_once_senders_wait() {
-        let state = state("again");
-        let shared = receiver("r", &state, INBOX_BYTES);
-        send(&shared, "a\n", false);
+        let mut request = shared.account.growing_grant();
+        assert!(
+            request.try_grow(20 << 20).unwrap(),
+            "copies take no room from a request"
+        );
+        shared.state.lock().let_go_of_copies(&shared.account);
+        let left = kept(&shared);
+        assert!((1..most - 1).contains(&left), "{left} left");
+        assert!(!shared.account.spare_wanted());
+        let unsaved: u64 = shared.state.lock().unanswered.values().map(|batch| batch.unsaved).sum();
+        assert_eq!(unsaved, 39 - left as u64, "each record no copy is left of");
         shared.save();
-        let mut shared = Shared::new(MemoryBank::new(0).open(0));
-        shared.copies = MemoryBank::new(0).open(0);
-        shared.saved = Some(Saved::new(&state, "r"));
-        shared.take_back();
-        assert_eq!(take(&shared, 1, 9), ["a"]);
-        shared.save();
-        assert_eq!(after_restart(&state), ["a"]);
+        let newest = (most - left..most).map(|n| record(n as u64).trim_end().to_string());
+        assert!(after_restart(&state).into_iter().eq(newest));
     }
 
     /// Ids that differ only in case are two files, on a file system that ignores case too.

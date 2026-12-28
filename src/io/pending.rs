@@ -68,6 +68,11 @@ impl<K: Ord + Copy, C> Pending<K, C> {
         self.pieces.get_mut(&key).map(|p| &mut p.carries)
     }
 
+    /// The oldest open piece's key and what it carries.
+    pub fn oldest(&self) -> Option<(K, &C)> {
+        self.pieces.first_key_value().map(|(&key, p)| (key, &p.carries))
+    }
+
     /// What each open piece carries, oldest first.
     pub fn carried(&self) -> impl Iterator<Item = &C> {
         self.pieces.values().map(|p| &p.carries)

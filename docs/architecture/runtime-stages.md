@@ -130,7 +130,7 @@ line ends. It is also lost if, before the line is delivered, the receiver
 crashes or a destination gives back its memory.
 
 A receiver counts everything it uses against one ceiling, except the [copies
-it keeps to save](#what-a-receiver-saves), which have their own.
+it keeps to save](#what-a-receiver-saves), which use only spare memory.
 
 #### What a receiver saves
 
@@ -158,10 +158,11 @@ next start takes the records back:
   and the receiver had not read is lost when it stops.
 
 Once a pipeline takes a request, the receiver keeps a copy of it until it is
-delivered. Copies have a small, fixed amount of memory of their own, so they
-never keep a receiver from taking more. A request taken while that memory is
-full is not copied. It is lost only if the receiver stops before the request is
-delivered, and the loss is logged as an error.
+delivered. Copies use only the spare memory of the sources' bank, so they never
+keep a source from taking more. Once a source borrows that memory, receivers let
+go of their oldest copies. A request with no copy is
+lost only if the receiver stops before the request is delivered, and the loss is
+logged as an error.
 
 ## Reader
 
