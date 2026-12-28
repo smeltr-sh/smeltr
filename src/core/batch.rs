@@ -52,8 +52,17 @@ impl Batch {
     /// Every slot starts `Empty`: zero buffers, `rows` rows.
     pub fn new(layout: &[DataType], rows: usize, partition: i32) -> Batch {
         debug_assert!(layout.len() >= PREFIX_SLOTS, "layout must begin with the prefix");
+        // A loop makes a batch on every trip, so the unbound slots of one type share one column.
+        let mut unbound: Vec<(&DataType, Arc<Column>)> = Vec::new();
+        let mut empty = |ty| {
+            let at = unbound.iter().position(|(held, _)| *held == ty).unwrap_or_else(|| {
+                unbound.push((ty, Column::empty(ty.clone(), rows).into()));
+                unbound.len() - 1
+            });
+            unbound[at].1.clone()
+        };
         Batch {
-            slots: layout.iter().map(|t| Column::empty(t.clone(), rows).into()).collect(),
+            slots: layout.iter().map(&mut empty).collect(),
             rows,
             partition,
             #[cfg(debug_assertions)]

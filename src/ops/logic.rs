@@ -528,4 +528,61 @@ mod tests {
             c.reclaim(ctx.pool);
         }
     }
+
+    /// `whole` names an operand only where `take_met` would make that operand's column, whichever of the 64-row words
+    /// has the row that differs.
+    #[test]
+    fn whole_names_the_operand_take_met_would_copy() {
+        const ROWS: usize = 150;
+        let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
+        let ints = |pool: &mut BufferPool, held: &dyn Fn(usize) -> bool| {
+            let mut col = Column::alloc(pool, &DataType::I64, ROWS);
+            let c = col.i64_mut().unwrap();
+            for row in 0..ROWS {
+                c.values[row] = row as i64;
+                c.validity.set_valid(row, held(row));
+            }
+            col
+        };
+        let mut ctx = Ctx::new(&mut pool, &mut errors);
+        let full = ints(ctx.pool, &|_| true);
+        let none = ints(ctx.pool, &|_| false);
+        let unbound = Column::empty(DataType::I64, ROWS);
+        let text = Column::constant(Scalar::I64(7), ROWS);
+        for lone in [0, 63, 64, 127, 128, 149] {
+            let but = ints(ctx.pool, &|row| row != lone);
+            let only = ints(ctx.pool, &|row| row == lone);
+            let cases: [(&[&Column], Option<usize>); 9] = [
+                (&[&full, &only], Some(0)),
+                (&[&but, &only], None),
+                (&[&but, &none], Some(0)),
+                (&[&none, &but], Some(1)),
+                (&[&unbound, &but], Some(1)),
+                (&[&but, &unbound, &none], Some(0)),
+                (&[&but, &but], Some(0)),
+                (&[&full, &text], Some(0)),
+                (&[&but, &text], None),
+            ];
+            for (at, (ins, want)) in cases.into_iter().enumerate() {
+                let takes = winners(ins, ROWS);
+                let takes: Vec<&[u64]> = takes.iter().map(Vec::as_slice).collect();
+                let got = whole(ins, &takes, &DataType::I64, ROWS);
+                assert_eq!(got, want, "case {at}, row {lone}");
+                if let Some(at) = got {
+                    let made = take_met(&mut ctx, ins, &takes, ROWS);
+                    for row in 0..ROWS {
+                        let value = |c: &Column| c.is_valid(row).then(|| c.i64().unwrap().values[row]);
+                        assert_eq!(value(&made), value(ins[at]), "row {row}");
+                    }
+                    made.reclaim(ctx.pool);
+                }
+            }
+            for c in [but, only] {
+                c.reclaim(ctx.pool);
+            }
+        }
+        for c in [full, none, unbound, text] {
+            c.reclaim(ctx.pool);
+        }
+    }
 }
