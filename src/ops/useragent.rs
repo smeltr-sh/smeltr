@@ -75,9 +75,9 @@ impl UserAgent {
 /// `parseUserAgent(text)`. A header met twice in a batch is read once.
 pub(crate) fn parse_user_agent(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let rules = rules();
-    let mut seen: HashMap<&[u8], UserAgent> = HashMap::new();
+    let mut seen: HashMap<&str, UserAgent> = HashMap::new();
     let mut b = ObjectBuilder::new(ctx, USER_AGENT, len);
     for i in 0..len {
         if !v.validity.is_valid(i) {
@@ -85,9 +85,7 @@ pub(crate) fn parse_user_agent(ctx: &mut Ctx, ins: &[&Column]) -> Column {
             continue;
         }
         let text = v.get(i);
-        let ua = seen
-            .entry(text)
-            .or_insert_with(|| rules.read(&String::from_utf8_lossy(text)));
+        let ua = seen.entry(text).or_insert_with(|| rules.read(text));
         b.push(ctx, &|path| ua.get(path));
     }
     b.finish(ctx)

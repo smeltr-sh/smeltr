@@ -381,7 +381,7 @@ pub(crate) mod helpers {
         pub(crate) fn str(c: &Column) -> Option<Side<'_, StrRows<'_>, &str>> {
             match (c.str(), c.constant_value()) {
                 (Ok(r), _) => {
-                    let validity = r.rows().validity;
+                    let validity = r.validity;
                     Some(Side::Rows(r, validity))
                 }
                 (Err(_), Some(Scalar::Str(s))) => Some(Side::One(s)),

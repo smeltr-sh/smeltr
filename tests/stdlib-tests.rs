@@ -1071,26 +1071,104 @@ fn a_duration_past_the_microsecond_range_is_null() {
     );
 }
 
-/// `repeat` writes a `Str`, and a `Str` column is valid UTF-8 by invariant, so
-/// a `Bytes` argument goes through the same replacement every other
-/// string kernel applies.
+/// A text function reads and cuts a record's text by whole characters, whatever the length of each in bytes, and beside
+/// a record of plain ASCII or of no text at all.
 #[test]
-fn repeat_of_invalid_bytes_produces_valid_text() {
-    let plan = compile_ok(vec![code(0, "out = repeat(_raw, 2);")]);
+fn text_functions_read_characters_of_every_length() {
+    let plan = compile_ok(vec![code(
+        0,
+        r#"
+        n = length(_raw);
+        first = at(_raw, 0);
+        last = at(_raw, -1);
+        middle = slice(_raw, 1, -1);
+        upper = toUpperCase(_raw);
+        lower = toLowerCase(_raw);
+        trimmed = trim(_raw);
+        from_start = trimStart(_raw);
+        from_end = trimEnd(_raw);
+        before = padStart(_raw, 7, last);
+        after = padEnd(_raw, 7, last);
+        twice = repeat(_raw, 2);
+        found = indexOf(_raw, last);
+        found_last = lastIndexOf(_raw, last);
+        has = includes(_raw, last, 1);
+        cased = test(_raw, /^\s?\p{Lu}/);
+        marked = replaceAll(_raw, /\w/, last);
+        decoded = urlDecode(_raw);
+        stripped = htmlStrip(_raw);
+        unescaped = htmlDecode(_raw);
+        address = isIp(_raw);
+        number = parseInt(_raw);
+        "#,
+    )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    {
-        use smeltr::core::batch::SLOT_RAW;
-        use smeltr::core::column::{StrBuilder, VarType};
-        let mut raw = StrBuilder::new(&mut env.pool, VarType::Bytes, 1);
-        raw.reserve(&mut env.pool, 4);
-        raw.push(b"a\xE9");
-        b.put(SLOT_RAW, raw.finish(), &mut env.pool);
-    }
+    let rows = env.run_raw(&plan, &["\u{a0}É€😀", "Abc", ""]);
 
-    let rows = env.run_json(&plan, &mut b);
-    assert_eq!(rows[0]["out"], "a\u{FFFD}a\u{FFFD}");
-    b.reclaim(&mut env.pool);
+    let wide = &rows[0];
+    assert_eq!(wide["n"], 4);
+    assert_eq!(wide["first"], "\u{a0}");
+    assert_eq!(wide["last"], "😀");
+    assert_eq!(wide["middle"], "É€");
+    assert_eq!(wide["upper"], "\u{a0}É€😀");
+    assert_eq!(wide["lower"], "\u{a0}é€😀");
+    assert_eq!(wide["trimmed"], "É€😀");
+    assert_eq!(wide["from_start"], "É€😀");
+    assert_eq!(wide["from_end"], "\u{a0}É€😀");
+    assert_eq!(wide["before"], "😀😀😀\u{a0}É€😀");
+    assert_eq!(wide["after"], "\u{a0}É€😀😀😀😀");
+    assert_eq!(wide["twice"], "\u{a0}É€😀\u{a0}É€😀");
+    assert_eq!(wide["found"], 3);
+    assert_eq!(wide["found_last"], 3);
+    assert_eq!(wide["has"], true);
+    assert_eq!(wide["cased"], true);
+    assert_eq!(wide["marked"], "\u{a0}😀€😀");
+    for same in ["decoded", "stripped", "unescaped"] {
+        assert_eq!(wide[same], "\u{a0}É€😀", "{same}");
+    }
+    assert_eq!(wide["address"], false);
+    assert!(wide.get("number").is_none(), "{wide}");
+
+    let plain = &rows[1];
+    assert_eq!(plain["n"], 3);
+    assert_eq!(plain["middle"], "b");
+    assert_eq!(plain["before"], "ccccAbc");
+    assert_eq!(plain["found"], 2);
+    assert_eq!(plain["marked"], "ccc");
+
+    let empty = &rows[2];
+    assert_eq!(empty["n"], 0);
+    assert_eq!(empty["upper"], "");
+    assert!(empty.get("first").is_none(), "{empty}");
+    assert!(
+        empty.get("before").is_none(),
+        "a pad that is null makes the row null: {empty}"
+    );
+}
+
+/// A time format, a duration's unit and a User-Agent header may each be text taken from the record.
+#[test]
+fn a_format_a_unit_and_a_header_are_read_from_the_record() {
+    let plan = compile_ok(vec![code(
+        0,
+        r#"
+        let t = fromEpochSeconds(0);
+        per_record = formatTime(t, _raw);
+        constant = formatTime(t, "%Y-%m-%d é");
+        read = parseTime("1970-01-02 é", _raw);
+        span = duration(2, _raw);
+        browser = parseUserAgent(_raw).name;
+        "#,
+    )]);
+    let mut env = Env::new();
+    let rows = env.run_raw(&plan, &["%Y-%m-%d é", "s"]);
+    assert_eq!(rows[0]["per_record"], "1970-01-01 é");
+    assert_eq!(rows[0]["constant"], "1970-01-01 é");
+    assert_eq!(rows[0]["read"], "1970-01-02T00:00:00.000000Z");
+    assert!(rows[0].get("span").is_none(), "{}", rows[0]);
+    assert_eq!(rows[0]["browser"], "Other");
+    assert_eq!(rows[1]["per_record"], "s");
+    assert_eq!(rows[1]["span"], 2_000_000);
 }
 
 /// The functions that read an array's elements take an array of scalars, so an

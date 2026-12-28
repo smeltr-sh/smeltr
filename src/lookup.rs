@@ -588,7 +588,7 @@ impl<'a> View<'a> {
             }
             MatchKind::Cidr => {
                 scratch.clear();
-                match crate::ops::netops::parse_ip(key.as_bytes()) {
+                match crate::ops::netops::parse_ip(key) {
                     Some(IpAddr::V4(a)) => trie_hits(self.v4, u128::from(u32::from(a)) << 96, 32, scratch),
                     Some(IpAddr::V6(a)) => trie_hits(self.v6, u128::from(a), 128, scratch),
                     None => return,
@@ -1101,7 +1101,7 @@ pub(crate) fn run(
             Table::Mmdb(m) => {
                 let record = key
                     .as_deref()
-                    .and_then(|k| crate::ops::netops::parse_ip(k.as_bytes()))
+                    .and_then(crate::ops::netops::parse_ip)
                     .and_then(|ip| m.find(ip));
                 let values: Option<&Vec<Option<String>>> = record.map(|record| {
                     let offset = record.offset().expect("a found record has data");

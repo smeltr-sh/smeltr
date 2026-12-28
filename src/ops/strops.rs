@@ -55,13 +55,16 @@ pub fn str_length(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let mut out = Column::alloc(ctx.pool, &DataType::I64, len);
     {
         let o = out.i64_mut().unwrap();
-        if v.ascii || ins[0].data_type() == DataType::Bytes {
-            for (i, value) in o.values.iter_mut().enumerate().take(len) {
-                *value = v.row_len(i) as i64;
+        match ins[0].str() {
+            Ok(text) if !v.ascii => {
+                for (i, value) in o.values.iter_mut().enumerate().take(len) {
+                    *value = text.get(i).chars().count() as i64;
+                }
             }
-        } else {
-            for (i, value) in o.values.iter_mut().enumerate().take(len) {
-                *value = String::from_utf8_lossy(v.get(i)).chars().count() as i64;
+            _ => {
+                for (i, value) in o.values.iter_mut().enumerate().take(len) {
+                    *value = v.row_len(i) as i64;
+                }
             }
         }
         o.validity.bits_mut().copy_from_slice(v.validity.bits());
@@ -91,7 +94,7 @@ fn char_slice_bytes(text: &str, ascii: bool, start: i64, end: i64) -> (usize, us
 /// `slice(value, start[, end])`. `start >= end` after clamping yields `""`.
 pub fn str_slice(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let starts = side::i64(ins[1]);
     let ends = ins.get(2).and_then(|c| side::i64(c));
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
@@ -102,15 +105,16 @@ pub fn str_slice(ctx: &mut Ctx, ins: &[&Column]) -> Column {
             b.push_null();
             continue;
         }
-        let text = String::from_utf8_lossy(v.get(i));
-        let n_units = if v.ascii {
+        let text = v.get(i);
+        let ascii = v.rows().ascii;
+        let n_units = if ascii {
             text.len() as i64
         } else {
             text.chars().count() as i64
         };
         let raw_start = starts.as_ref().unwrap().at(i);
         let raw_end = ends.as_ref().map_or(n_units, |e| e.at(i));
-        let (s, e) = char_slice_bytes(&text, v.ascii, raw_start, raw_end);
+        let (s, e) = char_slice_bytes(text, ascii, raw_start, raw_end);
         if s < e {
             b.push_grow(ctx.pool, text[s..e].as_bytes());
         } else {
@@ -126,19 +130,17 @@ pub fn str_slice(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 ///
 /// `from` is a character position, as JavaScript reads it on text: a negative one is 0 and one past the end is the
 /// end. From the start, an occurrence begins at or after it; from the end, at or before it.
-fn find_char_pos(text: &[u8], ascii: bool, needle: &[u8], from_end: bool, from: Option<i64>) -> Option<i64> {
-    let text = String::from_utf8_lossy(text);
-    let pat = String::from_utf8_lossy(needle);
-    let start = from.map(|p| char_slice_bytes(&text, ascii, p.max(0), 0).0);
+fn find_char_pos(text: &str, ascii: bool, needle: &str, from_end: bool, from: Option<i64>) -> Option<i64> {
+    let start = from.map(|p| char_slice_bytes(text, ascii, p.max(0), 0).0);
     let byte_idx = match (from_end, start) {
-        (false, None) => text.find(pat.as_ref()),
-        (false, Some(s)) => text[s..].find(pat.as_ref()).map(|i| i + s),
-        (true, None) => text.rfind(pat.as_ref()),
+        (false, None) => text.find(needle),
+        (false, Some(s)) => text[s..].find(needle).map(|i| i + s),
+        (true, None) => text.rfind(needle),
         (true, Some(s)) => {
-            // An occurrence that starts at or before `s` ends by `s + pat.len()`. That point can fall inside a
+            // An occurrence that starts at or before `s` ends by `s + needle.len()`. That point can fall inside a
             // character, and slicing there panics, so it moves back to the character's start.
-            let end = text.floor_char_boundary(s + pat.len());
-            text[..end].rfind(pat.as_ref())
+            let end = text.floor_char_boundary(s + needle.len());
+            text[..end].rfind(needle)
         }
     }?;
     Some(if ascii {
@@ -151,8 +153,8 @@ fn find_char_pos(text: &[u8], ascii: bool, needle: &[u8], from_end: bool, from: 
 /// `indexOf` and `lastIndexOf`: character position of an occurrence, or `-1`. A null `from` is a null answer.
 fn index_of(ctx: &mut Ctx, ins: &[&Column], from_end: bool) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
-    let needle = side::var(ins[1]).unwrap();
+    let v = ins[0].str().unwrap();
+    let needle = side::str(ins[1]).unwrap();
     let from = ins.get(2).map(|c| side::i64(c).unwrap());
     let validity = [
         Some(v.validity),
@@ -165,7 +167,7 @@ fn index_of(ctx: &mut Ctx, ins: &[&Column], from_end: bool) -> Column {
         for i in 0..len {
             o.values[i] = if o.validity.is_valid(i) {
                 let from = from.as_ref().map(|f| f.at(i));
-                find_char_pos(v.get(i), v.ascii, needle.at(i), from_end, from).unwrap_or(-1)
+                find_char_pos(v.get(i), v.rows().ascii, needle.get(i), from_end, from).unwrap_or(-1)
             } else {
                 -1
             };
@@ -206,8 +208,8 @@ str_predicate!(str_ends_with, |v, p| v.ends_with(p));
 /// construction rather than by agreement.
 pub fn str_includes(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
-    let needle = side::var(ins[1]).unwrap();
+    let v = ins[0].str().unwrap();
+    let needle = side::str(ins[1]).unwrap();
     let from = ins.get(2).map(|c| side::i64(c).unwrap());
     let validity = [
         Some(v.validity),
@@ -219,7 +221,8 @@ pub fn str_includes(ctx: &mut Ctx, ins: &[&Column]) -> Column {
         let o = out.bool_mut().unwrap();
         for i in 0..len {
             let from = from.as_ref().map(|f| f.at(i));
-            let hit = o.validity.is_valid(i) && find_char_pos(v.get(i), v.ascii, needle.at(i), false, from).is_some();
+            let hit =
+                o.validity.is_valid(i) && find_char_pos(v.get(i), v.rows().ascii, needle.get(i), false, from).is_some();
             bits::set_row(o.values, i, hit);
         }
     }
@@ -230,14 +233,14 @@ macro_rules! str_case {
     ($name:ident, $f:ident) => {
         pub fn $name(ctx: &mut Ctx, ins: &[&Column]) -> Column {
             let len = ins[0].len();
-            let v = ins[0].var().unwrap();
+            let v = ins[0].str().unwrap();
             let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
             for i in 0..len {
                 if !v.validity.is_valid(i) {
                     b.push_null();
                     continue;
                 }
-                let text = String::from_utf8_lossy(v.get(i));
+                let text = v.get(i);
                 let out: String = text.$f();
                 b.push_grow(ctx.pool, out.as_bytes());
             }
@@ -251,14 +254,14 @@ str_case!(str_to_lower, to_lowercase);
 
 pub fn str_trim(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
     for i in 0..len {
         if !v.validity.is_valid(i) {
             b.push_null();
             continue;
         }
-        let text = String::from_utf8_lossy(v.get(i));
+        let text = v.get(i);
         b.push_grow(ctx.pool, text.trim().as_bytes());
     }
     b.finish()
@@ -268,14 +271,14 @@ macro_rules! str_trim_side {
     ($name:ident, $f:ident) => {
         pub fn $name(ctx: &mut Ctx, ins: &[&Column]) -> Column {
             let len = ins[0].len();
-            let v = ins[0].var().unwrap();
+            let v = ins[0].str().unwrap();
             let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
             for i in 0..len {
                 if !v.validity.is_valid(i) {
                     b.push_null();
                     continue;
                 }
-                let text = String::from_utf8_lossy(v.get(i));
+                let text = v.get(i);
                 b.push_grow(ctx.pool, text.$f().as_bytes());
             }
             b.finish()
@@ -311,9 +314,9 @@ macro_rules! str_pad {
         /// `(value, length[, pad])`; the pad defaults to a space.
         pub fn $name(ctx: &mut Ctx, ins: &[&Column]) -> Column {
             let len = ins[0].len();
-            let v = ins[0].var().unwrap();
+            let v = ins[0].str().unwrap();
             let target = side::i64(ins[1]).unwrap();
-            let pad_col = ins.get(2).and_then(|c| side::var(c));
+            let pad_col = ins.get(2).and_then(|c| side::str(c));
             let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
             for i in 0..len {
                 let pad_ok = ins.len() < 3 || pad_col.as_ref().is_some_and(|p| p.is_valid(i));
@@ -321,12 +324,9 @@ macro_rules! str_pad {
                     b.push_null();
                     continue;
                 }
-                let text = String::from_utf8_lossy(v.get(i));
-                let padding = pad_col
-                    .as_ref()
-                    .map(|p| String::from_utf8_lossy(p.at(i)))
-                    .unwrap_or(std::borrow::Cow::Borrowed(" "));
-                match pad(&text, target.at(i), &padding, $at_start) {
+                let text = v.get(i);
+                let padding = pad_col.as_ref().map_or(" ", |p| p.get(i));
+                match pad(text, target.at(i), padding, $at_start) {
                     Some(out) => b.push_grow(ctx.pool, out.as_bytes()),
                     None => b.push_null(),
                 }
@@ -346,7 +346,7 @@ const BUILD_MAX_BYTES: usize = 16 << 20;
 /// `repeat(value, count)`. A negative count, or a result over [`BUILD_MAX_BYTES`], is null.
 pub fn str_repeat(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let count = side::i64(ins[1]).unwrap();
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
     for i in 0..len {
@@ -355,9 +355,7 @@ pub fn str_repeat(ctx: &mut Ctx, ins: &[&Column]) -> Column {
             continue;
         }
         let n = count.at(i) as usize;
-        // Through `from_utf8_lossy` like every other kernel that writes a `Str`: the argument may be `Bytes`, and a
-        // `Str` column is valid UTF-8 by invariant.
-        let text = String::from_utf8_lossy(v.get(i));
+        let text = v.get(i);
         match text.len().checked_mul(n) {
             Some(total) if total <= BUILD_MAX_BYTES => b.push_grow(ctx.pool, text.repeat(n).as_bytes()),
             _ => b.push_null(),
@@ -375,7 +373,7 @@ pub fn str_last_index_of(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 /// JS gives `undefined`, and an `IndexOutOfRange` warning, as on an array.
 pub fn str_at(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let index = side::i64(ins[1]).unwrap();
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
     let mut buf = [0u8; 4];
@@ -384,7 +382,7 @@ pub fn str_at(ctx: &mut Ctx, ins: &[&Column]) -> Column {
             b.push_null();
             continue;
         }
-        let text = String::from_utf8_lossy(v.get(i));
+        let text = v.get(i);
         let n = text.chars().count();
         match crate::ops::helpers::position(index.at(i), n).and_then(|k| text.chars().nth(k)) {
             Some(c) => b.push_grow(ctx.pool, c.encode_utf8(&mut buf).as_bytes()),
