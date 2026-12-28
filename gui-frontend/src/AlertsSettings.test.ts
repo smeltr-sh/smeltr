@@ -138,4 +138,13 @@ describe('saving one of the alerts forms', () => {
     expect(tickBox().checked).toBe(false);
     expect(save('What each channel gets')).toBeUndefined();
   });
+
+  it('offers no Discard while a save is running, since the save would store the change anyway', async () => {
+    type(hostField(), 'mail.example.com');
+    save('Mail server')?.click();
+    flushSync();
+    expect(button('Mail server', 'Discard')?.disabled).toBe(true);
+    await vi.waitFor(() => expect(button('Mail server', 'Discard')).toBeUndefined());
+    expect(hostField().value).toBe('mail.example.com');
+  });
 });
