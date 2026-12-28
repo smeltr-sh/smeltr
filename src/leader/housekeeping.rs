@@ -26,9 +26,10 @@ static RUNNING: std::sync::OnceLock<Arc<Registry>> = std::sync::OnceLock::new();
 /// long as it runs. It rests after each transaction for as long as that transaction took, so heartbeats
 /// get their turn.
 pub async fn write_statistics() {
+    let mut every = tokio::time::interval(WRITE_EVERY);
     loop {
+        every.tick().await;
         let _ = tokio::task::spawn_blocking(|| write_as_of(now_millis(), std::thread::sleep)).await;
-        tokio::time::sleep(WRITE_EVERY).await;
     }
 }
 
@@ -94,8 +95,10 @@ mod tests {
     /// What the last heartbeats brought is written while no worker sends another.
     #[tokio::test]
     async fn the_statistics_are_written_with_no_heartbeat() {
-        let path = std::env::temp_dir().join(format!("smeltr-statistics-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = std::env::temp_dir().join(format!("smeltr-statistics-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("registry.db");
         let registry = Arc::new(Registry::open(&path).unwrap());
         let ended_ms = now_millis() - 2 * Tier::TenSeconds.bucket_ms();
         (registry.series().unwrap().record_delta("rows", "k", ended_ms, 5.0)).unwrap();
@@ -112,6 +115,6 @@ mod tests {
         };
         (tokio::time::timeout(Duration::from_secs(30), written).await).expect("the point is written");
         writing.abort();
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

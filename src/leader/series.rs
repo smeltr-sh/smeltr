@@ -1454,8 +1454,8 @@ impl RegistryStore {
         let cutoff = now_ms - Tier::OneHour.retention_ms();
         let last: i64 = (self.conn.lock()).query_row("SELECT coalesce(max(id), 0) FROM series", [], |r| r.get(0))?;
         for first in (0..=last).step_by(SERIES_AT_ONCE) {
-            let began = Instant::now();
             let mut conn = self.conn.lock();
+            let began = Instant::now();
             let tx = conn.transaction()?;
             // The bucket still open stays in memory until it has ended.
             let open_ms = Tier::TenSeconds.align(now_ms);
@@ -2131,6 +2131,34 @@ mod tests {
             );
         }
         assert_eq!(store.points("beats", "k", Tier::OneMinute).unwrap(), vec![(0, 3.0)]);
+    }
+
+    /// A write that fails part way keeps what it had written, and the next one writes the rest, so every series is
+    /// written once.
+    #[test]
+    fn the_next_write_finishes_one_that_failed_part_way() {
+        let store = memory_store();
+        let series = 2 * SERIES_AT_ONCE;
+        for n in 0..series {
+            store.record_delta("rows", &format!("s{n}"), 0, 5.0).unwrap();
+        }
+        let sql = |sql: &str| store.conn.lock().execute_batch(sql).unwrap();
+        sql(&format!(
+            "CREATE TEMP TRIGGER refuse BEFORE INSERT ON series_points WHEN NEW.series_id > {SERIES_AT_ONCE}
+             BEGIN SELECT RAISE(ABORT, 'refused'); END"
+        ));
+        store.maintain(10_000, |_| ()).unwrap_err();
+        assert_eq!(on_disk(&store), SERIES_AT_ONCE as i64 - 1);
+
+        sql("DROP TRIGGER refuse");
+        store.maintain(10_000, |_| ()).unwrap();
+        assert_eq!(on_disk(&store), series as i64);
+        for n in 0..series {
+            assert_eq!(
+                store.points("rows", &format!("s{n}"), Tier::TenSeconds).unwrap(),
+                vec![(0, 5.0)]
+            );
+        }
     }
 
     #[test]
