@@ -129,7 +129,8 @@ window before the line ends. The line is lost if the receiver stops before the
 line ends. It is also lost if, before the line is delivered, the receiver
 crashes or a destination gives back its memory.
 
-A receiver counts everything it holds against one ceiling.
+A receiver counts everything it uses against one ceiling, except the [copies
+it keeps to save](#what-a-receiver-saves), which have their own.
 
 #### What a receiver saves
 

@@ -254,7 +254,7 @@ fn a_request_past_the_inbox_borrows_up_to_its_limit() {
         open_on(config, None, &secrets, capacity)
     };
     let at = free_loopback();
-    let mut source = opened(at, 2 * largest);
+    let mut source = opened(at, 3 * largest);
     assert_eq!(send(at, "/ingest", Some("s3cret"), &body).0, 200);
     let records = poll_until(&mut source, 1);
     assert_eq!(records[0].bytes().unwrap().len(), body.len());

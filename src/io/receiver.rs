@@ -697,7 +697,7 @@ const CAPTURE_LOOK: Duration = Duration::from_secs(1);
 /// What the server and the reader share.
 struct Shared {
     state: Mutex<Inbox>,
-    /// Everything the receiver holds: what its inbox queues, the bodies it reads and what its connections hold.
+    /// What its queued requests, the bodies it reads and its connections use.
     account: Arc<MemoryAccount>,
     /// Times a taker found no room, once for each wait, since the reader last asked.
     full: std::sync::atomic::AtomicU64,
@@ -794,8 +794,8 @@ impl Inbox {
         match answer {
             Some(answer) => self.answers.open(request.key, answer),
             None => {
-                let copy = Some(request.records.chunk().clone());
-                self.receipts.open(request.key, Receipt { copy, _bytes: None });
+                let copy = request.records.chunk().clone();
+                self.receipts.open(request.key, Receipt { copy, bytes: None });
             }
         }
         let first = self.queued.is_empty();
@@ -814,13 +814,13 @@ struct Request {
     key: u64,
 }
 
-/// A request answered on receipt.
+/// A request answered on receipt. Its receipt is dropped if [`COPIES_BYTES`] has no room for it when the request leaves
+/// the queue.
 struct Receipt {
-    /// Its records, to save if the receiver stops before they are delivered. `None` when [`COPIES_BYTES`] had no room
-    /// for them as it left the queue.
-    copy: Option<Arc<RecordChunk>>,
-    /// The memory the copy takes, once the request has left the queue.
-    _bytes: Option<MemoryGrant>,
+    /// Its records, to save if the receiver stops before they are delivered.
+    copy: Arc<RecordChunk>,
+    /// The memory the copy uses, once the request has left the queue.
+    bytes: Option<MemoryGrant>,
 }
 
 /// What a kept copy uses beyond its chunk: the chunk's own allocations, its receipt and its place in each
@@ -1120,11 +1120,13 @@ impl Shared {
                 inbox.queued_bytes -= done.bytes.bytes();
                 inbox.answers.end(done.key);
                 if let Some(receipt) = inbox.receipts.get_mut(done.key) {
-                    receipt._bytes = (receipt.copy.as_ref())
-                        .and_then(|copy| self.copies.try_take(copy.held() + COPY_COST).ok()?)
-                        .filter(|bytes| !bytes.borrows());
-                    if receipt._bytes.is_none() {
-                        receipt.copy = None;
+                    let bytes = receipt.copy.held() + COPY_COST;
+                    // When a bank refuses room, sources that are down give up what they queued, so the bank is asked
+                    // only for room the copies have.
+                    let fits = self.copies.held() + bytes <= self.copies.reserve();
+                    receipt.bytes = fits.then(|| self.copies.try_take(bytes).ok()?).flatten();
+                    if receipt.bytes.is_none() {
+                        inbox.receipts.remove(done.key);
                     }
                 }
                 inbox.receipts.end(done.key);
@@ -1220,12 +1222,16 @@ impl Shared {
         let mut inbox = self.state.lock();
         // Its connections add nothing from here on.
         inbox.closed = true;
-        let receipts = std::mem::take(&mut inbox.receipts);
+        let mut receipts = std::mem::take(&mut inbox.receipts);
+        let queued = (inbox.queued.iter()).filter(|request| receipts.get_mut(request.key).is_some());
+        let undelivered =
+            queued.map(|request| request.records.left() as u64).sum::<u64>() + inbox.unanswered.values().sum::<u64>();
         drop(inbox);
-        let copies: Vec<_> = receipts.carried().filter_map(|receipt| receipt.copy.clone()).collect();
-        let not_kept = receipts.carried().count() - copies.len();
-        if not_kept > 0 {
-            tracing::error!(name: "undelivered_lost", target: "sources", requests = not_kept, "a receiver stopped with more undelivered requests than it keeps copies of, and the rest are lost");
+        let copies: Vec<_> = receipts.carried().map(|receipt| receipt.copy.clone()).collect();
+        // What was delivered of a request is saved too, so the difference can be less than what is lost.
+        let saves: u64 = copies.iter().map(|copy| copy.len() as u64).sum();
+        if undelivered > saves {
+            tracing::error!(name: "undelivered_lost", target: "sources", undelivered, saves, "a receiver stopped with more undelivered records than it keeps copies of, and the rest are lost");
         }
         if let Err(e) = saved.write(&copies) {
             tracing::error!(name: "undelivered_not_saved", target: "sources", file = %saved.path().display(), error = %e, "a receiver could not save the records it had not delivered, and they are lost");
@@ -2555,6 +2561,26 @@ mod tests {
         assert!(down.account.wanted(true));
         assert_eq!(down.give_back(), 1, "its sender was answered on receipt");
         assert!(reading.try_grow(BANK / 2).unwrap());
+    }
+
+    /// Copies past their memory are dropped without asking the bank for more, which would have a receiver that is down
+    /// give back what it queued.
+    #[test]
+    fn copies_never_make_another_receiver_give_back_its_queue() {
+        const LENT: usize = 1 << 20;
+        let bank = MemoryBank::new(LENT + COPIES_BYTES);
+        let (down, mut healthy) = (Shared::new(bank.open(0)), Shared::new(crate::memory_bank::ample()));
+        healthy.copies = bank.open(COPIES_BYTES);
+        let borrowed = down.account.try_take(LENT).unwrap().expect("the bank lends it");
+        assert!(borrowed.borrows());
+        down.account.went_down_long_ago();
+        let record = "x".repeat(COPIES_BYTES / 4);
+        for batch in 0..8 {
+            admit_answered(&healthy, (lines(record.clone().into_bytes()), record.len()));
+            assert_eq!(healthy.take(batch, 9, usize::MAX, Duration::ZERO).len(), 1);
+        }
+        assert!(healthy.state.lock().receipts.carried().count() < 8, "some had no room");
+        assert!(!down.account.wanted(true));
     }
 
     /// A receiver's grant takes the receiver's reserve first while no other grant holds it; the others borrow from its

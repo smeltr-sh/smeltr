@@ -34,6 +34,8 @@
 //!    refused room or has a claim waiting ([`MemoryAccount::wanted`]). It gives back nothing until it has been down
 //!    for [`WANTED_FOR`]. Others stopped by the same outage within that time are already down, and it gives back
 //!    nothing for them.
+//! 8. What cannot be refused is taken even when there is no room ([`MemoryAccount::take_anyway`]), past the account's
+//!    share and the bank's capacity. The bank then lends nothing until enough is given back.
 //!
 //! A [`MemoryGrant`] never holds the turn. It keeps what it took until it is dropped.
 
@@ -285,8 +287,7 @@ impl MemoryAccount {
         Ok(grant.take(bytes, None)?.then_some(grant))
     }
 
-    /// A grant of `bytes` whether or not there is room, for what cannot be refused. The bank then lends nothing until
-    /// enough is given back.
+    /// A grant of `bytes` whether or not there is room, for what cannot be refused (rule 8).
     pub(crate) fn take_anyway(self: &Arc<Self>, bytes: usize) -> MemoryGrant {
         let mut grant = self.grant();
         let mut state = self.bank.state.lock();
