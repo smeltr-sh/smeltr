@@ -178,7 +178,7 @@ refused along it would go round forever.
 
 ## Releasing a block
 
-A block answers for a destination, never for a source: a source's own commit
+A block corresponds to a destination, never a source: a source's own commit
 refused across a rebalance is dropped.
 
 Releasing a block is a separate obligation, since a blocked source cannot
