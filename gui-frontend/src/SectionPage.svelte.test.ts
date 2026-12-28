@@ -25,19 +25,21 @@ const file = (what: string) => ({
 
 /** Mounts the page of `files`, with `over` replacing its editor's values and `props` added. */
 function page(files: ReturnType<typeof file>[], over = {}, props = {}) {
-  const editor = {
-    all: files,
-    loading: false,
-    loadFailed: false,
-    isDirty: false,
-    saving: false,
-    conflict: null,
-    readAtCommit: 'c0',
-    load: vi.fn(async () => {}),
-    save: vi.fn(async () => true),
-    discard: vi.fn(),
-    ...over,
-  };
+  const editor = Object.defineProperties(
+    {
+      all: files,
+      loading: false,
+      loadFailed: false,
+      isDirty: false,
+      saving: false,
+      conflict: null,
+      readAtCommit: 'c0',
+      load: vi.fn(async () => {}),
+      save: vi.fn(async () => true),
+      discard: vi.fn(),
+    },
+    Object.getOwnPropertyDescriptors(over),
+  );
   shown = mount(SectionPage, {
     target: document.body,
     props: {
@@ -84,6 +86,19 @@ it('offers to restore the edit of each file that changed, above the rows', () =>
   click('Bring my edits back');
   expect(routes.restoreHeld).toHaveBeenCalledOnce();
   expect(sources.restoreHeld).not.toHaveBeenCalled();
+});
+
+it('offers to save once an edit is made', () => {
+  const held = $state({ isDirty: false });
+  page([file('schemas')], {
+    get isDirty() {
+      return held.isDirty;
+    },
+  });
+  expect(text()).not.toContain('Discard');
+  held.isDirty = true;
+  flushSync();
+  expect(text()).toContain('Discard');
 });
 
 it("saves with the page's own save where it has one, and discards every file", () => {

@@ -117,7 +117,7 @@
 </script>
 
 <SectionPage
-  title="Grok patterns"
+  title="Grok Patterns"
   tabs={{ label: 'Resources', links: RESOURCES_TABS }}
   hash="#/build/grok"
   {editor}
