@@ -100,8 +100,4 @@
     font-size: var(--text-body);
     font-weight: 600;
   }
-
-  .small {
-    font-size: var(--text-label);
-  }
 </style>

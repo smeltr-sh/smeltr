@@ -107,8 +107,4 @@
     margin-top: 0.2rem;
     font-size: var(--text-micro);
   }
-
-  .small {
-    font-size: var(--text-label);
-  }
 </style>

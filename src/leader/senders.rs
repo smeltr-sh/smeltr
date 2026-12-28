@@ -15,7 +15,8 @@
 //! fields that come later (`marks::SourceFields`).
 //!
 //! A watched sender is judged as a source is (`throughput`), from its own rows since it was first watched, except by
-//! the gap, and not while its source warns or is stopped.
+//! the gap. A watched sender raises no warning while its source warns or is stopped, though the Senders tab still shows
+//! its reading.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -531,8 +532,6 @@ impl Now<'_> {
                     .map(|s| s.started_millis);
                 let holds = holds.filter(|_| below);
                 let answer = marks.answer(throughput::Subject::new(group, source, Some(&key.2)), holds);
-                let marked_by = answer.map(|a| a.by.clone());
-                let said_normal = answer.is_some_and(|a| a.was == marks::Was::Normal);
                 senders.push(SenderNow {
                     value: key.2.value.clone(),
                     points: of
@@ -545,8 +544,8 @@ impl Now<'_> {
                     high: shown.map(|(_, band)| band.high),
                     below,
                     since_millis: holds,
-                    marked_by,
-                    said_normal,
+                    marked_by: answer.map(|a| a.by.clone()),
+                    said_normal: answer.is_some_and(|a| a.was == marks::Was::Normal),
                     warned: warned.len(),
                 });
             }

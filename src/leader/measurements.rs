@@ -893,6 +893,7 @@ mod tests {
                 above: false,
             }],
             outside: None,
+            warns: true,
             gap: None,
         };
         let answer = build(&[], None, no_assignments(), live(&[]), now_millis()).with_expected(&[reading]);

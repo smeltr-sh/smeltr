@@ -49,8 +49,8 @@
 //!
 //! A window that holds a stop is not judged either. Its reading is the stop, which a warning naming the cause has
 //! already raised. The short widths judge again within half an hour of the stop's end; the long ones wait up to 24
-//! hours. The gap counts the quiet spell from the stop's end. This rule is the leader's own: the detector was measured
-//! on sources with no stops.
+//! hours. The gap counts the quiet spell from the stop's end. A sender's reading is still taken, for the Senders tab,
+//! but raises no warning. This rule is the leader's own: the detector was measured on sources with no stops.
 //!
 //! A chart draws the range behind its points, and a point finer than a window swings wider than a window does. So each
 //! [`BUCKET`] also records how far each source's rate swung inside it at each of [`SWING_WIDTHS`] (`series::Swing`),
@@ -246,6 +246,8 @@ pub struct Reading {
     /// Each width that judges the source now, narrowest first.
     pub(crate) judged: Vec<Judged>,
     pub(crate) outside: Option<Outside>,
+    /// Whether it raises a warning of its own while outside. False for a sender whose source's warning covers the drop.
+    pub(crate) warns: bool,
     /// The gap's reading, where the gap judges the source.
     pub(crate) gap: Option<Gap>,
 }
@@ -765,7 +767,7 @@ fn compute(store: &RegistryStore, ended_ms: i64, learning: &Marks, learned: &Lea
                 .get(key)
                 .into_iter()
                 .flatten()
-                .filter_map(|normal| judge(&rows, &warned, normal, ended_ms))
+                .filter_map(|normal| judge(&rows, &warned.stops, normal, ended_ms))
                 .collect();
             let normal = learned.gaps.get(key);
             let gap = normal.and_then(|normal| normal.at(of, &warned, ended_ms));
@@ -787,34 +789,33 @@ fn compute(store: &RegistryStore, ended_ms: i64, learning: &Marks, learned: &Lea
                 ended_ms,
                 judged,
                 outside,
+                warns: true,
                 gap,
             })
         })
         .collect();
-    // A sender is not judged while its source warns (`Warned::of_senders`), nor on the reading its source crosses.
-    let below: HashSet<(String, String)> = out
+    // A sender does not warn while its source does (`Warned::of_senders`), nor on the reading its source crosses.
+    let below: HashSet<SourceKey> = out
         .iter()
         .filter(|r| r.outside == Some(Outside::Below))
         .map(|r| (r.group.clone(), r.source.clone()))
         .collect();
-    let senders = sender_readings(store, ended_ms, oldest, learning, learned);
-    out.extend(
-        senders
-            .into_iter()
-            .filter(|r| !below.contains(&(r.group.clone(), r.source.clone()))),
-    );
+    out.extend(sender_readings(store, ended_ms, oldest, learning, learned, &below));
     out.sort_by(|a, b| (&a.group, &a.source, &a.sender).cmp(&(&b.group, &b.source, &b.sender)));
     out
 }
 
 /// Each watched sender's reading at `ended_ms`, from its rows since `oldest` where its field was counted. Only below
-/// normal is judged: a sender above it reads more of its source's rows, which its source is judged by.
+/// normal is judged: a sender above it reads more of its source's rows, which its source is judged by. It is read
+/// through a stop, so the Senders tab shows which sender fell when its source warns, but it warns only where no window
+/// contains a stop and its source is not `below`.
 fn sender_readings(
     store: &RegistryStore,
     ended_ms: i64,
     oldest: i64,
     learning: &Marks,
     learned: &Learned,
+    below: &HashSet<SourceKey>,
 ) -> Vec<Reading> {
     let watched: Vec<SenderKey> = learned.senders.keys().cloned().collect();
     let buckets = senders::history(store, &watched, oldest).unwrap_or_else(|e| {
@@ -827,20 +828,28 @@ fn sender_readings(
         .filter_map(|(key, of)| {
             let rows = Rows::of(&of, oldest, ended_ms);
             let warned = &warned[&key];
-            let judged: Vec<Judged> = learned.senders[&key]
-                .iter()
-                .filter_map(|normal| judge(&rows, warned, normal, ended_ms))
-                .collect();
-            let outside = outside(&judged, None, warned.held_since.is_some())
-                .filter(|o| *o == Outside::Below && learning.presets_of(&key.0, &key.1).senders.warns());
+            let preset = learning.presets_of(&key.0, &key.1).senders;
+            let read = |stops: &Spans| {
+                let normals = learned.senders[&key].iter();
+                let judged: Vec<Judged> = normals
+                    .filter_map(|normal| judge(&rows, stops, normal, ended_ms))
+                    .collect();
+                let outside = outside(&judged, None, warned.held_since.is_some());
+                (judged, outside.filter(|o| *o == Outside::Below && preset.warns()))
+            };
+            let (judged, outside) = read(&Spans::new());
+            let own = read(&warned.stops)
+                .1
+                .filter(|_| !below.contains(&(key.0.clone(), key.1.clone())));
             let (group, source, sender) = key;
-            (!judged.is_empty() || outside.is_some()).then_some(Reading {
+            (!judged.is_empty() || own.is_some()).then_some(Reading {
                 group,
                 source,
                 sender: Some(sender),
                 ended_ms,
                 judged,
-                outside,
+                outside: own.or(outside),
+                warns: own.is_some(),
                 gap: None,
             })
         })
@@ -848,11 +857,11 @@ fn sender_readings(
 }
 
 /// The reading of the window ending at `ended_ms`, at `normal`'s width, or None where that width does not judge it, as
-/// where the window holds a stop.
-fn judge(rows: &Rows, warned: &Warned, normal: &Normal, ended_ms: i64) -> Option<Judged> {
+/// where the window contains one of `stops`.
+fn judge(rows: &Rows, stops: &Spans, normal: &Normal, ended_ms: i64) -> Option<Judged> {
     let width = normal.width;
     let read = |ended: i64| {
-        if Warned::overlaps(&warned.stops, ended, width.ms()) {
+        if Warned::overlaps(stops, ended, width.ms()) {
             return None;
         }
         Some((rows.window(ended, width)?, normal.band(ended)?))
@@ -959,7 +968,7 @@ impl Warned {
 
     /// [`Warned::of`] for each of `senders`, each source's warnings read once. A source's below-normal warnings count
     /// as stops for its senders, as the source's own stops do, but for those an editor said were normal. What a sender
-    /// reads while its source reads too little says nothing of the sender.
+    /// reads during such a stop raises no warning and teaches its normal nothing.
     fn of_senders<'a>(
         store: &RegistryStore,
         senders: impl IntoIterator<Item = &'a SenderKey>,
@@ -2030,12 +2039,12 @@ mod tests {
             .unwrap();
     }
 
-    /// Each sender's reading at `END`, learned with `learning`, by its value.
+    /// The side each sender's warning says it is on at `END`, learned with `learning`, by its value.
     fn sender_readings_at_end(store: &RegistryStore, learning: &Marks) -> BTreeMap<String, Option<Outside>> {
         let learned = learn(store, END, learning, None);
         compute(store, END, learning, &learned)
             .into_iter()
-            .filter_map(|r| Some((r.sender?.value, r.outside)))
+            .filter_map(|r| Some((r.sender?.value, r.outside.filter(|_| r.warns))))
             .collect()
     }
 
@@ -2291,14 +2300,48 @@ mod tests {
         assert!(below(&at_preset(Preset::Fast, true)));
     }
 
-    /// When the whole source stops, its own warning says so: none of its senders is judged on that reading.
+    /// When the whole source stops, its own warning says so: none of its senders warns on that reading.
     #[test]
-    fn a_sender_is_not_judged_on_the_reading_its_source_is_below() {
+    fn a_sender_does_not_warn_on_the_reading_its_source_is_below() {
         let stopped = |at: i64| at >= END - Presets::default().senders.wait() * FIVE;
         let store = store_with(7, |at| Some(if stopped(at) { 0.0 } else { 100.0 }));
-        send(&store, 7, "fw-01", |at| (!stopped(at)).then_some(10));
-        send(&store, 7, "fw-07", |at| (!stopped(at)).then_some(90));
-        assert_eq!(sender_readings_at_end(&store, &Marks::default()), BTreeMap::new());
+        send(&store, 7, "fw-01", |at| Some(if stopped(at) { 0 } else { 10 }));
+        send(&store, 7, "fw-07", |at| Some(if stopped(at) { 0 } else { 90 }));
+        let read = sender_readings_at_end(&store, &Marks::default());
+        assert_eq!(read, BTreeMap::from([("fw-01".into(), None), ("fw-07".into(), None)]));
+    }
+
+    /// A source's warning is a stop for its senders, so none warns while it is up, and each still reads its rows against
+    /// its range.
+    #[test]
+    fn a_sender_reads_its_rows_against_its_range_while_its_source_warns() {
+        let stopped = END - Presets::default().senders.wait() * FIVE;
+        let store = store_with(7, |at| Some(if at >= stopped { 50.0 } else { 100.0 }));
+        send(&store, 7, "web-1", |_| Some(50));
+        send(&store, 7, "web-2", |at| (at < stopped).then_some(50));
+        warned(&store, "sourceRowsBelow", stopped + 4 * FIVE, None);
+        let learned = learn(&store, END, &Marks::default(), None);
+        let read: BTreeMap<String, Reading> = compute(&store, END, &Marks::default(), &learned)
+            .into_iter()
+            .filter_map(|r| Some((r.sender.clone()?.value, r)))
+            .collect();
+        let (web1, web2) = (read["web-1"].shown().unwrap(), read["web-2"].shown().unwrap());
+        assert_eq!((web1.rows, read["web-1"].outside), (300.0, None));
+        assert_eq!((web2.rows, read["web-2"].outside), (0.0, Some(Outside::Below)));
+        assert!(!read["web-2"].warns, "the source's warning covers it");
+    }
+
+    /// A sender's own warning stays up through a stop of its source, though the sender reads inside its range: a
+    /// reading taken through a stop ends no warning.
+    #[test]
+    fn a_senders_warning_stays_up_through_its_sources_stop() {
+        let (store, dropped) = two_senders_dropped();
+        let back = END - DAY_MS - HOUR;
+        send(&store, 2, "fw-01", |at| (at >= back).then_some(6));
+        let own = |store: &RegistryStore| sender_readings_at_end(store, &Marks::default())["fw-01"];
+        assert_eq!(own(&store), None, "back inside its range, with no stop");
+        warned(&store, "sourceUnreachable", dropped + DAY_MS, None);
+        assert_eq!(own(&store), Some(Outside::Below));
     }
 
     /// A field the pipeline stops delivering, as after a change renames it, leaves its senders unjudged; a field still
