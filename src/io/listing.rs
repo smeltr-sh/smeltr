@@ -704,19 +704,12 @@ impl Queue for Listing {
         // A source switched to a mode that keeps no ledger ignores the ledger it resumed with. It reads again what the
         // ledger held.
         if self.settings.after_commit.keeps_ledger() {
-            let mut ledger = self.ledger.lock();
-            for item in &from.removed {
-                ledger.remove(item).map_err(|why| self.failed(&why))?;
-            }
             let added = added.iter().map(|(key, entry)| (key.as_str(), entry.as_str()));
-            ledger
+            (self.ledger.lock())
                 .keep(added, |_| Generation::default())
                 .map_err(|why| self.failed(&why))?;
         }
         let mut state = self.state();
-        for item in &from.removed {
-            state.read.to_keep.remove(item);
-        }
         if let Some(cursor) = from.cursor.filter(|_| self.settings.start == ListStart::New) {
             state.started = true;
             // A cursor that names no time, `listed`, is a source whose ledger holds what its start skipped.

@@ -1360,9 +1360,6 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
         if !self.config.mode.keeps_ledger() {
             return Ok(());
         }
-        for item in from.removed {
-            self.ledger.remove(&item).map_err(IoError::transient)?;
-        }
         let added = from.added.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
         self.ledger.keep(added, |_| self.generation).map_err(IoError::transient)
     }

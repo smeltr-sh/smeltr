@@ -232,7 +232,7 @@ pub type CommitMap = HashMap<TopicPartition, i64>;
 /// What a single-worker source has delivered, in one of two shapes or both. A cursor is one position, for a source
 /// whose own protocol orders what it holds. A ledger names each item read, for one that does not: `added` replaces
 /// an item's entry, `removed` forgets an item the source no longer holds, and removals apply first. A change carries
-/// only what is new; a resume carries the whole.
+/// only what is new; a resume carries the whole, and so has nothing `removed`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
@@ -609,8 +609,8 @@ pub trait Source: Send {
         None
     }
 
-    /// Resume from what an earlier assigned worker delivered. Called once, before the first `poll_batch`, on a source
-    /// opened for an assignment. The default ignores it.
+    /// Resume from what an earlier assigned worker delivered, before the first `poll_batch`, on a source just opened. A
+    /// large ledger comes in parts, one call for each, and every part has the cursor. The default ignores it.
     fn resume(&mut self, _from: Progress) -> Result<(), IoError> {
         Ok(())
     }

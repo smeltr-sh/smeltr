@@ -19,7 +19,7 @@
 //! 3. The file needs no crash safety: what a ledger keeps goes to the leader as its owner's progress, and the next
 //!    owner rebuilds it from there. It is deleted when the ledger is dropped, and the folder it is in is emptied when
 //!    a worker's runtime starts. A write that fails rolls back.
-//! 4. Stamps and removals share one open transaction, so a listing or a poll is not a write per key. A keep, a settle
+//! 4. Stamps share one open transaction, so a listing or a poll is not a write per key. A keep, a settle
 //!    or a gone commits it first, and runs in a transaction of its own.
 //! 5. A gone takes at most [`GONE_AT_ONCE`] keys, and its owner hands them to the leader as progress, so the progress
 //!    waiting for the leader is bounded. A key last stamped before a generation is still gone at any later generation,
@@ -142,15 +142,7 @@ impl File {
         format!("the ledger file {}: {e}", self.path.0.display())
     }
 
-    /// Opens the transaction stamps and removals share, when it is not open (rule 4).
-    fn begin(&self) -> Result<(), String> {
-        match self.db.is_autocommit() {
-            true => self.db.execute_batch("BEGIN").map_err(|e| self.failed(&e)),
-            false => Ok(()),
-        }
-    }
-
-    /// Commits the transaction stamps and removals share, if it is open (rule 4).
+    /// Commits the transaction stamps share, if it is open (rule 4).
     fn commit(&self) -> Result<(), String> {
         match self.db.is_autocommit() {
             true => Ok(()),
@@ -198,7 +190,10 @@ impl Ledger {
         if stamped == generation.stored() {
             return Ok(Seen::Again);
         }
-        file.begin()?;
+        // The first stamp opens the transaction the next ones share (rule 4).
+        if file.db.is_autocommit() {
+            file.db.execute_batch("BEGIN").map_err(|e| file.failed(&e))?;
+        }
         file.db
             .prepare_cached("UPDATE ledger SET stamped = ?2 WHERE key = ?1")
             .and_then(|mut s| s.execute(params![key, generation.stored()]))
@@ -251,19 +246,6 @@ impl Ledger {
             Ok(gone)
         })();
         settled.map_err(|e| file.failed(&e))
-    }
-
-    /// Removes `key`'s entry, if it has one.
-    pub(crate) fn remove(&mut self, key: &str) -> Result<(), String> {
-        let Some(file) = &self.file else {
-            return Ok(());
-        };
-        file.begin()?;
-        file.db
-            .prepare_cached("DELETE FROM ledger WHERE key = ?1")
-            .and_then(|mut s| s.execute(params![key]))
-            .map(drop)
-            .map_err(|e| file.failed(&e))
     }
 
     /// Removes at most [`GONE_AT_ONCE`] keys last stamped before `generation`, and returns them (rule 5).
@@ -507,16 +489,6 @@ pub(crate) mod tests {
             Ok(Seen::Again),
             "keeping stamps it"
         );
-    }
-
-    #[test]
-    fn a_removed_key_is_new_again() {
-        let (mut ledger, _bank) = ledger("remove");
-        let first = Generation::default();
-        ledger.keep(pairs(&entries(1, "a")), |_| first).unwrap();
-        ledger.remove("key-0").unwrap();
-        ledger.remove("never kept").unwrap();
-        assert_eq!(ledger.stamp("key-0", "a", first.next()), Ok(Seen::New));
     }
 
     /// Rule 3: a dropped ledger's file is deleted, and clearing the folder removes what is left.
