@@ -702,15 +702,16 @@ fn series_since_on(
         "SELECT s.labels_json, p.bucket_ms, p.value FROM series s CROSS JOIN points p ON p.series_id = s.id \
          WHERE p.tier = ?1 AND s.metric = ?2 AND p.bucket_ms >= ?3 ORDER BY s.labels_json, p.bucket_ms",
     )?;
-    let rows = stmt.query_map(params![tier.code(), metric, since_ms], |r| {
-        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
-    })?;
+    let rows: Vec<(String, i64, f64)> = stmt
+        .query_map(params![tier.code(), metric, since_ms], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
 
     // Grouping by a linear scan rather than a map: the query is already ordered by `labels_json`, so each
     // subject's rows arrive together.
     let mut out: Vec<(String, SubjectPoints)> = Vec::new();
-    for row in rows {
-        let (subject_key, bucket_ms, value) = row?;
+    for (subject_key, bucket_ms, value) in rows {
         match out.last_mut() {
             Some((key, points)) if *key == subject_key => points.push((bucket_ms, value)),
             _ => out.push((subject_key, vec![(bucket_ms, value)])),
