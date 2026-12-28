@@ -60,8 +60,8 @@ const DOCS: &[&str] = &[
     r#"{}"#,
     r#"{"a": null, "s": "ab,c", "u": "", "xs": [0, -1], "fs": [1, 2.5], "o": {"q": "z", "r": {"k": 1}}}"#,
     r#"{"b": 10, "u": "Ab", "f": 3, "o": {}, "zz": null}"#,
-    r#"{"a": 2, "rec": {"x": 1, "w": "w", "in": {"x": 2, "w": [1]}}}"#,
-    r#"{"b": 3, "rec": {"in": 7, "w": null}}"#,
+    r#"{"a": 2, "rec": {"x": 1, "w": "w", "in": {"x": 2.5, "w": [1]}}}"#,
+    r#"{"b": 3, "rec": {"x": "07", "in": 7, "w": null}}"#,
     r#"{"rec": 7}"#,
 ];
 
@@ -321,6 +321,8 @@ enum S {
     Put(usize, Place, E),
     /// `$.rec.x = e`, a name of `RECORD_KEYS`.
     RecordKey(&'static [&'static str], E),
+    /// `$.rec.in = {x: e}`, the object a name of `RECORD_KEYS` two keys deep is in, written whole.
+    RecordObject(&'static [&'static str], E),
     /// `name = name op e`, or the same at a place under the name: what `name op= e`, `name++` and `name--` say.
     Update(usize, Option<Place>, BinOp, E),
     /// `Object.assign(name, e)`, or `Object.assign($, e)` with no name.
@@ -1652,6 +1654,7 @@ impl Gen {
                 }
                 // Never null: a null written by name in an `if` or a loop leaves a number the record has in the
                 // object's place, and one written by key takes it out.
+                2 => S::RecordObject(self.rng.pick(&RECORD_KEYS[2..]), E::Lit(self.rng.below(9).to_string())),
                 _ => S::RecordKey(self.rng.pick(RECORD_KEYS), E::Lit(self.rng.below(9).to_string())),
             });
         }
@@ -2034,7 +2037,7 @@ struct Style {
     as_code: bool,
     /// Each local that holds an open object declared so. Undeclared, the compiler tracks which keys it holds.
     declare_open: bool,
-    /// Each write under a record key by a computed key.
+    /// Each write under a record key by a computed key, and each object written under one as a parse.
     by_key: bool,
 }
 
@@ -2149,6 +2152,15 @@ impl Writer<'_> {
                     else_.iter().for_each(|s| self.stmt(s, out));
                     out.push_str("} ");
                 }
+            }
+            S::RecordObject(keys, e) if self.style.by_key => {
+                let (last, object) = keys.split_last().expect("a name has a key");
+                let e = self.expr(e);
+                out.push_str(&format!("$.{} = json(\"{{\\\"{last}\\\": {e}}}\"); ", object.join(".")));
+            }
+            S::RecordObject(keys, e) => {
+                let (last, object) = keys.split_last().expect("a name has a key");
+                out.push_str(&format!("$.{} = {{{last}: {}}}; ", object.join("."), self.expr(e)));
             }
             S::RecordKey(keys, e) if self.style.by_key => {
                 let t = self.temps;
@@ -2607,7 +2619,7 @@ fn each<'a>(stmts: &'a [S], f: &mut dyn FnMut(Node<'a>)) {
                 expr(e, f);
             }
             S::Update(_, None, _, e) | S::Merge(_, e) | S::Replace(e) | S::Typed(_, e) | S::Bare(e) => expr(e, f),
-            S::RecordKey(_, e) => expr(e, f),
+            S::RecordKey(_, e) | S::RecordObject(_, e) => expr(e, f),
             S::Delete(_) | S::Move(..) | S::Unroll(..) | S::Drop | S::Parse(_) | S::Lookup(_) => {}
         }
     }
@@ -2701,6 +2713,7 @@ const CONSTRUCTS: &[&str] = &[
     "index write",
     "key write in a loop",
     "write under a record key",
+    "write an object under a record key",
     "write two keys under a record key",
     "update",
     "compound",
@@ -2813,6 +2826,7 @@ fn covers(p: &Program) -> BTreeSet<String> {
                     DataType::Struct(..) => "key write in a loop".into(),
                     _ => "index write".into(),
                 },
+                Node::S(S::RecordObject(..)) => "write an object under a record key".into(),
                 Node::S(S::RecordKey(keys, _)) => match keys.len() {
                     2 => "write under a record key".into(),
                     _ => "write two keys under a record key".into(),

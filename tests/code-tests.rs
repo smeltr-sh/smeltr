@@ -7936,36 +7936,36 @@ fn a_first_write_in_a_construct_binds_the_name_at_the_top_level() {
     }
 }
 
-/// Where the record may hold a key of the name, a first write inside an `if` or a loop declares the name from that key,
-/// converted, before the construct: a row no write runs on keeps the key.
+/// Where the record may hold a key of the name, a first write inside an `if` or a loop declares the name a variant from
+/// that key, before the construct: a row no write runs on keeps the key as it arrived.
 #[test]
 fn a_first_write_in_a_construct_of_a_key_the_record_may_hold_keeps_the_key() {
     for (body, skipped, kept) in [
         (
             "if (flag) { a.b.c = 5; }",
             r#"{"flag":false,"a":{"b":{"c":"9"}}}"#,
-            json!({"a": {"b": {"c": 9}}}),
+            json!({"a": {"b": {"c": "9"}}}),
         ),
-        ("if (flag) { x = 5; }", r#"{"flag":false,"x":"3"}"#, json!({"x": 3})),
+        ("if (flag) { x = 5; }", r#"{"flag":false,"x":"3"}"#, json!({"x": "3"})),
         (
             "if (flag) { o = {key: 1}; }",
             r#"{"flag":false,"o":{"key":"2"}}"#,
-            json!({"o": {"key": 2}}),
+            json!({"o": {"key": "2"}}),
         ),
         (
             "for (let e of arr) { x = e; }",
             r#"{"arr":[],"x":"4"}"#,
-            json!({"x": 4}),
+            json!({"x": "4"}),
         ),
         (
             "for (let e of arr) { for (let f of arr) { x = f; } }",
             r#"{"arr":[],"x":"4"}"#,
-            json!({"x": 4}),
+            json!({"x": "4"}),
         ),
         (
             "for (let e of arr) { o[\"k\"] = e; }",
             r#"{"arr":[],"o":{"k":"6"}}"#,
-            json!({"o": {"k": 6}}),
+            json!({"o": {"k": "6"}}),
         ),
     ] {
         let plan = ok(vec![code(0, &json("flag: bool; arr: array<i64>;")), code(1, body)]);

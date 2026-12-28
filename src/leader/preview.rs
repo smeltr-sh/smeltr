@@ -1828,7 +1828,8 @@ mod tests {
 
     #[test]
     fn a_sort_order_is_suggested_by_the_records_that_hold_a_field_once_there_are_enough() {
-        let code = r#"if (n < 20) { host = `h${n % 4}`; } if (n < 19) { rare = `r${n}`; }"#;
+        let code = r#"if (n < 20) { host = `h${n % 4}`; } if (n < 19) { rare = `r${n}`; }
+            host: str = host; rare: str = rare;"#;
         assert_eq!(sort_suggested(40, code), ["host", "n"]);
     }
 
@@ -1865,7 +1866,8 @@ mod tests {
 
     #[test]
     fn bloom_filters_are_suggested_by_the_records_that_hold_a_field_once_there_are_enough() {
-        let code = r#"source.ip = `10.0.0.${n}`; if (n < 20) { user = `u${n}`; } if (n < 19) { rare = `r${n}`; }"#;
+        let code = r#"source.ip = `10.0.0.${n}`; if (n < 20) { user = `u${n}`; } if (n < 19) { rare = `r${n}`; }
+            user: str = user; rare: str = rare;"#;
         assert_eq!(filters_suggested(40, code), ["n", "source.ip", "user"]);
     }
 

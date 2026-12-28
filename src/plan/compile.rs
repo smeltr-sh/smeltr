@@ -8,7 +8,7 @@
 //! `Unroll` is a compile error inside a conditional: it changes how many rows there are, and a row the guard does not
 //! take has no element.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::core::batch::SLOT_LIVE;
 use crate::core::column::DataType;
@@ -3327,7 +3327,7 @@ impl Compiler<'_> {
     }
 
     /// The type of `name`, a field of `target`: what `ty`, the target's declared type, gives it, else what the tree
-    /// holds.
+    /// holds. A variant the tree holds takes a value of any type, so there is no type to return.
     fn held_type(&self, target: &str, name: &str, ty: Option<&DataType>) -> Option<DataType> {
         match ty {
             Some(ty) => tree::segments(tree::key_under(target, name))
@@ -3336,7 +3336,7 @@ impl Compiler<'_> {
                     _ => None,
                 })
                 .cloned(),
-            None => self.syms.lookup(name).map(|s| self.syms.type_of(s).clone()),
+            None => (self.syms.lookup(name).map(|s| self.syms.type_of(s).clone())).filter(|t| *t != DataType::Variant),
         }
     }
 
@@ -3883,7 +3883,7 @@ impl Compiler<'_> {
         let Pass::Compiling { found, .. } = &self.pass else {
             return;
         };
-        let ahead: Vec<_> = (found.iter())
+        let mut ahead: VecDeque<_> = (found.iter())
             .filter(|(n, _)| self.syms.node(n).is_none())
             .filter(|(n, _)| match self.syms.is_local(n) {
                 true => written.iter().any(|w| tree::overlaps(w, n)),
@@ -3894,7 +3894,7 @@ impl Compiler<'_> {
         // The fields declared null ahead of the construct, which a read reaches until a write there removes it from
         // this list.
         let mut null_ahead = Vec::new();
-        for (name, first) in ahead {
+        while let Some((name, first)) = ahead.pop_front() {
             // A value with no type binds nothing (Language): the write itself says so. Where the record may
             // hold a key of the name, the rows no write runs on keep it, so the name binds, as a variant. Outside a
             // loop, a new key of a local is not declared ahead, so a copy of the local made before the write does not have
@@ -3911,22 +3911,26 @@ impl Compiler<'_> {
                     format!("`{name}` is declared twice in one `if` or loop; a type is stated once"),
                 );
             }
-            let span = Span::default();
-            let ty = match first.declared > 1 || holds_null(&first.ty) {
-                true => DataType::Variant,
-                false => first.ty,
-            };
             if let Pass::Compiling { declared, .. } = &mut self.pass {
                 declared.push(name.clone());
             }
-            // A name written only by key or by a parse, so with no named field, is opened, as a write by name opens it,
-            // and is not converted to an object here. So a row on which no write runs keeps its number or text.
-            if keyed && first.declared == 0 && ty == DataType::Struct(Vec::new(), true) {
-                self.open_path(&Place::Unclaimed(name).to_string(), here.id);
-                continue;
-            }
+            let ty = match (first.ty, first.declared) {
+                // An object is opened, as a write by name opens it, and each field it is written with is declared.
+                (DataType::Struct(fields, _), 0) if keyed => {
+                    self.open_path(&Place::Unclaimed(name.clone()).to_string(), here.id);
+                    for (key, ty) in fields.into_iter().rev() {
+                        ahead.push_front((tree::join(&name, &tree::spell(&key)), FirstWrite { ty, declared: 0 }));
+                    }
+                    continue;
+                }
+                // The rows no write runs on keep their value, whatever its type.
+                (_, 0) if keyed => DataType::Variant,
+                (ty, 0 | 1) => ty,
+                _ => DataType::Variant,
+            };
+            let span = Span::default();
             // Where the record may hold a key of the name, a row no write runs on keeps it: the name is declared from
-            // the key, `name: T = name`, which converts it.
+            // the key, `name: T = name`, which converts it to the type the construct states.
             let prior = match self.record_key(&name, span) {
                 Some(_) => ExprKind::Field(name.clone()),
                 None => ExprKind::Literal(Value::Null),
