@@ -257,6 +257,10 @@
             "prs": [2150]
           },
           {
+            "text": "Amazon S3 and Google Cloud Storage sources that read by listing have a new `listConnections` setting, which can list a very large bucket faster.",
+            "prs": [2197]
+          },
+          {
             "text": "PostgreSQL and MySQL sources now read up to 100,000 rows a poll by default. Before, it was 5,000.",
             "prs": [1708]
           },

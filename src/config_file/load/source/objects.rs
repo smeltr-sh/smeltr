@@ -1,5 +1,5 @@
 use super::super::clouds::{
-    AccessDto, AnnouncedDto, BucketDto, ContainerDto, PubSubDto, QueueDto, SqsDto, StorageQueueDto, StoreNameDto,
+    AccessDto, AnnouncedDto, ContainerDto, ListedBucketDto, PubSubDto, QueueDto, SqsDto, StorageQueueDto, StoreNameDto,
     check_store_name,
 };
 use super::super::shared::*;
@@ -30,8 +30,8 @@ pub struct ObjectSourceDto<Store, Access, Queue> {
     unknown: NoUnknownKeys,
 }
 
-pub type S3ListSourceDto = ObjectSourceDto<BucketDto, S3AccessDto, ListingDto>;
-pub type GcsListSourceDto = ObjectSourceDto<BucketDto, GcsAccessDto, ListingDto>;
+pub type S3ListSourceDto = ObjectSourceDto<ListedBucketDto, S3AccessDto, ListingDto>;
+pub type GcsListSourceDto = ObjectSourceDto<ListedBucketDto, GcsAccessDto, ListingDto>;
 pub type AzureBlobListSourceDto = ObjectSourceDto<ContainerDto, AzureAccessDto, ListingDto>;
 pub type S3SqsSourceDto = ObjectSourceDto<AnnouncedDto, S3AccessDto, SqsDto>;
 pub type GcsPubSubSourceDto = ObjectSourceDto<AnnouncedDto, GcsAccessDto, PubSubDto>;
@@ -115,7 +115,7 @@ impl<Store, Access: AccessDto, Queue: QueueDto<Store, Access>> SourceSpec for Ob
 
 /// A listing of one store. A listed object is not hidden from other workers, so it takes the visibility timeout the
 /// queue kinds default to.
-impl<Access: AccessDto> QueueDto<Access::Store, Access> for ListingDto {
+impl<Store: StoreNameDto, Access: AccessDto> QueueDto<Store, Access> for ListingDto {
     // Nothing divides a listing across a group.
     const SINGLE_WORKER: bool = true;
 
@@ -123,13 +123,20 @@ impl<Access: AccessDto> QueueDto<Access::Store, Access> for ListingDto {
         Access::LIST_META
     }
 
-    fn check(&self, store: &Access::Store, what: &str, errors: &mut ItemErrors<'_>) {
-        check_store_name::<Access>(store, what, errors);
+    fn check(&self, store: &Store, what: &str, errors: &mut ItemErrors<'_>) {
+        check_store_name::<Access>(store.name(), what, errors);
         check_listing(self, what, errors);
+        let connections = store.connections().0;
+        if !(1..=ListConnections::MAX).contains(&connections) {
+            errors.at("listConnections").push(format!(
+                "{what} sets `list connections` to {connections}; it must be from 1 to {}",
+                ListConnections::MAX
+            ));
+        }
     }
 
-    fn queue(&self, store: &Access::Store, access: &Access) -> ObjectQueue {
-        to_list(access.place(store.name()), self)
+    fn queue(&self, store: &Store, access: &Access) -> ObjectQueue {
+        to_list(access.place(store.name()), self, store.connections())
     }
 
     fn url(&self) -> Option<(&'static str, &str)> {

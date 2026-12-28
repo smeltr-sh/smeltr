@@ -36,7 +36,7 @@ impl<Access: AccessDto> DestinationSpec for ObjectDestinationDto<Access::Store, 
         let urls = self.urls();
         check_objects(&d.id, &self.objects, urls[0].1, &self.tls, errors);
         check_storage_class(&d.id, &self.cloud, Access::STORAGE_CLASSES, errors);
-        check_store_name::<Access>(&self.store, &what, errors);
+        check_store_name::<Access>(self.store.name(), &what, errors);
         self.access.check(&what, errors);
         self.encryption.check(&what, errors);
     }

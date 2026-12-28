@@ -1515,6 +1515,8 @@ pub enum ObjectQueue {
         start: ListStart,
         after_commit: AfterCommit,
         read_when: ReadWhen,
+        /// How many ranges of the keys are listed at once.
+        connections: usize,
     },
     /// Event Grid's `BlobCreated` events on an Azure Storage queue, from whichever container of `access`'s account
     /// each names.

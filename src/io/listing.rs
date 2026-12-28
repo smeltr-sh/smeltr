@@ -20,8 +20,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use futures_util::StreamExt;
-use futures_util::stream::BoxStream;
+use futures_util::stream::{self, BoxStream};
+use futures_util::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
@@ -51,6 +51,15 @@ const CHANGES_AT_ONCE: usize = 16;
 /// many keys keep changing, a key listed after them is not read.
 const UNCHANGED_WAITING: usize = 10_000;
 
+/// A listing marks one key in this many. The next listing is split at the marks. It is as many keys as a page has.
+const MARK_EVERY: usize = 1000;
+
+/// The fewest marks a range spans, so that few of the pages read run past the end of their range.
+const MARKS_PER_RANGE: usize = 10;
+
+/// How many ranges a listing has for each connection, so that one slow range holds up little of it.
+const RANGES_PER_CONNECTION: usize = 8;
+
 /// The objects under a prefix of one bucket, as a [`Queue`]. A message's handle is its object's key.
 pub struct Listing {
     store: Arc<dyn ObjectStore>,
@@ -78,6 +87,9 @@ pub struct Settings {
     pub start: ListStart,
     pub after_commit: AfterCommit,
     pub read_when: ReadWhen,
+    /// How many ranges of the keys are listed at once. More than one needs a store that lists in the order of the
+    /// keys' bytes and starts at any key.
+    pub connections: usize,
 }
 
 #[derive(Default)]
@@ -105,6 +117,11 @@ struct State {
     /// The last listing started.
     generation: Generation,
     last_listing: Option<Instant>,
+    /// The total number of keys that all listings so far have found.
+    listed: usize,
+    /// One key in [`MARK_EVERY`] of the last listing, or of the ledger the source resumed from. The next listing is
+    /// split at them.
+    marks: Vec<Path>,
     /// The source has started listing, on this worker or one before it, so its start is fixed.
     started: bool,
     /// From a start from new, when the source started: an object last modified before it is not read.
@@ -318,6 +335,56 @@ impl Listing {
         }
     }
 
+    /// Lists every key, in ranges split at `marks`, [`Settings::connections`] ranges at a time.
+    fn pages(&self, mut marks: Vec<Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let connections = self.settings.connections;
+        marks.sort_unstable();
+        let span = (marks.len() / (connections * RANGES_PER_CONNECTION)).max(MARKS_PER_RANGE);
+        let ends: Vec<Path> = marks.into_iter().step_by(span).skip(1).collect();
+        if connections == 1 || ends.is_empty() {
+            return self.store.list(self.listed_under.as_ref());
+        }
+        let starts = std::iter::once(None).chain(ends.iter().map(Some));
+        let ranges: Vec<_> = (starts.zip(ends.iter().cloned().map(Some).chain([None])))
+            .map(|(start, end)| {
+                let keys = match start {
+                    Some(start) => self.store.list_with_offset(self.listed_under.as_ref(), start),
+                    None => self.store.list(self.listed_under.as_ref()),
+                };
+                keys.take_while(move |listed| {
+                    let past = matches!((listed, &end), (Ok(meta), Some(end)) if meta.location > *end);
+                    std::future::ready(!past)
+                })
+            })
+            .collect();
+        let (found, mut listed) = tokio::sync::mpsc::channel(MARK_EVERY);
+        // A task of its own, because a listing pauses while its objects are read, and a request must not pause with its
+        // answer half read.
+        let walk = self
+            .runtime
+            .spawn(
+                stream::iter(ranges.into_iter().map(Ok)).try_for_each_concurrent(connections, move |mut keys| {
+                    let found = found.clone();
+                    async move {
+                        while let Some(listed) = keys.next().await {
+                            found.send(listed).await?;
+                        }
+                        Ok::<_, tokio::sync::mpsc::error::SendError<_>>(())
+                    }
+                }),
+            );
+        // A walk that panicked listed only part of the keys, so the listing fails.
+        let failed = stream::once(walk).filter_map(|walked| {
+            std::future::ready(walked.err().map(|e| {
+                Err(object_store::Error::Generic {
+                    store: "listing",
+                    source: Box::new(e),
+                })
+            }))
+        });
+        stream::poll_fn(move |cx| listed.poll_recv(cx)).chain(failed).boxed()
+    }
+
     /// Walks the listing under way, or starts one, until it has found `max` objects to read. Marks each ledger key
     /// found as seen and finds what is new or changed, so it holds at most a page ahead of what is read. A first
     /// listing that starts from [`ListStart::New`] walks to the end. Answers whether the listing goes on; only one that
@@ -345,7 +412,8 @@ impl Listing {
                 state.last_listing = Some(Instant::now());
                 state.found.clear();
                 state.empty.clear();
-                self.store.list(self.listed_under.as_ref())
+                let marks = std::mem::take(&mut state.marks);
+                self.pages(marks)
             });
             (pages, state.generation)
         };
@@ -392,7 +460,14 @@ impl Listing {
     /// Err says why the ledger could not be read.
     fn saw(&self, generation: Generation, meta: &ObjectMeta) -> Result<(), String> {
         let key = meta.location.as_ref();
-        let since = self.state().since;
+        let since = {
+            let mut state = self.state();
+            state.listed += 1;
+            if state.listed.is_multiple_of(MARK_EVERY) {
+                state.marks.push(meta.location.clone());
+            }
+            state.since
+        };
         if !key.starts_with(&self.prefix) || since.is_some_and(|since| before(meta.last_modified.into(), since)) {
             return Ok(());
         }
@@ -698,6 +773,8 @@ impl Queue for Listing {
     }
 
     fn resume(&self, from: Progress) -> Result<(), IoError> {
+        let marks = (from.added.iter().step_by(MARK_EVERY)).filter_map(|kept| Path::parse(&kept.item).ok());
+        self.state().marks.extend(marks);
         let added: HashMap<String, String> = (from.added.into_iter())
             .map(|LedgerEntry { item, entry }| (item, stored_version(entry)))
             .collect();
@@ -751,6 +828,7 @@ mod tests {
             start,
             after_commit,
             read_when: ReadWhen::Immediately,
+            connections: 1,
         }
     }
 
@@ -945,6 +1023,90 @@ mod tests {
         let failed = listing.receive(100, Duration::ZERO, HOUR).unwrap_err();
         assert!(failed.message.contains("no answer"), "{}", failed.message);
         assert_eq!(listing.take_progress(), None);
+    }
+
+    /// Over the keys `in/00000` on and two outside the prefix, listed over `connections`.
+    fn many(s: &Setup, keys: usize, connections: usize) -> Listing {
+        s.put("before", "0");
+        s.put("on", "0");
+        for at in 0..keys {
+            s.put(&format!("in/{at:05}"), "1");
+        }
+        let mut listing = s.listing("in/", ListStart::Everything, AfterCommit::Keep);
+        listing.settings.connections = connections;
+        listing
+    }
+
+    #[test]
+    fn a_listing_in_ranges_lists_every_key_once() {
+        const KEYS: usize = 3000;
+        let s = Setup::new();
+        let listing = many(&s, KEYS, 4);
+        let every = |step: usize| (0..KEYS).step_by(step).map(|at| format!("in/{at:05}"));
+        for marks in [
+            Vec::new(),
+            every(100).collect(),
+            every(100).rev().collect(),
+            every(1).collect(),
+            // No key is at a mark, and some marks are past every key.
+            every(50).map(|key| format!("{key}-gone")).collect(),
+            (0..100).map(|at| format!("later/{at}")).collect(),
+        ] {
+            let marks = marks.iter().map(|key| Path::parse(key).unwrap()).collect();
+            let listed = listing.pages(marks).map(|meta| meta.unwrap().location.to_string());
+            let mut listed: Vec<String> = s.runtime.block_on(listed.collect());
+            listed.sort_unstable();
+            assert!(listed.iter().cloned().eq(every(1)), "{} keys", listed.len());
+        }
+    }
+
+    #[test]
+    fn a_listing_is_split_at_the_keys_the_last_one_or_the_ledger_marked() {
+        const KEYS: usize = 25 * MARK_EVERY;
+        let s = Setup::new();
+        let first = many(&s, KEYS, 4);
+        let found = first.receive(KEYS, Duration::ZERO, HOUR).unwrap();
+        assert_eq!(found.len(), KEYS);
+        assert_eq!(first.state().marks.len(), 25);
+        for message in &found {
+            assert!(!first.record(&message.handle));
+        }
+        let progress = first.take_progress().unwrap();
+        assert!(receive(&first).is_empty(), "the end of the first listing");
+
+        let mut next = s.listing("in/", ListStart::Everything, AfterCommit::Keep);
+        next.settings.connections = 4;
+        next.resume(progress).unwrap();
+        assert_eq!(next.state().marks.len(), 25);
+        for listing in [&first, &next] {
+            s.put("in/12345", "changed");
+            s.put("in/99999", "new");
+            assert_eq!(receive(listing), ["in/12345", "in/99999"]);
+            // Every key was seen, so none is gone.
+            assert!(receive(listing).is_empty());
+            assert_eq!(listing.take_progress(), None);
+            s.remove("in/99999");
+        }
+        s.remove("in/20000");
+        assert!(receive(&first).is_empty());
+        assert_eq!(first.take_progress().unwrap().removed, ["in/20000"]);
+    }
+
+    #[test]
+    fn a_listing_whose_walk_ends_early_fails() {
+        let s = Setup::new();
+        let listing = many(&s, 3000, 4);
+        let marks = (0..3000).step_by(100).map(|at| Path::from(format!("in/{at:05}")));
+        let mut pages = listing.pages(marks.collect());
+        // Its runtime ends with the walk under way, as a panic would end it.
+        let Setup { store: _, runtime } = s;
+        runtime.block_on(pages.next()).unwrap().unwrap();
+        drop(listing);
+        Arc::try_unwrap(runtime).unwrap().shutdown_background();
+        let last = crate::io::objects::runtime()
+            .unwrap()
+            .block_on(pages.collect::<Vec<_>>());
+        assert!(last.last().unwrap().is_err());
     }
 
     #[test]

@@ -916,6 +916,7 @@ fn listing_source(
             start: smeltr::io::settings::ListStart::Everything,
             read_when,
             after_commit,
+            connections: 1,
         },
         Duration::from_secs(30),
     );

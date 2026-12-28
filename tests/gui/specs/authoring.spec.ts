@@ -4506,6 +4506,7 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await expect(dialog.getByRole('combobox', { name: /^read when/ })).toHaveValue('immediately');
   await dialog.getByRole('combobox', { name: /^read when/ }).selectOption('settled');
+  await dialog.getByRole('spinbutton', { name: /^list connections/ }).fill('16');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await saveAndWait(admin);
@@ -4520,6 +4521,7 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
       afterCommit: 'move',
       movePrefix: 'done/',
       readWhen: 'settled',
+      listConnections: 16,
     },
   ]);
 
