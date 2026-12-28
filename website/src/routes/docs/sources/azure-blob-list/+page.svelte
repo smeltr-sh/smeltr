@@ -136,7 +136,7 @@
       >
     </dt>
     <dd>
-      If the blobs may be read later, raise <code>pollIntervalSecs</code>.
+      If a delay is acceptable, increase <code>pollIntervalSecs</code>.
       <a href="/docs/sources/azure-blob-queue">Azure Blob Storage via Storage Queue</a> does not list
       the container.
     </dd>

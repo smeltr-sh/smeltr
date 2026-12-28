@@ -433,15 +433,16 @@ impl Listing {
         let walked = self.runtime.block_on(async {
             let mut since = Instant::now();
             loop {
-                self.walked(since.elapsed());
-                since = Instant::now();
                 if self.state().stopping {
                     return Err("the source is closing".to_string());
                 }
                 if self.state().found.len() >= max {
                     return Ok(true);
                 }
-                match tokio::time::timeout(self.page_timeout, pages.next()).await {
+                let listed = tokio::time::timeout(self.page_timeout, pages.next()).await;
+                self.walked(since.elapsed());
+                since = Instant::now();
+                match listed {
                     Err(_) => return Err(format!("no answer within {:?}", self.page_timeout)),
                     Ok(None) => return Ok(false),
                     Ok(Some(Err(e))) => return Err(listing_failed(&e)),
@@ -482,7 +483,7 @@ impl Listing {
         }
         if state.slow.as_mut().is_some_and(|slow| slow.due()) {
             tracing::warn!(name: "listing_slow", target: "sources", bucket = %self.bucket, prefix = %self.prefix,
-                "listing takes longer than the source's poll interval, so new objects or files are read late; for S3 or GCS, raise list connections");
+                "listing takes longer than the source's poll interval, so new objects or files are read late; for S3 or GCS, increase `listConnections`");
         }
     }
 
@@ -1808,6 +1809,17 @@ mod tests {
         );
         assert_eq!(slow_warnings(|| while listing.pull(100).unwrap() {}), 0);
         assert_eq!(listing.state().slow, None);
+    }
+
+    #[test]
+    fn a_listing_slow_only_after_its_last_object_is_warned_of() {
+        const POLL_INTERVAL: Duration = Duration::from_millis(50);
+        let s = Setup::new();
+        let mut listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
+        listing.settings.poll_interval = POLL_INTERVAL;
+        let end = stream::once(async { tokio::time::sleep(POLL_INTERVAL * 2).await });
+        listing.state().pages = Some(end.filter_map(|()| std::future::ready(None)).boxed());
+        assert_eq!(slow_warnings(|| assert!(!listing.pull(100).unwrap())), 1);
     }
 
     #[test]

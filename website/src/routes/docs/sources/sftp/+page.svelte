@@ -142,7 +142,7 @@
       >
     </dt>
     <dd>
-      If the files may be read later, raise <code>pollIntervalSecs</code>.
+      If a delay is acceptable, increase <code>pollIntervalSecs</code>.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>Check that at least one worker in the group is running and can reach the leader.</dd>

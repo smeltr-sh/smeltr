@@ -117,7 +117,7 @@
       >
     </dt>
     <dd>
-      Raise <code>listConnections</code>. If the objects may be read later, raise
+      Raise <code>listConnections</code>. If a delay is acceptable, increase
       <code>pollIntervalSecs</code>
       instead.
       <a href="/docs/sources/gcs-pubsub">Google Cloud Storage via Pub/Sub</a> does not list the bucket.

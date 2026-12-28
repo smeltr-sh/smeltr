@@ -109,7 +109,7 @@
       >
     </dt>
     <dd>
-      Raise <code>listConnections</code>. If the objects may be read later, raise
+      Raise <code>listConnections</code>. If a delay is acceptable, increase
       <code>pollIntervalSecs</code>
       instead. <a href="/docs/sources/s3-sqs">Amazon S3 via SQS</a> does not list the bucket.
     </dd>
