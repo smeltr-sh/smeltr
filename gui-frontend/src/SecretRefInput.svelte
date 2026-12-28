@@ -117,7 +117,7 @@
     onpick={choose}
     repicks
     label="{label} source"
-    empty="No secrets yet. An administrator must add them."
+    empty="No secrets yet. Ask an administrator to add one."
   />
   {#if isLeaderStored(value)}
     <span class="at mono">v{value.version}</span>
