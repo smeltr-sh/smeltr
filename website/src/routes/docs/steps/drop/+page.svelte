@@ -64,7 +64,9 @@
   </p>
   <p>
     Moving a Drop step ahead of an <a href="/docs/steps/eval">Eval step</a> saves little time,
-    unless the Eval step calls a <a href="/docs/code-reference#parse">parse function</a>.
+    unless the Eval step calls a <a href="/docs/code-reference#parse">parse function</a>,
+    <a href="/docs/code-reference#parse-lookup"><code>lookup</code></a>, <code>map</code> or
+    <code>filter</code>.
   </p>
 
   <h2 id="see-also">See also</h2>

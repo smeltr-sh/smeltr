@@ -180,7 +180,9 @@
     </li>
     <li>
       <strong
-        >Put a loop or a <a href="/docs/code-reference#parse">parse function</a> inside an
+        >Put a loop, or a call to a <a href="/docs/code-reference#parse">parse function</a>,
+        <a href="/docs/code-reference#parse-lookup"><code>lookup</code></a>, <code>map</code> or
+        <code>filter</code>, inside an
         <code>if</code> when only some records need it.</strong
       >
       It runs only on the records that reach it. An <code>if</code> around any other assignment saves
