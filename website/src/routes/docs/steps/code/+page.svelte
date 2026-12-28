@@ -179,9 +179,12 @@
       with the array.
     </li>
     <li>
-      <strong>Put a loop inside an <code>if</code> when only some records need it.</strong> The loop
-      runs only on the records that reach it. An <code>if</code> around a plain assignment saves little
-      time.
+      <strong
+        >Put a loop or a <a href="/docs/code-reference#parse">parse function</a> inside an
+        <code>if</code> when only some records need it.</strong
+      >
+      It runs only on the records that reach it. An <code>if</code> around any other assignment saves
+      little time.
     </li>
   </ul>
 

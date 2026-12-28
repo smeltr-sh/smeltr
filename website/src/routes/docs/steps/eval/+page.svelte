@@ -80,8 +80,12 @@
   <h2 id="performance">Performance tips</h2>
   <ul>
     <li>
-      <strong>Use a filter to choose which records change, not to save time.</strong> Smeltr computes
-      an expression for many records at once, including records the filter skips.
+      <strong
+        >Use a filter to choose which records change, not to save time, unless the step calls a <a
+          href="/docs/code-reference#parse">parse function</a
+        >.</strong
+      > A parse function reads only the records the filter selects. Smeltr computes other expressions
+      for many records at once, including records the filter skips.
     </li>
     <li>
       <strong>Group assignments in the way that is easiest to read.</strong> Ten assignments take about

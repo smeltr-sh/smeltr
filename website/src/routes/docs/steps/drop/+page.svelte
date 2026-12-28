@@ -63,7 +63,8 @@
     most time. For example, a condition that reads only <code>_raw</code> can go before the Parser step.
   </p>
   <p>
-    Moving a Drop step ahead of an <a href="/docs/steps/eval">Eval step</a> saves little time.
+    Moving a Drop step ahead of an <a href="/docs/steps/eval">Eval step</a> saves little time,
+    unless the Eval step calls a <a href="/docs/code-reference#parse">parse function</a>.
   </p>
 
   <h2 id="see-also">See also</h2>

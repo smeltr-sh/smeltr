@@ -83,8 +83,9 @@
     a branch reads only the records on that branch, so it takes less time.
   </p>
   <p>
-    Moving an <a href="/docs/steps/eval">Eval step</a> into a branch saves little time. Smeltr computes
-    its expressions for many records at once, including records on the other branch.
+    Moving an <a href="/docs/steps/eval">Eval step</a> into a branch saves little time, unless it
+    calls a <a href="/docs/code-reference#parse">parse function</a>. Smeltr computes other
+    expressions for many records at once, including records on the other branch.
   </p>
 
   <h2 id="see-also">See also</h2>

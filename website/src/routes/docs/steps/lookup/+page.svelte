@@ -228,13 +228,12 @@
       >
       In a table of 300 patterns, they can make the step many times slower than
       <code>.*</code>
-      does. If you replace one with <code>.*</code>, the pattern can match more text, so run it on a
-      sample before you deploy.
+      does. If you replace one with <code>.*</code>, the pattern can match more text.
     </li>
     <li>
       <strong>Avoid <code>.*</code> in the patterns of a large <code>regex</code> table.</strong> In
-      a table of a thousand patterns, it can make the step many times slower. A pattern that begins
-      or ends with <code>.*</code> matches the same values without it.
+      a table of a thousand patterns, it can make the step several times slower. A pattern that
+      begins or ends with <code>.*</code> matches the same values without it.
     </li>
     <li>
       <strong
@@ -243,6 +242,12 @@
       > The step then takes less time on a large table.
     </li>
   </ul>
+  <p>
+    Run a sample after you change a pattern, before you deploy. When several patterns match a value, <code
+      >best</code
+    > uses the row with the longest pattern, so a longer or shorter pattern can change which row that
+    is.
+  </p>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
