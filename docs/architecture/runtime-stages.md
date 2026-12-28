@@ -347,9 +347,11 @@ queues, so a source never stops a queue from draining.
   initial senders before extra ones, so unneeded extra senders go idle.
 - Pacing keeps each queue to its share of its bank, so a busy destination
   takes what idle ones leave.
-- A record that does not fit beside the extra senders claims its room. While
-  the claim waits, extra senders end after their current request, and no other
-  queue borrows from the bank. A destination that is down makes no claim.
+- A record that does not fit in its queue's share beside the extra senders
+  claims its room. While the claim waits, extra senders end after their current
+  request, and no other queue borrows from the bank. A destination that is down
+  makes no claim. Neither does a record that needs its queue's reserve as well as
+  all that may be borrowed.
 - A delivery unit too large for its account goes in parts that fit. A record
   too large alone meets the `Unprocessable` answer. A refused record too large
   alone for its DLQ is lost, logged and counted.

@@ -4330,6 +4330,36 @@ fn a_batch_handed_over_in_parts_waits_for_room_for_its_next_part() {
     );
 }
 
+/// The room that a part waited for is that part's, even once the whole batch could fit beside the extra senders. The
+/// whole batch would wait for more room than the part got.
+#[test]
+fn a_part_of_a_batch_uses_the_room_it_waited_for() {
+    let row = unit_bytes(&["a"]);
+    let account = MemoryBank::new(2 * row).open(0);
+    let senders = account.try_take(row).unwrap().expect("room for the senders");
+    let _others = account.try_take(row).unwrap().expect("room for other records");
+    let held = Arc::new(AtomicUsize::new(row));
+    let dest = AsyncDestination::new();
+    let stage = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(WithSenders(dest.clone(), held.clone())),
+        Duration::from_secs(5),
+        2 * row,
+        account,
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    let src = FakeSource::new([record("a", 0, 0), record("b", 1, 0)]);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    w.add_destination(Target::of(DestId::new(0), stage));
+    turn(&mut w).unwrap();
+    assert_eq!(dest.sent(), 0, "the first part waits");
+
+    held.store(0, Ordering::Relaxed);
+    drop(senders);
+    settle_until(&mut w, "the first part to be sent", || dest.sent() == 1);
+}
+
 /// The bytes the one delivery unit a batch of `raws` makes through a plain route holds: what a queue that holds exactly
 /// one is sized to.
 fn unit_bytes(raws: &[&str]) -> usize {

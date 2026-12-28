@@ -393,15 +393,14 @@ impl Transform {
             // parts, for the first part.
             let mut taken = room.take().filter(|_| at == 0);
             // The rows past the part handed over now, where they go in parts.
-            let mut rest: Vec<OwnedRecord> = Vec::new();
+            let mut rest = taken.as_ref().map_or(Vec::new(), |r| these.split_off(r.rows));
             let mut claim = None;
             if these.is_empty() {
                 continue;
             }
             crate::io::own_sources(&mut these);
             loop {
-                let bytes = crate::io::held_bytes(&these);
-                let room = match taken.take_if(|r| r.bytes == bytes) {
+                let room = match taken.take() {
                     Some(r) => Ok(Some(r.grant)),
                     None => self.destinations[i].destination.try_take(&these, &mut claim),
                 };
@@ -414,11 +413,10 @@ impl Transform {
                     Ok(None) => {
                         let part = these.len();
                         these.append(&mut rest);
-                        // The room this part needs, not the rest's too: that could be more than the destination ever
-                        // holds, and the wait would end at once.
+                        // It waits for the room this part needs, not for the rest's too: together they could be more
+                        // than the destination could ever take, and the wait would end at once.
                         let waiting = Waiting {
                             dest: dest_id,
-                            bytes,
                             rows: part,
                             since: waiting_since.unwrap_or_else(std::time::Instant::now),
                             stall_after,

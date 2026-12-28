@@ -305,7 +305,7 @@ impl Queue {
         // Several rows are split to fit beside the senders. One row cannot be split, so it claims its room, and the
         // extra senders end for it.
         let largest = account.largest();
-        let beside = largest.saturating_sub(self.senders_held());
+        let beside = self.share();
         let most = if rows.len() > 1 { beside } else { largest };
         if charged > most {
             return Err(TooLarge { bytes: charged, most });
@@ -331,8 +331,11 @@ impl Queue {
             return taken;
         }
         self.denied.store(true, Ordering::Relaxed);
-        // While the destination is down, no sender ends soon, and a claim would only keep others from borrowing.
-        if self.is_down() || (waiting.is_none() && charged <= beside) {
+        // While the destination is down, no sender ends soon, and a claim would only keep others from borrowing. A
+        // claim for a row that needs the reserve too would do the same: the queue's other rows keep using the reserve,
+        // so the claim may never be served.
+        let borrowable = largest - account.reserve();
+        if self.is_down() || charged > borrowable || (waiting.is_none() && charged <= beside) {
             return Ok(None);
         }
         let mut waiting = waiting.unwrap_or_else(|| account.claim());
@@ -1392,7 +1395,7 @@ mod tests {
         vec![OwnedRecord::default(); count]
     }
 
-    /// One row with as many bytes as `count` of `rows`.
+    /// One row with at least as many bytes as `count` of `rows`, and at most a quarter more.
     fn large_row(count: usize) -> [OwnedRecord; 1] {
         [OwnedRecord {
             value: vec![0; (count - 1) * ROW],
@@ -1904,7 +1907,6 @@ mod tests {
         assert!(matches!(queue.try_take(&rows, &mut claim), Ok(None)), "no room");
         let waiting = Waiting {
             dest: DestId::new(0),
-            bytes: crate::io::held_bytes(&rows),
             rows: rows.len(),
             since: Instant::now(),
             stall_after: STALL_AFTER,
@@ -1926,17 +1928,20 @@ mod tests {
         }
     }
 
-    /// Two transform threads each park a batch of one source. The one parked last asks for room first, so the claim of
-    /// the one behind it does not keep it waiting.
+    /// Another transform thread parks a batch in front of one with a claim. Only the first batch asks for room, so the
+    /// claim ends, and the row behind asks for its room again after it.
     #[test]
     fn a_batch_parked_in_front_of_a_large_row_goes_first_and_the_row_after_it() {
-        let account = bank(20).open(0);
+        let bank = bank(20);
+        let (account, neighbor) = (bank.open(0), queue(100, &bank, 0));
         let sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
         let held = Arc::new(AtomicUsize::new(6 * ROW));
         let queue = opened(100, account, Box::new(Senders(held.clone())));
         let lane = lane();
         park(&lane, &queue, 1, large_row(15).to_vec());
+        assert!(!room(&neighbor, 1), "its claim waits");
         park(&lane, &queue, 2, rows(2));
+        assert!(room(&neighbor, 1), "its claim ended");
         drop(sender);
         held.store(0, Ordering::Relaxed);
         assert_eq!(handed_over(&lane, &queue), Some(2));
@@ -1944,18 +1949,33 @@ mod tests {
         assert_eq!(handed_over(&lane, &queue), None, "both are handed over");
     }
 
-    /// A lane with a held batch in front asks for no room, so the large row behind that batch has no claim.
+    /// Other queues that borrow leave this one its share, so its rows must fit in what the extra senders leave of that.
     #[test]
-    fn a_large_row_behind_a_held_batch_lets_others_borrow() {
+    fn rows_that_do_not_fit_beside_the_senders_in_the_queues_share_are_split_or_claim_their_room() {
+        let mut claim = None;
         let bank = bank(20);
         let (account, neighbor) = (bank.open(0), queue(100, &bank, 0));
         let _sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
         let queue = opened(100, account, Box::new(Senders(Arc::new(AtomicUsize::new(6 * ROW)))));
-        let lane = lane();
-        park(&lane, &queue, 1, large_row(15).to_vec());
-        assert!(!room(&neighbor, 1), "its claim waits");
-        lane.park_held(2, Vec::new(), Vec::new(), None);
-        assert!(room(&neighbor, 1));
+        let _borrowed = neighbor.try_take(&rows(1), &mut None).unwrap().expect("there is room");
+        assert!(queue.try_take(&rows(5), &mut None).is_err(), "4 of its 10 are left");
+        assert!(
+            matches!(queue.try_take(&large_row(5), &mut claim), Ok(Some(_))),
+            "its claim takes it past the share"
+        );
+    }
+
+    /// A row that needs its queue's reserve as well as all that may be borrowed makes no claim: the queue's other rows
+    /// go on through the reserve, so the claim could keep every other queue from borrowing for good.
+    #[test]
+    fn a_row_that_needs_the_reserve_has_no_claim() {
+        let mut claim = None;
+        let bank = bank(4 + 16);
+        let (account, neighbor) = (bank.open(4 * ROW), queue(100, &bank, 0));
+        let _sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
+        let queue = opened(100, account, Box::new(Senders(Arc::new(AtomicUsize::new(6 * ROW)))));
+        assert!(matches!(queue.try_take(&large_row(14), &mut claim), Ok(None)));
+        assert!(claim.is_none() && room(&neighbor, 1));
     }
 
     #[test]

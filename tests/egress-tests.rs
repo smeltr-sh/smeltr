@@ -2290,39 +2290,45 @@ impl smeltr::io::http::Transport for Slowish {
     }
 }
 
-/// Small requests that keep every extra sender busy do not keep a large row from its room.
+/// Small requests that keep every extra sender busy do not keep a large row from its room, whether or not another
+/// destination borrows.
 #[test]
 fn a_large_row_gets_its_room_beside_steady_traffic() {
     const MIB: usize = 1024 * 1024;
     const OPEN: u64 = 40;
     let config = http_config();
-    let account = MemoryBank::new(105 * MIB).open(4 * MIB);
-    let destination = smeltr::io::http::HttpDestinationBuilder::new(smeltr::io::http_post::Post::new(&config))
-        .with_senders_from(|| Slowish, config.in_flight, &account);
-    let egress = Egress::start(
-        DestId::new(0),
-        "d",
-        Box::new(destination),
-        timeout(),
-        101 * MIB,
-        account.clone(),
-        metrics(),
-    );
-    let (mut small, large) = (Handle::of(&egress), Handle::of(&egress));
-    let (mut batch, mut open) = (0, 0);
-    let mut keep_busy = || {
-        while open < OPEN && offer(&mut small, batch, &[OutgoingRecord::new(b"one line")]) {
-            batch += 1;
-            open += 1;
-        }
-        open -= small.poll_completions().unwrap().len() as u64;
-    };
-    wait_until("the extra senders to take the memory", timeout(), || {
-        keep_busy();
-        account.try_take(6 * MIB).unwrap().is_none()
-    });
-    wait_until("the large row to have room", timeout(), || {
-        keep_busy();
-        has_room(&large, 10 * MIB)
-    });
+    for neighbor_borrows in [false, true] {
+        let bank = MemoryBank::new(109 * MIB);
+        let (account, neighbor) = (bank.open(4 * MIB), bank.open(4 * MIB));
+        let _borrowed = neighbor_borrows.then(|| neighbor.try_take(5 * MIB).unwrap().expect("there is room"));
+        let destination = smeltr::io::http::HttpDestinationBuilder::new(smeltr::io::http_post::Post::new(&config))
+            .with_senders_from(|| Slowish, config.in_flight, &account);
+        let egress = Egress::start(
+            DestId::new(0),
+            "d",
+            Box::new(destination),
+            timeout(),
+            101 * MIB,
+            account.clone(),
+            metrics(),
+        )
+        .paced(4 * MIB);
+        let (mut small, large) = (Handle::of(&egress), Handle::of(&egress));
+        let (mut batch, mut open) = (0, 0);
+        let mut keep_busy = || {
+            while open < OPEN && offer(&mut small, batch, &[OutgoingRecord::new(b"one line")]) {
+                batch += 1;
+                open += 1;
+            }
+            open -= small.poll_completions().unwrap().len() as u64;
+        };
+        wait_until("the extra senders to take the memory", timeout(), || {
+            keep_busy();
+            account.try_take(6 * MIB).unwrap().is_none()
+        });
+        wait_until("the large row to have room", timeout(), || {
+            keep_busy();
+            has_room(&large, 10 * MIB)
+        });
+    }
 }

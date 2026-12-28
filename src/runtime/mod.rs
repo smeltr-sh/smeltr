@@ -277,11 +277,10 @@ struct Processed {
 }
 
 /// A batch waiting for room on one destination's queue. The lane is skipped by the pool until the queue has room for
-/// `bytes`, so no thread runs a pipeline whose rows have nowhere to go.
+/// `rows`, so no thread runs a pipeline whose rows have nowhere to go.
 #[derive(Clone, Copy)]
 struct Waiting {
     dest: DestId,
-    bytes: usize,
     /// How many of its rows for `dest` are in the part that waits: the first that many.
     rows: usize,
     /// Since the first refusal: a re-run that is refused again keeps waiting from then, so a queue that is nearly
@@ -436,7 +435,7 @@ impl Lane {
         let room = match front.waiting {
             Some(w) => match take_room(w.dest, front.waiting_rows(&w), claim) {
                 Ok(None) => return ParkedTake::Waiting(w),
-                Ok(Some(grant)) => Some(Room { bytes: w.bytes, grant }),
+                Ok(Some(grant)) => Some(Room { rows: w.rows, grant }),
                 Err(TooLarge { .. }) => None,
             },
             None => None,
@@ -687,9 +686,9 @@ struct Turn {
     room: Option<Room>,
 }
 
-/// Room taken on a destination for a delivery unit of `bytes`.
+/// Room taken on a destination for the first `rows` rows that a batch has for it.
 struct Room {
-    bytes: usize,
+    rows: usize,
     grant: MemoryGrant,
 }
 
