@@ -855,7 +855,8 @@ fn finish(
     for r in &mut rejections {
         queue.answered(&mut delivery_unit.rows, r);
     }
-    let mut carried = std::mem::take(&mut delivery_unit.carried);
+    // Refused by an earlier send of the batch, beside rows that did not land.
+    rejections.append(&mut delivery_unit.carried);
     let (since, backoff, shown) = match delivery_unit.held.take() {
         Some(h) => (h.since, (h.backoff * 2).min(HELD_RETRY_MAX), h.shown),
         None => (Instant::now(), HELD_RETRY_MIN, HashSet::new()),
@@ -872,11 +873,10 @@ fn finish(
     // A row too large for the destination would be refused every time it is sent again: its answer is `Unprocessable`.
     let (kept, passed): (Vec<Rejection>, Vec<Rejection>) = (rejections.into_iter())
         .partition(|r| holds && r.kind != crate::io::RejectionKind::TooLarge && r.record.is_some());
-    carried.extend(passed);
     if kept.is_empty() {
         // Released first: the reader may commit on the acknowledgment, and what it held is free by then.
         queue.release(&mut delivery_unit, &[]);
-        if carried.is_empty() {
+        if passed.is_empty() {
             delivery_unit.to.send(Report::Acked {
                 batch: delivery_unit.batch,
             });
@@ -884,7 +884,7 @@ fn finish(
             delivery_unit.to.give_back(Returned {
                 batch: delivery_unit.batch,
                 dest: id,
-                rejections: carried,
+                rejections: passed,
             });
         }
         return;
@@ -917,7 +917,7 @@ fn finish(
                 why,
                 shown,
             })),
-            carried,
+            carried: passed,
             retry: None,
         },
     ));
