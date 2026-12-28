@@ -2,7 +2,6 @@ use super::super::clouds::AccessDto;
 use super::super::shared::*;
 use super::DestinationSpec;
 use crate::config_file::dto;
-use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 
 /// Where a Delta table is. How its storage is reached is flattened beside it (see `NoUnknownKeys`).

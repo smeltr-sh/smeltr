@@ -2,7 +2,6 @@ use super::super::clouds::AccessDto;
 use super::super::shared::*;
 use super::DestinationSpec;
 use crate::config_file::dto;
-use crate::config_file::dto::is_default;
 use crate::io::iceberg::metadata::{FORMAT_VERSION, FORMAT_VERSIONS};
 use crate::io::settings::IcebergTable;
 use serde::{Deserialize, Serialize};

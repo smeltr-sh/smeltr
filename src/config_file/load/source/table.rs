@@ -4,7 +4,6 @@ use super::super::clouds::AccessDto;
 use super::super::destination::{DeltaTableDto, IcebergTableDto};
 use super::super::shared::*;
 use super::SourceSpec;
-use crate::config_file::dto::is_default;
 use crate::io::settings::{DeltaTable, IcebergTable, RewrittenFiles, TableSourceConfig};
 use serde::{Deserialize, Serialize};
 

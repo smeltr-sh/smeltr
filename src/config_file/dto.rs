@@ -17,7 +17,6 @@ pub use super::load::source::{
 pub use super::load::source::{KafkaSourceDto, MetricsSourceDto, S3ListSourceDto};
 use std::collections::BTreeMap;
 
-use crate::plan::fields::Signal;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -2321,7 +2320,7 @@ pub(crate) struct SchemaFieldDto {
     #[serde(rename = "type")]
     pub(crate) ty: String,
     /// Whether a row must hold it, should, or may.
-    #[serde(default, skip_serializing_if = "Requirement::is_optional")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) requirement: Requirement,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) description: String,
@@ -2347,10 +2346,6 @@ pub(crate) enum Requirement {
 }
 
 impl Requirement {
-    fn is_optional(&self) -> bool {
-        *self == Requirement::Optional
-    }
-
     /// The requirement a standard or a spreadsheet names: `required`, `recommended` or `optional`, without regard
     /// to case.
     pub(crate) fn named(name: &str) -> Option<Requirement> {
@@ -2532,10 +2527,6 @@ pub enum CompoundTypeDto {
 
 pub(super) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
-}
-
-pub(super) fn is_logs(signal: &Signal) -> bool {
-    *signal == Signal::Logs
 }
 
 #[cfg(test)]

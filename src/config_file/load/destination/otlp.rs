@@ -1,6 +1,5 @@
 use super::super::shared::*;
 use super::DestinationSpec;
-use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -12,7 +11,7 @@ pub struct OtlpDestinationDto {
     #[serde(flatten)]
     address: AddressDto,
     /// The signal it sends. Absent is logs.
-    #[serde(default, skip_serializing_if = "is_logs")]
+    #[serde(default, skip_serializing_if = "is_default")]
     signal: Signal,
     #[serde(flatten)]
     compression: GzipByDefaultDto,

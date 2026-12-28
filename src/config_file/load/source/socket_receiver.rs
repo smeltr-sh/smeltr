@@ -1,6 +1,5 @@
 use super::super::shared::*;
 use super::receiver::{ReceiverKindDto, ReceiverSourceDto};
-use crate::config_file::dto::is_default;
 use crate::io::settings::{Receiver, SocketReceiverConfig};
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +18,7 @@ pub struct SocketReceiverDto {
     #[serde(default, skip_serializing_if = "is_default")]
     encoding: EncodingLabel,
     /// What senders send over. Absent is TCP. Over UDP each datagram is a record, served without TLS.
-    #[serde(default, skip_serializing_if = "Transport::is_tcp")]
+    #[serde(default, skip_serializing_if = "is_default")]
     transport: Transport,
 }
 

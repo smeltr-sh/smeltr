@@ -1,6 +1,5 @@
 use super::super::shared::*;
 use super::DestinationSpec;
-use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 
 /// A PostgreSQL table that already exists, which the route's record is written into.

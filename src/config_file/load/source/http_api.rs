@@ -1,6 +1,5 @@
 use super::super::shared::*;
 use super::SourceSpec;
-use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

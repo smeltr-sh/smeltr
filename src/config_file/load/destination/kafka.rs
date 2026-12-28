@@ -1,6 +1,5 @@
 use super::super::shared::*;
 use super::DestinationSpec;
-use crate::config_file::dto::is_default;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]

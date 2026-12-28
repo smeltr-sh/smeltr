@@ -1279,12 +1279,6 @@ pub enum Transport {
     Udp,
 }
 
-impl Transport {
-    pub(crate) fn is_tcp(&self) -> bool {
-        *self == Transport::Tcp
-    }
-}
-
 /// Who a syslog or socket receiver admits, and how it reads what they send.
 #[derive(Clone, Debug, Default)]
 pub struct SocketReceiverConfig {

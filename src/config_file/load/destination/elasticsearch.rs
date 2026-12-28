@@ -1,6 +1,5 @@
 use super::super::shared::*;
 use super::DestinationSpec;
-use crate::config_file::dto::is_default;
 use crate::io::settings::DataStreams;
 use serde::{Deserialize, Serialize};
 
