@@ -46,6 +46,7 @@ export const docsGroups: Group[] = [
           { href: '/docs/install-leader/binary', title: 'Binary' },
           { href: '/docs/install-leader/container', title: 'Container' },
           { href: '/docs/install-leader/kubernetes', title: 'Kubernetes' },
+          { href: '/docs/install-leader/sizing', title: 'Size a leader' },
         ],
       },
       { href: '/docs/first-login', title: 'First login' },
