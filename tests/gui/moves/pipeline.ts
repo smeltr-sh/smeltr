@@ -593,7 +593,8 @@ const offer = (page: Page, text: string) =>
 
 const addFilters: Move = {
   name: 'add-filters',
-  weight: (m) => (suggests(m, BLOOM_FILTERS, 1) ? 2 : 0),
+  // High, because few pipelines offer this move.
+  weight: (m) => (suggests(m, BLOOM_FILTERS, 1) ? 10 : 0),
   run: async (j) => {
     await offer(j.page, 'Add bloom filters')
       .getByRole('button', { name: 'Add', exact: true })

@@ -1257,9 +1257,8 @@
 
   // Run after each run of the whole pipeline, so the records follow every edit, and when ◎ moves.
   $effect(() => {
-    void [result, pauseChoice];
-    const timer = setTimeout(() => void loadPause(pause, lastSample), RECOMPUTE_MS);
-    return () => clearTimeout(timer);
+    void [result, pauseChoice, lastSample];
+    untrack(() => void loadPause(pause, lastSample));
   });
 
   // A step deleted while the records are paused after it takes the pause with it.
