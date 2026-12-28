@@ -1,5 +1,6 @@
 import beginnerSelfTest from '#lib/self-tests/beginner.json';
 import dataAnalystSelfTest from '#lib/self-tests/data-analyst.json';
+import dataEngineerSelfTest from '#lib/self-tests/data-engineer.json';
 
 /** Each video has one level. Learn lists videos easiest level first. */
 export const levels = ['Beginner', 'Intermediate', 'Advanced'] as const;
@@ -132,6 +133,30 @@ const roleCourse: { [R in (typeof roles)[number]]?: Pick<Course, 'selfTest' | 'v
           'Lookups',
           'Exceptions',
         ],
+      },
+    ],
+  },
+  'Data engineer': {
+    selfTest: dataEngineerSelfTest,
+    videos: [
+      {
+        title: 'Smeltr Data Engineer',
+        slug: 'smeltr-data-engineer',
+        chapters: [
+          { title: 'Delivery guarantees' },
+          { title: 'Collect from the network' },
+          { title: 'Collect from storage and databases' },
+          { title: 'Put Kafka in the middle' },
+          { title: 'Data contracts' },
+          { title: 'Deliver to search and databases' },
+          { title: 'Archive files' },
+          { title: 'Observe a feed' },
+          { title: 'When a destination fails' },
+          { title: 'Scale a feed' },
+        ],
+        level: 'Intermediate',
+        roles: ['Data engineer'],
+        topics: ['Destinations', 'Exceptions', 'Pipelines', 'Schemas', 'Status', 'Workers'],
       },
     ],
   },

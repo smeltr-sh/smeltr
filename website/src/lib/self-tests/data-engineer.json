@@ -1,0 +1,287 @@
+{
+  "questions": [
+    {
+      "chapter": 1,
+      "question": "A worker sends a batch to Elasticsearch and hears nothing back. What does the worker know?",
+      "choices": [
+        "Nothing certain: the batch may be stored, or it may be lost",
+        "The batch was lost on the way to Elasticsearch",
+        "Elasticsearch refused the batch, so it needs a fix",
+        "The batch is stored, and only the answer was lost on the way back"
+      ],
+      "answer": "Nothing certain. A lost batch and a lost answer look exactly the same to the worker, so it sends the batch again.",
+      "right": 0
+    },
+    {
+      "chapter": 1,
+      "question": "Why shouldn't your pipeline give each record a random event.id?",
+      "choices": [
+        "Elasticsearch accepts an ID only when the sender made it",
+        "A second copy of a record gets a different ID, so both are stored",
+        "A random ID changes each time that somebody searches for the record",
+        "Two different records often end up with the same random ID"
+      ],
+      "answer": "A second copy of a record gets a different ID, so Elasticsearch stores both.",
+      "right": 1
+    },
+    {
+      "chapter": 1,
+      "question": "Your event.id is a hash of the line. Two real events write exactly the same line. What ends up in Elasticsearch?",
+      "choices": [
+        "Two records, and the second one has an empty event.id",
+        "Two records, because the two lines arrived at different times",
+        "One record, because both lines give the same hash",
+        "No record, because Elasticsearch refuses both of them"
+      ],
+      "answer": "One record, because the same line always gives the same hash. For lines like these, use an ID from the sender.",
+      "right": 2
+    },
+    {
+      "chapter": 2,
+      "question": "Answer after delivery is off. A worker answers 200, and crashes before it delivers the records. What happens to them?",
+      "choices": [
+        "The sender sends them again as soon as it notices that the worker crashed",
+        "The worker delivers them from its disk when it starts again",
+        "Another worker in the group delivers them instead",
+        "They're gone: the sender forgot them, and the worker's memory is empty"
+      ],
+      "answer": "They're gone. The sender forgot them when it got its 200, and the crash emptied the worker's memory.",
+      "right": 3
+    },
+    {
+      "chapter": 2,
+      "question": "When should you turn on Answer after delivery?",
+      "choices": [
+        "When the sender keeps no copy of its records, and never sends one a second time",
+        "When the sender tries again, and waits longer than your destinations take",
+        "When the sender needs its answer as quickly as possible",
+        "When the sender is the only one that uses this receiver's port"
+      ],
+      "answer": "When two things are true. The sender tries again when it hears nothing, and it waits longer than your destinations take.",
+      "right": 1
+    },
+    {
+      "chapter": 3,
+      "question": "A worker takes a message from the queue, and dies halfway through the file. What happens next?",
+      "choices": [
+        "The bucket notices that nobody read the file, and sends a new message",
+        "The file is never read, because its message was already taken once",
+        "The file waits on the queue until the same worker is back",
+        "The message appears on the queue again, and another worker takes it"
+      ],
+      "answer": "The message appears on the queue again, and another worker takes it. A worker deletes a message only after it delivers the whole file.",
+      "right": 3
+    },
+    {
+      "chapter": 3,
+      "question": "A simple reader finds row 8, and moves its bookmark to 8. A moment later, row 7 is saved. When does the reader get row 7?",
+      "choices": [
+        "Never: row 7 is behind the bookmark",
+        "As soon as row 9 is saved too",
+        "The next time it reads the table",
+        "When somebody changes row 7"
+      ],
+      "answer": "Never. It asks only for the rows after 8. That's why smeltr waits before it reads up to a new ID.",
+      "right": 0
+    },
+    {
+      "chapter": 3,
+      "question": "In your database, a row can take ten minutes to save. How long should smeltr wait before it reads up to a new ID?",
+      "choices": [
+        "Thirty seconds, as it's set at first",
+        "No time at all, so that no row is late",
+        "Longer than ten minutes",
+        "Half the time, so five minutes"
+      ],
+      "answer": "Longer than ten minutes, so that the slow row is saved before smeltr reads past it.",
+      "right": 2
+    },
+    {
+      "chapter": 4,
+      "question": "You want each customer's records to stay in order in Kafka. What do you do?",
+      "choices": [
+        "Give each destination a consumer group of its own",
+        "Read the topic from the earliest record that it still has",
+        "Start one worker for each of the topic's partitions",
+        "Give each record a key, such as the customer's number"
+      ],
+      "answer": "Give each record a key, such as the customer's number. Records with the same key go to the same partition, and a partition keeps its order.",
+      "right": 3
+    },
+    {
+      "chapter": 4,
+      "question": "Some of this morning's records are wrong in an Elasticsearch index. You've fixed the pipeline, and want the corrected records to replace them. What do you do before you read them again?",
+      "choices": [
+        "Clear the group ID",
+        "Give each record a new ID",
+        "Set Bulk action to index",
+        "Set Bulk action to create"
+      ],
+      "answer": "Set Bulk action to index, so that a record with the same ID replaces the one that's there. Set it back to create afterwards. A data stream takes only create, so this doesn't work there.",
+      "right": 2
+    },
+    {
+      "chapter": 5,
+      "question": "The review says that your pipeline no longer writes a field its schema requires. Can you still deploy?",
+      "choices": [
+        "Yes, but smeltr drops the records that lack the field",
+        "Yes. The review tells you, and you decide",
+        "No, not until somebody deletes the schema",
+        "No, not until the pipeline writes the field again"
+      ],
+      "answer": "Yes. Sometimes breaking a contract is the plan. The review makes sure that it's a decision, and not a surprise.",
+      "right": 1
+    },
+    {
+      "chapter": 5,
+      "question": "A sender stops sending a field that your parser declares. How does smeltr tell you?",
+      "choices": [
+        "With an issue, once the field has been missing for an hour",
+        "By stopping the feed at the first record that arrives without the field",
+        "It can't: only the people who read the field can notice",
+        "In the Schemas tab, the next time you open a review"
+      ],
+      "answer": "With an issue, once the field has been missing for an hour. A schema can't tell you, because it checks what your pipeline can write, and not what a sender sent.",
+      "right": 0
+    },
+    {
+      "chapter": 6,
+      "question": "The sales table refuses a second row with the same order ID. Why do you set Refused to drop on that destination?",
+      "choices": [
+        "A dropped row replaces the first one, so the table has the newest",
+        "A dropped row is kept aside in the smeltr column, so that you can send it again later",
+        "A refusal there is nearly always a copy, so the feed shouldn't stop for it",
+        "A dropped row is tried again until the table accepts it"
+      ],
+      "answer": "A refusal there is nearly always a copy, so the feed shouldn't stop for it. Watch the count of dropped rows, because drop can't tell a copy from a bad order.",
+      "right": 2
+    },
+    {
+      "chapter": 6,
+      "question": "An order is in search twice, and both copies have the same ID. How can that happen?",
+      "choices": [
+        "Two workers delivered the order at the same moment",
+        "The ID came from the sender, not from a hash",
+        "Bulk action was set to create the second time",
+        "The two copies are in different indexes"
+      ],
+      "answer": "The two copies are in different indexes. An ID prevents copies only inside one index.",
+      "right": 3
+    },
+    {
+      "chapter": 7,
+      "question": "You add up one field over a million records. Why is that quicker in a Parquet file than in a file that holds whole records, one after another?",
+      "choices": [
+        "The file already holds the total of each field, so there's nothing left to add up",
+        "The field's values sit together, so the reader can skip the other fields",
+        "The records are sorted, so the reader can stop halfway",
+        "The file is small enough to be read from memory each time"
+      ],
+      "answer": "The field's values sit together, so the reader can skip the other fields.",
+      "right": 1
+    },
+    {
+      "chapter": 7,
+      "question": "The archive's file has been filling for four minutes when the worker crashes. What happens to the records in it?",
+      "choices": [
+        "They're read from Kafka again, because they weren't delivered yet",
+        "They're stored in the bucket, in a file that's smaller than the others",
+        "They're sent to search, and the next file starts without them",
+        "They're lost, because the file was never stored in the bucket"
+      ],
+      "answer": "They're read from Kafka again. Until the file is stored, nothing in it is delivered, so the bookmark hasn't moved.",
+      "right": 0
+    },
+    {
+      "chapter": 8,
+      "question": "You switch a server off for good, and smeltr warns that rows are below normal. What do you do with the warning?",
+      "choices": [
+        "Leave it: the warning ends when somebody closes it",
+        "Set the source to Quiet, so that the warning comes later",
+        "Mark it Normal, so that smeltr learns the new level",
+        "Mark it Outage, so that everyone knows the server is gone"
+      ],
+      "answer": "Mark it Normal, so that smeltr learns the new level. Outage is for a real failure, which smeltr shouldn't learn from.",
+      "right": 2
+    },
+    {
+      "chapter": 8,
+      "question": "A feed is fresh, and its volume is normal. How do you find out whether a handful of records are missing?",
+      "choices": [
+        "Look for the feed under Furthest from normal",
+        "Count the same hour at both ends, and compare",
+        "Look at Time behind on the source's Backlog tab",
+        "Compare the time in the newest record with the time on the clock"
+      ],
+      "answer": "Count the same hour at both ends, and compare. A handful of missing records doesn't show in freshness or in volume.",
+      "right": 1
+    },
+    {
+      "chapter": 9,
+      "question": "Which of these can still be delivered if you wait, and send exactly the same records again?",
+      "choices": [
+        "Orders that failed because the destination's disk was full",
+        "An order with the word none in a field that holds a whole number",
+        "An order whose date is February 30",
+        "An order whose time is the word yesterday"
+      ],
+      "answer": "Orders that failed because the disk was full. Somebody frees some space, and the same records go through. The others are wrong every time you send them.",
+      "right": 0
+    },
+    {
+      "chapter": 9,
+      "question": "Search refuses one record. You haven't changed any Exceptions. What does smeltr do?",
+      "choices": [
+        "It sends the record to a Kafka topic",
+        "It skips the record, and tries it again later on",
+        "It drops the record, and counts it",
+        "It stops the feed, and Issues gives the reason"
+      ],
+      "answer": "It stops the feed, and Issues gives the reason. smeltr doesn't throw your data away unless you've told it to.",
+      "right": 3
+    },
+    {
+      "chapter": 9,
+      "question": "You fixed the pipeline, and read the refused records back from their topic. Why do you set Stop at?",
+      "choices": [
+        "So that only the records from the last hour are read again",
+        "So that a record that's refused again doesn't go round forever",
+        "So that Kafka deletes each record once it has been read",
+        "So that the replay doesn't slow down the shop's own feed"
+      ],
+      "answer": "So that a record that's refused again doesn't go round forever. It goes back into the topic, but it's newer than the stop time, so the source never reads it.",
+      "right": 1
+    },
+    {
+      "chapter": 10,
+      "question": "The lag is climbing. The workers' processors are calm, and Issues says nothing about memory. Where do you look next?",
+      "choices": [
+        "At the topic's partitions, and add some more",
+        "At each worker's cores, and add some",
+        "At the destination, and then at the source",
+        "At the number of workers, and add one"
+      ],
+      "answer": "At the destination, and then at the source. The workers are waiting for something, so more of them won't help.",
+      "right": 2
+    },
+    {
+      "chapter": 10,
+      "question": "A topic has four partitions, and two busy workers read it as one group. How many more workers can get a partition to read?",
+      "choices": ["Two", "Four", "As many as you start", "One"],
+      "answer": "Two. In a consumer group, each partition goes to one worker, so a fifth worker has nothing to read.",
+      "right": 0
+    },
+    {
+      "chapter": 10,
+      "question": "You're moving a Kafka source to another worker group, and its Group ID is empty. What do you do first?",
+      "choices": [
+        "Add a partition for the new worker group to read",
+        "Set Start at to earliest, so that no record is missed",
+        "Stop the workers in the group that it's leaving",
+        "Write the group ID it uses now into the source"
+      ],
+      "answer": "Write the group ID it uses now into the source, so that its bookmark moves with it. Otherwise the source starts over, from the position in Start at.",
+      "right": 3
+    }
+  ]
+}
