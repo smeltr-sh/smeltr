@@ -690,7 +690,8 @@ pub struct OutgoingRecord<'a> {
     /// Every DLQ down its destination's chain, and how a refusal of this record reaches each. `None` sends it to
     /// every DLQ its destination names, keyed as here.
     salvage_to: Option<&'a [SalvageTarget]>,
-    /// The row in the forms the DLQs down its destination's chain write, but its own.
+    /// The row in the forms the DLQs down its destination's chain write. Its own form can be among them only after a
+    /// destination has refused the row.
     kept: &'a [(Payload, Arc<[u8]>)],
     /// Whose record type this record has. A destination that writes a schema writes the record against it. `None`
     /// for a record built by hand, which such a destination refuses.
@@ -797,7 +798,8 @@ pub struct OwnedRecord {
     pub record_of: Option<RecordOf>,
     pub columns: Option<Columns>,
     /// The other rows of this record's source record, sent to a DLQ that writes source bytes as this one copy. They
-    /// hold no value of their own: refused, each takes this one's back and goes on as itself.
+    /// have no value of their own. If the DLQ refuses it, each goes on as itself, with the value in its `kept`, one copy
+    /// for all.
     pub riders: Vec<OwnedRecord>,
 }
 
@@ -855,8 +857,8 @@ impl OwnedRecord {
             None => (self.doc_id.as_deref(), None),
         };
         let (value, unfit) = match self.kept.iter().find(|(p, _)| p == payload) {
-            _ if *payload == self.payload => (&self.value[..], self.unfit.as_deref().map(Cow::Borrowed)),
             Some((_, kept)) => (&kept[..], None),
+            None if *payload == self.payload => (&self.value[..], self.unfit.as_deref().map(Cow::Borrowed)),
             None => (&[][..], Some(Cow::Owned(no_form(payload)))),
         };
         Some(OutgoingRecord {

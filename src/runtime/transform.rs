@@ -482,9 +482,7 @@ impl Transform {
     /// Hand again to each DLQ the refused rows it had no room for.
     fn retry_salvage(&mut self) {
         for s in std::mem::take(&mut self.salvage) {
-            if let Some(s) = self.offer_salvage(s) {
-                self.salvage.push(s);
-            }
+            self.offer_salvage(s);
         }
     }
 
@@ -601,15 +599,13 @@ impl Transform {
                         // It may wait on a full DLQ long after its batch is done, so it holds none of the batch.
                         Some(mut rec) => {
                             let riders = std::mem::take(&mut rec.riders);
-                            let value = rec.value.clone();
                             rows.push(OwnedRecord {
                                 columns: rec.columns.as_ref().map(Columns::alone),
                                 ..rec
                             });
-                            // Riders go on as themselves, each with the value they shared.
+                            // Riders go on as themselves, each with the one copy they all kept of the value they shared.
                             for rider in riders {
                                 rows.push(OwnedRecord {
-                                    value: value.clone(),
                                     columns: rider.columns.as_ref().map(Columns::alone),
                                     ..rider
                                 });
@@ -622,15 +618,12 @@ impl Transform {
                         }
                     }
                 }
-                let s = Salvage {
+                self.offer_salvage(Salvage {
                     lane,
                     batch,
                     rows,
                     left: dlqs,
-                };
-                if let Some(s) = self.offer_salvage(s) {
-                    self.salvage.push(s);
-                }
+                });
             }
             // A destination that holds its own refusals reports them held, not done. One that does not cannot send them
             // again, so the delivery unit is never acknowledged and the source stays blocked until a redeploy. Load refuses
@@ -652,36 +645,39 @@ impl Transform {
     /// Hand `s`'s rows to each DLQ still left, and report the refusing destination's delivery unit acknowledged once
     /// every one has them. Each DLQ's delivery unit is reported first, on the same channel, so the reader never sees the
     /// batch done while a DLQ still has them. A DLQ answers for what it refuses with its own policy, so DLQs chain.
-    /// Answers what is left to try, if a DLQ's queue had no room.
-    fn offer_salvage(&mut self, mut s: Salvage) -> Option<Salvage> {
+    /// What a DLQ's queue had no room for is kept, to be offered again.
+    fn offer_salvage(&mut self, mut s: Salvage) {
         let reports = self.lanes[s.lane].reports.clone();
         let mut still = Vec::new();
-        for dlq in std::mem::take(&mut s.left) {
+        let mut left = std::mem::take(&mut s.left).into_iter();
+        while let Some(dlq) = left.next() {
             let payload = self.topology.payload(dlq);
             // Each row as this DLQ is to be sent it; a row a rule already sent here is not sent again.
             let mut rows: Vec<OwnedRecord> = Vec::new();
             // A source record's bytes, by address, to the row that carries them: its rows share one copy.
             let mut carriers: HashMap<*const u8, usize> = HashMap::new();
             for r in &s.rows {
-                let Some(out) = r.salvage_for(dlq, &payload) else {
+                let Some(mut out) = r.salvage_for(dlq, &payload) else {
                     continue;
                 };
-                let at = out.value.as_ptr();
+                // A DLQ that writes source bytes gets each source record once in each part; its other rows ride along.
+                let mut carrier = rows.len();
+                if matches!(payload, Payload::Bytes { .. }) && !out.value.is_empty() {
+                    carrier = *carriers.entry(out.value.as_ptr()).or_insert(carrier);
+                }
+                // Emptied before the row is copied: the source record can be large, and its rows many.
+                if carrier < rows.len() {
+                    out.value = &[];
+                }
                 let mut row = OwnedRecord::from(&out);
                 // A DLQ further down may write the form the row was sent in, which only its own value holds.
                 if r.unfit.is_none() && !row.kept.iter().any(|(p, _)| *p == r.payload) {
                     row.kept.push((r.payload.clone(), r.value.as_slice().into()));
                 }
-                // A DLQ that writes source bytes gets each source record once; its other rows ride along.
-                if matches!(payload, Payload::Bytes { .. }) && !row.value.is_empty() {
-                    if let Some(&carrier) = carriers.get(&at) {
-                        row.value = Vec::new();
-                        rows[carrier].riders.push(row);
-                        continue;
-                    }
-                    carriers.insert(at, rows.len());
+                match rows.get_mut(carrier) {
+                    Some(carrier) => carrier.riders.push(row),
+                    None => rows.push(row),
                 }
-                rows.push(row);
             }
             if rows.is_empty() {
                 continue;
@@ -700,13 +696,27 @@ impl Transform {
                     still.push(dlq);
                     continue;
                 }
-                // Refused rows larger together than the DLQ could ever hold: they would wait for room forever.
+                // Larger together than the DLQ could ever hold: each half goes on by itself to every DLQ still left.
+                Err(_) if s.rows.len() > 1 => {
+                    drop(rows);
+                    still.push(dlq);
+                    still.extend(left);
+                    let second = Salvage {
+                        rows: s.rows.split_off(s.rows.len() / 2),
+                        left: still.clone(),
+                        ..s
+                    };
+                    reports.send(Report::Unit { batch: s.batch });
+                    self.offer_salvage(Salvage { left: still, ..s });
+                    return self.offer_salvage(second);
+                }
+                // A row larger alone than the DLQ could ever hold: it would wait for room forever.
                 Err(too_large) => {
                     tracing::error!(
                         name: "salvage_too_large", target: "pipelines",
                         destination = dest_name(&self.destinations, dlq),
                         %too_large,
-                        "refused records are larger than their dead-letter destination can hold, so they are lost"
+                        "a refused record is larger than its dead-letter destination can hold, so it is lost"
                     );
                     self.note_lost(dlq, offered);
                     continue;
@@ -721,10 +731,9 @@ impl Transform {
         }
         if still.is_empty() {
             self.acked(s.lane, s.batch);
-            return None;
+        } else {
+            self.salvage.push(Salvage { left: still, ..s });
         }
-        s.left = still;
-        Some(s)
     }
 
     /// Route `records`, run every matched pipeline, and put each route's rows in `out`. The records run in slices of

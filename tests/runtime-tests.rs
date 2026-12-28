@@ -3028,6 +3028,81 @@ fn a_refused_unroll_reaches_a_source_bytes_dlq_once_and_goes_on_whole() {
     }
 }
 
+/// Rows that share a large source record go to a DLQ that writes source bytes as one copy of it, and on to the next such
+/// DLQ as one copy if the first refuses it. A copy for each row could take more memory than the worker has.
+#[cfg(unix)]
+#[test]
+fn refused_rows_that_share_a_source_record_copy_it_once() {
+    const ROWS: usize = 1_000;
+    let tags = vec!["1"; ROWS].join(",");
+    // Spaces make the record large and are in none of its rows.
+    let record_text = format!(r#"{{"tags":[{tags}]{}}}"#, " ".repeat(256 * 1024));
+    for refused_again in [false, true] {
+        let src = FakeSource::new([record(&record_text, 0, 0)]);
+        let (main, first, second) = (AsyncDestination::new(), FakeDestination::new(), FakeDestination::new());
+        first.reject_next_sends(usize::from(refused_again));
+        let p = pipeline(
+            0,
+            vec![
+                code(0, "tags: array<i64>; Object.assign($, json(_raw));"),
+                code(1, "unroll(tags);"),
+            ],
+        );
+        let dlqs = [
+            (DestId::new(0), vec![DestId::new(1), DestId::new(2)]),
+            (DestId::new(1), vec![DestId::new(2)]),
+        ];
+        let mut w = worker_with_dlqs(plain_route(), vec![p], &src, &dlqs);
+        writes(&mut w, DestId::new(1), Payload::source_bytes());
+        writes(&mut w, DestId::new(2), Payload::source_bytes());
+        w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
+        w.add_destination(target_with(
+            DestId::new(1),
+            first.clone(),
+            salvage_to(&[DestId::new(2)]),
+        ));
+        w.add_destination(target(DestId::new(2), second.clone()));
+
+        turn(&mut w).unwrap();
+        let [batch] = arrived(&main, 1)[..] else { unreachable!() };
+        let taker = if refused_again { &second } else { &first };
+        let before = thread_allocated_ever();
+        main.complete_with(batch, (0..ROWS).map(refusal).collect());
+        settle_until(&mut w, "the record to reach the DLQ that takes it", || {
+            !taker.sent().is_empty()
+        });
+        let copied = thread_allocated_ever() - before;
+
+        assert_eq!(taker.sent().len(), 1, "the record once");
+        assert_eq!(taker.sent()[0].value, record_text.as_bytes());
+        // The rows themselves are allocated too, at about 3 KB each.
+        let most = (ROWS / 10 * record_text.len()) as u64;
+        assert!(
+            copied < most,
+            "{copied} bytes allocated, {} in the record",
+            record_text.len()
+        );
+    }
+}
+
+/// Every byte this thread has allocated, freed or not.
+#[cfg(unix)]
+fn thread_allocated_ever() -> u64 {
+    let (mut bytes, mut size) = (0u64, std::mem::size_of::<u64>());
+    // SAFETY: the name is a C string, and `thread.allocated` writes one `u64` into `bytes`, whose size `size` gives.
+    let failed = unsafe {
+        tikv_jemalloc_sys::mallctl(
+            c"thread.allocated".as_ptr(),
+            (&raw mut bytes).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert_eq!(failed, 0, "jemalloc counts what a thread allocates");
+    bytes
+}
+
 /// A batch a destination refuses whole is salvaged in one hand-over, and one DLQ's tally splits between the rows it
 /// took and the rows it would not, which its own policy drops.
 #[test]
@@ -4000,6 +4075,54 @@ fn a_dlq_without_room_holds_the_refusing_destinations_acknowledgment() {
     w.settle().unwrap();
     assert_eq!(dlq1.units().len(), 2, "DLQ 1 took each row once");
     assert_eq!(src.committed().last(), Some(&[(tp(0), 11i64)].into_iter().collect()));
+}
+
+/// Refused rows larger together than a DLQ could ever hold go to it in parts that fit. Only a row too large on its own
+/// is lost, a DLQ with room for them all takes each once, and the batch commits once every part has landed.
+#[test]
+fn refused_rows_too_large_together_for_a_dlq_go_in_parts() {
+    let big = "x".repeat(64 * 1024);
+    let rows = ["a", "b", &big, "d", "e"];
+    let src = FakeSource::new(rows.iter().zip(10..).map(|(text, offset)| record(text, offset, 0)));
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    let (main, small) = (FakeDestination::new(), AsyncDestination::new());
+    let (before, after) = (FakeDestination::new(), FakeDestination::new());
+    main.reject_next_sends(rows.len());
+    w.add_destination(target_with(
+        DestId::new(0),
+        main.clone(),
+        salvage_to(&[DestId::new(1), DestId::new(2), DestId::new(3)]),
+    ));
+    w.add_destination(target(DestId::new(1), before.clone()));
+    // Room for one refused row at a time.
+    let one_row = Egress::start(
+        DestId::new(2),
+        "d",
+        Box::new(small.clone()),
+        Duration::from_secs(5),
+        salvaged_unit_bytes("a"),
+        crate::harness::account(salvaged_unit_bytes("a")),
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    w.add_destination(Target::of(DestId::new(2), one_row));
+    w.add_destination(target(DestId::new(3), after.clone()));
+
+    turn(&mut w).unwrap();
+    for part in 1..=4 {
+        settle_until(&mut w, &format!("part {part} to reach the small DLQ"), || {
+            small.units().len() == part
+        });
+        assert!(src.committed().is_empty(), "part {part} is not acknowledged yet");
+        complete_held(&small);
+    }
+    settle_until(&mut w, "the batch to be committed", || !src.committed().is_empty());
+
+    assert_eq!(small.sent(), 4, "each row that fits, once");
+    assert_eq!(counter(&w, "smeltr_rows_lost_total", &[("destination", "2")]), Some(1));
+    for (id, roomy) in [("1", before), ("3", after)] {
+        assert_eq!(roomy.sent().len(), rows.len(), "DLQ {id} takes each row once");
+        assert_eq!(counter(&w, "smeltr_rows_lost_total", &[("destination", id)]), None);
+    }
 }
 
 /// A destination set to block that keeps none of its own refusals cannot send them again: the batch stays owed and the
