@@ -1643,7 +1643,12 @@ impl Gen {
             out.push(match self.rng.below(5) {
                 0 if depth < 3 => {
                     let c = self.leaf(&DataType::Bool, 0);
-                    S::If(c, self.record_key_writes(depth + 1), Vec::new())
+                    let then = self.record_key_writes(depth + 1);
+                    let else_ = match self.rng.chance(2) {
+                        true => self.record_key_writes(depth + 1),
+                        false => Vec::new(),
+                    };
+                    S::If(c, then, else_)
                 }
                 1 if depth < 3 => {
                     self.scopes.push(Vec::new());

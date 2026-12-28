@@ -489,6 +489,8 @@ struct Compiler<'p> {
     /// ahead of: the record's before that loop, not an accumulator of it or of any loop inside it.
     hoisted: HashMap<SlotId, usize>,
     pass: Pass,
+    /// The names written on every row that has reached this point, as the outermost construct's typing pass sees it.
+    written: Vec<String>,
     /// How many `try` bodies are being compiled: an `unroll` inside one would renumber the rows its exceptions are on.
     tries: usize,
     /// The regions open where the compiler is, innermost last: what a `drop()`, a `break`, a `continue` or a `return`
@@ -632,6 +634,7 @@ impl<'p> Compiler<'p> {
             catch_scopes: Vec::new(),
             hoisted: HashMap::new(),
             pass: Pass::Outside,
+            written: Vec::new(),
             probe,
             chosen: Vec::new(),
         }
@@ -1621,6 +1624,12 @@ fn lower_objects(declared: &[DeclaredField]) -> (Vec<DeclaredField>, Vec<(String
     (leaves, objects)
 }
 
+/// The names every one of `arms` holds.
+fn in_each(arms: Vec<Vec<String>>) -> Vec<String> {
+    let both = |a: Vec<String>, b: Vec<String>| a.into_iter().filter(|n| b.contains(n)).collect();
+    arms.into_iter().reduce(both).unwrap_or_default()
+}
+
 /// The names `body`'s statements assign, nested blocks included.
 fn assigned(body: &[Stmt], out: &mut Vec<String>) {
     Stmt::find_map::<()>(body, &|s| !matches!(s, Stmt::Function { .. }), &mut |s| {
@@ -2050,6 +2059,7 @@ impl Compiler<'_> {
                     return;
                 };
                 self.bind_writes(target, writes, true, Here { guard: None, ..here });
+                self.written.push(target.to_string());
                 return self.note_write(target, stated, self.bound_type(target));
             }
         }
@@ -2985,7 +2995,9 @@ impl Compiler<'_> {
         let Here { guard, id } = here;
         let span = Span::default();
         let entered = guard.filter(|_| !finally.is_empty()).map(|g| self.copy_guard(g, id));
+        let written = self.written.clone();
         let mut mask = self.tried(!catches.is_empty(), guard, body, id);
+        let mut arms_written = vec![std::mem::replace(&mut self.written, written.clone())];
         if catches.is_empty() {
             self.end(mask, id);
         }
@@ -3015,7 +3027,8 @@ impl Compiler<'_> {
                 id,
             );
             let text = self.syms.temp(DataType::Str, Origin::Temp);
-            let keep = typed || Stmt::any(catch, &|_| true, &mut |s| matches!(s, Stmt::Throw(_)));
+            let throws = Stmt::any(catch, &|_| true, &mut |s| matches!(s, Stmt::Throw(_)));
+            let keep = typed || throws;
             let (names, caught) = (Default::default(), kinds.clone());
             self.emit(
                 Op::Try(TryStep::Caught {
@@ -3062,6 +3075,12 @@ impl Compiler<'_> {
                 self.catch_scopes.pop();
             }
             self.end(mask, id);
+            let mut arm_written = std::mem::replace(&mut self.written, written.clone());
+            // A row that throws again leaves the `catch` part-way.
+            if throws {
+                arm_written.clone_from(&written);
+            }
+            arms_written.push(arm_written);
             rest = typed.then_some(Op::Try(TryStep::Throw {
                 caught: text,
                 rows: took,
@@ -3072,6 +3091,11 @@ impl Compiler<'_> {
             let out = self.syms.temp(DataType::Bool, Origin::Temp);
             self.emit(op, out, DataType::Bool, id);
         }
+        // A row with an exception that no `catch` takes runs only part of the body.
+        if catches.iter().all(|(_, kinds, _)| !kinds.is_empty()) {
+            arms_written.push(written);
+        }
+        self.written = in_each(arms_written);
         // An exception stops a `finally` where it happens, as it stops a body.
         if !finally.is_empty() {
             let mask = self.tried(false, entered, finally, id);
@@ -3854,13 +3878,16 @@ impl Compiler<'_> {
     fn construct(&mut self, written: &[String], loops: bool, here: Here, f: impl Fn(&mut Self)) {
         let outermost = matches!(self.pass, Pass::Outside);
         if outermost {
+            self.written.clear();
             let saved = self.snapshot();
             self.pass = Pass::Typing(Vec::new());
             f(self);
             let Pass::Typing(found) = std::mem::replace(&mut self.pass, Pass::Outside) else {
                 unreachable!("the typing pass just ran")
             };
+            let written = std::mem::take(&mut self.written);
             self.restore(saved);
+            self.written = written;
             self.pass = Pass::Compiling {
                 declared: Vec::new(),
                 found,
@@ -3914,9 +3941,11 @@ impl Compiler<'_> {
             if let Pass::Compiling { declared, .. } = &mut self.pass {
                 declared.push(name.clone());
             }
+            // Where every row takes a write, none keeps its old value, so the name has the type of the writes.
+            let kept = keyed && first.declared == 0 && !self.written.contains(&name);
             let ty = match (first.ty, first.declared) {
                 // An object is opened, as a write by name opens it, and each field it is written with is declared.
-                (DataType::Struct(fields, _), 0) if keyed => {
+                (DataType::Struct(fields, _), _) if kept => {
                     self.open_path(&Place::Unclaimed(name.clone()).to_string(), here.id);
                     for (key, ty) in fields.into_iter().rev() {
                         ahead.push_front((tree::join(&name, &tree::spell(&key)), FirstWrite { ty, declared: 0 }));
@@ -3924,7 +3953,7 @@ impl Compiler<'_> {
                     continue;
                 }
                 // The rows no write runs on keep their value, whatever its type.
-                (_, 0) if keyed => DataType::Variant,
+                _ if kept => DataType::Variant,
                 (ty, 0 | 1) => ty,
                 _ => DataType::Variant,
             };
@@ -4050,6 +4079,7 @@ impl Compiler<'_> {
                 // Every place the body binds outside the loop variable is an accumulator. Each trip reads the
                 // element's leaves from it first.
                 self.unshare_assigned(body, Some(var), id);
+                let written = self.written.clone();
                 let mut stay = None;
                 let (body_instrs, (acc_names, accumulators)) = self.loop_body(Some(var), |c| {
                     for (slot, ir) in &leaves {
@@ -4057,6 +4087,8 @@ impl Compiler<'_> {
                     }
                     stay = c.trip(None, body, id);
                 });
+                // A row whose array is empty takes no trip.
+                self.written = written;
                 self.syms.close_scope(&scope);
 
                 let compiled = Loop {
@@ -4363,6 +4395,8 @@ impl Compiler<'_> {
         // `if`, a name some arm wrote holds a value on some rows.
         let start = self.syms.unwritten.clone();
         let mut left = start.clone();
+        let written = self.written.clone();
+        let mut arms_written = Vec::new();
         for (arm, cond) in [(0, cond.clone()), (1, negate(cond))] {
             if arms[arm] {
                 self.syms.unwritten = start.clone();
@@ -4374,7 +4408,9 @@ impl Compiler<'_> {
                     left.retain(|n| after.contains(n));
                 }
             }
+            arms_written.push(std::mem::replace(&mut self.written, written.clone()));
         }
+        self.written = in_each(arms_written);
         self.syms.unwritten = left;
     }
 
@@ -4482,6 +4518,7 @@ impl Compiler<'_> {
                         );
                     } else {
                         self.construct(&[], false, Here { guard, id: f.id }, |c| {
+                            let written = c.written.clone();
                             c.function(
                                 &f.kind,
                                 Here {
@@ -4489,7 +4526,9 @@ impl Compiler<'_> {
                                     id: f.id,
                                 },
                                 guard,
-                            )
+                            );
+                            // The rows the filter leaves out take none of the step's writes.
+                            c.written = written;
                         });
                     }
                     if let Some(field) = text_field(&f.kind) {

@@ -258,10 +258,13 @@ once, and the construct's other writes keep it; a declaration there of a name
 bound outside is a compile error, and `let` binds the body's own names. Where
 the record may hold a key of the name, a record no write runs on keeps the
 key's value as it arrived. The name is then a variant, inside the construct and
-after it, and `x: i64 = x;` after the construct types it. But a declaration
-inside the construct, `if (c) x: i64 = 1;`, converts the value on the records
-no write runs on too. An object written there, `if (c) o = {a: 1};`, is open,
-so a record no write runs on keeps the object's other keys.
+after it, and `x: i64 = x;` after the construct types it. Where every path
+through the construct writes the name, as an `if` and its `else` or a `try` and
+its `catch` do, no record keeps an old value, and the name has the type its
+writes blend to. But a declaration inside the construct, `if (c) x: i64 = 1;`,
+converts the value on the records no write runs on too. An object written
+there, `if (c) o = {a: 1};`, is open, so a record no write runs on keeps the
+object's other keys.
 
 A parse function that cannot read its text is an exception, as a declared field
 that refuses is.

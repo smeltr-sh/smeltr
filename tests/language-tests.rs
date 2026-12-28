@@ -512,6 +512,25 @@ cases! {
             (r#"{"a": 1.5, "b": {"q": 1}, "c": ["x"], "d": {"n": 1, "z": 2}, "e": "007"}"#, None),
             (r#"{"a": 5, "b": "x", "c": [1], "e": 2}"#, None),
         ]);
+    a_field_every_branch_writes_has_the_type_of_the_writes:
+        "f: bool; g: bool; s: str; Object.assign($, json(_raw)); if (f) { n = 1; } else if (g) { n = 2; } else { n = 3; } try { t = parseInt(s); } catch { t = 0; } switch (n) { case 1: w = 1; break; default: w = 2; } if (f) { o = {a: 1}; } else { o = {a: 2}; } m = n + t + w + o.a; delete(f, g, s);",
+        [r#"{"f": true, "s": "5", "n": 9, "o": {"z": 1}}"#, r#"{"g": true, "s": "x"}"#, r#"{"s": "7", "w": 9}"#],
+        Rows(&[
+            (r#"{"n": 1, "t": 5, "w": 1, "o": {"a": 1}, "m": 8}"#, None),
+            (r#"{"n": 2, "t": 0, "w": 2, "o": {"a": 2}, "m": 6}"#, None),
+            (r#"{"n": 3, "t": 7, "w": 2, "o": {"a": 2}, "m": 14}"#, None),
+        ]);
+    a_field_some_path_leaves_keeps_its_value_there:
+        "f: bool; g: bool; s: str; xs: array<i64>; Object.assign($, json(_raw)); if (f) { a = 1; } else if (g) { a = 2; } for (let x of xs) { if (x > 1) { b = 1; } else { b = 2; } } try { c = parseInt(s); } catch { d = 0; } delete(f, g, s, xs);",
+        [r#"{"s": "x", "xs": [], "a": "07", "b": "07", "c": "07", "d": "07"}"#, r#"{"f": true, "s": "5", "xs": [2], "a": "07", "b": "07", "c": "07", "d": "07"}"#],
+        Rows(&[
+            (r#"{"a": "07", "b": "07", "c": "07", "d": 0}"#, None),
+            (r#"{"a": 1, "b": 1, "c": 5, "d": "07"}"#, None),
+        ]);
+    a_merge_in_every_branch_keeps_a_value_it_has_none_for:
+        "f: bool; s: str; Object.assign($, json(_raw)); if (f) { Object.assign($, {n: s as i64}); } else { Object.assign($, {n: 2}); } delete(f, s);",
+        [r#"{"f": true, "n": "07"}"#, r#"{"f": true, "s": "5", "n": "07"}"#, r#"{"f": false, "n": "07"}"#],
+        Rows(&[(r#"{"n": "07"}"#, None), (r#"{"n": 5}"#, None), (r#"{"n": 2}"#, None)]);
     a_type_stated_in_an_if_converts_the_rows_it_skips:
         "f: bool; Object.assign($, json(_raw)); if (f) { n: i64 = 5; } m = n + 1; delete(f);",
         [r#"{"f": false, "n": "7"}"#], Rows(&[(r#"{"n": 7, "m": 8}"#, None)]);
@@ -1348,6 +1367,16 @@ fn a_merge_into_the_record_reaches_its_destination() {
             );
         }
     }
+}
+
+/// A destination's topic is text, so it takes no field that is a variant.
+#[test]
+fn a_topic_refuses_a_field_first_written_in_an_if() {
+    case(
+        "f: bool; t: str; Object.assign($, json(_raw)); __destination = {topic: \"z\"}; if (f) { o = {__destination: {topic: t}}; Object.assign($, o); }",
+        &[],
+        Error(&["`topic` is str, and this merges variant into it"]),
+    );
 }
 
 /// The topic `code` sends each of `input` to, as its destination reads it.
