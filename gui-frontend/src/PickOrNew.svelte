@@ -41,6 +41,8 @@
     newLabel?: string;
     onnew?: () => void;
     onpick: (v: string) => void;
+    /** Picking the choice that is already picked gives it to `onpick` again, for a caller that keeps more than the
+     * choice: a secret's version. */
     repicks?: boolean;
     /** The picker's name, for a screen reader, where no field label names it. */
     label?: string;
