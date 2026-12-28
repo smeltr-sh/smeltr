@@ -21,6 +21,7 @@
   import PageHeader from './PageHeader.svelte';
   import Help from './Help.svelte';
   import Field from './Field.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import { ask } from './Confirm.svelte';
   import { dropScope } from './edits';
   import Dialog from './Dialog.svelte';
@@ -832,14 +833,13 @@
             ? 'Add a worker group on Worker groups and deploy it, then mint.'
             : undefined}
         >
-          <select bind:value={mintGroup} disabled={mintableGroups.length === 0}>
-            {#if mintableGroups.length === 0}
-              <option value="">No live worker group</option>
-            {/if}
-            {#each mintableGroups as group (group.id)}
-              <option value={group.id}>{group.name}</option>
-            {/each}
-          </select>
+          <PickOrNew
+            value={mintGroup}
+            choices={mintableGroups.map((g) => g.id)}
+            choiceLabel={(id) => mintableGroups.find((g) => g.id === id)?.name ?? id}
+            empty="No live worker group"
+            onpick={(id) => (mintGroup = id)}
+          />
         </Field>
         <Field label="Workers it brings in">
           {#snippet help()}

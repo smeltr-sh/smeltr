@@ -69,6 +69,7 @@
   import Collapsible from './Collapsible.svelte';
   import Toggle from './Toggle.svelte';
   import Field from './Field.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import Nested from './Nested.svelte';
   import Locked from './Locked.svelte';
   import SeparatorInput from './SeparatorInput.svelte';
@@ -1292,25 +1293,21 @@
                 ? 'No lookup tables yet — add one on the Lookup Tables page.'
                 : undefined}
             >
-              <select
+              <PickOrNew
+                mono
                 value={step.table}
-                class:field-error={step.table !== '' && !tableOf(step.table)}
-                onchange={(e) => {
-                  step.table = (e.target as HTMLSelectElement).value;
-                  if (tableOf(step.table)?.type === 'mmdb') {
+                choices={lookupTables.map((t) => t.id)}
+                choiceLabel={(id) => `${id} (${tableOf(id)?.type ?? 'unknown table'})`}
+                placeholder="(choose a table)"
+                invalid={step.table !== '' && !tableOf(step.table)}
+                onpick={(id) => {
+                  step.table = id;
+                  if (tableOf(id)?.type === 'mmdb') {
                     step.matchKind = 'cidr';
                     step.keyColumn = '';
                   }
                 }}
-              >
-                <option value="">(choose a table)</option>
-                {#if step.table !== '' && !tableOf(step.table)}
-                  <option value={step.table}>{step.table} (unknown table!)</option>
-                {/if}
-                {#each lookupTables as t}
-                  <option value={t.id}>{t.id} ({t.type})</option>
-                {/each}
-              </select>
+              />
             </Field>
 
             <Field label="match kind">
@@ -1331,18 +1328,15 @@
 
               {#if columns}
                 <Field label="key / match column">
-                  <select
-                    bind:value={step.keyColumn}
-                    class:field-error={step.keyColumn !== '' && !columns.includes(step.keyColumn)}
-                  >
-                    <option value="">(choose a column)</option>
-                    {#if step.keyColumn !== '' && !columns.includes(step.keyColumn)}
-                      <option value={step.keyColumn}>{step.keyColumn} (not in this table)</option>
-                    {/if}
-                    {#each columns as h}
-                      <option value={h}>{h}</option>
-                    {/each}
-                  </select>
+                  <PickOrNew
+                    mono
+                    value={step.keyColumn}
+                    choices={columns}
+                    choiceLabel={(h) => (columns.includes(h) ? h : `${h} (not in this table)`)}
+                    placeholder="(choose a column)"
+                    invalid={step.keyColumn !== '' && !columns.includes(step.keyColumn)}
+                    onpick={(h) => (step.keyColumn = h)}
+                  />
                 </Field>
               {:else}
                 <Field required label="key / match column">
@@ -1373,16 +1367,15 @@
                 ? 'No other pipelines to call yet — create one on the Pipelines page first.'
                 : undefined}
             >
-              <select bind:value={step.pipeline}>
-                <option value="">(choose a pipeline)</option>
-                {#each pipelineIds as p}
-                  <option value={p}
-                    >{pipelineNames[p] || p}{sharedPipelineIds.has(p)
-                      ? ' \u2014 shared'
-                      : ''}</option
-                  >
-                {/each}
-              </select>
+              <PickOrNew
+                mono
+                value={step.pipeline}
+                choices={pipelineIds}
+                choiceLabel={(p) =>
+                  `${pipelineNames[p] || p}${sharedPipelineIds.has(p) ? ' \u2014 shared' : ''}`}
+                placeholder="(choose a pipeline)"
+                onpick={(p) => (step.pipeline = p)}
+              />
             </Field>
           {:else if step.type === 'unroll'}
             <Field required label="array field to unroll">
@@ -1763,11 +1756,6 @@
 
   textarea {
     resize: vertical;
-  }
-
-  select.field-error {
-    border-color: var(--error);
-    color: var(--error);
   }
 
   .kind-fields {

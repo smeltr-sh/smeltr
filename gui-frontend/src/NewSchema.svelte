@@ -205,6 +205,7 @@
   import { Latest } from './latest.svelte';
   import NewObject from './NewObject.svelte';
   import Field from './Field.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import { suggestId } from './ids';
   import LineBreakerField from './LineBreakerField.svelte';
   import { getSchemaStandards, type StandardRelease } from './api';
@@ -264,13 +265,17 @@
   }
 
   /** `classes` by category, each by caption; a class in no category comes last, under Other. */
-  function byCategory(classes: OcsfClass[]): [string, OcsfClass[]][] {
-    const sorted = [...classes].sort((a, b) => a.caption.localeCompare(b.caption));
-    const groups = Map.groupBy(sorted, (c) => c.category || 'Other');
-    return [...groups].sort(([a], [b]) =>
-      a === 'Other' ? 1 : b === 'Other' ? -1 : a.localeCompare(b),
+  function byCategory(classes: OcsfClass[]): OcsfClass[] {
+    const last = (c: OcsfClass) => Number(categoryOf(c) === 'Other');
+    return [...classes].sort(
+      (a, b) =>
+        last(a) - last(b) ||
+        categoryOf(a).localeCompare(categoryOf(b)) ||
+        a.caption.localeCompare(b.caption),
     );
   }
+
+  const categoryOf = (c: OcsfClass | undefined) => c?.category || 'Other';
 
   /** The class a draft starts on, where `classes` holds it. */
   function firstClass(classes: OcsfClass[]): string {
@@ -570,12 +575,13 @@
         label="Importer"
         help="A pipeline that writes one row per field: field, type, requirement, description."
       >
-        <select bind:value={draft.pipeline}>
-          <option value="">Choose a pipeline…</option>
-          {#each importers as p (p.id)}
-            <option value={p.id}>{p.name || p.id}</option>
-          {/each}
-        </select>
+        <PickOrNew
+          value={draft.pipeline}
+          choices={importers.map((p) => p.id)}
+          choiceLabel={(id) => importers.find((p) => p.id === id)?.name || id}
+          placeholder="Choose a pipeline…"
+          onpick={(id) => (draft.pipeline = id)}
+        />
       </Field>
       <Field required label="File">
         <input type="file" onchange={(e) => uploadFile(draft, e.currentTarget)} />
@@ -687,17 +693,15 @@
       {#if fromRelease(draft) || draft.text !== ''}
         {@const classes = classesOf(draft)}
         <Field required label="Class">
-          <select bind:value={() => classOf(draft), (v) => setClass(draft, v)}>
-            {#if classes.length === 0}<option value="">No classes in the file</option>
-            {:else if !classes.some((c) => c.name === classOf(draft))}<option value=""
-                >Choose a class…</option
-              >{/if}
-            {#each byCategory(classes) as [category, members] (category)}
-              <optgroup label={category}>
-                {#each members as c (c.name)}<option value={c.name}>{c.caption}</option>{/each}
-              </optgroup>
-            {/each}
-          </select>
+          <PickOrNew
+            value={classOf(draft)}
+            choices={byCategory(classes).map((c) => c.name)}
+            choiceLabel={(name) => classes.find((c) => c.name === name)?.caption ?? name}
+            choiceSection={(name) => categoryOf(classes.find((c) => c.name === name))}
+            placeholder="Choose a class…"
+            empty="No classes in the file"
+            onpick={(name) => setClass(draft, name)}
+          />
         </Field>
         {@const takes = profilesOf(draft)}
         {#if takes.length > 0}

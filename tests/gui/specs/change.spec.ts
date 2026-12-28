@@ -1039,6 +1039,22 @@ test('a session that ends on a branch sends the person to sign in, and nothing o
   expect(threw).toEqual([]);
 });
 
+test('the branch menu opens on a search that narrows the branches', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  for (const name of ['fix-dns-lon', 'fix-vpn-lon']) await api.post('/api/branches', { name });
+  await goto(admin, leader, '#/build/lookups');
+  await admin.getByRole('button', { name: /^Branch: / }).click();
+  await expect(admin.getByRole('button', { name: /^fix-dns-lon/ })).toBeVisible();
+  // The search has focus as the menu opens.
+  await admin.keyboard.type('lon vpn');
+  await expect(admin.getByRole('button', { name: /^fix-dns-lon/ })).toHaveCount(0);
+  await admin.getByRole('button', { name: /^fix-vpn-lon/ }).click();
+  await expect(branchChip(admin)).toHaveAccessibleName('Branch: fix-vpn-lon');
+});
+
 test('a session that ends before the branch list opens sends the person to sign in, and nothing on the page throws', async ({
   admin,
   leader,

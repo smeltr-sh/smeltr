@@ -150,6 +150,7 @@ const OPTIONS: &[&str] = &[
     "prefix",
     "prefix.partial",
     "pollIntervalSecs",
+    "listConnections",
     "start.new",
     "readWhen.immediately",
     "readWhen.unchanged",
@@ -195,6 +196,7 @@ const OPTIONS: &[&str] = &[
     "broken.pubsubEndpoint",
     "broken.bucket",
     "broken.pollIntervalSecs",
+    "broken.listConnections",
     "broken.movePrefix",
     "broken.lineBreaker",
     "broken.lengthPrefix",
@@ -286,11 +288,13 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, only: Option<Kind>) ->
             let bucket = *rng.pick(&["logs", "logs-2024", "a.b.c", "abc"]);
             d.insert("bucket".into(), json!(padded(rng, cov, "bucket.padded", bucket)));
             draw_listing(rng, cov, &mut d);
+            draw_connections(rng, cov, &mut d);
         }
         Kind::GcsList => {
             let bucket = *rng.pick(&["logs", "logs_eu", "a.b.c"]);
             d.insert("bucket".into(), json!(padded(rng, cov, "bucket.padded", bucket)));
             draw_listing(rng, cov, &mut d);
+            draw_connections(rng, cov, &mut d);
         }
         Kind::AzureBlobList => {
             let container = *rng.pick(&["logs", "logs-2024"]);
@@ -353,6 +357,14 @@ fn draw_visibility(rng: &mut Rng, cov: &mut Reached, max: u64, d: &mut Map<Strin
     if rng.chance(2) {
         cov.reach("visibilitySecs");
         d.insert("visibilitySecs".into(), json!(rng.pick(&[1, 30, 60, max])));
+    }
+}
+
+/// How many connections a listing of S3 or GCS uses.
+fn draw_connections(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
+    if rng.chance(2) {
+        cov.reach("listConnections");
+        d.insert("listConnections".into(), json!(rng.pick(&[1, 4, 32])));
     }
 }
 
@@ -472,7 +484,10 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         Kind::AzureBlobQueue => breaks.extend(["queueUrl", "visibilitySecs", "maxDeliveries", "queueName"]),
         Kind::GcsPubSub => breaks.extend(["subscription", "pubsubEndpoint", "visibilitySecs"]),
         Kind::Sftp => breaks.extend(["pollIntervalSecs", "movePrefix"]),
-        _ => breaks.extend(["bucket", "pollIntervalSecs", "movePrefix"]),
+        Kind::AzureBlobList => breaks.extend(["bucket", "pollIntervalSecs", "movePrefix"]),
+        Kind::S3List | Kind::GcsList => {
+            breaks.extend(["bucket", "pollIntervalSecs", "listConnections", "movePrefix"]);
+        }
     }
     breaks.extend(access_breaks(kind.store()));
     let what = *rng.pick(&breaks);
@@ -635,6 +650,10 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
             set(key, json!(rng.pick(bad)));
             Some(key)
         }
+        "listConnections" => {
+            set("listConnections", json!(rng.pick(&[0, 33])));
+            Some("listConnections")
+        }
         "pollIntervalSecs" => {
             set("pollIntervalSecs", json!(0));
             Some("pollIntervalSecs")
@@ -778,7 +797,9 @@ fn check_loaded(draw: &Draw, loaded: &SourceConfig, named: &[SecretRef]) -> Resu
             start,
             read_when,
             after_commit,
+            connections,
         } => {
+            cmp.expect("listConnections", uint(d, "listConnections", 1), *connections as u64);
             cmp.expect("prefix", text(d, "prefix").unwrap_or_default(), prefix);
             cmp.expect(
                 "pollIntervalSecs",
@@ -2022,6 +2043,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             start,
             read_when,
             after_commit,
+            connections,
             ..
         } = &c.queue
         else {
@@ -2041,6 +2063,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
                 start: *start,
                 after_commit: after_commit.clone(),
                 read_when: *read_when,
+                connections: *connections,
             };
             let listing = smeltr::io::listing::Listing::new(
                 store.clone(),

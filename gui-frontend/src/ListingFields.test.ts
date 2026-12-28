@@ -29,7 +29,14 @@ describe('what a listing source does after commit', () => {
     setAfterCommit(d, 'delete');
     expect(d).toEqual({ start: 'new', afterCommit: 'delete' });
     const { body } = render(ListingFields, {
-      props: { value: d, noun: 'object', within: 'bucket', readWhen: 'immediately', show: 'main' },
+      props: {
+        value: d,
+        noun: 'object',
+        within: 'bucket',
+        readWhen: 'immediately',
+        inRanges: true,
+        show: 'main',
+      },
     });
     expect(body).not.toMatch(/<option value="new" disabled/);
   });
@@ -37,7 +44,14 @@ describe('what a listing source does after commit', () => {
   it('offers move only beside a prefix, since every key is under an empty one', () => {
     const offered = (value: ListingSettings) => {
       const { body } = render(ListingFields, {
-        props: { value, noun: 'object', within: 'bucket', readWhen: 'immediately', show: 'main' },
+        props: {
+          value,
+          noun: 'object',
+          within: 'bucket',
+          readWhen: 'immediately',
+          inRanges: true,
+          show: 'main',
+        },
       });
       return !/<option value="move" disabled/.test(body);
     };
@@ -65,7 +79,14 @@ describe('when a listing source reads what it lists', () => {
   it("shows the kind's own when none is set", () => {
     const shown = (value: ListingSettings, readWhen: 'immediately' | 'unchanged') => {
       const { body } = render(ListingFields, {
-        props: { value, noun: 'blob', within: 'container', readWhen, show: 'advanced' },
+        props: {
+          value,
+          noun: 'blob',
+          within: 'container',
+          readWhen,
+          inRanges: false,
+          show: 'advanced',
+        },
       });
       return /<select[^>]*>[\s\S]*?<option value="(\w+)" selected/.exec(body)?.[1];
     };
@@ -76,10 +97,12 @@ describe('when a listing source reads what it lists', () => {
 });
 
 describe('the listing Advanced marker', () => {
-  it("is on only for a poll interval or a read when off the kind's own", () => {
+  it("is on only for a poll interval, list connections or a read when off the kind's own", () => {
     expect(listingModified({}, 'immediately')).toBe(false);
     expect(listingModified({ pollIntervalSecs: 60 }, 'immediately')).toBe(false);
     expect(listingModified({ pollIntervalSecs: 300 }, 'immediately')).toBe(true);
+    expect(listingModified({ listConnections: 1 }, 'immediately')).toBe(false);
+    expect(listingModified({ listConnections: 16 }, 'immediately')).toBe(true);
     expect(listingModified({ afterCommit: 'delete', prefix: 'app/' }, 'immediately')).toBe(false);
     expect(listingModified({ readWhen: 'unchanged' }, 'unchanged')).toBe(false);
     expect(listingModified({ readWhen: 'settled' }, 'unchanged')).toBe(true);
@@ -96,6 +119,16 @@ describe("each listing source's default read when", () => {
   });
 });
 
+describe('list connections', () => {
+  it('is offered only for the kinds whose load takes it (`load::source::objects`)', () => {
+    const offered = (['s3List', 'gcsList', 'azureBlobList', 'sftp'] as const).filter((type) => {
+      const props = { value: {}, show: 'advanced' as const, ...LISTED[type] };
+      return render(ListingFields, { props }).body.includes('list connections');
+    });
+    expect(offered).toEqual(['s3List', 'gcsList']);
+  });
+});
+
 describe('the read when choices', () => {
   it("offer the kind's default first", () => {
     expect(readWhenOrder('unchanged')).toEqual(['unchanged', 'immediately', 'settled']);
@@ -106,6 +139,7 @@ describe('the read when choices', () => {
         noun: 'file',
         within: 'directory',
         readWhen: 'unchanged',
+        inRanges: false,
         show: 'advanced',
       },
     });

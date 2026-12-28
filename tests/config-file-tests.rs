@@ -3581,10 +3581,12 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
         start,
         read_when,
         after_commit,
+        connections,
     } = listing_of(o)
     else {
         unreachable!()
     };
+    assert_eq!(*connections, 1);
     assert_eq!(bucket, "acme-logs");
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
@@ -3613,7 +3615,7 @@ fn an_s3_list_source_loads_with_every_field() {
         r#","prefix":"app/","region":"eu-west-1","endpoint":"https://s3.internal","authEndpoint":"https://sts.internal",
            "accessKeyId":"AWS_KEY_ID","secretAccessKey":{"secret":"aws-secret","version":2},
            "roleArn":"arn:aws:iam::123456789012:role/reader","externalId":"x-1",
-           "certificate":"acme","framing":"object","encoding":"windows-1252","pollIntervalSecs":300,
+           "certificate":"acme","framing":"object","encoding":"windows-1252","listConnections":32,"pollIntervalSecs":300,
            "afterCommit":"move","movePrefix":"done/""#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3625,6 +3627,7 @@ fn an_s3_list_source_loads_with_every_field() {
         poll_interval,
         start,
         after_commit,
+        connections,
         ..
     } = listing_of(o)
     else {
@@ -3635,6 +3638,7 @@ fn an_s3_list_source_loads_with_every_field() {
     assert_eq!(access.endpoint.as_deref(), Some("https://s3.internal"));
     assert_eq!(access.role().unwrap().external_id(), Some("x-1"));
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
+    assert_eq!(*connections, 32);
     assert_eq!(*start, ListStart::Everything);
     assert_eq!(
         *after_commit,
@@ -3670,6 +3674,26 @@ fn an_s3_list_source_loads_with_every_field() {
             unreachable!()
         };
         assert_eq!(*loaded, ready, "{when}");
+    }
+}
+
+#[test]
+fn list_connections_are_within_bounds_and_only_for_a_store_that_lists_in_ranges() {
+    for connections in [0, 33] {
+        let set = format!(r#","listConnections":{connections}"#);
+        for e in [refusal(&s3_list_config(&set)), refusal(&gcs_list_config(&set))] {
+            assert!(
+                e.contains(&format!(
+                    "sets `list connections` to {connections}; it must be from 1 to 32"
+                )),
+                "{e}"
+            );
+        }
+    }
+    let set = r#","listConnections":4"#;
+    for json in [azure_list_config(set), sftp_config(set)] {
+        let e = load_str(&json).unwrap_err();
+        assert!(e.to_string().contains("unknown field `listConnections`"), "{e}");
     }
 }
 
@@ -3845,10 +3869,12 @@ fn a_minimal_gcs_list_source_loads_with_the_defaults() {
         start,
         read_when,
         after_commit,
+        connections,
     } = listing_of(o)
     else {
         panic!("expected a GCS listing, got {:?}", o.queue)
     };
+    assert_eq!(*connections, 1);
     assert_eq!(bucket, "acme-logs");
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
@@ -3875,7 +3901,7 @@ fn a_gcs_list_source_loads_with_every_field() {
     let json = gcs_list_config(
         r#","prefix":"app/","endpoint":"https://storage.example.com",
            "serviceAccountKey":{"secret":"gcs-key","version":2},
-           "certificate":"acme","framing":"object","encoding":"windows-1252","pollIntervalSecs":300,"readWhen":"settled",
+           "certificate":"acme","framing":"object","encoding":"windows-1252","listConnections":16,"pollIntervalSecs":300,"readWhen":"settled",
            "afterCommit":"move","movePrefix":"done/""#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3888,10 +3914,12 @@ fn a_gcs_list_source_loads_with_every_field() {
         start,
         read_when,
         after_commit,
+        connections,
     } = listing_of(o)
     else {
         panic!("expected a GCS listing, got {:?}", o.queue)
     };
+    assert_eq!(*connections, 16);
     assert_eq!(prefix, "app/");
     assert_eq!(*read_when, ReadWhen::Settled);
     assert_eq!(access.endpoint.as_deref(), Some("https://storage.example.com"));
@@ -4029,10 +4057,12 @@ fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
         start,
         read_when,
         after_commit,
+        connections,
     } = listing_of(o)
     else {
         panic!("expected an Azure listing, got {:?}", o.queue)
     };
+    assert_eq!(*connections, 1);
     assert_eq!(container, "logs");
     assert_eq!(access.account, "acme");
     assert_eq!(prefix, "");
@@ -4072,10 +4102,12 @@ fn an_azure_blob_list_source_loads_with_every_field() {
         start,
         read_when,
         after_commit,
+        connections,
     } = listing_of(o)
     else {
         panic!("expected an Azure listing, got {:?}", o.queue)
     };
+    assert_eq!(*connections, 1);
     assert_eq!(prefix, "app/");
     assert_eq!(*read_when, ReadWhen::Settled);
     assert_eq!(
@@ -4163,10 +4195,12 @@ fn a_minimal_sftp_source_loads_with_the_defaults() {
         start,
         read_when,
         after_commit,
+        connections,
     } = listing_of(o)
     else {
         panic!("expected an SFTP listing, got {:?}", o.queue)
     };
+    assert_eq!(*connections, 1);
     assert_eq!(access.host, "sftp.example.com");
     assert_eq!(access.port, 22);
     assert_eq!(access.username, "smeltr");
@@ -4250,10 +4284,12 @@ fn an_sftp_source_loads_with_every_field() {
         start,
         read_when,
         after_commit,
+        connections,
     } = listing_of(o)
     else {
         panic!("expected an SFTP listing, got {:?}", o.queue)
     };
+    assert_eq!(*connections, 1);
     assert_eq!(access.port, 2222);
     assert!(matches!(access.credential, SftpCredential::PrivateKey(_)));
     assert_eq!(directory, "/srv/export");

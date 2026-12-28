@@ -768,7 +768,7 @@ const fillAvro: Move = {
     await form.getByRole('button', { name: 'Fill from a message' }).click();
     const capture = page.getByRole('dialog', { name: 'Fill the Avro fields from a message' });
     // The capture runs on a group's workers, and `default` is where the journey's are.
-    await capture.getByRole('combobox', { name: 'Worker group' }).selectOption('default');
+    await pick(capture.getByRole('combobox', { name: 'Worker group' }), 'default');
     await deployReached(j);
     await capture.getByRole('button', { name: 'Start' }).click();
     const take = capture.getByRole('button', { name: 'Fill fields' });
@@ -908,7 +908,7 @@ async function sendTo(j: Journey, card: Locator, to: string | null) {
     }
     await another.click();
   }
-  await (to ? named(to) : menu.getByRole('button', { name: /New destination/ })).click();
+  await pick(menu.getByRole('combobox'), to ?? { label: '+ New destination…' });
 }
 
 const addDestination: Move = {
@@ -980,7 +980,7 @@ async function thereAndBack(
     // On main, the preview the dialog opens with asks for the branch the move will be written on.
     await nameBranch(j);
     const dialog = page.getByRole('dialog', { name: `move ${part} ${name}` });
-    await dialog.getByRole('combobox', { name: 'move to' }).selectOption(to);
+    await pick(dialog.getByRole('combobox', { name: 'move to' }), to);
     // The leader lists the rows in one answer, and the asked object's own tick is among them.
     await expect(dialog.getByRole('checkbox').first()).toBeVisible();
     if (tick)
@@ -1140,7 +1140,7 @@ const importPipeline: Move = {
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('button', { name: 'Import' }).click();
     const dialog = page.getByRole('dialog', { name: /import pipeline/ });
-    await dialog.getByLabel('Import into').selectOption('Shared');
+    await pick(dialog.getByLabel('Import into'), { label: 'Shared' });
     await dialog.getByLabel('Export file').setInputFiles({
       name: `${id}.zip`,
       mimeType: 'application/zip',
@@ -2290,7 +2290,7 @@ const addBuiltInSchema: Move = {
     if (newest) await expect(button).toHaveAttribute('aria-pressed', 'true');
     else await button.click();
     if (format === 'ocsf') {
-      await dialog.getByRole('combobox', { name: 'Class' }).selectOption(klass);
+      await pick(dialog.getByRole('combobox', { name: 'Class' }), klass);
       await dialog.getByRole('spinbutton', { name: 'Depth' }).fill(String(depth));
       for (const l of ['recommended', 'optional']) {
         await dialog.getByRole('checkbox', { name: l }).setChecked(levels.includes(l));
@@ -3078,7 +3078,7 @@ const saveInputSample: Move = {
     const form = page.getByRole('dialog');
     await form.getByRole('button', { name: 'Capture' }).click();
     // The form starts on the pipeline's first source, and this route's may be another.
-    await form.getByRole('combobox', { name: /^Capture target/ }).selectOption(`source:${source}`);
+    await pick(form.getByRole('combobox', { name: /^Capture target/ }), `source:${source}`);
     await form.getByRole('spinbutton', { name: 'records' }).fill('2');
     await form.getByRole('spinbutton', { name: 'seconds' }).fill('45');
     await form.getByRole('button', { name: 'Start' }).click();
@@ -3156,7 +3156,7 @@ const enrollInGroup: Move = {
     await openWorkersTab(page, 'Enrollment codes');
     await page.getByRole('button', { name: '+ Add enrollment code' }).click();
     const mint = page.getByRole('dialog', { name: 'new enrollment code' });
-    await mint.getByLabel(/^Group/).selectOption({ label: group.replace('group-', 'Group ') });
+    await pick(mint.getByLabel(/^Group/), { label: group.replace('group-', 'Group ') });
     await mint.getByRole('button', { name: 'Mint' }).click();
     const lines = await page
       .locator('pre')
@@ -3745,7 +3745,7 @@ const askAgentInPanel: Move = {
     const title = going ? rng.pick(world.conversations) : `Question ${world.made++}`;
     const conversation = panel.getByRole('combobox', { name: 'Conversation' });
     if (!world.conversations.length) await expect(conversation).toBeDisabled();
-    else await conversation.selectOption({ label: going ? title : 'New conversation' });
+    else await pick(conversation, { label: going ? title : 'New conversation' });
     const answer = `Answer ${world.made++}`;
     model.answer([say(answer)]);
     const box = panel.getByRole('textbox', { name: 'Message' });

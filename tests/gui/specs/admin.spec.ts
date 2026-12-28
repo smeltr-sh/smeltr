@@ -19,6 +19,7 @@ import { fullChain } from '../moves/certificates';
 import { drag } from '../moves/docs';
 import { issuedFor } from '../acme';
 import { openSettings, routeFrom, showExceptions } from '../moves/routes';
+import { pick } from '../pick';
 
 test('an enrollment code minted under Enrollment codes brings a worker in', async ({
   admin,
@@ -203,9 +204,9 @@ test('log levels under System → Logging name a class, a class and a type, or a
   const add = admin.getByRole('button', { name: 'Add', exact: true });
   const named = admin.getByLabel('class or service');
 
-  await named.selectOption('class:sources');
+  await pick(named, 'class:sources');
   await add.click();
-  await named.selectOption('class:store');
+  await pick(named, 'class:store');
   await admin.getByLabel('type', { exact: true }).fill('Statement-Ran');
   await expect(add).toBeDisabled();
   await add.hover({ force: true });
@@ -215,7 +216,7 @@ test('log levels under System → Logging name a class, a class and a type, or a
   await admin.getByLabel('type', { exact: true }).fill('statement_ran');
   await admin.getByLabel('level', { exact: true }).selectOption('warn');
   await add.click();
-  await named.selectOption('service:kafka');
+  await pick(named, 'service:kafka');
   await admin.getByLabel('level', { exact: true }).selectOption('debug');
   await add.click();
   await admin.getByRole('button', { name: 'Save log levels' }).click();
@@ -447,7 +448,7 @@ test('a receiver names a certificate from the list, and replacing the certificat
   await expect(
     admin.getByText('Without a certificate, traffic is unencrypted.', { exact: false }),
   ).toBeVisible();
-  await certificate.selectOption('receiver-tls');
+  await pick(certificate, 'receiver-tls');
   await expect(admin.getByText(/localhost, 127\.0\.0\.1 · expires/)).toBeVisible();
   await admin.screenshot({ path: test.info().outputPath('receiver-certificate.png') });
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -550,7 +551,7 @@ test('the leader issues a certificate for the names given, and a receiver presen
   await goto(admin, leader, '#/build/sources');
   await openSettings(admin, 'hook');
   await admin.getByRole('button', { name: /^TLS\b/ }).click();
-  await admin.getByRole('combobox', { name: /^server certificate/ }).selectOption('receiver-tls');
+  await pick(admin.getByRole('combobox', { name: /^server certificate/ }), 'receiver-tls');
   await expect(admin.getByText(/receiver\.example\.com, 10\.0\.0\.7/)).toBeVisible();
 });
 
