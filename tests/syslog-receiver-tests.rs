@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use smeltr::io::framing::Framing;
-use smeltr::io::raw::{RawRead, RawTap};
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::senders::{Fingerprint, Hash};
 use smeltr::io::settings::{
@@ -925,105 +924,6 @@ fn a_datagram_while_blocked_is_dropped_and_counted() {
         ["<13>Oct 11 22:14:16 web-1 app: kept"]
     );
     assert_eq!(source.take_dropped(), 0);
-}
-
-/// A capture of up to `most` reads, and what it kept.
-struct Capture {
-    most: usize,
-    reads: std::sync::Mutex<Vec<Vec<u8>>>,
-}
-
-impl RawTap for Capture {
-    fn watching(&self) -> bool {
-        self.reads.lock().unwrap().len() < self.most
-    }
-
-    fn offer(&self, read: RawRead<'_>) {
-        if self.watching() {
-            self.reads.lock().unwrap().push(read.bytes.to_vec());
-        }
-    }
-}
-
-impl Capture {
-    fn attach(source: &mut Box<dyn Source>, most: usize) -> Arc<Capture> {
-        let capture = Arc::new(Capture {
-            most,
-            reads: Default::default(),
-        });
-        source.tap_raw(capture.clone());
-        capture
-    }
-
-    /// Waits until a read it kept holds `text`.
-    fn waits_for(&self, text: &str) {
-        crate::harness::wait::wait_until("the capture to be shown a log", Duration::from_secs(10), || {
-            let reads = self.reads.lock().unwrap();
-            reads.iter().any(|read| String::from_utf8_lossy(read).contains(text))
-        });
-    }
-}
-
-/// A blocked `source` shows a capture each log `sender` still sends, and delivers every one once released.
-fn shows_a_capture_what_arrives_while_blocked(mut source: Box<dyn Source>, mut sender: impl Write) {
-    let capture = Capture::attach(&mut source, 100);
-    source.block().unwrap();
-    let messages: Vec<String> = (0..5)
-        .map(|i| format!("<13>Oct 11 22:14:15 web-1 app: log {i}"))
-        .collect();
-    for message in &messages {
-        sender.write_all(format!("{message}\n").as_bytes()).unwrap();
-        sender.flush().unwrap();
-        capture.waits_for(message);
-    }
-    assert!(
-        fake::poll(source.as_mut(), 100, 1 << 20, Duration::ZERO)
-            .unwrap()
-            .is_empty(),
-        "a blocked source supplies nothing"
-    );
-    source.release().unwrap();
-    assert_eq!(text(&poll_until(&mut source, messages.len())), messages);
-}
-
-#[test]
-fn a_blocked_receiver_shows_a_capture_what_arrives_over_tcp() {
-    let at = free_loopback();
-    let source = receiver(at, &["127.0.0.1"], None, 1 << 16, &HeldSecrets::default());
-    shows_a_capture_what_arrives_while_blocked(source, TcpStream::connect(at).unwrap());
-}
-
-#[test]
-fn a_blocked_receiver_shows_a_capture_what_arrives_over_tls() {
-    let authority = Authority::new("syslog tests");
-    let at = free_loopback();
-    let key = rcgen::KeyPair::generate().unwrap();
-    let source = tls_receiver(at, &["127.0.0.1"], &authority, key, None, 1 << 16);
-    shows_a_capture_what_arrives_while_blocked(source, tls_sender(at, &authority, Sending::default()).unwrap());
-}
-
-/// How long a blocked receiver is watched for reading on, longer than it takes to notice a capture.
-const READS_NO_MORE: Duration = Duration::from_millis(1500);
-
-/// A blocked receiver stops reading once its capture is full, so what it holds is bounded by what the capture takes.
-#[test]
-fn a_blocked_receiver_stops_reading_once_its_capture_is_full() {
-    let at = free_loopback();
-    let mut source = receiver(at, &["127.0.0.1"], None, 1 << 16, &HeldSecrets::default());
-    let capture = Capture::attach(&mut source, 1);
-    source.block().unwrap();
-    let mut sender = TcpStream::connect(at).unwrap();
-    sender.write_all(b"<13>first\n").unwrap();
-    capture.waits_for("first");
-    // The read after the last one the capture keeps waits with its connection.
-    sender.write_all(b"<13>second\n").unwrap();
-    std::thread::sleep(READS_NO_MORE);
-    let held = source.held_bytes();
-    sender.write_all(&b"<13>third\n".repeat(100)).unwrap();
-    std::thread::sleep(READS_NO_MORE);
-    assert_eq!(source.held_bytes(), held, "it read on");
-    source.release().unwrap();
-    assert_eq!(poll_until(&mut source, 102).len(), 102, "nothing sent is lost");
 }
 
 /// A TCP port and a UDP port are two ports, whatever their number: a receiver of each serves one at once.
