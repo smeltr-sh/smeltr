@@ -1016,9 +1016,8 @@ fn an_avro_codec_counts_once_for_each_encoder() {
     )
     .unwrap();
     let codecs = format.codec_bytes();
-    assert_eq!(codecs.file, 0);
     assert_eq!(
-        codecs.encoder,
+        codecs,
         crate::io::files::stream_codec_bytes(crate::io::settings::Compression::Zstd(3))
     );
     let partition = crate::io::files::Partition {
@@ -1027,7 +1026,7 @@ fn an_avro_codec_counts_once_for_each_encoder() {
         path: Vec::new(),
         values: Vec::new(),
     };
-    assert_eq!(format.open(&partition).codec_bytes(), 0);
+    assert_eq!(format.open(&partition).memory_bytes(), 0);
 }
 
 /// A payload's values are held to the budget as they are read: a long array of small items holds far more decoded

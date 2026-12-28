@@ -6,6 +6,7 @@
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { Latest } from '../latest.svelte';
   import CopyButton from '../CopyButton.svelte';
   import { currentBranch, setScope } from '../api';
   import {
@@ -46,12 +47,12 @@
     toggle();
   }
 
-  let asked = 0;
-  /** Looks again; a look that answers after a later one was asked is stale. */
-  async function refresh() {
-    const mine = ++asked;
-    const seen = await look(currentBranch(), sawStatus(location.hash, store));
-    if (mine === asked) world = seen;
+  const looking = new Latest();
+  function refresh() {
+    return looking.ask(
+      () => look(currentBranch(), sawStatus(location.hash, store)),
+      (seen) => (world = seen),
+    );
   }
 
   let ringed: Element | null = null;

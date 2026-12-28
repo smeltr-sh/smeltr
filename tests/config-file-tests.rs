@@ -866,6 +866,8 @@ fn a_relative_lookup_path_with_no_bundle_says_so() {
     let json = r#"{
       "version": 1,
       "lookupTables": [{"id":"t1","type":"csv","path":"lookups/geo.csv","delimiter":","}],
+      "sources": [{"id":"s","type":"metrics","bucketSeconds":10}],
+      "routes": [{"id":"r","source":"s","pipeline":"p1"}],
       "pipelines": [{
         "id":"p1","name":"p1",
         "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",

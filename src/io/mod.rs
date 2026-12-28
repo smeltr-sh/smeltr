@@ -1080,8 +1080,7 @@ pub trait Destination: Send + Sync {
         None
     }
 
-    /// The bytes its open files buffer that are not yet uploaded, for a destination that writes files. `None` for one
-    /// that writes none.
+    /// The memory its open files hold, for a destination that writes files. `None` for one that writes none.
     fn open_bytes(&self) -> Option<usize> {
         None
     }

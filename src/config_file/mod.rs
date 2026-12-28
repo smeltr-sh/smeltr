@@ -176,7 +176,8 @@ impl LoadedSystem {
         }
     }
 
-    /// Compile every pipeline and route. Expression errors surface here, as a `CompileError` naming the function.
+    /// Compile every route and the pipelines they name. Expression errors surface here, as a `CompileError` naming
+    /// the function.
     pub fn compile_topology(&self) -> Result<CompiledTopology, Vec<CompileError>> {
         let (compiled, refused) = self.compile_routes()?;
         if refused.is_empty() { Ok(compiled) } else { Err(refused) }
@@ -187,8 +188,6 @@ impl LoadedSystem {
     /// records is refused alone. A pipeline no route names is left out, so what is wrong with it breaks nothing.
     pub(crate) fn compile_runnable(&mut self) -> CompiledTopology {
         loop {
-            let routes = &self.topology.routes;
-            self.pipelines.retain(|p| routes.iter().any(|r| r.pipeline == p.id));
             let (compiled, errors) = match self.compile_routes() {
                 Ok((compiled, errors)) => (Some(compiled), errors),
                 Err(errors) => (None, errors),
@@ -231,7 +230,7 @@ impl LoadedSystem {
         routes.retain(|r| (sources.iter()).any(|s| s.id == r.source && s.refused.is_empty()));
     }
 
-    /// Every pipeline and route compiled, with what the destinations cannot write of their records.
+    /// Every route and the pipelines they name compiled, with what the destinations cannot write of their records.
     fn compile_routes(&self) -> Result<(CompiledTopology, Vec<CompileError>), Vec<CompileError>> {
         let metas = self.topology.sources.iter().map(|s| (s.id, s.meta())).collect();
         let mut compiled = crate::topology::compile_topology_with(
@@ -806,6 +805,8 @@ mod tests {
         format!(
             r#"{{
               "version": 1,
+              "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+              "routes": [{{ "id": "r1", "source": "k", "pipeline": "main" }}, {{ "id": "r2", "source": "k", "pipeline": "second" }}],
               "pipelines": [
                 {{
                   "id": "main", "name": "main",
@@ -1357,6 +1358,8 @@ mod tests {
     fn call_expansion_json() -> &'static str {
         r#"{
           "version": 1,
+          "sources": [{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }],
+          "routes": [{ "id": "r", "source": "k", "pipeline": "main" }],
           "pipelines": [
             {
               "id": "main", "name": "main",
@@ -1401,6 +1404,8 @@ mod tests {
         format!(
             r#"{{
               "version": 1,
+              "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+              "routes": [{{ "id": "r", "source": "k", "pipeline": "main" }}],
               "pipelines": [
                 {{
                   "id": "main", "name": "main",

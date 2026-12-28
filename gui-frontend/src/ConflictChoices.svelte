@@ -11,6 +11,7 @@
 </script>
 
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import Button, { BUSY } from './Button.svelte';
   import Field from './Field.svelte';
   import Panel from './Panel.svelte';
@@ -50,15 +51,20 @@
   /** Each conflicting route's `routeName` on this branch, by `key`. A route the branch removed has none, and is
    * told by its JSON. */
   let routeNames = $state<Map<string, string>>(new Map());
+  const naming = new Latest();
   $effect(() => {
-    nameRoutes(conflicts);
+    void naming.ask(
+      () => namesOf(conflicts),
+      (names) => (routeNames = names),
+    );
   });
 
-  async function nameRoutes(at: MergeConflicts) {
+  async function namesOf(at: MergeConflicts): Promise<Map<string, string>> {
     const routes = at.conflicts.filter(
       (c) => c.id !== undefined && c.path.endsWith('/routes.json'),
     );
-    if (routes.length === 0) return;
+    const names = new Map<string, string>();
+    if (routes.length === 0) return names;
     // Without its bundle a route's label is just `Route`.
     const read = (scope: string) =>
       configAt(branch, scope, at.work).then(
@@ -66,7 +72,6 @@
         () => null,
       );
     const shared = await read(SHARED_SCOPE);
-    const names = new Map<string, string>();
     for (const scope of new Set(routes.map((c) => scopeOf(c.path)))) {
       const own = scope === SHARED_SCOPE ? shared : await read(scope);
       const named = own ? bundleRoutes(own, scope === SHARED_SCOPE ? null : shared) : [];
@@ -75,7 +80,7 @@
         if (name) names.set(key(c), name);
       }
     }
-    if (at === conflicts) routeNames = names;
+    return names;
   }
 </script>
 
