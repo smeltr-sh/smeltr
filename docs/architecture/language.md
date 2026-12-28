@@ -258,6 +258,8 @@ once, and the construct's other writes keep it; a declaration there of a name
 bound outside is a compile error, and `let` binds the body's own names. Where
 the record may hold a key of the name, a record no write runs on keeps the key,
 converted: the name is declared before the construct as `name: type = name`.
+But a name whose writes there name no field, such as `o[k] = v` or
+`o = json(s)`, is not converted, so such a record keeps its value as it arrived.
 
 A parse function that cannot read its text is an exception, as a declared field
 that refuses is.

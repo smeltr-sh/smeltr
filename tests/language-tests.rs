@@ -527,6 +527,14 @@ cases! {
             (r#"{"o": {"k": 9}, "p": {"in": {"k": 9}}, "q": {"a": 9, "b": 9}}"#, None),
             (r#"{"o": {"z": 1}, "q": {"z": 1}}"#, None),
         ]);
+    a_parse_in_an_if_keeps_a_value_on_the_rows_it_skips:
+        "f: bool; s: str; Object.assign($, json(_raw)); if (f) { o = json(s); } delete(f, s);",
+        [
+            r#"{"f": false, "s": "{\"a\": 1}", "o": 7}"#,
+            r#"{"f": false, "s": "{\"a\": 1}", "o": "text"}"#,
+            r#"{"f": true, "s": "{\"a\": 1}", "o": 7}"#
+        ],
+        Rows(&[(r#"{"o": 7}"#, None), (r#"{"o": "text"}"#, None), (r#"{"o": {"a": 1}}"#, None)]);
     a_keyed_write_to_a_deleted_name_starts_with_no_keys:
         "Object.assign($, json(_raw)) let k: str = $.k; let l = {a: 1}; delete(l); l[k] = 1; r = l; delete(o); o[k] = 9;",
         [r#"{"k": "x", "l": {"z": 1}, "o": {"z": 1}}"#],

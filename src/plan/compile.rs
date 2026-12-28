@@ -3919,8 +3919,8 @@ impl Compiler<'_> {
             if let Pass::Compiling { declared, .. } = &mut self.pass {
                 declared.push(name.clone());
             }
-            // A name written only by key is opened, as a write by name opens it, and is not converted to an object here.
-            // So a row on which no write runs keeps its number or text.
+            // A name written only by key or by a parse, so with no named field, is opened, as a write by name opens it,
+            // and is not converted to an object here. So a row on which no write runs keeps its number or text.
             if keyed && first.declared == 0 && ty == DataType::Struct(Vec::new(), true) {
                 self.open_path(&Place::Unclaimed(name).to_string(), here.id);
                 continue;
