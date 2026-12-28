@@ -2631,7 +2631,7 @@ mod tests {
         let _ = std::fs::remove_file(&kept[0]);
     }
 
-    /// One damaged page of points, far into a file that otherwise reads, is found as the store opens.
+    /// One damaged page of points in a file that otherwise reads is found as the store opens.
     #[test]
     fn a_damaged_page_of_points_is_found_at_the_start() {
         let path = temp_path("damaged-page");
