@@ -17,7 +17,7 @@ use crate::core::time::DateTime;
 use crate::format::record::RecordView;
 use crate::io::delta::schema;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
-use crate::ops::arrayops::elem_at;
+use crate::ops::arrayops::{elem_at, elem_cmp};
 use crate::plan;
 use crate::plan::compile::{Plan, column_misfit, column_type};
 use crate::plan::config::CompileError;
@@ -1340,7 +1340,12 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>
                         DataType::Null | DataType::Array(_) | DataType::Struct(..) | DataType::Variant
                     ) =>
             {
-                (0..rows).map(|row| elem_at(was, row) != elem_at(now, row)).collect()
+                (0..rows)
+                    .map(|row| match (elem_at(was, row), elem_at(now, row)) {
+                        (Some(was), Some(now)) => elem_cmp(&was, &now).is_ne(),
+                        (was, now) => was.is_some() != now.is_some(),
+                    })
+                    .collect()
             }
             Some(was) => {
                 // Unclaimed fields serialize as an object's own keys, under no name.
@@ -2163,6 +2168,7 @@ mod tests {
             ("flag", "_raw == \"a\"", "!flag"),
             ("count", "length(_raw)", "count + 1"),
             ("ratio", "length(_raw) * 1.5", "ratio + 1.0"),
+            ("sign", "length(_raw) * 0.0", "-sign"),
             ("text", "_raw + \"x\"", "text + \"y\""),
             (
                 "time",

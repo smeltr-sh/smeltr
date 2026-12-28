@@ -616,7 +616,6 @@ fn gather_or_null(child: &Column, indices: &[u32], missing: &[bool], ctx: &mut C
 }
 
 /// The value an element is compared against: one row of a column, or the one value a constant holds.
-#[derive(PartialEq)]
 pub(crate) enum Elem<'a> {
     Text(&'a [u8]),
     Bool(bool),
@@ -733,7 +732,7 @@ pub(crate) fn array_sort(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 
 /// How two elements of one array order. Elements of one array share a type, but for `I64` beside `F64`, which meet
 /// by value.
-fn elem_cmp(a: &Elem<'_>, b: &Elem<'_>) -> std::cmp::Ordering {
+pub(crate) fn elem_cmp(a: &Elem<'_>, b: &Elem<'_>) -> std::cmp::Ordering {
     match (a, b) {
         (Elem::Text(x), Elem::Text(y)) => x.cmp(y),
         (Elem::Bool(x), Elem::Bool(y)) => x.cmp(y),
