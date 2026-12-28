@@ -543,6 +543,10 @@ The Status page's chart and the Metrics page read it, and the agent links a
 person to the view that answers their question. A reader sees only the groups
 it views.
 
+A read takes one series at a time and adds it to the answer before it takes the
+next. So the memory it needs follows the size of the answer, not the number of
+points it reads, and heartbeats can be recorded between two series.
+
 ### The leader's own logs
 
 A leader writes its own logs into the same table, under the name `leader`, so

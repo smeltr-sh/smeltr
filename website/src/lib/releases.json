@@ -545,6 +545,10 @@
             "prs": [2194]
           },
           {
+            "text": "The leader now needs much less memory to start and to draw a 30-day chart when you have many workers.",
+            "prs": [2201]
+          },
+          {
             "text": "The leader's database now takes less disk space, and the leader catches up faster after it was down for hours.",
             "prs": [2203]
           },
