@@ -504,6 +504,8 @@ impl Lane {
         let (Some(captures), Some(name)) = (captures, &self.source.name) else {
             return;
         };
+        // Queued batches are parked only for a capture, because `smeltr_source_lane_bytes` counts the batches in the queue
+        // and not the parked ones.
         if !captures.watching(name) {
             return;
         }
