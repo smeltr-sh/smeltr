@@ -480,6 +480,10 @@
             "prs": [2183]
           },
           {
+            "text": "A busy destination no longer refuses a large record that it has the memory for.",
+            "prs": [2199]
+          },
+          {
             "text": "On workers with little memory, a large batch no longer becomes hundreds of tiny Parquet, Iceberg or Delta files, and is no longer refused as too large.",
             "prs": [2185]
           },
