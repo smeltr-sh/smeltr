@@ -531,6 +531,7 @@ struct LookupSpec<'s> {
 }
 
 /// A slot's value, resolved: a slot that holds it already, or an expression to evaluate.
+#[derive(Clone)]
 enum Resolved {
     Slot(SlotId),
     /// An object's unclaimed fields: the slot, less the keys taken out of it (`tree::Object::removed`).
@@ -1312,16 +1313,6 @@ fn shape(syms: &SymbolTable, node: &Node, laid: bool) -> DataType {
     }
 }
 
-/// Why a loop refuses an accumulator whose type the body changes. One message for the general loop and the fold.
-fn accumulator_type_change(name: &str, kind: &str, before: &DataType, after: &DataType) -> String {
-    let (before, after) = (before.spell(), after.spell());
-    format!(
-        "`{name}` is assigned inside a `{kind}` loop and must keep one type across it, but starts as {before} and \
-         the body makes it {after} -- a row that runs no trips would keep the first and a row that runs would have \
-         the second, and there is no column that holds both."
-    )
-}
-
 /// `inner` on the rows `outer` selects: false where either is false or null.
 fn guard_ir(outer: Option<SlotId>, inner: Ir) -> Ir {
     let span = inner.span;
@@ -1868,8 +1859,8 @@ impl Compiler<'_> {
             Err(e) => return self.err(Some(id), e.message),
         };
         // The value fits each field the key may name, as a declaration's does: coerced by the table, a row it does not
-        // fit refused. A field holding nothing takes the value's type. An object takes it once, on the rows that name
-        // it, into a slot named for it, and its leaves read from there.
+        // fit refused. A field holding nothing takes the value's type. A value that is
+        // converted is once, on the rows that name the field, into a slot named for it.
         let mut fit = |path: &str, ty: &DataType, named: &Ir| {
             if value.ty == DataType::Null || *ty == DataType::Null {
                 return Ok(value.clone());
@@ -1877,7 +1868,7 @@ impl Compiler<'_> {
             // A pair the table lacks goes through a variant, which refuses each row the key names.
             let coerced = coerce_ir(value.clone(), ty, span)
                 .or_else(|_| coerce_ir(coerce_ir(value.clone(), &DataType::Variant, span)?, ty, span))?;
-            if !matches!(ty, DataType::Struct(..)) {
+            if coerced.ty == value.ty {
                 return Ok(coerced);
             }
             let named = Ir::new(
@@ -2038,15 +2029,13 @@ impl Compiler<'_> {
             }
             self.typeless.push((target.to_string(), CompileError::new(Some(id), message)));
         }
-        // An object written over an object replaces it where the write reaches every row.
         let object = match writes.as_slice() {
             [(Place::Leaf(n), r)] if n == target => matches!(self.resolved_ty(r), DataType::Struct(..)),
             _ => true,
         };
         let blended = guard.is_some() || self.in_loop();
-        let replaces = object && !blended;
         let writes = match (typed, self.syms.node(target)) {
-            (false, Some(Node::Object(_))) if replaces => {
+            (false, Some(Node::Object(_))) if object => {
                 let writes = self.split_objects(writes, here);
                 match self.keep_fields(target, writes, value, id) {
                     Some(writes) => writes,
@@ -2288,10 +2277,8 @@ impl Compiler<'_> {
         Some(kept)
     }
 
-    /// `writes` to `target`, a bound name that `held` types, each coerced to the type it keeps (Language).
-    /// One write of the whole is coerced as `keep_ir` says; a literal or a copied object writes pieces, each a place
-    /// `held` has, coerced to its leaf's type, and no place of `held` is left out. Anything else is a compile error
-    /// naming the way out. `None` means an error was recorded.
+    /// `writes` to `target`, a bound name that `held` types, as one value of that type (Language). Anything else is a
+    /// compile error naming the way out. `None` means an error was recorded.
     fn keep_type(
         &mut self,
         target: &str,
@@ -2304,76 +2291,28 @@ impl Compiler<'_> {
         if *held == DataType::Null || self.syms.is_free(target) {
             return Some(writes);
         }
-        if let [(Place::Leaf(n), r)] = writes.as_slice()
-            && n == target
-        {
-            // `[]` is an array of any type until a write says which.
-            if holds_null(held) && held.unify(&self.resolved_ty(r)).is_some_and(|ty| ty != DataType::Variant) {
-                return Some(writes);
-            }
-            let (place, r) = writes.into_iter().next()?;
-            // Null over an object takes its leaves out (Language); a guarded one nulls them on its rows.
-            if matches!(held, DataType::Struct(..)) && self.resolved_ty(&r) == DataType::Null {
-                return Some(vec![(place, r)]);
-            }
-            return match keep_ir(target, value, self.resolved_ir(r), held) {
-                Ok(ir) => Some(vec![(place, Resolved::Ir(ir))]),
-                Err(message) => {
-                    self.err(Some(id), message);
-                    None
+        let ir = match writes.as_slice() {
+            [(Place::Leaf(n), r)] if n == target => {
+                let ty = self.resolved_ty(r);
+                // `[]` is an array of any type until a write says which.
+                let typeless = holds_null(held) && held.unify(&ty).is_some_and(|ty| ty != DataType::Variant);
+                // Null over an object takes its leaves out (Language); a guarded one nulls them on its rows.
+                if typeless || matches!(held, DataType::Struct(..)) && ty == DataType::Null {
+                    return Some(writes);
                 }
-            };
-        }
-        let fits = writes.iter().all(|(place, _)| match place {
-            Place::Leaf(p) => matches!(self.syms.node(p), Some(Node::Leaf(_))),
-            Place::Unclaimed(p) => self.syms.object(p).is_some_and(|o| o.unclaimed.is_some()),
-        }) && self
-            .places_at(target)
-            .iter()
-            .all(|p| writes.iter().any(|(w, _)| w == p));
-        if !fits {
-            // The pieces are not the shape held: the value, whole, is converted to it, as any value is.
-            let ir = match resolve(value, &mut self.syms, &mut self.res) {
-                Ok(ir) => ir,
-                Err(e) => {
-                    self.errors.push(e);
-                    return None;
-                }
-            };
-            return match keep_ir(target, value, ir, held) {
-                Ok(ir) => Some(vec![(Place::Leaf(target.to_string()), Resolved::Ir(ir))]),
-                Err(message) => {
-                    self.err(Some(id), message);
-                    None
-                }
-            };
-        }
-        let mut out = Vec::with_capacity(writes.len());
-        for (place, r) in writes {
-            let Place::Leaf(p) = &place else {
-                out.push((place, r));
-                continue;
-            };
-            let Some(Node::Leaf(leaf)) = self.syms.node(p) else {
-                unreachable!("a leaf, checked above")
-            };
-            if self.syms.is_free(p) {
-                out.push((place, r));
-                continue;
+                Ok(self.resolved_ir(r.clone()))
             }
-            let leaf_ty = self.syms.known_type(*leaf).clone();
-            let Ok(ir) = keep_ir(p, value, self.resolved_ir(r), &leaf_ty) else {
-                // The whole value, named, is the way out.
-                let from = match resolve(value, &mut self.syms, &mut self.res) {
-                    Ok(ir) => ir.ty,
-                    Err(_) => DataType::Struct(vec![], false),
-                };
-                self.err(Some(id), type_kept(target, value, &from, held));
-                return None;
-            };
-            out.push((place, Resolved::Ir(ir)));
+            // The pieces of an object, whole.
+            _ => resolve(value, &mut self.syms, &mut self.res),
+        };
+        let kept = ir.map_err(|e| e.message).and_then(|ir| keep_ir(target, value, ir, held));
+        match kept {
+            Ok(ir) => Some(vec![(Place::Leaf(target.to_string()), Resolved::Ir(ir))]),
+            Err(message) => {
+                self.err(Some(id), message);
+                None
+            }
         }
-        Some(out)
     }
 
     /// `r` as an `Ir`.
@@ -2544,10 +2483,9 @@ impl Compiler<'_> {
             self.note_listed_columns(place.name(), value, id);
             self.note_column_description(place.name(), value, id);
         }
-        let writes = match self.tries {
-            0 => writes,
-            _ => self.staged(writes, here),
-        };
+        if self.tries > 0 {
+            writes = self.staged(writes, here);
+        }
         if declares {
             self.syms.unbind(target);
         } else if !self.check_shape(target, &writes, blended, id) {
@@ -2562,7 +2500,7 @@ impl Compiler<'_> {
                 self.open_path(&place.to_string(), id);
             }
         }
-        let replaced: Vec<Place> = self
+        let mut replaced: Vec<Place> = self
             .places_at(target)
             .into_iter()
             .filter(|p| writes.iter().all(|(w, _)| w != p))
@@ -2574,8 +2512,10 @@ impl Compiler<'_> {
                 matches!(r, Resolved::Slot(s) | Resolved::Unclaimed(s, _) if self.syms.slot_of(place) == Some(*s))
             };
             let written = writes.iter().filter(|(place, r)| !kept(place, r));
-            versions.extend(written.map(|(place, r)| (place.clone(), self.resolved_ty(r))));
-            versions.extend(replaced.iter().map(|p| (p.clone(), DataType::Null)));
+            versions.extend(written.map(|(place, r)| (place.clone(), Some(self.resolved_ty(r)))));
+            let keyed = self.take_keys(&mut replaced, &mut writes, here);
+            versions.extend(keyed.into_iter().map(|place| (place, None)));
+            versions.extend(replaced.iter().map(|p| (p.clone(), Some(DataType::Null))));
             for (place, _) in &versions {
                 self.start(place, id);
             }
@@ -2588,12 +2528,45 @@ impl Compiler<'_> {
             self.bind_resolved(&place, r, here);
         }
         for (place, ty) in versions {
-            self.write_version(place, Some(ty));
+            self.write_version(place, ty);
         }
         // `{}` is an open object with nothing in it.
         if empty && self.syms.node(target).is_none() {
             self.open_new(target, id);
         }
+    }
+
+    /// Moves to `writes` each of `replaced`, fields that a write leaves out, whose object takes new unclaimed fields there:
+    /// a field that stands on other rows takes the key of its name from them. Returns those fields.
+    fn take_keys(&mut self, replaced: &mut Vec<Place>, writes: &mut Vec<(Place, Resolved)>, here: Here) -> Vec<Place> {
+        let mut keyed = Vec::new();
+        for at in 0..writes.len() {
+            let (Place::Unclaimed(object), r) = &writes[at] else {
+                continue;
+            };
+            if matches!(r, Resolved::Ir(ir) if matches!(ir.kind, IrKind::Literal(Value::Null))) {
+                continue;
+            }
+            let object = object.clone();
+            let under: Vec<_> = replaced.extract_if(.., |p| p.name() != object && binding::at_or_under(p.name(), &object)).collect();
+            if under.is_empty() {
+                continue;
+            }
+            let unclaimed = self.resolved_ir(r.clone());
+            let unclaimed = self.once(unclaimed, here);
+            writes[at].1 = Resolved::Ir(unclaimed.clone());
+            for place in under {
+                let path = tree::segments(tree::key_under(&object, place.name()));
+                let key = path_under(unclaimed.clone(), "", path, Span::default()).expect("a variant has a member at every key");
+                let ir = match place {
+                    Place::Leaf(_) => key,
+                    Place::Unclaimed(_) => Ir::new(DataType::Variant, key.span, IrKind::Unclaimed(Box::new(key))),
+                };
+                writes.push((place.clone(), Resolved::Ir(ir)));
+                keyed.push(place);
+            }
+        }
+        keyed
     }
 
     /// `writes` with every leaf that would hold an object split into that object's leaves and unclaimed fields: no
@@ -3803,6 +3776,10 @@ impl Compiler<'_> {
             self.restore(saved);
             for (place, ty, version) in late {
                 self.start_as(&place, &ty, version, here);
+                // A trip reads what the trip before it wrote, so what was null before the loop may hold a value.
+                if let Some(slot) = self.syms.slot_of(&place).filter(|_| loops) {
+                    self.syms.nulls.remove(&slot);
+                }
             }
         }
         self.syms.constructs -= 1;
@@ -3832,6 +3809,7 @@ impl Compiler<'_> {
             let is_late = match (start.slot_of(&place), &place) {
                 (None, Place::Leaf(_)) if ty == DataType::Null => false,
                 (None, _) => loops || early.iter().any(|n| tree::overlaps(n, place.name())),
+                (Some(then), _) if loops && start.is_null(then) && !self.syms.is_null(slot) => true,
                 (Some(_), Place::Unclaimed(_)) => false,
                 (Some(then), _) => {
                     let then = self.syms.type_of(then);
@@ -3932,7 +3910,7 @@ impl Compiler<'_> {
         self.unshare_assigned(next, None, id);
         let mut stay = None;
         let (body_instrs, (acc_names, accumulators)) =
-            self.loop_body(None, |c| stay = c.trip(Some((cond, next)), body, id));
+            self.loop_body(None, id, |c| stay = c.trip(Some((cond, next)), body, id));
         let mut computed = Vec::new();
         assigned(next, &mut computed);
         if acc_names.iter().all(|n| computed.contains(n)) {
@@ -3952,16 +3930,12 @@ impl Compiler<'_> {
             stay,
             budget: Some(crate::startup_config::loop_budget()),
         };
-        self.emit_loop(compiled, &acc_names, "while", here);
+        self.emit_loop(compiled, here);
     }
 
-    /// Emits `compiled`, a loop of `kind` whose accumulators are `names`. If an accumulator changes type, reports an error
-    /// and emits nothing.
-    fn emit_loop(&mut self, compiled: Loop, names: &[String], kind: &str, here: Here) {
+    /// Emits `compiled`, a loop.
+    fn emit_loop(&mut self, compiled: Loop, here: Here) {
         let Here { guard, id } = here;
-        if !self.check_accumulator_types(names, &compiled.accumulators, kind, id) {
-            return;
-        }
         let (out, out_ty) = match compiled.accumulators.first() {
             Some(&(_, w)) => (w, self.syms.type_of(w).clone()),
             None => (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool),
@@ -4027,7 +4001,7 @@ impl Compiler<'_> {
                 // element's leaves from it first.
                 self.unshare_assigned(body, Some(var), id);
                 let mut stay = None;
-                let (body_instrs, (acc_names, accumulators)) = self.loop_body(Some(var), |c| {
+                let (body_instrs, (_, accumulators)) = self.loop_body(Some(var), id, |c| {
                     for (slot, ir) in &leaves {
                         c.emit(Op::Eval { ir: ir.clone() }, *slot, ir.ty.clone(), id);
                     }
@@ -4042,7 +4016,7 @@ impl Compiler<'_> {
                     stay,
                     budget: None,
                 };
-                self.emit_loop(compiled, &acc_names, "for", here);
+                self.emit_loop(compiled, here);
             }
             Stmt::Try { body, catches, finally } => self.try_catch(body, catches, finally, here),
             _ => unreachable!("only an `if`, a `try` or a loop is a construct"),
@@ -4160,14 +4134,13 @@ impl Compiler<'_> {
             },
             None => ir,
         };
-        // The general loop refuses an accumulator that changes type across the body; a fold is that loop run at once,
-        // so it refuses the same way, with the same words. A `null` meets any seed, and a variant is compatible with
-        // one, as the loop's dynamic write slot is. A row that runs no trip keeps a variant seed, so the result is one.
+        // A write keeps the accumulator's type, as it does in the general loop. A row that runs no trip keeps a variant
+        // seed, so the result is one.
         let ty = match (&seed_ty, &result_ty) {
             _ if variant => DataType::Variant,
             (Some(before), after) if before != after => match before.unify(after) {
                 Some(t) if t == *before || matches!(after, DataType::Variant) => t,
-                _ => return self.err(Some(id), accumulator_type_change(target, "for", before, &result_ty)),
+                _ => return self.err(Some(id), type_kept(target, value, &result_ty, before)),
             },
             _ => result_ty,
         };
@@ -4240,60 +4213,24 @@ impl Compiler<'_> {
         std::mem::replace(&mut self.instrs, saved)
     }
 
-    /// Compile a loop's body, `f`, and return its accumulators (see `accumulators`, which takes `var`). A trip reads
-    /// what earlier trips wrote, so during a trip an object may have keys that it did not have before the loop, and a
-    /// name that was null may hold a value. If the body writes such a key or value, it is compiled again, this time
-    /// assuming that the object may have keys besides its fields, or that the name may hold a value.
-    fn loop_body(&mut self, var: Option<&str>, mut f: impl FnMut(&mut Self)) -> (Vec<Instr>, Accumulators) {
-        loop {
-            let saved = self.snapshot();
-            let mut written = self.syms.bindings();
-            let mut accumulators = Accumulators::default();
-            let body = self.compile_isolated(|c| {
-                f(c);
-                accumulators = c.accumulators(&written, var);
-            });
-            let after = self.syms.bindings();
-            written.retain(|place, slot| {
-                saved.0.syms.is_null(*slot) && after.get(place).is_some_and(|now| !self.syms.is_null(*now))
-            });
-            if written.is_empty() {
-                return (body, accumulators);
+    /// Compile a loop's body, `f`, and return its accumulators (see `accumulators`, which takes `var`). Each ends a trip
+    /// with the type it began the loop with, which `construct` has made wide enough.
+    fn loop_body(&mut self, var: Option<&str>, id: FunctionId, f: impl FnOnce(&mut Self)) -> (Vec<Instr>, Accumulators) {
+        let before = self.syms.bindings();
+        let mut accumulators = Accumulators::default();
+        let body = self.compile_isolated(|c| {
+            f(c);
+            for (place, then, now) in c.syms.rebound_since(&before, *c.loop_firsts.last().expect("a loop is open")) {
+                let (held, from) = (then.map(|s| c.syms.type_of(s).clone()), c.syms.type_of(now).clone());
+                if let Some(ty) = held.filter(|ty| *ty != from && from.unify(ty).as_ref() == Some(ty)) {
+                    let ir = Ir::new(from, Span::default(), IrKind::Field(now));
+                    let ir = coerce_ir(ir, &ty, Span::default()).expect("a type takes what meets it");
+                    c.bind_resolved(&place, Resolved::Ir(ir), Here { guard: None, id });
+                }
             }
-            self.restore(saved);
-            for slot in written.values() {
-                self.syms.nulls.remove(slot);
-            }
-        }
-    }
-
-    /// A loop accumulator must keep one type across the loop: a row that ran zero trips holds the old type and there is
-    /// no mixed-type column. A slot that held a variant or `null` before the loop is not checked.
-    fn check_accumulator_types(
-        &mut self,
-        names: &[String],
-        accumulators: &[(Option<SlotId>, SlotId)],
-        kind: &str,
-        id: FunctionId,
-    ) -> bool {
-        for (name, (read_slot, write_slot)) in names.iter().zip(accumulators) {
-            let after = self.syms.type_of(*write_slot).clone();
-            let Some(r) = read_slot else { continue };
-            // A variant is compatible with any type, and a `null` meets any. A row that runs no trip keeps a variant
-            // it held before, so the result is a variant.
-            if *self.syms.type_of(*r) == DataType::Variant {
-                // Safe to retype: the loop made `write_slot` after any open snapshot, and a restore drops every slot
-                // made after its snapshot.
-                self.syms.layout[*write_slot] = DataType::Variant;
-                continue;
-            }
-            let before = self.syms.type_of(*r).clone();
-            if before != after && before != DataType::Null {
-                self.err(Some(id), accumulator_type_change(name, kind, &before, &after));
-                return false;
-            }
-        }
-        true
+            accumulators = c.accumulators(&before, var);
+        });
+        (body, accumulators)
     }
 
     /// A fresh guard slot: true where `inner` is a true Bool and `outer`, if there is one, is true; false everywhere

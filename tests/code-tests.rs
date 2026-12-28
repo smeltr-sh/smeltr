@@ -2688,7 +2688,7 @@ fn a_read_after_a_keyed_write_finds_what_the_row_holds() {
 }
 
 /// A key only the row knows may name any field of the target, so the value meets each field's type by the table: a
-/// row whose key names a field no value of its type fits leaves it null, with an exception. A declared closed target
+/// row whose key names a field no value of its type fits keeps the field, with an exception. A declared closed target
 /// is a compile error.
 #[test]
 fn a_keyed_write_refuses_a_row_whose_field_the_value_does_not_fit() {
@@ -2701,7 +2701,7 @@ fn a_keyed_write_refuses_a_row_whose_field_the_value_does_not_fit() {
         r#"{"pairs": [{"key": "z", "value": ""}], "m": {"z": true}}"#,
         r#"{"pairs": [{"key": "y", "value": ""}], "m": {"z": true}}"#,
     ];
-    assert_eq!(cols(&run(&plan, &docs), &["m"]), rows![[null], [{"z": true, "y": 5}]]);
+    assert_eq!(cols(&run(&plan, &docs), &["m"]), rows![[{"z": true}], [{"z": true, "y": 5}]]);
     let errors = run_scoped_on(&plan, &docs, None);
     let refused: Vec<(u32, String)> = errors
         .entries()
@@ -2715,7 +2715,7 @@ fn a_keyed_write_refuses_a_row_whose_field_the_value_does_not_fit() {
 
 /// An object keeps its type as a leaf does: a named write of a value that is no object is a compile error naming the
 /// typed assignment, and a keyed write converts the value to the object on each row its key names it, a row that
-/// refuses leaving the object null with an exception. A null takes the object out.
+/// refuses keeping the object, with an exception. A null takes the object out.
 #[test]
 fn an_object_keeps_its_type() {
     let decl = "o: {a: {x: i64}, b: i64, ...} = {a: {x: 1}, b: 2}; ";
@@ -2732,7 +2732,7 @@ fn an_object_keeps_its_type() {
     ];
     assert_eq!(
         cols(&run(&plan, &docs), &["o"]),
-        rows![[{"a": {"x": 9}, "b": 2}], [{"b": 2}], [{"a": {"x": 1}}]]
+        rows![[{"a": {"x": 9}, "b": 2}], [{"a": {"x": 1}, "b": 2}], [{"a": {"x": 1}}]]
     );
     let errors = run_scoped_on(&plan, &docs, None);
     let refused: Vec<(u32, String)> = errors
@@ -2957,7 +2957,7 @@ fn a_computed_key_is_one_key() {
         cols(&run(&write, &docs), &["m"]),
         rows![
             [{"a": {"n": 1, "z": "q"}, "b": 5, "a.n": 7}],
-            [{"b": 5, "a.n": 9}],
+            [{"a": {"n": 1, "z": "q"}, "b": 5, "a.n": 9}],
             [{"a": {"n": 1, "z": "q"}, "b": 7, "a.n": 9}],
             [{"a": {"n": 1, "z": "q"}, "b": 5, "a.n": 9, "c.d": 7}]
         ]
@@ -7362,7 +7362,7 @@ fn a_guarded_write_that_changes_a_nested_shape_is_refused() {
         code(1, "a = {b: {c: 1}}; if (flag) { a = {b: 2}; }"),
     ]);
     assert!(
-        e.contains("`{b: 2}` is {b: i64}, not {b: {c: i64}}; to change the type of `a`, write `a: {b: i64} = {b: 2}`"),
+        e.contains("`a.b` is {c: i64}, and this makes it i64; to change its type, write `a := {b: 2}`"),
         "{e}"
     );
 }

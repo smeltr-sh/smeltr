@@ -863,7 +863,14 @@ cases! {
         [r#"{"ks": ["a", "b"], "a": 0, "c": 2}"#, r#"{"ks": [], "a": 0, "c": 2}"#],
         Rows(&[(r#"{"a": 1, "b": 1, "c": 2}"#, None), (r#"{"a": 0, "c": 2}"#, None)]);
     a_guarded_object_write_keeps_the_objects_type: r#"f: bool; Object.assign($, json(_raw)) o = {a: 1}; if (f) { o = {a: "x"}; }"#,
-        [r#"{"f": true}"#], Error(&["to change the type of `o`"]);
+        [r#"{"f": true}"#], Error(&["`o.a` is i64", "`o := {a: \"x\"}`"]);
+    a_guarded_parse_over_a_typed_field_keeps_the_key_it_finds:
+        r#"s: str; Object.assign($, json(_raw)); a: i64 = 5; o: {a: i64, in: {b: i64, ...}, ...} = {a: 5, in: {b: 6}}; if (s != null) { o = json(s); let t = o; $ = json(s); o = t; }"#,
+        [r#"{"s": "{\"a\": 1, \"in\": {\"b\": 2, \"c\": 3}, \"d\": 4}"}"#, "{}"],
+        Rows(&[
+            (r#"{"a": 1, "in": {"b": 2, "c": 3}, "d": 4, "o": {"a": 1, "in": {"b": 2, "c": 3}, "d": 4}}"#, None),
+            (r#"{"a": 5, "o": {"a": 5, "in": {"b": 6}}}"#, None),
+        ]);
     a_root_write_keeps_the_type_of_each_field_it_keeps: r#"a: i64 = 1; $ = {a: "x"};"#,
         ["{}"], Error(&["`a` is i64", "`$ := {a: \"x\"}`"]);
     a_root_write_drops_and_adds_fields: r#"a: i64 = 1; b = 2; $ = {a: 3, c: "x"};"#,
