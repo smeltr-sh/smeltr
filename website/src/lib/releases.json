@@ -517,7 +517,7 @@
             "prs": [2103]
           },
           {
-            "text": "Receivers now keep the records they have not delivered when a worker restarts or deploys a new configuration. The worker saves them to its state directory, and delivers them afterward. Before, they were lost if the destination was down or refused them, unless the sender was waiting to hear that they were delivered. They are still lost if the worker crashes, has to free their memory or does not keep its state directory, or if you delete the source before they are delivered. If a receiver's records already on their way to a destination use more than 16 MiB of the worker's memory, a restart or deployment can lose some of them. If you run a worker in Docker, create its container again with `--stop-timeout 430`, or from the new `compose.yaml`. This gives a stopping worker time to save its records.",
+            "text": "Receivers now save the records they have not delivered when a worker restarts or deploys a new configuration, and deliver them afterward. If you run a worker in Docker, create its container again with `--stop-timeout 430`, or from the new `compose.yaml`, so that it has time to save them.",
             "prs": [2182]
           },
           {
