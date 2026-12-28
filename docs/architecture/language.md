@@ -593,8 +593,8 @@ variant or a scalar is a compile error: convert the variant to an object first,
 `p.key = value` would. Where both hold an object under a key, it does the same
 with that object's keys. `{...p, ...a}` makes a new object by the same rule.
 
-- A key nothing declared takes the type of the value written to it. A record
-  where that value is null keeps the key's own value, converted to that type.
+- An undeclared key takes the type of the value written to it. A record where
+  that value is null keeps the key's own value, converted to that type.
 - A value that does not fit its field's type is a compile error. So is a scalar
   or an array written over an object, or an object written over a scalar or an
   array. `n: i64 = …` gives `n` a new type.
