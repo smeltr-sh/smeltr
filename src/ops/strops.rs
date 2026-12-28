@@ -116,7 +116,7 @@ pub fn str_slice(ctx: &mut Ctx, ins: &[&Column]) -> Column {
         let raw_end = ends.as_ref().map_or(n_units, |e| e.at(i));
         let (s, e) = char_slice_bytes(text, ascii, raw_start, raw_end);
         if s < e {
-            b.push_grow(ctx.pool, text[s..e].as_bytes());
+            b.push_grow(ctx.pool, &text.as_bytes()[s..e]);
         } else {
             b.push_grow(ctx.pool, b"");
         }
