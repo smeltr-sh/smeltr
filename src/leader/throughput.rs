@@ -57,8 +57,8 @@
 //! while the ten-second tier still holds what it read. A chart's range at that width is learned from those swings.
 //!
 //! Neither the normal nor a reading is stored. Only each source's quiet spells are, since they outlive its buckets. The
-//! normal is learned again each hour, since it moves slowly, and each reading once per [`BUCKET`] against it, since
-//! nothing it reads changes in between.
+//! normal is learned again each hour, since it moves slowly, and each reading once per [`BUCKET`] against the last one
+//! learned, since nothing it reads changes in between.
 
 use crate::core::time::millis;
 use crate::sync::Mutex;
@@ -390,11 +390,12 @@ fn outside(judged: &[Judged], gap: Option<&Gap>, below_held: bool) -> Option<Out
 
 /// The last answer, what it was computed for, and the normal it was judged against. A new five-minute bucket or a
 /// new mark is a new question, and a new hour or a new mark a new normal. One caller computes a new answer at a
-/// time; the rest wait for it.
+/// time; the rest wait for it. An answer waits for a new mark's normal, but not for a new hour's: until that is
+/// learned, the answer is judged against the last one.
 #[derive(Default)]
 pub struct Readings {
-    last: Mutex<Option<Answer>>,
-    learned: Mutex<Option<(i64, Marks, Arc<Learned>)>>,
+    last: Kept<Vec<Reading>>,
+    learned: Kept<Learned>,
     /// The senders picked as of the day it names, read again each day.
     pick: Mutex<Option<Arc<Pick>>>,
     computing: Mutex<()>,
@@ -403,7 +404,15 @@ pub struct Readings {
 /// A source, by its group and id.
 type SourceKey = (String, String);
 
-type Answer = (i64, Marks, Arc<Vec<Reading>>);
+/// What was last worked out, the time it is as of, and the marks it was worked out with.
+type Kept<T> = Mutex<Option<(i64, Marks, Arc<T>)>>;
+
+/// What `kept` holds, where it was worked out with `learning`, and as of `as_of` where that is given.
+fn kept_for<T>(kept: &Kept<T>, learning: &Marks, as_of: Option<i64>) -> Option<Arc<T>> {
+    let kept = kept.lock();
+    let (at, with, what) = kept.as_ref()?;
+    (with == learning && as_of.is_none_or(|as_of| *at == as_of)).then(|| what.clone())
+}
 
 impl Readings {
     /// Every source with enough history to judge, as of `now_ms`. Waits for every heartbeat sent before
@@ -419,27 +428,16 @@ impl Readings {
         learning: &Marks,
     ) -> Arc<Vec<Reading>> {
         let ended_ms = ended(now_ms, heartbeat_interval);
-        if let Some(fresh) = self.fresh(ended_ms, learning) {
-            return fresh;
-        }
         let _computing = self.computing.lock();
         // Whoever held the lock before may have just computed this very answer.
-        if let Some(fresh) = self.fresh(ended_ms, learning) {
+        if let Some(fresh) = kept_for(&self.last, learning, Some(ended_ms)) {
             return fresh;
         }
         record_swings(store, ended_ms, heartbeat_interval);
-        let learned = self.learned_at(store, ended_ms, learning);
+        let learned = kept_for(&self.learned, learning, None).unwrap_or_else(|| self.learn(store, ended_ms, learning));
         let readings = Arc::new(compute(store, ended_ms, learning, &learned));
         *self.last.lock() = Some((ended_ms, learning.clone(), readings.clone()));
         readings
-    }
-
-    /// The answer for the window ending at `ended_ms` learned with `learning`, if that is the one held.
-    fn fresh(&self, ended_ms: i64, learning: &Marks) -> Option<Arc<Vec<Reading>>> {
-        match self.last.lock().as_ref() {
-            Some((at, held, readings)) if *at == ended_ms && held == learning => Some(readings.clone()),
-            _ => None,
-        }
     }
 
     /// The answer held, whatever it was computed for.
@@ -447,35 +445,29 @@ impl Readings {
         self.last.lock().as_ref().map(|(_, _, readings)| readings.clone())
     }
 
-    /// Every source's normal and gap as of the hour `ended_ms` is in, learned again when that hour or `learning` is
-    /// new.
-    fn learned_at(&self, store: &RegistryStore, ended_ms: i64, learning: &Marks) -> Arc<Learned> {
+    /// Every source's normal and gap as of the hour `ended_ms` is in. Learns them unless they were learned already. What
+    /// was learned before can be read meanwhile.
+    fn learn(&self, store: &RegistryStore, ended_ms: i64, learning: &Marks) -> Arc<Learned> {
         let as_of = Tier::OneHour.align(ended_ms);
-        let mut held = self.learned.lock();
-        if let Some((at, with, learned)) = held.as_ref()
-            && *at == as_of
-            && with == learning
-        {
-            return learned.clone();
-        }
+        // Locked until the end, so one caller learns at a time.
         let mut pick = self.pick.lock();
+        if let Some(learned) = kept_for(&self.learned, learning, Some(as_of)) {
+            return learned;
+        }
         let learned = Arc::new(learn(store, as_of, learning, pick.clone()));
-        // What was learned is kept for the hour, and the senders picked for the day, only once some source has a normal
-        // or a gap that judges it. Until then a fleet whose history was just written is learned again, and judged, at
-        // its next reading.
+        // Nothing is kept until some source has a normal or a gap that judges it. Until then a fleet whose history was
+        // just written is learned again, and judged, at its next reading. Then what was learned is kept until the next
+        // hour's replaces it, and the senders picked are kept for the day.
         if learned.widths.values().any(|n| !n.is_empty()) || learned.gaps.values().any(|g| g.judged.is_some()) {
-            *held = Some((as_of, learning.clone(), learned.clone()));
+            *self.learned.lock() = Some((as_of, learning.clone(), learned.clone()));
             *pick = Some(learned.pick.clone());
         }
         learned
     }
-}
 
-impl Readings {
     /// What was last learned, if anything was: the senders picked, and each one's normal.
     pub(crate) fn learned(&self) -> Option<Arc<Learned>> {
-        let held = self.learned.lock();
-        held.as_ref().map(|(_, _, learned)| learned.clone())
+        self.learned.lock().as_ref().map(|(_, _, learned)| learned.clone())
     }
 }
 
@@ -1794,6 +1786,15 @@ pub fn swing(rates: &mut [f64]) -> (f64, f64) {
     (quantile(rates, tail), quantile(rates, 1.0 - tail))
 }
 
+/// The median of `values`, or None where there are none. It reorders them, but only far enough to find the median, which
+/// takes less time than sorting them.
+fn median(values: &mut [f64]) -> Option<f64> {
+    let last = values.len().checked_sub(1)?;
+    let (below, &mut middle, _) = values.select_nth_unstable_by(last.div_ceil(2), f64::total_cmp);
+    let before = below.iter().copied().max_by(f64::total_cmp).filter(|_| last % 2 == 1);
+    Some(before.map_or(middle, |before| before + (middle - before) * 0.5))
+}
+
 /// The `q` quantile of `sorted`, linear between the two nearest samples.
 fn quantile(sorted: &[f64], q: f64) -> f64 {
     let at = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
@@ -1811,19 +1812,26 @@ pub async fn readings(state: &AppState, now_ms: i64, heartbeat_interval: Duratio
         .await
         .unwrap_or_default();
     let cache = state.throughput.clone();
-    if let Some(fresh) = cache.fresh(ended(now_ms, heartbeat_interval), &learning) {
+    if let Some(fresh) = kept_for(&cache.last, &learning, Some(ended(now_ms, heartbeat_interval))) {
         return fresh;
     }
     let registry = state.registry.clone();
     let behind = cache.clone();
-    let job = tokio::task::spawn_blocking(move || match registry.series() {
-        Some(store) => behind.at(store, now_ms, heartbeat_interval, &learning),
-        None => Arc::default(),
+    let job = tokio::task::spawn_blocking(move || {
+        let readings = behind.at(registry.series()?, now_ms, heartbeat_interval, &learning);
+        // A new hour's normals are learned behind the answer, which is judged against the last ones learned.
+        if kept_for(&behind.learned, &learning, None).is_some() {
+            tokio::task::spawn_blocking(move || {
+                let store = registry.series()?;
+                Some(behind.learn(store, ended(now_ms, heartbeat_interval), &learning))
+            });
+        }
+        Some(readings)
     });
     if !wait && let Some(last) = cache.last() {
         return last;
     }
-    job.await.unwrap_or_default()
+    job.await.ok().flatten().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1840,6 +1848,12 @@ mod tests {
     /// as the registry keys rows read.
     fn store_with(days: i64, rows: impl Fn(i64) -> Option<f64>) -> RegistryStore {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
+        fill(&store, days, rows);
+        store
+    }
+
+    /// Writes the rows that [`store_with`] describes.
+    fn fill(store: &RegistryStore, days: i64, rows: impl Fn(i64) -> Option<f64>) {
         let key = serde_json::to_string(&[("group", "g"), ("source", "s"), ("worker", "w")]).unwrap();
         let mut at = END - (days + 1) * DAY_MS;
         while at < END {
@@ -1848,7 +1862,6 @@ mod tests {
             }
             at += FIVE;
         }
-        store
     }
 
     /// The reading at `ended`, against what was learned as of its hour.
@@ -2565,6 +2578,65 @@ mod tests {
         let reset = reset_at(END - 30 * DAY_MS);
         let other = readings.at(&store, END + 2 * 60_000, Duration::from_secs(1), &reset);
         assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    /// Learning can take over a minute on a large fleet, and the warnings and the alerts wait for the readings.
+    #[test]
+    fn a_reading_does_not_wait_for_a_new_hour_to_be_learned() {
+        let store = store_with(7, |_| Some(100.0));
+        let readings = Readings::default();
+        let none = Marks::default();
+        let heartbeat = Duration::from_secs(1);
+        readings.at(&store, END + 60_000, heartbeat, &none);
+        let first = readings.learned().unwrap();
+        let next_hour = END + HOUR + 60_000;
+        let learning = readings.pick.lock();
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| readings.at(&store, next_hour, heartbeat, &none));
+            let answered = crate::wait::wait_for("the reading", Duration::from_secs(30), || {
+                asked.is_finished().then_some(())
+            });
+            drop(learning);
+            answered.unwrap();
+        });
+        assert!(Arc::ptr_eq(&first, &readings.learned().unwrap()));
+        let second = readings.learn(&store, next_hour, &none);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&second, &readings.learned().unwrap()));
+        assert!(
+            Arc::ptr_eq(&second, &readings.learn(&store, next_hour + FIVE, &none)),
+            "once an hour"
+        );
+    }
+
+    /// An answer in a new hour starts learning the normals that later answers are judged against.
+    #[tokio::test]
+    async fn an_answer_has_a_new_hour_learned_behind_it() {
+        let mut state = crate::leader::secrets_delivery_tests::state("learned-behind");
+        let registry = crate::leader::registry::Registry::open(std::path::Path::new(":memory:")).unwrap();
+        state.registry = Arc::new(registry);
+        fill(state.registry.series().unwrap(), 7, |_| Some(100.0));
+        let heartbeat = Duration::from_secs(1);
+        readings(&state, END - HOUR + 60_000, heartbeat, true).await;
+        let first = state
+            .throughput
+            .learned()
+            .expect("the first answer waits for its normals");
+        assert_eq!(readings(&state, END + 60_000, heartbeat, true).await.len(), 1);
+        crate::wait::wait_until("the new hour's normals", Duration::from_secs(30), || {
+            !Arc::ptr_eq(&first, &state.throughput.learned().unwrap())
+        });
+    }
+
+    #[test]
+    fn a_median_is_the_middle_of_the_sorted_values() {
+        assert_eq!(median(&mut []), None);
+        for n in 1..=100_u32 {
+            let mut values: Vec<f64> = (0..n).map(|i| f64::from(i * 37 % 101)).collect();
+            let mut sorted = values.clone();
+            sorted.sort_by(f64::total_cmp);
+            assert_eq!(median(&mut values), Some(quantile(&sorted, 0.5)));
+        }
     }
 
     #[test]
