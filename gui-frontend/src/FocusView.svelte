@@ -1033,10 +1033,6 @@
     container-type: inline-size;
   }
 
-  .small {
-    font-size: var(--text-label);
-  }
-
   .alarm {
     color: var(--error);
   }

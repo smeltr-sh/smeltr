@@ -66,6 +66,10 @@ body {
   font-family: var(--mono);
 }
 
+:where(.small) {
+  font-size: var(--text-label);
+}
+
 :where(.ellipsis) {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -113,16 +117,11 @@ body {
 }
 
 /* In a narrow container each row wraps onto lines of its own: a `.whole` cell takes a line to itself, a cell names
-   what it holds by its `data-label`, and an empty one is left out. Heads that sort stay, as one line above the rows;
-   the rest would only repeat the labels, so they are left to a screen reader. */
+   what it holds by its `data-label`, and an empty one is left out. The heads stay, as one line above the rows, so
+   their sort buttons still sort. */
 @container (max-width: 32rem) {
   :where(table.readings, table.readings > thead, table.readings > tbody) {
     display: block;
-  }
-
-  :where(table.readings:has(td[data-label]) > thead:not(:has(button))) {
-    position: absolute;
-    clip-path: inset(50%);
   }
 
   :where(table.readings > * > tr) {

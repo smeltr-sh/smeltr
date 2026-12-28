@@ -231,11 +231,18 @@ test('a source that drops below its normal is ranked and warned of, and an edito
   await expect(cells(1).nth(0)).toContainText('fw-01');
   await expect(cells(1).getByRole('img', { name: 'below normal' })).toHaveCount(0);
   await expect(cells(1).nth(1)).toHaveText(/^[45]/);
-  // Each value names its column, so a narrow table draws no heads.
-  await expect(senders.locator('xpath=ancestor::table/thead').first()).toHaveCSS(
-    'position',
-    'absolute',
-  );
+  // Each value is under its column's head, which alone names it.
+  const heads = admin.getByRole('complementary').getByRole('columnheader');
+  for (const [column, name] of [
+    [1, 'Rows/s'],
+    [2, 'Expected'],
+  ] as const) {
+    const head = (await heads.filter({ hasText: name }).boundingBox())!;
+    for (const row of [0, 1]) {
+      const value = (await cells(row).nth(column).boundingBox())!;
+      expect(value.x + value.width).toBeCloseTo(head.x + head.width, 0);
+    }
+  }
   await shoot(admin, '2a-senders-of-the-issue');
   const warned = await api.get(
     '/api/areas/edge/sources/firewall-syslog/senders/past?field=devname&value=fw-02',

@@ -236,10 +236,6 @@
     margin: 0;
   }
 
-  .small {
-    font-size: var(--text-label);
-  }
-
   .nowrap {
     white-space: nowrap;
   }

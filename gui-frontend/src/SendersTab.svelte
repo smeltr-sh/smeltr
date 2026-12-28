@@ -397,18 +397,16 @@
                           {times}
                         />
                       </td>
-                      <td class="num mono" class:warn={s.below} data-label="Rows/s"
+                      <td class="num mono" class:warn={s.below}
                         >{s.now === null ? '—' : perSecond(s.now)}</td
                       >
-                      <td class="num" data-label={s.low === null ? undefined : 'Expected'}
-                        >{#if s.low !== null && s.high !== null}{perSecond(s.low)} to {perSecond(
-                            s.high,
-                          )}{/if}</td
+                      <td class="num"
+                        >{s.low === null || s.high === null
+                          ? '—'
+                          : `${perSecond(s.low)} to ${perSecond(s.high)}`}</td
                       >
-                      <td class="num" data-label={s.warned === 0 ? undefined : 'Warnings'}
-                        >{s.warned === 0 ? '' : `${s.warned} in 30 days`}</td
-                      >
-                      <td class="num">
+                      <td class="num">{s.warned === 0 ? '' : `${s.warned} in 30 days`}</td>
+                      <td class="num whole">
                         <div class="acts">
                           {#if s.markedBy}
                             <span class="dim small">Marked by {s.markedBy}</span>
@@ -582,18 +580,11 @@
   }
 
   .value {
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   .chart-col {
     width: 45%;
-  }
-
-  /* A narrow panel has no room for a day's chart beside each sender. */
-  @container (max-width: 32rem) {
-    .chart-col {
-      display: none;
-    }
   }
 
   .more {
@@ -601,6 +592,29 @@
     align-items: center;
     gap: 0.6rem;
     margin: 0 0 0.6rem 1.6rem;
+  }
+
+  /* A narrow panel has no room for a day's chart beside each sender, and only just for the other columns. */
+  @container (max-width: 32rem) {
+    .chart-col {
+      display: none;
+    }
+
+    .senders,
+    .more {
+      margin-left: 0;
+      width: 100%;
+    }
+
+    .senders tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 3.2rem 4.4rem 4.6rem;
+      gap: 0.25rem 0.5rem;
+    }
+
+    .whole {
+      grid-column: 1 / -1;
+    }
   }
 
   .add {
@@ -613,10 +627,6 @@
   .add input {
     flex: 1;
     max-width: 24rem;
-  }
-
-  .small {
-    font-size: var(--text-label);
   }
 
   .problem {

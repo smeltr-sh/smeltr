@@ -49,8 +49,8 @@
 //!
 //! A window that holds a stop is not judged either. Its reading is the stop, which a warning naming the cause has
 //! already raised. The short widths judge again within half an hour of the stop's end; the long ones wait up to 24
-//! hours. The gap counts the quiet spell from the stop's end. This rule is the leader's own: the detector was measured
-//! on sources with no stops.
+//! hours. The gap counts the quiet spell from the stop's end. A sender's is still read, for the Senders tab, but raises
+//! no warning. This rule is the leader's own: the detector was measured on sources with no stops.
 //!
 //! A chart draws the range behind its points, and a point finer than a window swings wider than a window does. So each
 //! [`BUCKET`] also records how far each source's rate swung inside it at each of [`SWING_WIDTHS`] (`series::Swing`),
@@ -828,26 +828,28 @@ fn sender_readings(
         .filter_map(|(key, of)| {
             let rows = Rows::of(&of, oldest, ended_ms);
             let warned = &warned[&key];
-            let warns = learning.presets_of(&key.0, &key.1).senders.warns();
+            let preset = learning.presets_of(&key.0, &key.1).senders;
             let read = |stops: &Spans| {
                 let normals = learned.senders[&key].iter();
                 let judged: Vec<Judged> = normals
                     .filter_map(|normal| judge(&rows, stops, normal, ended_ms))
                     .collect();
                 let outside = outside(&judged, None, warned.held_since.is_some());
-                (judged, outside.filter(|o| *o == Outside::Below && warns))
+                (judged, outside.filter(|o| *o == Outside::Below && preset.warns()))
             };
             let (judged, outside) = read(&Spans::new());
-            let warns = !below.contains(&(key.0.clone(), key.1.clone())) && read(&warned.stops).1.is_some();
+            let own = read(&warned.stops)
+                .1
+                .filter(|_| !below.contains(&(key.0.clone(), key.1.clone())));
             let (group, source, sender) = key;
-            (!judged.is_empty() || outside.is_some()).then_some(Reading {
+            (!judged.is_empty() || own.is_some()).then_some(Reading {
                 group,
                 source,
                 sender: Some(sender),
                 ended_ms,
                 judged,
-                outside,
-                warns,
+                outside: own.or(outside),
+                warns: own.is_some(),
                 gap: None,
             })
         })
@@ -966,7 +968,7 @@ impl Warned {
 
     /// [`Warned::of`] for each of `senders`, each source's warnings read once. A source's below-normal warnings count
     /// as stops for its senders, as the source's own stops do, but for those an editor said were normal. What a sender
-    /// reads while its source reads too little says nothing of the sender.
+    /// reads then raises no warning and teaches its normal nothing.
     fn of_senders<'a>(
         store: &RegistryStore,
         senders: impl IntoIterator<Item = &'a SenderKey>,
@@ -2330,6 +2332,19 @@ mod tests {
         assert_eq!((web1.rows, read["web-1"].outside), (300.0, None));
         assert_eq!((web2.rows, read["web-2"].outside), (0.0, Some(Outside::Below)));
         assert!(!read["web-2"].warns, "the source's warning covers it");
+    }
+
+    /// A sender's own warning stays up through a stop of its source, though the sender reads inside its range: a
+    /// reading taken through a stop ends no warning.
+    #[test]
+    fn a_senders_warning_stays_up_through_its_sources_stop() {
+        let (store, dropped) = two_senders_dropped();
+        let back = END - DAY_MS - HOUR;
+        send(&store, 2, "fw-01", |at| (at >= back).then_some(6));
+        let own = |store: &RegistryStore| sender_readings_at_end(store, &Marks::default())["fw-01"];
+        assert_eq!(own(&store), None, "back inside its range, with no stop");
+        warned(&store, "sourceUnreachable", dropped + DAY_MS, None);
+        assert_eq!(own(&store), Some(Outside::Below));
     }
 
     /// A field the pipeline stops delivering, as after a change renames it, leaves its senders unjudged; a field still
