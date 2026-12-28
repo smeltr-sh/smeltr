@@ -621,6 +621,9 @@ pub(crate) const STEPS: &[&str] = &[
     // directories are forgotten, and learned again.
     "DELETE FROM sender_fields WHERE field = '__source.key';
      DELETE FROM sender_values WHERE field = '__source.key';",
+    // 21 -- points that move or expire are deleted by primary key (`delete_buckets`), so this index only added work: every
+    // point written or deleted changed it too.
+    "DROP INDEX series_points_tier_bucket;",
 ];
 
 /// Gives each log a build before lines had types wrote, before step 12 or after a rollback to it, its class and
@@ -747,8 +750,16 @@ fn move_buckets(tx: &Connection, table: &str, tier: Tier, into: Tier, before_ms:
              WHEN '{COUNTER}' THEN value + excluded.value ELSE MAX(value, excluded.value) END"
     ))?
     .execute(params![tier.code(), into.code(), into.bucket_ms(), before_ms])?;
-    tx.prepare_cached(&format!("DELETE FROM {table} WHERE tier = ?1 AND bucket_ms < ?2"))?
-        .execute(params![tier.code(), before_ms])?;
+    delete_buckets(tx, table, tier, before_ms)
+}
+
+/// Deletes every bucket of `tier` that starts before `before_ms` from `table`.
+fn delete_buckets(tx: &Connection, table: &str, tier: Tier, before_ms: i64) -> rusqlite::Result<()> {
+    // Naming every series lets SQLite seek each one's old buckets by primary key rather than read the whole table.
+    tx.prepare_cached(&format!(
+        "DELETE FROM {table} WHERE series_id IN (SELECT id FROM series) AND tier = ?1 AND bucket_ms < ?2"
+    ))?
+    .execute(params![tier.code(), before_ms])?;
     Ok(())
 }
 
@@ -1485,10 +1496,7 @@ impl RegistryStore {
 
         // The last tier has nowhere to roll to: past its window a point is simply gone.
         let cutoff = now_ms - Tier::OneHour.retention_ms();
-        tx.execute(
-            "DELETE FROM series_points WHERE tier = ?1 AND bucket_ms < ?2",
-            params![Tier::OneHour.code(), cutoff],
-        )?;
+        delete_buckets(&tx, "series_points", Tier::OneHour, cutoff)?;
         // A warning older than the last tier keeps is older than any chart. One about a source or one of its senders
         // is kept a year, because two things read that year: the source's gap learns from a year of quiet spells, less
         // the spells the source warned through; and an editor marks each warning of the past year Normal or Outage
@@ -1544,8 +1552,9 @@ impl RegistryStore {
             }
         }
         // Best-effort: reclaiming the pages `DELETE` freed is bookkeeping, not correctness, and must not fail a
-        // heartbeat over it.
-        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        // heartbeat over it. Read to its last row: SQLite frees one page for each row, and `execute_batch` stops after
+        // the first row.
+        let _ = conn.pragma_query(None, "incremental_vacuum", |_| Ok(()));
         Ok(())
     }
 
@@ -2053,6 +2062,22 @@ mod tests {
             vec![(Tier::TenSeconds.align(now - 5_000), 5.0)],
             "well within the 60-minute window, so it stays in the fine tier"
         );
+    }
+
+    /// The pages of points that expired go back to the disk, all in the pass that freed them.
+    #[test]
+    fn maintain_gives_back_every_page_it_frees() {
+        let store = memory_store();
+        for bucket in 0..2_000 {
+            store.record_delta("rows", "k", bucket * 10_000, 1.0).unwrap();
+        }
+        store.maintain(2_000 * 10_000).unwrap();
+        let pragma = |name| -> i64 { store.conn.lock().pragma_query_value(None, name, |r| r.get(0)).unwrap() };
+        let full = pragma("page_count");
+        store.maintain(2 * Tier::OneHour.retention_ms()).unwrap();
+        assert_eq!(on_disk(&store), 0);
+        assert_eq!(pragma("freelist_count"), 0);
+        assert!(pragma("page_count") < full - 1, "{} of {full}", pragma("page_count"));
     }
 
     /// How many points are on disk.
@@ -2656,6 +2681,41 @@ mod tests {
             store.points("smeltr_rows_polled_total", "k", Tier::TenSeconds).unwrap(),
             vec![(0, 3.0)]
         );
+        cleanup(&path);
+    }
+
+    /// Step 21 drops the index on bucket time, and a file's points move and expire without it.
+    #[test]
+    fn a_file_from_step_20_moves_its_points_without_the_index_on_time() {
+        let path = temp_path("step-20");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            super::super::steps::upgrade_sqlite(&mut conn, "registry.db", &STEPS[..20]).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO series (id, metric, labels_json, kind) VALUES (1, 'rows', 'k', '{COUNTER}');
+                 INSERT INTO series_points (series_id, tier, bucket_ms, value) VALUES (1, 0, 0, 2), (1, 0, 10000, 3);"
+            ))
+            .unwrap();
+        }
+        let store = RegistryStore::open(&path).unwrap();
+        let indexes: i64 = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = 'series_points_tier_bucket'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 0);
+        store.maintain(Tier::TenSeconds.retention_ms() + 20_000).unwrap();
+        assert_eq!(store.points("rows", "k", Tier::TenSeconds).unwrap(), vec![]);
+        assert_eq!(store.points("rows", "k", Tier::OneMinute).unwrap(), vec![(0, 5.0)]);
+        store
+            .maintain(Tier::OneHour.retention_ms() + 2 * Tier::OneHour.bucket_ms())
+            .unwrap();
+        assert_eq!(on_disk(&store), 0, "past the last tier it is gone");
+        drop(store);
         cleanup(&path);
     }
 
