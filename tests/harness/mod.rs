@@ -443,6 +443,26 @@ pub fn record(plan: &Plan) -> smeltr::core::column::DataType {
     smeltr::plan::dictionary::record_type(plan, smeltr::plan::config::DEFAULT_TAG_FIELD)
 }
 
+/// The record `plan` writes, of a pipeline whose schema gives each of `fields`, a text field, its description.
+pub fn described(plan: &Plan, fields: &[(&str, &str)]) -> smeltr::io::settings::WrittenRecord {
+    let fields: Vec<_> = (fields.iter())
+        .map(|(field, description)| serde_json::json!({"field": field, "type": "str", "description": description}))
+        .collect();
+    let system = serde_json::json!({
+        "version": 1,
+        "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
+        "schemas": [{"id": "x", "title": "X", "fields": fields}],
+        "destinations": [{"id": "lake", "type": "iceberg", "catalog": "http://c:8181", "namespace": "db", "table": "t"}],
+        "pipelines": [{"id": "p", "name": "p", "produces": ["x"], "steps": []}],
+        "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["lake"]}]}],
+    });
+    let system = smeltr::config_file::load_str(&system.to_string()).unwrap();
+    let compiled = system.compile_topology().unwrap();
+    let mut written = compiled.records.values().next().unwrap()[&smeltr::io::RecordOf::Route(0)].clone();
+    written.record = record(plan);
+    written
+}
+
 /// `Ok` when `records`, decoded as a source with `meta` decodes them, are what `encoding` reads; otherwise why not.
 /// With `none` there is no text. With `utf-8` the text is the bytes without their byte-order mark, any bytes that do
 /// not decode are replaced, and the record is marked. With `auto`, bytes with no NUL and no byte-order mark are read

@@ -6,6 +6,7 @@
 ${examples.mysqlSource.query}
 ) AS q
 WHERE q.\`event_id\` > ?
+  AND q.\`event_id\` <= ?
 ORDER BY q.\`event_id\`
 LIMIT 100000`;
 </script>

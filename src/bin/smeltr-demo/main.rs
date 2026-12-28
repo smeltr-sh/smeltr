@@ -306,8 +306,8 @@ async fn completions(
             dot,
             at,
         };
-        let columns = sample.map(|s| s.table.columns).unwrap_or_default();
-        preview::completions(&asked, &declared_at, &columns).map(Envelope::ok)
+        let table = sample.map(|s| s.table).unwrap_or_default();
+        preview::completions(&asked, &declared_at, &[table]).map(Envelope::ok)
     };
     service.over(body.bundle, body.sample, complete).await
 }

@@ -1266,7 +1266,7 @@ pub(crate) enum SqlModeDto {
     Incrementing {
         /// The column that only grows, then the columns that tell apart rows with the same value in it.
         position: Vec<String>,
-        /// How long to wait for late commits, for a position whose first column is a time.
+        /// How long to wait for late commits.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settle_secs: Option<u32>,
         /// Where a source with no progress begins: `"now"` (default), `"beginning"`, or `"from"` `startFrom`.

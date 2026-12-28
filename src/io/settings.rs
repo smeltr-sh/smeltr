@@ -567,7 +567,7 @@ impl DestinationKind {
         let mut default = records
             .iter()
             .filter(|(of, _)| table && (self.placement().is_none() || !sets_table.contains(of)))
-            .map(|(_, record)| record);
+            .map(|(_, written)| &written.record);
         if let Some(record) = default.next()
             && default.any(|t| t != record)
         {
@@ -575,6 +575,7 @@ impl DestinationKind {
         }
         records
             .values()
+            .map(|written| &written.record)
             .find_map(partition)
             .map(|why| (Some("partitionBy"), why))
     }
@@ -800,6 +801,8 @@ pub struct IcebergDestinationConfig {
     pub count_distinct_values: bool,
     /// What the rows a table is opened for list for it. Set as a table is opened, as its name is.
     pub listed: ListedColumns,
+    /// The comment those rows give it, if any.
+    pub comment: Option<String>,
 }
 
 /// What a table destination may change of its table. When the table needs a change the destination may not make, the
@@ -809,7 +812,8 @@ pub struct TableChanges {
     /// Whether the destination creates the table from the route's record when the table is missing.
     pub auto_create: bool,
     /// Whether the destination adds what an existing table lacks: a column for each field of the record, the sort
-    /// order, and for Iceberg the bloom filters its rows name.
+    /// order, and for Iceberg the bloom filters its rows name. It also decides whether the destination adds comments
+    /// to any table and its columns.
     pub evolve_schema: bool,
     /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
     /// table's old log entries, and either table's orphan files.
@@ -850,6 +854,8 @@ pub struct DeltaDestinationConfig {
     pub changes: TableChanges,
     /// What the rows a table is opened for list for it. Set as a table is opened, as its name is.
     pub listed: ListedColumns,
+    /// The comment those rows give it, if any.
+    pub comment: Option<String>,
 }
 
 /// A table source: the rows of the table `T` says, and then of each commit to it.
@@ -1061,7 +1067,24 @@ pub enum RecordOf {
 
 /// The record types one destination writes (`plan::dictionary::record_type` for a route, `source_record_type` for
 /// a source).
-pub type Records = HashMap<RecordOf, crate::core::column::DataType>;
+pub type Records = HashMap<RecordOf, WrittenRecord>;
+
+/// One record type a destination writes.
+#[derive(Clone, Debug)]
+pub struct WrittenRecord {
+    pub record: crate::core::column::DataType,
+    /// The schemas its pipeline produces, which describe its fields. Empty for a source's record.
+    pub(crate) schemas: std::sync::Arc<[std::sync::Arc<crate::schema::Schema>]>,
+}
+
+impl From<crate::core::column::DataType> for WrittenRecord {
+    fn from(record: crate::core::column::DataType) -> Self {
+        WrittenRecord {
+            record,
+            schemas: Default::default(),
+        }
+    }
+}
 
 /// Where an object store destination writes, and how. A file stays open across batches, one per prefix (and per
 /// record, for Parquet), named for a random id, until `file_interval` or `max_object_bytes`.
