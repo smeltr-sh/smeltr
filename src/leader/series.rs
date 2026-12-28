@@ -1090,45 +1090,42 @@ impl RegistryStore {
     pub(crate) fn record_heartbeat(&self, beat: HeartbeatRows<'_>) -> Result<(), StoreError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let unseen;
-        {
-            unseen = match beat.window.seq {
-                Some(seq) => claim_window(&tx, beat.worker_id, beat.window.boot_id, seq)?,
-                None => true,
-            };
-            // Cached on the connection, not compiled per beat: the same statements run for every heartbeat this
-            // leader will ever take.
-            let written_ms: Option<i64> = tx
-                .prepare_cached(
-                    "SELECT last_seen_ms FROM latest_state WHERE worker_id = ?1 AND stopped_at_ms IS NULL LIMIT 1",
-                )?
-                .query_row(params![beat.worker_id], |r| r.get(0))
-                .optional()?;
-            let fresh = written_ms.is_some_and(|at| (at..at + millis(WRITE_EVERY)).contains(&beat.now_ms));
-            if beat.stopped_at_ms.is_some() || !fresh {
-                tx.prepare_cached(FORGET_WORKER_ROWS)?
-                    .execute(params![beat.worker_id])?;
-                let mut latest = tx.prepare_cached(INSERT_LATEST)?;
-                for thread in beat.threads {
-                    latest.execute(params![
-                        beat.worker_id,
-                        thread.thread_id,
-                        thread.report_json,
-                        beat.stop_after_unreachable_secs.map(|v| v as i64),
-                        beat.commit,
-                        beat.smeltr_version,
-                        beat.supervising_json,
-                        beat.authority_expires_millis,
-                        beat.stopped_at_ms,
-                        beat.now_ms,
-                        beat.release
-                    ])?;
-                }
+        let unseen = match beat.window.seq {
+            Some(seq) => claim_window(&tx, beat.worker_id, beat.window.boot_id, seq)?,
+            None => true,
+        };
+        // Cached on the connection, not compiled per beat: the same statements run for every heartbeat this
+        // leader will ever take.
+        let written_ms: Option<i64> = tx
+            .prepare_cached(
+                "SELECT last_seen_ms FROM latest_state WHERE worker_id = ?1 AND stopped_at_ms IS NULL LIMIT 1",
+            )?
+            .query_row(params![beat.worker_id], |r| r.get(0))
+            .optional()?;
+        let fresh = written_ms.is_some_and(|at| (at..at + millis(WRITE_EVERY)).contains(&beat.now_ms));
+        if beat.stopped_at_ms.is_some() || !fresh {
+            tx.prepare_cached(FORGET_WORKER_ROWS)?
+                .execute(params![beat.worker_id])?;
+            let mut latest = tx.prepare_cached(INSERT_LATEST)?;
+            for thread in beat.threads {
+                latest.execute(params![
+                    beat.worker_id,
+                    thread.thread_id,
+                    thread.report_json,
+                    beat.stop_after_unreachable_secs.map(|v| v as i64),
+                    beat.commit,
+                    beat.smeltr_version,
+                    beat.supervising_json,
+                    beat.authority_expires_millis,
+                    beat.stopped_at_ms,
+                    beat.now_ms,
+                    beat.release
+                ])?;
             }
-            if unseen {
-                for point in beat.points {
-                    write_point(&tx, point, beat.now_ms)?;
-                }
+        }
+        if unseen {
+            for point in beat.points {
+                write_point(&tx, point, beat.now_ms)?;
             }
         }
         tx.commit()?;
