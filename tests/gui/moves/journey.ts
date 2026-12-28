@@ -1965,10 +1965,7 @@ const admitSenders: Move = {
     await openSettings(page, id);
     const tls = page.getByRole('button', { name: /^TLS\b/ }).last();
     if ((await tls.getAttribute('aria-expanded')) === 'false') await tls.click();
-    await page
-      .getByRole('combobox', { name: /^server certificate\b/ })
-      .last()
-      .selectOption('leader');
+    await pick(page.getByRole('combobox', { name: /^server certificate\b/ }).last(), 'leader');
     await page
       .getByRole('textbox', { name: /^sender fingerprints\b/ })
       .last()
