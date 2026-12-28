@@ -44,7 +44,8 @@ own menu. It is 18px in a compact icon control, as the brand mark is, and
 never below 16px, where the gaps between the bars close.
 
 A glyph's shape is written once and used wherever its operation is offered,
-so the sign and the operation stay one thing. `src/icons.ts` holds these:
+so the sign and the operation stay one thing. The shapes are in
+`src/icons.ts`, among them:
 
 - `edit` opens an object's editor, or edits its name in place.
 - `view` is how the records are drawn, the reader's own choice.
