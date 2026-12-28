@@ -900,7 +900,12 @@ pub(crate) fn lay_key(
         }
         let named = key_names(key, &name, span);
         taken.push(named.clone());
-        let fitted = fit(&tree::spell(&name), &field.ty, &named)?;
+        let mut fitted = fit(&tree::spell(&name), &field.ty, &named)?;
+        // A value that does not convert to the field's type raises an exception, and the field keeps the value it has.
+        if !takes_out && value.ty != field.ty && !matches!(field.ty, DataType::Struct(..)) {
+            let null = Ir::new(field.ty.clone(), span, IrKind::Literal(Value::Null));
+            fitted = choose(&null_test(value.clone(), span), null, blend(None, fitted, field.clone())?, span);
+        }
         laid.push((name, choose(&named, fitted, field, span)));
     }
     let unclaimed = unclaimed.map(|u| {
@@ -1559,16 +1564,11 @@ pub(crate) fn source_ir(
         Source::Expr(e) => resolve(e, syms, res)?,
         Source::Slot(s) => field_ir(*s, span, syms),
         Source::Unclaimed(s, removed) => unclaimed_ir(*s, removed, span),
-        // A key nothing names that is laid over a field takes the field's type, as a key a parse finds does. Under a
-        // field, a key keeps its value where some rows skip the write.
+        // A key nothing names that is laid over a field takes the field's type, as a key a parse finds does.
         Source::Over(top, beneath) => {
-            let (mut laid, mut held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
-            match (&**top, &**beneath) {
-                (Source::Member(..), _) if held.ty != DataType::Null => laid = coerce_ir(laid, &held.ty, span)?,
-                (_, Source::Member(..)) if syms.constructs == 0 && laid.ty != DataType::Null && !may_be_object(&laid) => {
-                    held = coerce_ir(held, &laid.ty, span)?;
-                }
-                _ => {}
+            let (mut laid, held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
+            if matches!(**top, Source::Member(..)) && held.ty != DataType::Null {
+                laid = coerce_ir(laid, &held.ty, span)?;
             }
             lay_ir(laid, held)?
         }
@@ -1613,10 +1613,7 @@ fn may_be_object(ir: &Ir) -> bool {
 /// where that is a value written out in the code over a variant.
 pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
     let span = top.span;
-    if beneath.ty == DataType::Variant
-        && !may_be_object(&top)
-        && matches!(&top.kind, IrKind::Literal(v) if *v != Value::Null)
-    {
+    if beneath.ty == DataType::Variant && !may_be_object(&top) && is_written_out(&top) {
         return Ok(top);
     }
     if may_be_object(&top) && may_be_object(&beneath) {
@@ -1656,14 +1653,7 @@ fn is_null_ir(operand: Ir, operand_expr: &Expr, span: Span, syms: &SymbolTable) 
                         unclaimed_ir(slot, removed, span)
                     }
                 };
-                Ir::new(
-                    DataType::Bool,
-                    span,
-                    IrKind::Call {
-                        func: StdFunc::IsNull,
-                        args: vec![value],
-                    },
-                )
+                null_test(value, span)
             })
             .collect();
         return match tests.len() {
@@ -1671,14 +1661,13 @@ fn is_null_ir(operand: Ir, operand_expr: &Expr, span: Span, syms: &SymbolTable) 
             _ => Ir::new(DataType::Bool, span, IrKind::AndN(tests)),
         };
     }
-    Ir::new(
-        DataType::Bool,
-        span,
-        IrKind::Call {
-            func: StdFunc::IsNull,
-            args: vec![operand],
-        },
-    )
+    null_test(operand, span)
+}
+
+/// Whether `value`, which is no object of the tree's, is null.
+fn null_test(value: Ir, span: Span) -> Ir {
+    let (func, args) = (StdFunc::IsNull, vec![value]);
+    Ir::new(DataType::Bool, span, IrKind::Call { func, args })
 }
 
 /// A read of `name`. A name laid over the tree (`SymbolTable::laid`) reads its slot where that holds a value, else what

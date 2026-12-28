@@ -1719,6 +1719,8 @@ impl Compiler<'_> {
             local_declared(name)
         } else if name == tree::ROOT {
             "`$` is the record, which its parsers type".to_string()
+        } else if self.syms.version(&Place::Leaf(name.to_string())) == Some(&Some(DataType::Null)) {
+            return self.assign(name, &typed_null(to, Span::default()), false, true, Here { guard: None, id });
         } else if let Some(node) = self.syms.node(name) {
             let held = node_type(&self.syms, node);
             if held == *to {
@@ -1992,7 +1994,7 @@ impl Compiler<'_> {
             });
         }
         if target == tree::ROOT {
-            return self.assign_root(value, here);
+            return self.assign_root(value, typed, here);
         }
         // `move`'s write replaces what `to` held, whatever its type, as a Rename does.
         if let ExprKind::Field(from) = &value.kind
@@ -2036,7 +2038,7 @@ impl Compiler<'_> {
             }
             self.typeless.push((target.to_string(), CompileError::new(Some(id), message)));
         }
-        // An object written over an object replaces it, type and all, where the write reaches every row.
+        // An object written over an object replaces it where the write reaches every row.
         let object = match writes.as_slice() {
             [(Place::Leaf(n), r)] if n == target => matches!(self.resolved_ty(r), DataType::Struct(..)),
             _ => true,
@@ -2044,7 +2046,13 @@ impl Compiler<'_> {
         let blended = guard.is_some() || self.in_loop();
         let replaces = object && !blended;
         let writes = match (typed, self.syms.node(target)) {
-            (false, Some(Node::Object(_))) if replaces => writes,
+            (false, Some(Node::Object(_))) if replaces => {
+                let writes = self.split_objects(writes, here);
+                match self.keep_fields(target, writes, value, id) {
+                    Some(writes) => writes,
+                    None => return,
+                }
+            }
             (false, Some(node)) => {
                 let held = node_type(&self.syms, node);
                 match self.keep_type(target, &held, writes, value, id) {
@@ -2196,11 +2204,11 @@ impl Compiler<'_> {
 
     /// `$ = value`: `value` replaces the record. The engine's own `__` fields and the locals stay. Under a guard or in a
     /// loop it replaces the record on the rows it runs on, as any write does.
-    fn assign_root(&mut self, value: &Expr, here: Here) {
-        let Some(writes) = self.resolve_writes("", value, here.id) else {
+    fn assign_root(&mut self, value: &Expr, typed: bool, here: Here) {
+        let Some(mut writes) = self.resolve_writes("", value, here.id) else {
             return;
         };
-        let writes = self.split_objects(writes, here);
+        writes = self.split_objects(writes, here);
         if let [(Place::Leaf(n), r)] = writes.as_slice()
             && n.is_empty()
         {
@@ -2209,6 +2217,12 @@ impl Compiler<'_> {
                 Some(here.id),
                 format!("`$` is the record, an object, and `{e}` is {ty}; write `r: {{...}} = {e}; $ = r;`"),
             );
+        }
+        if !typed {
+            writes = match self.keep_fields(tree::ROOT, writes, value, here.id) {
+                Some(writes) => writes,
+                None => return,
+            };
         }
         self.assign_object("", writes, here);
     }
@@ -2230,6 +2244,48 @@ impl Compiler<'_> {
             );
         }
         self.bind_writes(target, writes, false, here);
+    }
+
+    /// `writes`, the fields of the object `value`, which replaces the object `target`. A field that both have keeps its
+    /// type (Language). `None` means an error was recorded.
+    fn keep_fields(
+        &mut self,
+        target: &str,
+        writes: Vec<(Place, Resolved)>,
+        value: &Expr,
+        id: FunctionId,
+    ) -> Option<Vec<(Place, Resolved)>> {
+        let mut kept = Vec::with_capacity(writes.len());
+        for (place, r) in writes {
+            let name = place.name();
+            let from = self.resolved_ty(&r);
+            let above = (self.syms.leaf_above(name)).filter(|(at, _)| *at != target && (target == tree::ROOT || binding::at_or_under(at, target)));
+            let held = match (self.syms.node(name), above) {
+                (Some(node), _) => Some((name, node_type(&self.syms, node))),
+                (None, Some((above, slot))) => Some((above, self.syms.known_type(slot).clone())),
+                (None, None) => None,
+            };
+            let held = held.filter(|(at, ty)| {
+                matches!(place, Place::Leaf(_)) && *ty != from && !holds_null(ty) && from != DataType::Null && !self.syms.is_free(at)
+            });
+            let Some((at, ty)) = held.filter(|(at, ty)| *at == name || *ty != DataType::Variant) else {
+                kept.push((place, r));
+                continue;
+            };
+            let fits = at == name && fits_with(&from, &ty, Unnamed::JoinsUnclaimed);
+            let ir = fits.then(|| coerce_ir(self.resolved_ir(r), &ty, value.span));
+            let Some(Ok(ir)) = ir else {
+                let (shown, from) = (describe_expr(value), if at == name { from.spell() } else { "an object".to_string() });
+                let message = format!(
+                    "`{at}` is {}, and this makes it {from}; to change its type, write `{target} := {shown}`",
+                    ty.spell()
+                );
+                self.err(Some(id), message);
+                return None;
+            };
+            kept.push((place, Resolved::Ir(ir)));
+        }
+        Some(kept)
     }
 
     /// `writes` to `target`, a bound name that `held` types, each coerced to the type it keeps (Language).
@@ -4563,6 +4619,11 @@ impl Compiler<'_> {
 
     /// What the tree holds at `name`, for a step's declarations.
     fn held(&self, name: &str) -> lower::Held {
+        match self.syms.version(&Place::Leaf(name.to_string())) {
+            Some(None) => return lower::Held::Key,
+            Some(Some(DataType::Null)) => return lower::Held::Free,
+            _ => {}
+        }
         match self.syms.node(name) {
             Some(node) => lower::Held::Bound(node_type(&self.syms, node)),
             // `$` is the record, which the tree names `""`.

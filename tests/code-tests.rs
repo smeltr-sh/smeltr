@@ -456,12 +456,13 @@ fn an_object_written_in_a_loop_or_an_if_holds_only_the_keys_written() {
     assert_eq!(run(&plan, &["{}"])[0]["z"], 2);
 }
 
-/// A name first written `null` or `[]` takes the type the writes after it blend to. A write that cannot blend with
-/// the writes before it is refused: `let x = []; x = 1;`.
+/// A name first written `null` or `[]` takes the type of the first write that has one, and the writes after it keep that
+/// type. `[]` is an array: `let x = []; x = 1;` is refused.
 #[test]
 fn a_write_that_cannot_blend_with_the_writes_before_it_is_refused() {
     for body in [
         "let l = []; l = [1]; l = \"s\";",
+        "let x = null; x = 1; x = \"s\"; x = 2;",
         "let l = []; l = \"s\"; l = [1];",
         "let x = null; x = 1; x = \"s\";",
         "let l = []; l = [1]; try { l = [1]; } catch (e) { l = \"s\"; }",
@@ -480,10 +481,10 @@ fn a_write_that_cannot_blend_with_the_writes_before_it_is_refused() {
     assert!(e.contains("`\"s\"` is str, not"), "in an If step: {e}");
     let plan = ok(vec![code(
         0,
-        "let l = []; l = [1]; l = [1.5]; m = l; let x = null; x = 1; x = 2.5; n = x;",
+        "let l = []; l = [1.5]; l = [1]; m = l; let x = null; x = 2.5; x = 1; n = x;",
     )]);
-    assert_eq!(run(&plan, &["{}"])[0]["m"], json!([1.5]));
-    assert_eq!(run(&plan, &["{}"])[0]["n"], json!(2.5));
+    assert_eq!(run(&plan, &["{}"])[0]["m"], json!([1.0]));
+    assert_eq!(run(&plan, &["{}"])[0]["n"], json!(1.0));
     let plan = ok(vec![code(
         0,
         "let x = null; if (length(_raw) > 2) { x = 1; } else { x = \"s\"; } n = x;",
@@ -4342,17 +4343,18 @@ fn a_loop_pushing_widens_a_value_at_any_depth() {
     assert_eq!(run(&plan, &[r#"{"grid":[[1,2]]}"#])[0]["out"], json!([[1.0, 2.0]]));
 }
 
-/// A chain of names first written `[]`, each typed by the next, settles however long it is.
+/// A chain of names first written `[]`, each typed by the one written before it, however long it is.
 #[test]
-fn a_long_chain_of_names_first_written_empty_settles() {
+fn a_long_chain_of_names_first_written_empty_is_typed() {
     let names: Vec<String> = (0..12).map(|i| format!("a{i}")).collect();
     let mut body: String = names.iter().map(|n| format!("let {n} = []; ")).collect();
-    for pair in names.windows(2) {
+    body += "a11 = push(a11, 1); ";
+    for pair in names.windows(2).rev() {
         body += &format!("{0} = push({0}, {1}); ", pair[0], pair[1]);
     }
-    body += "a11 = push(a11, 1); out = a0;";
-    let plan = ok(vec![code(0, &body)]);
-    assert_eq!(run(&plan, &["{}"])[0]["out"], json!([[]]));
+    let plan = ok(vec![code(0, &format!("{body} out = a0;"))]);
+    let nested = names.iter().skip(1).fold(json!([1]), |inner, _| json!([inner]));
+    assert_eq!(run(&plan, &["{}"])[0]["out"], nested);
 }
 
 /// A loop that pushes nothing leaves a null array null: one with no element, or whose `if` takes none.
@@ -6261,7 +6263,7 @@ fn arrays_of_any_element_join() {
         ("let a = push([[1]], \"a\");", json!([[1], "a"])),
         ("let a = push([{k: 1}], {k: \"a\"});", json!([{"k": 1}, {"k": "a"}])),
         (
-            "let a = []; for (let x of [1, 2]) { a = push(a, x); a = push(a, \"s\"); }",
+            "let a: array<variant> = []; for (let x of [1, 2]) { a = push(a, x); a = push(a, \"s\"); }",
             json!([1, "s", 2, "s"]),
         ),
         (
@@ -7851,9 +7853,8 @@ fn bytes_and_text_convert_through_base64() {
     );
 }
 
-/// A first write inside an `if` or a loop binds the name at the top level, typed by every write to it in the
-/// construct, and null on a row no arm ran; a declaration there states the type once, and the construct's other
-/// writes keep it.
+/// A first write inside an `if` or a loop binds the name at the top level, null on a row no arm ran. Each path types its
+/// own writes, and after the construct the name has the type they meet as.
 #[test]
 fn a_first_write_in_a_construct_binds_the_name_at_the_top_level() {
     let seed =
@@ -7897,6 +7898,15 @@ fn a_first_write_in_a_construct_binds_the_name_at_the_top_level() {
             json!(1),
             json!("1"),
         ),
+        ("if (c) { x: str = \"1\"; } else { x = 1; }", "x", json!("1"), json!(1)),
+        (
+            "if (c) { x: str = \"1\"; } else { x: i64 = 1; }",
+            "x",
+            json!("1"),
+            json!(1),
+        ),
+        ("x = 1; if (c) { x: str = \"a\"; }", "x", json!("a"), json!(1)),
+        ("x = 1; if (c) { x := \"a\"; }", "x", json!("a"), json!(1)),
     ];
     for (body, name, on, off) in cases {
         let plan = ok(vec![code(0, seed), code(1, body)]);
@@ -7918,16 +7928,9 @@ fn a_first_write_in_a_construct_binds_the_name_at_the_top_level() {
     assert_eq!(cols(&run(&plan, &["T", "F"]), &["x"]), rows![[1], ["1"]]);
 
     for (body, want) in [
-        ("if (c) { x: str = \"1\"; } else { x = 1; }", "`1` is i64, not str"),
-        ("if (c) { x = 1; } else { x: str = \"1\"; }", "`1` is i64, not str"),
-        (
-            "if (c) { x: str = \"1\"; } else { x: i64 = 1; }",
-            "`x` is declared twice",
-        ),
-        (
-            "x = 1; if (c) { x: str = \"a\"; }",
-            "`x: str` is inside an `if` or a loop",
-        ),
+        ("x = 1; if (c) { x = \"a\"; }", "`\"a\"` is str, not i64"),
+        ("if (c) { x = 1; x = \"a\"; }", "`\"a\"` is str, not i64"),
+        ("if (c) { x: str = \"1\"; x = 1; }", "`1` is i64, not str"),
         ("if (c) { x = null; }", "`x` has no type"),
         ("if (c) { x = []; }", "`x` has no type"),
     ] {

@@ -494,12 +494,12 @@ fn assigning_a_scalar_over_a_declared_object_is_a_compile_error() {
 }
 
 /// A scalar has no path under it: a read of `host.name`, where a parser declared `host` a `str`, is a compile error on
-/// the step that reads it. A dynamic parser before it binds nothing there.
+/// the step that reads it. A dynamic parser before it binds nothing there, so the step states the type.
 #[test]
 fn a_path_under_a_declared_scalar_is_a_compile_error() {
     let e = err(vec![
         json(""),
-        code(1, r#"host: str; Object.assign($, grok(_raw, ["%{GREEDYDATA:host}"]));"#),
+        code(1, r#"host: str = host; Object.assign($, grok(_raw, ["%{GREEDYDATA:host}"]));"#),
         code(2, "out = host.name;"),
     ]);
     assert!(

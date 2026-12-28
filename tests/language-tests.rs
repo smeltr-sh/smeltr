@@ -539,8 +539,12 @@ cases! {
     a_parse_and_a_lookup_give_a_variant_field_the_type_they_find:
         "s: str; Object.assign($, json(_raw)); x: variant = null; y: variant = null; z: variant = null; Object.assign($, grok(s, [\"%{INT:x}\"])); Object.assign($, lookup(\"codes\", s, {column: \"code\", fields: {y: \"level\", z: \"code\"}})); delete(s);",
         [r#"{"s": "404"}"#], Rows(&[(r#"{"x": 404, "y": 4, "z": "404"}"#, None)]);
-    a_type_stated_in_an_if_converts_the_rows_it_skips:
-        "f: bool; Object.assign($, json(_raw)); if (f) { n: i64 = 5; } m = n + 1; delete(f);",
+    a_type_stated_in_an_if_leaves_the_rows_it_skips:
+        "f: bool; Object.assign($, json(_raw)); if (f) { n: i64 = 5; m = n + 1; } delete(f);",
+        [r#"{"f": false, "n": "7"}"#, r#"{"f": true, "n": "7"}"#],
+        Rows(&[(r#"{"n": "7"}"#, None), (r#"{"n": 5, "m": 6}"#, None)]);
+    a_type_stated_after_an_if_converts_every_row:
+        "f: bool; Object.assign($, json(_raw)); if (f) { n: i64 = 5; } n: i64 = n; m = n + 1; delete(f);",
         [r#"{"f": false, "n": "7"}"#], Rows(&[(r#"{"n": 7, "m": 8}"#, None)]);
     a_copy_of_a_local_before_a_guarded_write_of_a_new_key_lacks_it:
         "g: bool; Object.assign($, json(_raw)); let o = {b: 1}; if (g) { y = o; o.c = 2; w = o.c; }",
@@ -783,8 +787,9 @@ cases! {
         [r#"{}"#], Error(&["write `Object.assign($, e)`"]);
     object_assign_merges_a_parse_into_the_record: r#"h = 1; status: i64; Object.assign($, json(_raw));"#,
         [r#"{"status": "200", "a": 1}"#], Rows(&[(r#"{"h": 1, "status": 200, "a": 1}"#, None)]);
-    a_delete_inside_a_try_names_the_try: "a: i64; s: str; Object.assign($, json(_raw)) try { n: i64 = parseInt(s); delete(a); } catch { }",
-        [r#"{"a": 1}"#], Error(&["`try`", "`a = null`"]);
+    a_delete_inside_a_try_runs_on_the_rows_that_reach_it: "a: i64; s: str; Object.assign($, json(_raw)) try { n: i64 = parseInt(s); delete(a); } catch { }",
+        [r#"{"a": 1, "s": "5"}"#, r#"{"a": 1, "s": "x"}"#],
+        Rows(&[(r#"{"s": "5", "n": 5}"#, None), (r#"{"a": 1, "s": "x"}"#, None)]);
     a_try_needs_a_catch_or_a_finally: "Object.assign($, json(_raw)) try { a = 1; }",
         [r#"{}"#], Error(&["`catch` or `finally`"]);
 
@@ -847,7 +852,7 @@ cases! {
     a_guarded_root_write_keeps_the_records_key_on_rows_it_skips: "f: bool; Object.assign($, json(_raw)) if (f) $ = {b: 1};",
         [r#"{"f": false, "b": 2}"#, r#"{"f": true, "b": 2}"#], Rows(&[(r#"{"f": false, "b": 2}"#, None), (r#"{"b": 1}"#, None)]);
     a_guarded_root_write_under_a_value_is_refused: "a = \"x\"; f: bool; Object.assign($, json(_raw)) if (f) $ = {a: {b: 1}};",
-        [r#"{}"#], Error(&["`a` is a value here"]);
+        [r#"{}"#], Error(&["`a` is str", "`$ := {a: {b: 1}}`"]);
     a_root_parse_that_fails_in_a_try_keeps_the_record: "s: str; Object.assign($, json(_raw)) try { $ = json(s); } catch { bad = 1; }",
         [r#"{"s": "{\"b\": 1}", "w": 2}"#, r#"{"s": "{\"b\": 1", "w": 2}"#],
         Rows(&[(r#"{"b": 1}"#, None), (r#"{"s": "{\"b\": 1", "w": 2, "bad": 1}"#, None)]);
@@ -859,8 +864,31 @@ cases! {
         Rows(&[(r#"{"a": 1, "b": 1, "c": 2}"#, None), (r#"{"a": 0, "c": 2}"#, None)]);
     a_guarded_object_write_keeps_the_objects_type: r#"f: bool; Object.assign($, json(_raw)) o = {a: 1}; if (f) { o = {a: "x"}; }"#,
         [r#"{"f": true}"#], Error(&["to change the type of `o`"]);
-    a_root_write_replaces_the_records_types: r#"a: i64 = 1; $ = {a: "x"};"#,
+    a_root_write_keeps_the_type_of_each_field_it_keeps: r#"a: i64 = 1; $ = {a: "x"};"#,
+        ["{}"], Error(&["`a` is i64", "`$ := {a: \"x\"}`"]);
+    a_root_write_drops_and_adds_fields: r#"a: i64 = 1; b = 2; $ = {a: 3, c: "x"};"#,
+        ["{}"], Rows(&[(r#"{"a": 3, "c": "x"}"#, None)]);
+    a_root_write_with_new_types: r#"a: i64 = 1; $ := {a: "x"};"#,
         ["{}"], Rows(&[(r#"{"a": "x"}"#, None)]);
+    an_object_write_keeps_the_type_of_each_field_it_keeps: r#"o = {a: 1}; o = {a: "x"};"#,
+        ["{}"], Error(&["`o.a` is i64", "`o := {a: \"x\"}`"]);
+    a_spread_write_keeps_the_type_of_each_field_it_keeps: r#"o = {a: 1, b: 2}; o = {...o, a: "x"};"#,
+        ["{}"], Error(&["`o.a` is i64"]);
+    a_write_with_the_values_type: r#"n := 1; n : = "x"; o = {a: 1, b: 2}; o := {a: "x"}; p = {a: 1, b: 2}; p.a := "x"; let q = 1; q := "y"; r = q;"#,
+        ["{}"], Rows(&[(r#"{"n": "x", "o": {"a": "x"}, "p": {"a": "x", "b": 2}, "r": "y"}"#, None)]);
+    a_write_with_the_values_type_converts_nothing: r#"Object.assign($, json(_raw)); n: i64 = 1; n := $.v; m = n + 1;"#,
+        [r#"{"v": "5"}"#], Error(&["`n` is a variant"]);
+    a_write_with_the_values_type_in_an_if: r#"f: bool; Object.assign($, json(_raw)); n = 1; if (f) { n := "x"; m = n + "y"; } delete(f);"#,
+        [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"n": "x", "m": "xy"}"#, None), (r#"{"n": 1}"#, None)]);
+    a_keyed_write_that_does_not_fit_keeps_the_field:
+        r#"k: str; v: str; Object.assign($, json(_raw)); t = {size: 1, w: 2}; t[k] = v; $ = {t: t};"#,
+        [r#"{"k": "color", "v": "red"}"#, r#"{"k": "size", "v": "5"}"#, r#"{"k": "size", "v": "big"}"#, r#"{"k": "size"}"#],
+        Rows(&[
+            (r#"{"t": {"size": 1, "w": 2, "color": "red"}}"#, None),
+            (r#"{"t": {"size": 5, "w": 2}}"#, None),
+            (r#"{"t": {"size": 1, "w": 2}}"#, Some(r#"v is "big", which could not convert to i64 in t.size"#)),
+            (r#"{"t": {"w": 2}}"#, None),
+        ]);
     undeclared_is_a_value: "a: i64; Object.assign($, kv(_raw)) b = $.undeclared().b;",
         ["a=1 b=2"], Rows(&[(r#"{"a": 1, "b": "2"}"#, None)]);
     switch_is_an_if_chain: r#"Object.assign($, json(_raw)) c: str = $.c; switch (c) { case "a": x = 1; break; case "b": x = 2; break; default: x = 0; }"#,
@@ -897,8 +925,9 @@ cases! {
         [r#"{"j": 7, "k": 1}"#, r#"{"j": {"a": 2}}"#], Rows(&[(r#"{"k": 1}"#, None), (r#"{"j": {"a": 2}}"#, None)]);
 
     // -- the statements and parse functions, where the cases above leave a form out
-    a_guarded_delete_of_a_bound_name_is_refused: r#"Object.assign($, json(_raw)) f: bool = $.f; x: i64 = 1; if (f) delete(x);"#,
-        [r#"{"f": true}"#], Error(&["`x = null`"]);
+    a_guarded_delete_of_a_bound_name_runs_only_on_its_rows: r#"Object.assign($, json(_raw)) f: bool = $.f; x: i64 = 1; if (f) delete(x);"#,
+        [r#"{"f": true}"#, r#"{"f": false}"#],
+        Rows(&[(r#"{"f": true}"#, None), (r#"{"f": false, "x": 1}"#, None)]);
     move_renames_a_field: "Object.assign($, json(_raw)) move(a, c);",
         [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"b": 2, "c": 1}"#, None)]);
     a_guarded_move_runs_only_on_its_rows: "Object.assign($, json(_raw)) f: bool = $.f; if (f) move(a, c);",
@@ -907,8 +936,9 @@ cases! {
     a_guarded_move_clears_a_declared_field: "a: str; c: str; f: bool; Object.assign($, json(_raw)) if (f) move(a, c);",
         [r#"{"f": true, "a": "x"}"#, r#"{"f": false, "a": "y"}"#],
         Rows(&[(r#"{"f": true, "c": "x"}"#, None), (r#"{"f": false, "a": "y"}"#, None)]);
-    a_guarded_delete_of_a_declared_field_is_refused: "a: str; f: bool; Object.assign($, json(_raw)) if (f) delete(a);",
-        [r#"{"f": true, "a": "x"}"#], Error(&["`a = null`"]);
+    a_guarded_delete_of_a_declared_field_runs_only_on_its_rows: "a: str; f: bool; Object.assign($, json(_raw)) if (f) delete(a);",
+        [r#"{"f": true, "a": "x"}"#, r#"{"f": false, "a": "x"}"#],
+        Rows(&[(r#"{"f": true}"#, None), (r#"{"f": false, "a": "x"}"#, None)]);
     a_switch_computes_its_subject_once: r#"n: i64; Object.assign($, json(_raw)) x: str = null; switch (n + 1) { case 2: x = "two"; break; case 3: x = "three"; break; default: x = "other"; }"#,
         [r#"{"n": 1}"#, r#"{"n": 2}"#, r#"{"n": 5}"#],
         Rows(&[(r#"{"n": 1, "x": "two"}"#, None), (r#"{"n": 2, "x": "three"}"#, None), (r#"{"n": 5, "x": "other"}"#, None)]);
@@ -977,10 +1007,10 @@ cases! {
         ["1,x,2"], Rows(&[(r#"{"b": "x"}"#, None)]);
     grok_takes_named_patterns: r#"n: i64; Object.assign($, grok(_raw, ["%{NUM:n}"], {patterns: {NUM: "[0-9]+"}}))"#,
         ["42"], Rows(&[(r#"{"n": 42}"#, None)]);
-    a_type_declared_under_an_if_converts_every_row:
+    a_type_declared_under_an_if_types_only_its_rows:
         r#"kind: str; Object.assign($, json(_raw)); if (kind == "a") { status: i64 = status; }"#,
         [r#"{"kind": "a", "status": "5"}"#, r#"{"kind": "b", "status": "x"}"#],
-        Rows(&[(r#"{"kind": "a", "status": 5}"#, None), (r#"{"kind": "b"}"#, Some(r#""x", which could not convert to i64 in status"#))]);
+        Rows(&[(r#"{"kind": "a", "status": 5}"#, None), (r#"{"kind": "b", "status": "x"}"#, None)]);
     a_parse_assigned_into_a_name_cites_the_name: r#"Object.assign($, json(_raw)) s: str = $.s; o: {n: i64, ...} = {n: 1}; Object.assign(o, json(s));"#,
         [r#"{"s": "{\"n\": \"x\"}"}"#], Rows(&[(r#"{"o": {"n": 1}, "s": "{\"n\": \"x\"}"}"#, Some(r#"s.n is "x", which could not parse as i64 in o.n"#))]);
     a_variant_assigned_into_a_name_cites_the_name: r#"Object.assign($, json(_raw)) o: {n: i64, ...} = {n: 1}; Object.assign(o, v);"#,
@@ -992,7 +1022,7 @@ cases! {
         [r#"{"t":"{}"}"#], Error(&["spread"]);
     a_parse_that_misses_keeps_what_a_local_holds: r#"Object.assign($, json(_raw)) a: str = $.a; b: str = $.b; let v = {}; Object.assign(v, json(a)); Object.assign(v, grok(b, ["%{INT:z}"])); s = v.z;"#,
         [r#"{"a":"{\"z\":\"5\"}","b":"nope"}"#],
-        Rows(&[(r#"{"a":"{\"z\":\"5\"}","b":"nope","s":5}"#, Some(r#"b is "nope", which grok could not parse"#))]);
+        Rows(&[(r#"{"a":"{\"z\":\"5\"}","b":"nope","s":"5"}"#, Some(r#"b is "nope", which grok could not parse"#))]);
     a_guarded_lookup_into_a_local_writes_the_rows_it_takes: r#"Object.assign($, json(_raw)) f: bool = $.f; s: str = $.s; let v = {}; if (f) { Object.assign(v, lookup("codes", s, {column: "code", fields: {text: "message"}})) } t = v.text;"#,
         [r#"{"f": false, "s": "200", "text": "rec"}"#, r#"{"f": true, "s": "999", "text": "rec"}"#, r#"{"f": true, "s": "200", "text": "rec"}"#],
         Rows(&[
@@ -1045,7 +1075,7 @@ cases! {
         Rows(&[(r#"{"n": 3, "k": 3, "l": 3}"#, None)]);
     a_record_write_that_changes_a_fields_type_in_a_loop_is_refused:
         "n: i64; Object.assign($, json(_raw)); for (let x of [1, 2]) { $ = {n: $.v}; }",
-        [r#"{"n": 1, "v": "a"}"#], Error(&["`n`", "must keep one type"]);
+        [r#"{"n": 1, "v": "a"}"#], Error(&["`n` is i64", "`$ := {n: v}`"]);
     a_literals_value_that_may_be_null_keeps_the_field_where_it_is:
         "n: i64; q: i64; Object.assign($, json(_raw)); Object.assign($, {n: q}); m = n + 1;",
         [r#"{"n": 1, "q": 5}"#, r#"{"n": 1}"#],
@@ -1272,18 +1302,18 @@ fn every_object_merges_alike_wherever_the_merge_stands() {
     }
 }
 
-/// A merge writes each key that is not null as `key = value` would: a field no code gave a type takes the value's, and
-/// a value that does not fit the field's type is refused.
+/// A merge writes each key that is not null as `key = value` would. A record it has no value for keeps its own, as it
+/// arrived, and a value that does not fit the field's type is refused.
 #[test]
 fn a_merge_writes_a_field_as_an_assignment_does() {
     let rows = [r#"{"s": "5", "n": "7"}"#, r#"{"n": "7"}"#, r#"{"n": "old"}"#, "{}"];
     let old = r#""old", which could not convert to i64 in n"#;
     for write in [
         "v = s as i64; if (v != null) { n = v; } n: i64 = n;",
-        "Object.assign($, {n: s as i64});",
+        "Object.assign($, {n: s as i64}); n: i64 = n;",
         "if (s != null) { Object.assign($, {n: s as i64}); } n: i64 = n;",
-        "$ = {...$, ...{n: s as i64}};",
-        "o: {n: i64} = {n: s as i64}; Object.assign($, o);",
+        "$ = {...$, ...{n: s as i64}}; n: i64 = n;",
+        "o: {n: i64} = {n: s as i64}; Object.assign($, o); n: i64 = n;",
     ] {
         case(
             &format!("s: str; Object.assign($, json(_raw)); {write} $ = {{n: n, m: n + 1}};"),
