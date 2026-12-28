@@ -4402,6 +4402,55 @@ fn a_delivery_unit_too_large_to_hold_whole_goes_in_parts_and_commits_once_all_la
     );
 }
 
+/// Rows bound for Parquet share one chunk, which by itself can be larger than their destination could ever take. The
+/// rows go in parts, each with a chunk of its own rows, so none is refused for the size of the rows beside it.
+#[test]
+fn rows_that_share_a_chunk_too_large_for_their_destination_go_in_a_few_parts() {
+    use smeltr::plan::config::DEFAULT_TAG_FIELD;
+    const ROWS: usize = 64;
+    let mut topology = compile_topology(&plain_route(), &[pipeline(0, vec![])]).expect("topology compiles");
+    let written =
+        smeltr::plan::dictionary::record_type(topology.plan_for(SourceId::new(0), 0).unwrap(), DEFAULT_TAG_FIELD);
+    topology.records.insert(
+        DestId::new(0),
+        [(smeltr::io::RecordOf::Route(0), written.into())].into(),
+    );
+    let text = "x".repeat(4096);
+    let src = FakeSource::new((0..ROWS).map(|i| record(&text, i as i64, 0)));
+    let mut w = TickDriver::new(
+        SourceId::new(0),
+        Box::new(src.clone()),
+        topology,
+        Vec::new(),
+        MemoryBudget::unlimited(),
+        MetricsHandle::new(Arc::new(Metrics::new()), "t0"),
+    );
+    let dest = AsyncDestination::new();
+    dest.complete_on_send();
+    // Room for a quarter of the rows and what each uses besides its text, but not for half of them.
+    let room = ROWS * text.len() * 3 / 8;
+    let stage = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        Duration::from_secs(5),
+        room,
+        crate::harness::account(room),
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    w.add_destination(Target::of(DestId::new(0), stage));
+
+    wait_until("the batch to be committed", Duration::from_secs(5), || {
+        let _ = w.tick(ROWS, 1 << 20, Duration::from_millis(1));
+        src.committed().len() == 1
+    });
+
+    let parts = dest.records();
+    assert_eq!(parts.iter().map(|(_, rows)| rows.len()).sum::<usize>(), ROWS);
+    assert!(parts.len() <= 5, "{} parts", parts.len());
+    assert!(parts.iter().all(|(_, rows)| smeltr::io::held_bytes(rows) <= room));
+}
+
 /// A row larger alone than its destination could ever hold meets the `Unprocessable` answer, alone: the rows beside it
 /// are delivered, and the batch commits.
 #[test]

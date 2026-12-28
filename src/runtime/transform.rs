@@ -429,22 +429,26 @@ impl Transform {
                         self.lanes[lane].park_waiting(id, records, waiting, unprocessable, processed);
                         return Ok(HandOff::Parked);
                     }
-                    // More than the destination could ever hold at once: handed over in parts that fit, each
-                    // waiting for room like any delivery unit. A row too large on its own meets the `Unprocessable`
-                    // answer, alone.
                     Err(_) if crate::io::drop_sources(&mut these) => continue,
+                    // More than the destination's account could ever take at once, so the rows are handed over in
+                    // halves, each waiting for room like any delivery unit. A half still counts the whole chunk its
+                    // rows share, so rows too large because of that chunk first get a chunk of their own. Only a row
+                    // too large by itself gets the `Unprocessable` answer.
                     Err(too_large) => {
-                        let fits = fitting(&these, too_large.most);
-                        let mut tail = these.split_off(fits.max(1));
-                        tail.append(&mut rest);
-                        rest = tail;
-                        if fits == 0 {
-                            let row = these.pop().expect("a delivery unit too large holds a row");
-                            self.answer_too_large(lane, id, dest_id, row, too_large);
-                            these = std::mem::take(&mut rest);
-                            if these.is_empty() {
-                                break;
-                            }
+                        if crate::io::unshare_chunks(&mut these) {
+                            continue;
+                        }
+                        if these.len() > 1 {
+                            let mut tail = these.split_off(these.len() / 2);
+                            tail.append(&mut rest);
+                            rest = tail;
+                            continue;
+                        }
+                        let row = these.pop().expect("a delivery unit too large holds a row");
+                        self.answer_too_large(lane, id, dest_id, row, too_large);
+                        these = std::mem::take(&mut rest);
+                        if these.is_empty() {
+                            break;
                         }
                         continue;
                     }
@@ -1685,15 +1689,4 @@ enum Answering {
     Refused,
     /// A row larger alone than its destination could ever hold: the group's `Unprocessable` answer takes it.
     TooLarge,
-}
-
-/// How many of `rows`, from the first, hold no more than `most` bytes together.
-fn fitting(rows: &[OwnedRecord], most: usize) -> usize {
-    let mut held = 0usize;
-    rows.iter()
-        .take_while(|r| {
-            held = held.saturating_add(crate::io::held_bytes(std::slice::from_ref(*r)));
-            held <= most
-        })
-        .count()
 }
