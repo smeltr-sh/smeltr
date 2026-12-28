@@ -314,20 +314,20 @@ mod tests {
         shared.answer_done(&[0]);
         assert_eq!(kept(&shared), most - 1, "a delivered request's copy is freed");
 
-        let mut request = shared.account.growing_grant();
+        let large = "y".repeat(12 << 20);
         assert!(
-            request.try_grow(20 << 20).unwrap(),
+            matches!(send(&shared, &large, false), Admitted::Now),
             "copies take no room from a request"
         );
-        shared.state.lock().let_go_of_copies(&shared.account);
-        let left = kept(&shared);
+        // The request's own receipt is not a copy yet.
+        let left = kept(&shared) - 1;
         assert!((1..most - 1).contains(&left), "{left} left");
         assert!(!shared.account.spare_wanted());
         let unsaved: u64 = shared.state.lock().unanswered.values().map(|batch| batch.unsaved).sum();
         assert_eq!(unsaved, 39 - left as u64, "each record no copy is left of");
         shared.save();
         let newest = (most - left..most).map(|n| record(n as u64).trim_end().to_string());
-        assert!(after_restart(&state).into_iter().eq(newest));
+        assert!(after_restart(&state).into_iter().eq(newest.chain([large])));
     }
 
     /// Ids that differ only in case are two files, on a file system that ignores case too.

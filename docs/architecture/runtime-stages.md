@@ -160,9 +160,8 @@ next start takes the records back:
 Once a pipeline takes a request, the receiver keeps a copy of it until it is
 delivered. Copies use only the spare memory of the sources' bank, so they never
 keep a source from taking more. Once a source borrows that memory, receivers let
-go of their oldest copies. A request with no copy is
-lost only if the receiver stops before the request is delivered, and the loss is
-logged as an error.
+go of their oldest copies. A request with no copy is lost only if the receiver
+stops before the request is delivered, and the loss is logged as an error.
 
 ## Reader
 

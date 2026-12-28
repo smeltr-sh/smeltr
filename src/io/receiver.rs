@@ -616,6 +616,7 @@ impl Source for ReceiverSource {
     }
 
     fn wanted(&self, down: bool) -> bool {
+        // The reader asks this on every step, so copies also give way to what other sources borrow.
         self.shared.state.lock().let_go_of_copies(&self.shared.account);
         self.shared.account.wanted(down)
     }
@@ -1000,6 +1001,7 @@ impl Shared {
     /// Queues a request as [`Inbox::queue`] does, and wakes whoever takes from the inbox when it needs waking.
     fn queue(&self, mut inbox: MutexGuard<'_, Inbox>, request: Request, answer: Option<Answer>) {
         let wake = inbox.queue(request, answer);
+        inbox.let_go_of_copies(&self.account);
         drop(inbox);
         if let Some(after) = wake {
             self.woken(after);
@@ -1106,7 +1108,6 @@ impl Shared {
             return Vec::new();
         }
         let inbox = &mut *inbox;
-        inbox.let_go_of_copies(&self.account);
         let mut taken = Vec::new();
         let mut bytes = 0usize;
         let mut freed = false;
