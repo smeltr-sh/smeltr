@@ -123,7 +123,11 @@ impl Part {
             capture = Some(c.index as usize);
             elements[0] = (*c.sub).clone();
         }
-        let regex = meta::Regex::builder().build_from_hir(&Hir::concat(elements))?;
+        // Tracking captures is what the one-pass engine is for, and with a `\b`, as in `%{WORD}`, it takes 300 KB.
+        let config = meta::Config::new().onepass(capture.is_none());
+        let regex = meta::Regex::builder()
+            .configure(config)
+            .build_from_hir(&Hir::concat(elements))?;
         Ok(Part {
             regex,
             capture,
