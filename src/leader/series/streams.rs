@@ -186,14 +186,13 @@ impl RegistryStore {
 /// during a rollout the workers still on the old configuration neither restart the new counts nor add to them. Rows
 /// no route took count only from such a report, and the run of them starts over when `config` changes.
 pub(super) fn write_streams(tx: &Connection, streams: &Streams) -> rusqlite::Result<()> {
-    let Streams {
-        group_id,
-        report,
+    let &Streams {
+        ref group_id,
+        ref report,
         deployed,
-        config,
+        ref config,
         seen_ms: now_ms,
     } = streams;
-    let now_ms = *now_ms;
     if report.is_empty() {
         return Ok(());
     }
@@ -221,7 +220,7 @@ pub(super) fn write_streams(tx: &Connection, streams: &Streams) -> rusqlite::Res
                 at,
                 |row| row.get(0),
             )?;
-            if held && !*deployed {
+            if held && !deployed {
                 continue;
             }
             for table in [
@@ -356,7 +355,7 @@ pub(super) fn write_streams(tx: &Connection, streams: &Streams) -> rusqlite::Res
         )?;
     }
     // A stream is unrouted by what is deployed, so rows another configuration left are not counted against it.
-    for streams in report.unmatched.iter().filter(|_| *deployed) {
+    for streams in report.unmatched.iter().filter(|_| deployed) {
         let held: i64 = tx.query_row(
             "SELECT COUNT(*) FROM stream_keys WHERE group_id = ?1 AND source = ?2",
             params![group_id, streams.source],

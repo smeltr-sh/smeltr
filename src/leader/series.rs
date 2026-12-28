@@ -674,7 +674,7 @@ pub(crate) struct Watch {
 
 /// How often [`RegistryStore::maintain`] writes what heartbeats brought, and how often a worker's latest state is
 /// written: the most a killed leader loses.
-const WRITE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+pub(super) const WRITE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// `held_points` is the points not yet on disk, laid out as `series_points` is, and `points` is every point, wherever
 /// it lies. Both are this connection's own and no part of the file. `held_points` is a SQLite table, so a heartbeat's
@@ -702,16 +702,15 @@ fn series_since_on(
         "SELECT s.labels_json, p.bucket_ms, p.value FROM series s CROSS JOIN points p ON p.series_id = s.id \
          WHERE p.tier = ?1 AND s.metric = ?2 AND p.bucket_ms >= ?3 ORDER BY s.labels_json, p.bucket_ms",
     )?;
-    let rows: Vec<(String, i64, f64)> = stmt
-        .query_map(params![tier.code(), metric, since_ms], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let rows = stmt.query_map(params![tier.code(), metric, since_ms], |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+    })?;
 
     // Grouping by a linear scan rather than a map: the query is already ordered by `labels_json`, so each
     // subject's rows arrive together.
     let mut out: Vec<(String, SubjectPoints)> = Vec::new();
-    for (subject_key, bucket_ms, value) in rows {
+    for row in rows {
+        let (subject_key, bucket_ms, value) = row?;
         match out.last_mut() {
             Some((key, points)) if *key == subject_key => points.push((bucket_ms, value)),
             _ => out.push((subject_key, vec![(bucket_ms, value)])),
@@ -736,7 +735,7 @@ const HOLD_POINT: &str = "INSERT INTO held_points (series_id, tier, bucket_ms, v
 /// Moves every bucket of `tier` that starts before `before_ms` from `table` into `into`'s bucket that covers it in
 /// `series_points`: a counter adds to what that bucket has, and a gauge keeps the higher.
 fn move_buckets(tx: &Connection, table: &str, tier: Tier, into: Tier, before_ms: i64) -> rusqlite::Result<()> {
-    // A CROSS JOIN reads each series' points in key order, so grouping them needs no sort.
+    // A CROSS JOIN reads each series' points by primary key.
     tx.prepare_cached(&format!(
         "INSERT INTO series_points (series_id, tier, bucket_ms, value) \
          SELECT s.id, ?2, p.bucket_ms / ?3 * ?3 AS covering, \
@@ -1022,7 +1021,7 @@ impl RegistryStore {
 
     /// Add a counter's delta into the fine bucket covering `bucket_ms`. Deltas already: the heartbeat's cursor
     /// (`Metrics::peek_delta`) subtracts what a subscriber last committed, so two samples landing in one
-    /// bucket are summed here, not replaced.
+    /// bucket are summed here, not replaced. In memory until [`RegistryStore::maintain`] writes it.
     pub fn record_delta(&self, metric: &str, subject_key: &str, bucket_ms: i64, delta: f64) -> Result<(), StoreError> {
         self.record_point(metric, subject_key, bucket_ms, true, delta)
     }
@@ -1458,7 +1457,7 @@ impl RegistryStore {
                 .entered();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        // The bucket still open stays in memory, so each bucket lies in one place.
+        // The bucket still open stays in memory until it has ended.
         move_buckets(
             &tx,
             "held_points",

@@ -676,9 +676,11 @@ impl Registry {
 /// `last_seen_ms` (epoch milliseconds, from a durable row) as an `Instant`, backdated by how long ago that was.
 /// `snapshot`/`workers_in` read `last_seen.elapsed()`, so this is what lets a reopened registry report the same
 /// "how long ago" a live one would have -- a worker that was heartbeating before the restart reads as recently
-/// seen, not as never seen.
+/// seen, not as never seen. The row stands for every heartbeat in the [`super::series::WRITE_EVERY`] after it, so it is
+/// read as the latest of those. Then a restart does not report as silent a worker that may have sent a heartbeat since
+/// the row was written.
 fn recovered_instant(last_seen_ms: i64, now_ms: i64) -> Instant {
-    let ago_ms = (now_ms - last_seen_ms).max(0) as u64;
+    let ago_ms = (now_ms - last_seen_ms - millis(super::series::WRITE_EVERY)).max(0) as u64;
     Instant::now()
         .checked_sub(Duration::from_millis(ago_ms))
         .unwrap_or_else(Instant::now)
@@ -1555,6 +1557,28 @@ mod tests {
             "the fact's start is when it was first observed, not when the registry reopened"
         );
         cleanup_registry_db(&path);
+    }
+
+    /// A worker's row is written once a minute. So a restart treats a worker whose row is from the last minute as still
+    /// sending heartbeats, and only one with an older row as silent.
+    #[test]
+    fn a_restart_reports_silent_only_a_worker_whose_row_was_due() {
+        for (row_age_ms, silent) in [(50_000, false), (600_000, true)] {
+            let path = temp_registry_path("silent-reopen");
+            let (threads, at) = (vec![report("t0", "pool")], now_millis() - row_age_ms);
+            let r = Registry::open(&path).unwrap();
+            r.record_heartbeat("w1", threads, WorkerFacts::default(), Window::default(), at)
+                .unwrap();
+            drop(r);
+            let seen_ago = Registry::open(&path).unwrap().snapshot()[0].last_seen_millis_ago;
+            let threshold = millis(crate::startup_config::leader_heartbeat_interval() * 3) as u64;
+            assert_eq!(
+                seen_ago > threshold,
+                silent,
+                "a row {row_age_ms} ms old read as {seen_ago} ms"
+            );
+            cleanup_registry_db(&path);
+        }
     }
 
     /// A worker behind its desired commit stays behind across a leader restart. The
