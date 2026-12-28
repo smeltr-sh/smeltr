@@ -167,7 +167,6 @@ impl Transform {
                 return None;
             }
             ParkedTake::Held => {
-                self.lanes[i].park_queued();
                 self.lanes[i].show_held(self.captures.as_ref());
                 return None;
             }

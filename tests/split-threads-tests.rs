@@ -1049,10 +1049,10 @@ fn a_capture_of_a_blocked_source_is_shown_the_batches_waiting_behind_the_one_tha
     assert!(dest.units().is_empty(), "none of them was handed over");
 }
 
-/// A capture opened on a source that waits for a destination with no room is shown the batch that waits once the source
-/// counts as blocked, and once. The batch goes out as it was when room returns.
+/// A capture opened on a source that waits for a destination with no room is shown the batches that wait once the source
+/// counts as blocked, and once each. They stay in the queue until then, and go out in order when room returns.
 #[test]
-fn a_capture_of_a_source_waiting_for_a_full_destination_is_shown_the_batch_that_waits() {
+fn a_capture_of_a_source_waiting_for_a_full_destination_is_shown_the_batches_that_wait() {
     let stall_after = Duration::from_millis(200);
     let route = || RouteConfig {
         id: "orders".to_string(),
@@ -1091,6 +1091,7 @@ fn a_capture_of_a_source_waiting_for_a_full_destination_is_shown_the_batch_that_
     let (mut transform, lane, _dest) = to(&dest, one_unit, &captures, &Arc::new(Metrics::new()));
     push(&lane, 1, br#"{"n":1}"#);
     push(&lane, 2, br#"{"n":2}"#);
+    push(&lane, 3, br#"{"n":3}"#);
     until("the first batch to go out alone", || {
         let _ = transform.step(Duration::ZERO);
         dest.outstanding().len() == 1
@@ -1100,21 +1101,29 @@ fn a_capture_of_a_source_waiting_for_a_full_destination_is_shown_the_batch_that_
     let _ = transform.step(Duration::ZERO);
     std::thread::sleep(stall_after);
     let _ = transform.step(Duration::ZERO);
+    assert!(
+        !lane.batches.is_empty(),
+        "with no capture open, the queue keeps the last batch"
+    );
     captures.admit(&[at_source()]);
     assert!(captures.reports("w1").is_empty(), "nothing before what waits");
     let _ = transform.step(Duration::ZERO);
     let mut shown = captures.reports("w1");
-    dest.complete(dest.outstanding()[0]);
-    until("the batch that waited to go out", || {
-        let _ = transform.step(Duration::ZERO);
-        dest.units().len() == 2
-    });
+    for sent in 2..=3 {
+        dest.complete(dest.outstanding()[0]);
+        until("the next batch that waited to go out", || {
+            let _ = transform.step(Duration::ZERO);
+            dest.units().len() == sent
+        });
+    }
     shown.extend(captures.reports("w1"));
     let column = |name| shown.iter().flat_map(|r| held_column(r, name)).collect::<Vec<_>>();
-    assert_eq!(column("_raw"), [serde_json::json!(r#"{"n":2}"#)], "{shown:?}");
+    let raws = [2, 3].map(|n| serde_json::json!(format!(r#"{{"n":{n}}}"#)));
+    assert_eq!(column("_raw"), raws, "{shown:?}");
+    let waiting = serde_json::json!("waiting for its source to be unblocked");
     assert_eq!(
         column(smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
-        [serde_json::json!("waiting for its source to be unblocked")]
+        [waiting.clone(), waiting]
     );
 }
 

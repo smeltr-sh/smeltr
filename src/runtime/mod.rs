@@ -356,12 +356,7 @@ pub(crate) struct SourceFacts {
 impl SourceFacts {
     /// Note that something here holds records of this source for a block, for as long as what it returns is kept.
     fn holding(&self, captures: Option<&Arc<Captures>>) -> Option<Holding> {
-        Some(captures?.holding(self.held_at()?))
-    }
-
-    /// Where a capture of this source is shown the records its block keeps.
-    fn held_at(&self) -> Option<HeldAt> {
-        Some(HeldAt::Source(self.name.clone()?))
+        Some(captures?.holding(HeldAt::Source(self.name.clone()?)))
     }
 
     /// Show the records `blocking` gives to each capture that takes the source records a block keeps at `at`, of this
@@ -502,23 +497,22 @@ impl Lane {
         self.batches.wake().wake();
     }
 
-    /// Queued batches never run once a batch is held, so they are parked behind it, for a capture of the source to be
-    /// shown.
-    fn park_queued(&self) {
-        let mut parked = self.parked.lock();
-        while let Taken::Batch(queued) = self.batches.pop(Duration::ZERO) {
-            parked.retry.push_back(Undelivered::new(queued.batch, queued.records));
-        }
-    }
-
     /// Show what waits at this blocked source to each capture of it that has not been shown it: the records a held batch
     /// blocked on, and every record of the other parked batches. Under the lock, so two threads serving this source
     /// cannot show a capture the same records twice.
     fn show_held(&self, captures: Option<&Arc<Captures>>) {
-        let (Some(captures), Some(at)) = (captures, self.source.held_at()) else {
+        let (Some(captures), Some(name)) = (captures, &self.source.name) else {
             return;
         };
-        for parked in &mut self.parked.lock().retry {
+        if !captures.watching(name) {
+            return;
+        }
+        let at = HeldAt::Source(name.clone());
+        let mut parked = self.parked.lock();
+        while let Taken::Batch(queued) = self.batches.pop(Duration::ZERO) {
+            parked.retry.push_back(Undelivered::new(queued.batch, queued.records));
+        }
+        for parked in &mut parked.retry {
             self.source.show_held(captures, &at, &mut parked.shown, || {
                 let waiting = |i| (i, WAITING_MESSAGE.to_string());
                 let shown = match parked.held {
