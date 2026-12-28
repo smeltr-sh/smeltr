@@ -62,6 +62,7 @@ use crate::core::column::DataType;
 use crate::io::settings::{Records, WrittenRecord};
 use crate::io::table::one_line;
 use crate::plan::config::Payload;
+use crate::runtime::egress::POLL_INTERVAL;
 
 /// Files open per destination, across its encoders. An encoder that has files open and would open one more closes its
 /// least recently written first; one with none opens one whatever the others hold.
@@ -1104,7 +1105,7 @@ struct EncoderFile {
     _slot: Slot,
 }
 
-/// What the writer and its encoders share.
+/// What the destination, its writer and its encoders share.
 struct Shared {
     name: &'static str,
     /// The destination, as its author named it, for its lines.
@@ -1220,6 +1221,9 @@ impl Writer {
     fn run(&mut self, inbox: Receiver<Job>, reports: Sender<Result<Vec<BatchCompletion>, IoError>>) {
         // A job taken from the inbox ahead of a commit, handled before any other.
         let mut next = None;
+        // Whether the last look found commits whose batches egress may not have released yet. The next wait goes by that
+        // look, because the count may have fallen since.
+        let mut unreleased = false;
         loop {
             // Woken at least every `MEASURE_EVERY`, so a `finish` is seen. A finishing writer's commit is always due,
             // so with nothing to commit it waits for a batch rather than spinning.
@@ -1227,6 +1231,9 @@ impl Writer {
             let wait = match (finishing, self.holds_nothing()) {
                 (true, true) => MEASURE_EVERY,
                 (true, false) => Duration::ZERO,
+                // Batches can fill the account again before the count of commits falls, and then no batch comes to
+                // wake the writer.
+                (false, _) if unreleased => POLL_INTERVAL,
                 (false, _) => self
                     .next_commit
                     .saturating_duration_since(Instant::now())
@@ -1248,8 +1255,10 @@ impl Writer {
                     break;
                 }
             }
+            // Read before the account: egress lowers the account before the count, so a count of zero means the account no
+            // longer has the released batches.
+            unreleased = self.shared.unreleased.load(Ordering::Relaxed) > 0;
             let (held, bound) = (self.shared.account.held(), self.shared.bound());
-            let unreleased = self.shared.unreleased.load(Ordering::Relaxed) > 0;
             let full = held >= commit_at(bound) && !unreleased && !self.holds_nothing();
             let mut due = full || finishing || Instant::now() >= self.next_commit;
             // What is already queued is counted in the account, so the writer takes it before the commit, and it lands
@@ -2407,6 +2416,13 @@ mod tests {
         )
     }
 
+    fn row() -> [OwnedRecord; 1] {
+        [OwnedRecord {
+            value: b"row".to_vec(),
+            ..OwnedRecord::default()
+        }]
+    }
+
     /// The batches of the next commit.
     fn next_commit(destination: &FileDestination) -> Vec<BatchId> {
         let done = crate::wait::wait_for("the commit", Duration::from_secs(10), || {
@@ -2463,21 +2479,39 @@ mod tests {
         let share = 1 << 20;
         let account = crate::memory_bank::MemoryBank::new(share).open(share);
         let destination = lines_every_ten_minutes(account.clone());
-        let rows = [OwnedRecord {
-            value: b"row".to_vec(),
-            ..OwnedRecord::default()
-        }];
         let committed = account.try_take(commit_at(share)).unwrap().expect("there is room");
-        destination.send(1, &rows).unwrap();
+        destination.send(1, &row()).unwrap();
         assert_eq!(next_commit(&destination), [1]);
-        destination.send(2, &rows).unwrap();
+        destination.send(2, &row()).unwrap();
         std::thread::sleep(SETTLED);
         drop(committed);
         let done = destination.poll_completions().unwrap();
         assert!(done.is_empty(), "the second batch was committed by itself");
         let _full = account.try_take(commit_at(share)).unwrap().expect("the commit's room");
-        destination.send(3, &rows).unwrap();
+        destination.send(3, &row()).unwrap();
         assert_eq!(next_commit(&destination), [2, 3]);
+    }
+
+    /// Batches that wait for room take what a commit gives back at once, before the poll that tells the writer of it.
+    /// They fill the account, so no other batch comes to wake the writer.
+    #[test]
+    fn a_batch_that_fills_the_account_as_a_commit_is_released_is_committed_at_once() {
+        /// Long enough for the writer to take a batch and wait for the next.
+        const TAKEN: Duration = Duration::from_millis(50);
+        let share = 1 << 20;
+        let account = crate::memory_bank::MemoryBank::new(share).open(share);
+        let destination = lines_every_ten_minutes(account.clone());
+        let committed = account.try_take(commit_at(share)).unwrap().expect("there is room");
+        destination.send(1, &row()).unwrap();
+        assert_eq!(next_commit(&destination), [1]);
+        drop(committed);
+        let _full = account.try_take(commit_at(share)).unwrap().expect("the commit's room");
+        destination.send(2, &row()).unwrap();
+        std::thread::sleep(TAKEN);
+        let released = Instant::now();
+        assert_eq!(next_commit(&destination), [2]);
+        let waited = released.elapsed();
+        assert!(waited < MEASURE_EVERY * 3 / 4, "the writer slept {waited:?}");
     }
 
     #[test]

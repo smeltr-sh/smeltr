@@ -390,7 +390,7 @@ impl Queue {
 /// The longest the egress thread waits between polls. `poll_completions` is what drives an out-of-band acknowledgment
 /// (librdkafka's delivery callbacks fire from `producer.poll()`), so an idle destination still has to be polled or its
 /// last batches never commit.
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// A destination that is not taking records.
 struct Stall {
