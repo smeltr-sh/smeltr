@@ -580,7 +580,7 @@
   }
 
   .value {
-    overflow-wrap: anywhere;
+    white-space: nowrap;
   }
 
   .chart-col {
@@ -610,6 +610,11 @@
       display: grid;
       grid-template-columns: minmax(0, 1fr) 3.2rem 4.4rem 4.6rem;
       gap: 0.25rem 0.5rem;
+    }
+
+    .value {
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     .whole {
