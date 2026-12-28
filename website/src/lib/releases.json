@@ -517,6 +517,10 @@
             "prs": [2194]
           },
           {
+            "text": "The leader's database now takes less disk space, and the leader catches up faster after it was down for hours.",
+            "prs": [2203]
+          },
+          {
             "text": "A worker with too much to report no longer shows as silent until it restarts.",
             "prs": [1700]
           },
