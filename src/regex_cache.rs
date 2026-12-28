@@ -17,7 +17,7 @@ use crate::sync::Mutex;
 #[derive(Debug)]
 pub(crate) struct ThreadCaches {
     charged: MemoryGrant,
-    /// By [`CachedRegex::id`].
+    /// By [`CachedRegex::id`]. A copy stays when its regex is dropped, until the caches are next emptied.
     copies: HashMap<u64, Box<dyn Any + Send>, foldhash::fast::FixedState>,
 }
 
@@ -56,7 +56,7 @@ impl<T: Clone + Send + 'static> CachedRegex<T> {
         }
     }
 
-    /// The regex to ask what it holds, such as its groups. Nothing counts the cache of a match made with it.
+    /// The regex to ask what it has, such as its groups. Nothing counts the cache of a match made with it.
     pub(crate) fn compiled(&self) -> &T {
         &self.compiled
     }

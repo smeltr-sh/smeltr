@@ -740,7 +740,7 @@ pub(crate) fn deploy(
     for d in &destinations {
         ceilings.extend(memory::reserve_parts(d, fit.batch_bytes));
     }
-    // What sources and destinations share is counted without their reserves, which are counted above. Regex tables'
+    // What sources and destinations share is counted without their reserves, which are counted above. The regexes'
     // reserves are counted here.
     for (part, bytes) in [
         ("destination shared memory", fit.egress),
@@ -1266,7 +1266,7 @@ mod tests {
         assert!(most > compiled, "a lookup in a loop has a table too");
     }
 
-    /// What the transform threads' caches use is in the memory the regexes use now, whatever step filled them.
+    /// What the transform threads' caches use counts in the memory the regexes use now, whatever step filled them.
     #[test]
     fn a_deployment_reports_the_caches_its_transform_threads_fill() {
         let port = free_loopback().port();

@@ -285,12 +285,12 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// after its first key. A small table's caches fit in it, so only a large one borrows.
 const REGEX_RESERVE_PER_THREAD: usize = 4 * 1024 * 1024;
 
-/// The bank for regex tables' caches takes at most one part in this many of the worker's memory, or the accounts'
+/// What the regex bank has for regex tables is at most one part in this many of the worker's memory, or the tables'
 /// reserves where those are more.
 const REGEX_BANK_PART: usize = 8;
 
 /// The account of the other regexes' caches reserves, for each transform thread, one part in this many of what the
-/// deployment uses compiled. Regexes that need 1 MB or more compiled were measured to use 0.2 to 0.55 of it.
+/// deployment uses compiled. Regexes that need 1 MB or more compiled were measured to use 0.2 to 0.55 of that size.
 const COMPILED_PER_CACHE: usize = 2;
 
 /// The least the account of the other regexes' caches reserves for each transform thread. A small regex's cache can be
