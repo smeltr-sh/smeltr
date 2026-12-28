@@ -26,6 +26,8 @@
 
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, StrBuilder, VarType};
+use crate::core::keys::Keys;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// The tag bytes.
@@ -457,6 +459,72 @@ pub(crate) fn dedupe(out: &mut Vec<u8>, open: Open) -> usize {
     out.truncate(start);
     out.extend_from_slice(&body);
     count
+}
+
+/// An object being merged: its keys, each with its value's encoding. A value is moved whole, so a merge decodes nothing.
+#[derive(Default)]
+pub(crate) struct Laid<'a> {
+    keys: Keys<Cow<'a, str>, Cow<'a, [u8]>>,
+}
+
+impl<'a> Laid<'a> {
+    /// Lays the keys of the object `over` on these. Where both have an object under one name, the two merge key by key.
+    /// Any other value replaces the one there.
+    pub(crate) fn spread(&mut self, over: Encoded<'a>) {
+        let Value::Object(entries) = read(over) else {
+            return;
+        };
+        let empty = self.keys.len() == 0;
+        for (key, value) in entries {
+            let at = if empty { None } else { self.keys.find(key) };
+            let Some((_, held)) = at.and_then(|at| self.keys.at_mut(at)) else {
+                self.keys.push(key.into(), value.bytes().into());
+                continue;
+            };
+            // SAFETY: each value here was an `Encoded`'s, or was written from them.
+            let beneath = unsafe { Encoded::unchecked(held) };
+            *held = match is_object(beneath) && is_object(value) {
+                true => {
+                    let mut out = Vec::new();
+                    lay(beneath, value, &mut out);
+                    out.into()
+                }
+                false => value.bytes().into(),
+            };
+        }
+    }
+
+    /// Moves `key` to the end with `value`, replacing what it had. `None` removes the key.
+    pub(crate) fn put(&mut self, key: Cow<'a, str>, value: Option<EncodedBuf>) {
+        if let Some(at) = self.keys.find(&key) {
+            self.keys.take(at);
+        }
+        if let Some(value) = value {
+            self.keys.push(key, value.0.into());
+        }
+    }
+
+    /// Writes the object to `out`, replacing its contents, empties this object, and returns how many keys it had.
+    pub(crate) fn write(&mut self, out: &mut Vec<u8>) -> usize {
+        out.clear();
+        let open = begin_object(out);
+        for (key, value) in self.keys.iter() {
+            put_key(out, key);
+            out.extend_from_slice(value);
+        }
+        let count = self.keys.len();
+        end(out, open, count);
+        self.keys.clear();
+        count
+    }
+}
+
+/// Write to `out` the object `over` laid over the object `beneath` (`Laid::spread`).
+pub(crate) fn lay(beneath: Encoded, over: Encoded, out: &mut Vec<u8>) {
+    let mut laid = Laid::default();
+    laid.spread(beneath);
+    laid.spread(over);
+    laid.write(out);
 }
 
 /// Close a container `begin_*` opened, with `count` elements or entries written since.

@@ -387,9 +387,10 @@ impl DecodedBatch {
             .filter(move |&payload| last.replace(payload) != Some(payload))
     }
 
-    /// Puts the record's fields and each `__source` field `wanted` names into `batch`, a route's. They are copied, or
-    /// moved when `last` says nothing reads them here again, but for each record field `kept` names: a destination
-    /// reads its bytes here. Returns what was noted against the slots it put.
+    /// Puts the record's fields and each `__source` field `wanted` names into `batch`, a route's. The record and
+    /// `batch` share each column. When `last` says nothing reads the record here again, the column moves instead,
+    /// except each record field `kept` names, whose bytes a destination reads here. Returns what was noted against the
+    /// slots it put.
     pub(crate) fn give(
         &mut self,
         batch: &mut Batch,
@@ -408,7 +409,7 @@ impl DecodedBatch {
             let column = if last && !kept.get(at).copied().unwrap_or(false) {
                 self.batch.take_dead(slot)
             } else {
-                self.batch.peek(slot).deep_copy(pool)
+                self.batch.share(slot).clone()
             };
             batch.put(slot, column, pool);
         }

@@ -1185,7 +1185,7 @@ pub(crate) fn run(
     let (table, multiplicity) = (&**table, *multiplicity);
     let rows = batch.rows();
     // The key is read by row, and a `__source` field every record shares is one value.
-    batch.get_mut(input).expand(pool);
+    batch.expand(input, pool);
     let col = batch.peek(input);
 
     let all = multiplicity == Multiplicity::All;

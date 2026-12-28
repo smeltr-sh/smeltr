@@ -853,7 +853,7 @@ pub(crate) fn parse_batch<S: Scanner>(
 ) {
     let rows = batch.rows();
     // A scanner reads rows, and a `__source` field every record shares is one value.
-    batch.get_mut(input_slot).expand(ctx.pool);
+    batch.expand(input_slot, ctx.pool);
     let collapsed = {
         let mut spread = Spread::new(rows, outputs, objects, scanner.split_dots(), ctx);
         spread.sniffs = S::SNIFFS;

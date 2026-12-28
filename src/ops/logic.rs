@@ -104,9 +104,33 @@ pub fn coalesce_n(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     take_met(ctx, ins, &takes, len)
 }
 
+/// The source that already is the column `take_met` would make: a column of `ty` whose every value is on a row it wins,
+/// and no other source has a value on a row that source wins. The caller uses it as it is and copies nothing. The same
+/// column may be two of the sources.
+pub(crate) fn whole(ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: usize) -> Option<usize> {
+    let held = |c: &Column, w: usize| match c.validity() {
+        Some(v) => v.bits()[w],
+        None if c.is_unbound() => 0,
+        None => !0,
+    };
+    ins.iter().position(|&c| {
+        let unchanged = |w: usize| {
+            let (mut won, mut others) = (0, 0);
+            for (&source, take) in ins.iter().zip(takes) {
+                match std::ptr::eq(source, c) {
+                    true => won |= take[w],
+                    false => others |= take[w] & held(source, w),
+                }
+            }
+            others == 0 && held(c, w) & !won == 0
+        };
+        c.validity().is_some() && c.data_type() == *ty && (0..bits::words_for(len)).all(unchanged)
+    })
+}
+
 /// Which operand takes each row: the first, in order, that holds a value there. One mask per operand; a row is in at
 /// most one. Operands after the one that takes the last open row are not read.
-fn winners(ins: &[&Column], len: usize) -> Vec<Vec<u64>> {
+pub(crate) fn winners(ins: &[&Column], len: usize) -> Vec<Vec<u64>> {
     let words = bits::words_for(len);
     let mut resolved = vec![0u64; words];
     let mut takes = vec![vec![0u64; words]; ins.len()];
