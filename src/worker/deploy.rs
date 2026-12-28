@@ -122,7 +122,7 @@ pub(crate) struct Deployment {
     /// Table maintenance's account: on a bank of its own when a destination maintains its table, otherwise on the
     /// destinations'.
     pub(crate) maintenance: Arc<MemoryAccount>,
-    /// What the regex tables hold.
+    /// What the regexes use.
     regex: memory::RegexMemory,
     registry: Arc<Metrics>,
 }
@@ -167,7 +167,7 @@ impl Deployment {
             "smeltr_table_maintenance_memory_bytes",
             self.maintenance.held() as f64,
         );
-        registry_gauge(registry, "smeltr_regex_table_memory_bytes", self.regex.held() as f64);
+        registry_gauge(registry, "smeltr_regex_memory_bytes", self.regex.held() as f64);
         let allocated = crate::core::buffer::allocated_bytes();
         registry_gauge(registry, "smeltr_memory_allocated_bytes", allocated as f64);
     }
@@ -743,7 +743,7 @@ pub(crate) fn deploy(
         ("destination shared memory", fit.egress),
         ("table maintenance", maintenance_bytes),
         ("source shared memory", fit.sources),
-        ("regex tables", deployment.regex.most()),
+        ("regexes", deployment.regex.most()),
     ] {
         if bytes > 0 {
             ceilings.push(memory::Part::worker(part, part, bytes));
@@ -898,7 +898,7 @@ mod tests {
             memory_warning: None,
             banks: (MemoryBank::new(0), MemoryBank::new(0)),
             maintenance: MemoryBank::new(0).open(0),
-            regex: memory::RegexMemory::open(&[], 0, 0),
+            regex: memory::RegexMemory::open(&[], 0, 0, 0),
             registry: registry.clone(),
         });
 
@@ -1200,50 +1200,58 @@ mod tests {
         }
     }
 
-    /// What a deployment's regex tables may hold is a memory part of its own, and a
-    /// deployment with none has no such part.
+    /// Deploys `spec` and stops it. Returns its gauges, each by its name and its memory part.
+    fn deployed_gauges(spec: &child::StartSpec) -> impl Fn(&str, Option<&str>) -> Option<f64> {
+        let deployment = crate::worker::supervisor::start_deployment(spec, &child::Runtime::default()).unwrap();
+        deployment.note_banks();
+        let samples = deployment.registry.snapshot();
+        stop_deployment(deployment);
+        move |name, part| {
+            (samples.iter())
+                .find(|s| {
+                    s.key.name == name
+                        && part.is_none_or(|part| s.key.labels.iter().any(|(k, v)| *k == "part" && v == part))
+                })
+                .map(|s| match s.value {
+                    crate::metrics::MetricValue::Gauge(v) => v,
+                    ref other => panic!("{name} is {other:?}"),
+                })
+        }
+    }
+
+    /// What a deployment's regex tables may use, and what they use now, are counted with its other regexes.
     #[test]
     fn a_deployment_reports_the_memory_its_regex_tables_have_and_hold() {
         let route = r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#;
         let mut spec = unanswered("regex-memory", &format!("[{}]", idle_source()), route);
         let deploy = |spec: &child::StartSpec| {
-            let deployment = crate::worker::supervisor::start_deployment(spec, &child::Runtime::default()).unwrap();
-            deployment.note_banks();
-            let gauge = |name: &str, part: Option<&str>| {
-                (deployment.registry.snapshot().iter())
-                    .find(|s| {
-                        s.key.name == name
-                            && part.is_none_or(|part| s.key.labels.iter().any(|(k, v)| *k == "part" && v == part))
-                    })
-                    .map(|s| match s.value {
-                        crate::metrics::MetricValue::Gauge(v) => v,
-                        ref other => panic!("{name} is {other:?}"),
-                    })
-            };
-            let most = gauge("smeltr_memory_part_bytes", Some("regex tables"));
-            let holds = gauge("smeltr_regex_table_memory_bytes", None).unwrap();
-            stop_deployment(deployment);
-            (most, holds)
+            let gauge = deployed_gauges(spec);
+            (
+                gauge("smeltr_memory_part_bytes", Some("regexes")).unwrap(),
+                gauge("smeltr_regex_memory_bytes", None).unwrap(),
+            )
         };
-        assert_eq!(deploy(&spec), (None, 0.0));
 
         write(
             &spec.repo_dir,
             "groups/west/lookup-tables.json",
             r#"[{"id":"owners","type":"inline","headers":["pattern","owner"],"fields":[{"name":"owner","type":"str"}],"rows":[["^\\w+ web",  "a"],["^\\w+ db","b"]]}]"#,
         );
-        write(
-            &spec.repo_dir,
-            "groups/west/pipelines/p.json",
-            r#"{"id":"p","name":"p","steps":[{"id":"l","type":"lookup","input":"_raw","table":"owners","keyColumn":"pattern","matchKind":"regex","outputs":["owner"]}]}"#,
-        );
-        spec.commit = commit(&spec.repo_dir, "a regex table");
-        let (most, compiled) = deploy(&spec);
+        let mut look_up = |kind: &str| {
+            let step = serde_json::json!({"id": "l", "type": "lookup", "input": "_raw", "table": "owners",
+                "keyColumn": "pattern", "matchKind": kind, "outputs": ["owner"]});
+            let pipeline = serde_json::json!({"id": "p", "name": "p", "steps": [step]});
+            write(&spec.repo_dir, "groups/west/pipelines/p.json", &pipeline.to_string());
+            spec.commit = commit(&spec.repo_dir, kind);
+            deploy(&spec)
+        };
+        let (_, none) = look_up("exact");
+        let (most, compiled) = look_up("regex");
         assert!(
-            compiled > 0.0,
+            compiled > none,
             "the compiled patterns are held before anything is matched"
         );
-        assert!(most.unwrap() > compiled, "{most:?} leaves its caches room");
+        assert!(most > compiled, "{most} leaves its caches room");
 
         write(
             &spec.repo_dir,
@@ -1251,7 +1259,44 @@ mod tests {
             r#"{"id":"p","name":"p","steps":[{"id":"c","type":"code","body":"Object.assign($, json(_raw)) names: array<str> = $.names; t: str = \"\"; for (let n of names) { let r = {}; Object.assign(r, lookup(\"owners\", n, {match: \"regex\", column: \"pattern\", fields: {owner: \"owner\"}})); t = t + (r.owner ?? \"-\"); }"}]}"#,
         );
         spec.commit = commit(&spec.repo_dir, "a regex table looked up in a loop");
-        assert_eq!(deploy(&spec), (most, compiled), "a lookup in a loop has a table too");
+        let (most, compiled) = deploy(&spec);
+        assert!(most > compiled, "a lookup in a loop has a table too");
+    }
+
+    /// Memory is set aside for every regex a pipeline runs, whatever runs it, and for each thread's caches.
+    #[test]
+    fn a_deployment_sets_aside_memory_for_its_regexes() {
+        let route = r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#;
+        let mut spec = unanswered("regex-pipelines", &format!("[{}]", idle_source()), route);
+        let rows: Vec<_> = (0..20_000)
+            .map(|i| [format!("host-{i}"), format!("owner {i}")])
+            .collect();
+        let table = serde_json::json!([{"id": "owners", "type": "inline", "headers": ["host", "owner"],
+            "fields": [{"name": "owner", "type": "str"}], "rows": rows}]);
+        write(&spec.repo_dir, "groups/west/lookup-tables.json", &table.to_string());
+        let mut deploy = |body: &str| {
+            let step = serde_json::json!({"id": "c", "type": "code", "body": body});
+            let pipeline = serde_json::json!({"id": "p", "name": "p", "steps": [step]});
+            write(&spec.repo_dir, "groups/west/pipelines/p.json", &pipeline.to_string());
+            spec.commit = commit(&spec.repo_dir, body);
+            deployed_gauges(&spec)("smeltr_memory_part_bytes", Some("regexes")).unwrap()
+        };
+        const MIB: f64 = 1024.0 * 1024.0;
+        let none = deploy(r#"Object.assign($, lookup("owners", _raw, {column: "host", fields: {owner: "owner"}}));"#);
+        assert!(
+            none < MIB,
+            "a pipeline with a large table and no regex uses {none} bytes"
+        );
+        for (body, least) in [
+            (r#"x = replaceAll(_raw, /[\w-]{1,100}@[\w.]{1,100}/, "x");"#, 10.0 * MIB),
+            (r#"x = grok(_raw, ["%{COMBINEDAPACHELOG}"]);"#, 5.0 * none),
+            ("x = parseUserAgent(_raw).name;", 90.0 * MIB),
+        ] {
+            let bytes = deploy(body);
+            assert!(bytes > least, "{body} sets aside {bytes} bytes");
+            // The Size a worker page says that `parseUserAgent` needs 64 MiB, plus 32 MiB per transform thread.
+            assert!(bytes < 100.0 * MIB, "{body} sets aside {bytes} bytes");
+        }
     }
 
     /// A source that still has records to hand over, one to a batch.
