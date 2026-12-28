@@ -58,12 +58,14 @@ impl Saved {
         &self.0
     }
 
-    /// Writes each of `requests` as a line. No request leaves no file.
+    /// Writes each of `requests` as a line, in place of any file already there. No request writes no file.
     pub(super) fn write(&self, requests: &[Arc<RecordChunk>]) -> std::io::Result<()> {
         if requests.is_empty() {
             return Ok(());
         }
         crate::disk::create_private_dir(self.0.parent().expect("a file in a folder"))?;
+        // A file that could not be deleted when it was read is removed here. Left in place, it would block this write.
+        let _ = std::fs::remove_file(&self.0);
         let mut out = BufWriter::new(crate::disk::create(&self.0)?);
         for request in requests {
             serde_json::to_writer(&mut out, &line_of(request))?;
@@ -72,22 +74,27 @@ impl Saved {
         out.flush()
     }
 
-    /// Gives `take` each request of the file with the bytes it uses, and deletes the file. Ends at a line it cannot
-    /// read, such as one a kill cut off.
+    /// Gives `take` each request of the file with the bytes it uses, and deletes the file. Skips a line that is
+    /// damaged, such as one a kill cut off, and returns the error from the last damaged line.
     pub(super) fn read(&self, mut take: impl FnMut(ChunkRows, usize)) -> std::io::Result<()> {
         let file = match std::fs::File::open(&self.0) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             file => file?,
         };
+        let mut damaged = Ok(());
         let read = BufReader::new(file).split(b'\n').try_for_each(|line| {
-            let Line { remote, records } = serde_json::from_slice(&line?)?;
-            if let Some((request, bytes)) = cut(records_of(records), &remote) {
-                take(request, bytes);
+            match serde_json::from_slice(&line?) {
+                Ok(Line { remote, records }) => {
+                    if let Some((request, bytes)) = cut(records_of(records), &remote) {
+                        take(request, bytes);
+                    }
+                }
+                Err(e) => damaged = Err(e.into()),
             }
             Ok(())
         });
         std::fs::remove_file(&self.0)?;
-        read
+        read.and(damaged)
     }
 }
 
@@ -353,7 +360,7 @@ mod tests {
     }
 
     /// The file outlives the build that wrote it: a line as a release wrote it reads the same, and a key this build does
-    /// not know is ignored. A line a kill cut off ends the file, which is deleted all the same.
+    /// not know is ignored. A damaged line costs only its own records, and the file is deleted all the same.
     #[test]
     fn a_file_an_earlier_build_wrote_is_read() {
         let state = state("earlier");
@@ -361,12 +368,24 @@ mod tests {
         crate::disk::create_private_dir(&state.join(FOLDER)).unwrap();
         let line = r#"{"remote":"10.0.0.1","records":[{"bytes":"YQ==","filed":{"content-type":{"str":"application/json"},"fields":{"json":{"pod":"a"}},"host":{"str":"web-1"},"time":{"time":-1}}}]}"#;
         let later = line.replace(r#""filed":{"#, r#""filed":{"added-later":{"int":1},"#);
-        std::fs::write(file.path(), format!("{later}\n{{\"remote\":\"10.")).unwrap();
+        std::fs::write(file.path(), format!("{later}\n{{\"remote\":\"10.\n{line}\n")).unwrap();
         let mut read = Vec::new();
-        let cut_off = file.read(|request, _| read.push(serde_json::to_string(&line_of(request.chunk())).unwrap()));
-        assert!(cut_off.is_err());
-        assert_eq!(read, [line]);
+        let damaged = file.read(|request, _| read.push(serde_json::to_string(&line_of(request.chunk())).unwrap()));
+        assert!(damaged.is_err());
+        assert_eq!(read, [line, line]);
         assert!(!file.path().exists());
+    }
+
+    /// A file that could not be deleted when it was read does not stop the next save.
+    #[test]
+    fn a_save_replaces_a_file_left_behind() {
+        let state = state("left-behind");
+        let shared = receiver("r", &state, INBOX_BYTES);
+        send(&shared, "a\n", false);
+        crate::disk::create_private_dir(&state.join(FOLDER)).unwrap();
+        std::fs::write(Saved::new(&state, "r").path(), "left behind").unwrap();
+        shared.save();
+        assert_eq!(after_restart(&state), ["a"]);
     }
 
     /// Only the files of receivers that are gone are deleted, and their records counted by the source they were of.
