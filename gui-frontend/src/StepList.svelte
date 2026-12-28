@@ -1,6 +1,5 @@
 <script lang="ts">
-  import type { AskAt, DictionaryOut } from './api';
-  import StepEditor, { saveExpanded } from './StepEditor.svelte';
+  import StepEditor, { saveExpanded, type StepContext } from './StepEditor.svelte';
   import {
     newStep,
     STEP_TYPES,
@@ -9,10 +8,7 @@
     stepSummary,
     type Step,
     type StepType,
-    type PreviewError,
   } from './pipeline';
-  import type { GrokPatternDto, LookupTableDto, PreviewResult } from './api';
-  import type { OpenProposal } from './proposal';
   import Dialog from './Dialog.svelte';
   import { editable } from './access';
   import TypeCatalog, { type CatalogType } from './TypeCatalog.svelte';
@@ -22,66 +18,7 @@
   import StepGlyph from './StepGlyph.svelte';
   import CarriedChip from './CarriedChip.svelte';
 
-  let {
-    steps,
-    errorsByStep = new Map(),
-    warningsByStep = new Map(),
-    pipelineIds = [],
-    pipelineNames = {},
-    sharedPipelineIds = new Set(),
-    lookupTables = [],
-    sharedLookupTableIds = new Set(),
-    grokPatterns = [],
-    parsedFields,
-    fixes,
-    parseInput = '_raw',
-    pausedAt = null,
-    ran = null,
-    counts = new Map(),
-    onCount = () => {},
-    onPause = () => {},
-    onPropose = () => {},
-    proposal = null,
-    askAt,
-    recordBefore,
-  }: {
-    steps: Step[];
-    errorsByStep?: Map<Step, PreviewError[]>;
-    /** What compiles but is likely a mistake, by step, as `errorsByStep` places errors. */
-    warningsByStep?: Map<Step, PreviewError[]>;
-    pipelineIds?: string[];
-    pipelineNames?: Record<string, string>;
-    /** The pipelines among `pipelineIds` that `shared/` declares, marked so where a Call picks one. */
-    sharedPipelineIds?: Set<string>;
-    lookupTables?: LookupTableDto[];
-    /** The tables among `lookupTables` that `shared/` declares, whose files are read from `shared/`. */
-    sharedLookupTableIds?: Set<string>;
-    /** The bundle's grok patterns, `shared/`'s and the scope's own, which a grok step may name. */
-    grokPatterns?: GrokPatternDto[];
-    /** Each grok step's fields as the pipeline types them, by step id (`PreviewResult.parsed_fields`). */
-    parsedFields?: PreviewResult['parsed_fields'];
-    /** The warnings a declared field's type answers (`PreviewResult.fixes`). */
-    fixes?: PreviewResult['fixes'];
-    /** The field a new parse step reads. */
-    parseInput?: string;
-    /** The step the records are paused after, threaded down so a nested step can be paused at. */
-    pausedAt?: Step | null;
-    /** The steps the records have been through, while they are paused; the rest are dimmed. */
-    ran?: Set<Step> | null;
-    /** How many records each step dropped and failed, in the records shown. */
-    counts?: Map<Step, { dropped: number; failed: number }>;
-    /** Filter the records to those the step dropped or failed. */
-    onCount?: (step: Step, kind: 'dropped' | 'failed') => void;
-    onPause?: (step: Step | null) => void;
-    /** Ask a parser step to propose its declared fields from the sample. */
-    onPropose?: (step: Step) => void;
-    /** The field proposal open on some parser step, shown in that step's card. */
-    proposal?: OpenProposal | null;
-    /** Asks the engine what may follow a dot in an expression at `at` (`completions`). */
-    askAt?: AskAt;
-    /** The record before a step, as the preview's data dictionary lists it (`fetchPreview` up to the step). */
-    recordBefore?: (step: Step) => Promise<DictionaryOut | null>;
-  } = $props();
+  let { steps, ...context }: { steps: Step[] } & StepContext = $props();
 
   /** Each step type's group in the catalog: what it acts on. */
   const ACTS_ON: Record<StepType, string> = {
@@ -114,7 +51,7 @@
   let addingAt = $state<number | null>(null);
 
   function add(type: StepType) {
-    const step = newStep(type, parseInput);
+    const step = newStep(type, context.parseInput);
     saveExpanded(step.id, true);
     steps.splice(addingAt ?? steps.length, 0, step);
     addingAt = null;
@@ -136,30 +73,7 @@
           >
         </div>
       {/if}
-      <StepEditor
-        {steps}
-        index={i}
-        {errorsByStep}
-        {warningsByStep}
-        {pipelineIds}
-        {pipelineNames}
-        {sharedPipelineIds}
-        {sharedLookupTableIds}
-        {lookupTables}
-        {grokPatterns}
-        {parsedFields}
-        {fixes}
-        {parseInput}
-        {pausedAt}
-        {ran}
-        {counts}
-        {onCount}
-        {onPause}
-        {onPropose}
-        {proposal}
-        {askAt}
-        {recordBefore}
-      />
+      <StepEditor {steps} index={i} {...context} />
     </div>
   {/each}
 
@@ -178,7 +92,7 @@
 {#if outermost && moves.dragging}
   <CarriedChip at={moves.at}>
     <StepGlyph type={moves.dragging.type} />
-    <span class="ellipsis">{stepSummary(moves.dragging, pipelineNames)}</span>
+    <span class="ellipsis">{stepSummary(moves.dragging, context.pipelineNames ?? {})}</span>
   </CarriedChip>
 {/if}
 

@@ -34,6 +34,45 @@ describe('an if card', () => {
     const { body } = render(StepEditor, { props: { steps: [ifStep()], index: 0 } });
     expect(cardClasses(body, 'if-1')).not.toContain('has-error');
   });
+
+  it('gives the steps in both branches what the editor gave it', () => {
+    const call = (id: string): Step => ({
+      type: 'call',
+      id,
+      filter: '',
+      disabled: false,
+      pipeline: 'p-9',
+    });
+    const [inThen, inElse] = [call('in-then'), call('in-else')];
+    const steps: Step[] = [{ ...ifStep(), then: [inThen], else: [inElse] } as Step];
+    const refused: PreviewError = {
+      step: 'in-else',
+      function: null,
+      assignmentIndex: null,
+      message: 'refused here',
+    };
+    const { body } = render(StepEditor, {
+      props: {
+        steps,
+        index: 0,
+        pipelineNames: { 'p-9': 'Firewall parse' },
+        counts: new Map([[inThen, { dropped: 3, failed: 0 }]]),
+        errorsByStep: new Map([[inElse, [refused]]]),
+        pausedAt: inThen,
+      },
+    });
+    const at = body.indexOf('id="step-in-else"');
+    const [thenHtml, elseHtml] = [
+      body.slice(body.indexOf('id="step-in-then"'), at),
+      body.slice(at),
+    ];
+    expect(thenHtml).toContain('Firewall parse');
+    expect(thenHtml).toContain('3 dropped');
+    expect(cardClasses(body, 'in-then')).toContain('paused-at');
+    expect(elseHtml).toContain('Firewall parse');
+    expect(elseHtml).toContain('refused here');
+    expect(cardClasses(body, 'in-else')).toContain('has-error');
+  });
 });
 
 describe('a parser step’s split keys at dots', () => {
