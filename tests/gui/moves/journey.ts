@@ -1667,7 +1667,7 @@ const regenerateKey: Move = {
       .getByRole('dialog', { name: 'regenerate the encryption key' })
       .getByRole('button', { name: 'Regenerate key' })
       .click();
-    await expect(page.getByText('To enter again')).toBeVisible();
+    await expect(page.getByText('Items to re-enter')).toBeVisible();
     for (const name of world.secrets.keys())
       await expect(page.getByText(name, { exact: true })).toBeVisible();
     expect(fs.existsSync(keyFile(leader))).toBe(true);
@@ -3684,9 +3684,8 @@ const setAgentSites: Move = {
     await sites.getByRole('textbox', { name: 'site' }).fill(name);
     const save = page.getByRole('button', { name: 'Save', exact: true });
     await save.click();
-    // Save is off while it saves too, so the page does not tell when the leader has the site.
-    await expect.poll(async () => (await settings()).sites).toEqual([name]);
-    await expect(save).toBeDisabled();
+    await expect(save).toBeHidden();
+    expect((await settings()).sites).toEqual([name]);
     return `let agents read ${name}`;
   },
 };

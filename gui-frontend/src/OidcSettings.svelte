@@ -36,12 +36,14 @@
 
 <script lang="ts">
   import { Busy } from './busy.svelte';
-  import Button, { BUSY, INCOMPLETE, UNCHANGED } from './Button.svelte';
+  import { BUSY, INCOMPLETE } from './Button.svelte';
   import { Baseline } from './baseline.svelte';
   import InlineError from './InlineError.svelte';
   import { getOidcSettings, putOidcSettings, refused, type OidcSettingsDto } from './api';
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';
+  import Setting from './Setting.svelte';
+  import InlineSaveBar from './InlineSaveBar.svelte';
   import Field from './Field.svelte';
   import UrlField from './UrlField.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
@@ -86,9 +88,7 @@
       : [],
   );
   const claimProblem = $derived(groupsClaim.trim() === '' ? 'Name the claim.' : '');
-  const savable = $derived(
-    form.isDirty && !busy.on && issuerError === '' && claimProblem === '' && missing.length === 0,
-  );
+  const incomplete = $derived(issuerError !== '' || claimProblem !== '' || missing.length > 0);
 
   /** The form as a save sends it: an empty secret keeps the stored one. */
   const sent = () => ({
@@ -101,7 +101,7 @@
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
-    if (!savable) return;
+    if (busy.on || incomplete) return;
     await busy.run(async () => {
       const result = await putOidcSettings(sent());
       if (!refused(result) && result.ok && result.settings) form.adopt(result.settings);
@@ -123,110 +123,72 @@
       </Help>
     {/snippet}
 
-    <div class="setting">
-      <div>
-        <h3>Sign-in</h3>
-      </div>
-      <div class="fields">
-        <Field label="Enabled" group>
-          <span class="inline">
-            <Toggle bind:checked={enabled} ariaLabel="single sign-on enabled" />
-          </span>
-        </Field>
-      </div>
-    </div>
+    <Setting name="Sign-in">
+      <Field label="Enabled" group>
+        <span class="inline">
+          <Toggle bind:checked={enabled} ariaLabel="single sign-on enabled" />
+        </span>
+      </Field>
+    </Setting>
 
-    <div class="setting">
-      <div>
-        <h3>Provider</h3>
-      </div>
-      <div class="fields">
-        <p class="critical">Register this redirect URI with your provider.</p>
-        <Field label="Redirect URI" group>
-          <div class="copy-row">
-            <code class="code-value">{settings.redirectUri}</code>
-            <CopyButton text={settings.redirectUri} />
-          </div>
+    <Setting name="Provider">
+      <p class="critical">Register this redirect URI with your provider.</p>
+      <Field label="Redirect URI" group>
+        <div class="copy-row">
+          <code class="code-value">{settings.redirectUri}</code>
+          <CopyButton text={settings.redirectUri} />
+        </div>
+      </Field>
+      <UrlField
+        required
+        label="Issuer URL"
+        bind:value={issuer}
+        rule="issuer"
+        bind:problem={issuerError}
+        sends
+        mono
+        placeholder="https://example.okta.com"
+      >
+        {#snippet help()}
+          The provider's issuer URL. The leader reads <code>/.well-known/openid-configuration</code>
+          under it.
+        {/snippet}
+      </UrlField>
+      <Field required label="Client ID">
+        <input bind:value={clientId} class="mono" />
+      </Field>
+      <Field optional label="Client secret" group>
+        {#snippet help()}
+          Stored encrypted and never shown again.
+        {/snippet}
+        <LeaderSecretField
+          bind:value={clientSecret}
+          bind:replacing={replacingSecret}
+          stored={secretKept}
+          ariaLabel="client secret"
+        />
+      </Field>
+      <Advanced modified={groupsClaim.trim() !== DEFAULT_GROUPS_CLAIM}>
+        <Field required label="Groups claim" error={claimProblem || null}>
+          <input bind:value={groupsClaim} class="mono" />
         </Field>
-        <UrlField
-          required
-          label="Issuer URL"
-          bind:value={issuer}
-          rule="issuer"
-          bind:problem={issuerError}
-          sends
-          mono
-          placeholder="https://example.okta.com"
-        >
-          {#snippet help()}
-            The provider's issuer URL. The leader reads <code
-              >/.well-known/openid-configuration</code
-            >
-            under it.
-          {/snippet}
-        </UrlField>
-        <Field required label="Client ID">
-          <input bind:value={clientId} class="mono" />
-        </Field>
-        <Field optional label="Client secret" group>
-          {#snippet help()}
-            Stored encrypted and never shown again.
-          {/snippet}
-          <LeaderSecretField
-            bind:value={clientSecret}
-            bind:replacing={replacingSecret}
-            stored={secretKept}
-            ariaLabel="client secret"
-          />
-        </Field>
-        <Advanced modified={groupsClaim.trim() !== DEFAULT_GROUPS_CLAIM}>
-          <Field required label="Groups claim" error={claimProblem || null}>
-            <input bind:value={groupsClaim} class="mono" />
-          </Field>
-        </Advanced>
-      </div>
-    </div>
+      </Advanced>
+    </Setting>
 
     {#if missing.length > 0}
       <InlineError>Turning single sign-on on needs: {missing.join(', ')}.</InlineError>
     {/if}
 
-    <div class="buttons">
-      <Button
-        type="button"
-        onclick={() => form.discard()}
-        disabled={busy.on ? BUSY : !form.isDirty ? UNCHANGED : ''}>Discard</Button
-      >
-      <Button
-        class="primary"
-        type="submit"
-        disabled={busy.on ? BUSY : !form.isDirty ? UNCHANGED : !savable ? INCOMPLETE : ''}
-        >Save</Button
-      >
-    </div>
+    <InlineSaveBar
+      dirty={form.isDirty}
+      label="Save"
+      disabled={busy.on ? BUSY : incomplete ? INCOMPLETE : ''}
+      ondiscard={() => form.discard()}
+    />
   </Panel>
 {/if}
 
 <style>
-  .setting {
-    display: grid;
-    grid-template-columns: minmax(10rem, 1fr) minmax(13rem, 1.3fr);
-    gap: 1.6rem;
-    padding-bottom: 0.9rem;
-    border-bottom: 1px solid var(--border);
-  }
-
-  h3 {
-    font-size: var(--text-body);
-    font-weight: 600;
-    margin: 0 0 0.25rem;
-  }
-
-  .fields {
-    display: grid;
-    gap: 0.9rem;
-  }
-
   .inline {
     display: flex;
     align-items: center;
@@ -264,18 +226,5 @@
 
   p {
     margin: 0;
-  }
-
-  .buttons {
-    display: flex;
-    justify-content: flex-end;
-    gap: 0.5rem;
-  }
-
-  @media (max-width: 720px) {
-    .setting {
-      grid-template-columns: 1fr;
-      gap: 0.8rem;
-    }
   }
 </style>
