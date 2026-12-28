@@ -1571,7 +1571,6 @@ pub(crate) fn source_ir(
             };
             Ir::new(DataType::Variant, span, kind)
         }
-        Source::Object(value) => coerce_ir(source_ir(value, syms, res)?, &DataType::Struct(Vec::new(), true), span)?,
         Source::Whole(draft) => {
             let object = part_ir(Part::Object(draft.clone()), "", span, syms, res)?;
             coerce_ir(object, &DataType::Variant, span)?

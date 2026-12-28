@@ -28,8 +28,6 @@ pub(crate) enum Source<'e> {
     /// Unclaimed fields laid key by key, first to last, a later key winning. Each layer is a slot of unclaimed
     /// fields, or a variant whose value on a row, where it is an object, lays its keys.
     Layers(Vec<Source<'e>>),
-    /// What the source holds on each row, where that is an object. Any other value but null raises an exception.
-    Object(Box<Source<'e>>),
     /// An object built whole on each row, as a variant.
     Whole(Draft<'e>),
 }
@@ -258,7 +256,7 @@ impl<'e> Draft<'e> {
                 (Some(Part::Object(mut beneath)), Part::Leaf(top)) => {
                     match top.ty(syms, res)? {
                         DataType::Null => {}
-                        DataType::Variant | DataType::Struct(..) => beneath.lay_member(top),
+                        DataType::Variant | DataType::Struct(..) => beneath.lay_keys(top, &[]),
                         t => return Err(unmet(&key, &t.spell(), "an object")),
                     }
                     Part::Object(beneath)
@@ -324,20 +322,6 @@ impl<'e> Draft<'e> {
         }
         self.unclaimed.push(value);
     }
-
-    /// Lay `value`, a variant, over this object, which is itself a field of an outer object. A value that is no object
-    /// raises one exception, at the first place that reads it.
-    fn lay_member(&mut self, value: Source<'e>) {
-        let object = Source::Object(Box::new(value.clone()));
-        match self.fields.iter_mut().next() {
-            Some((key, part)) => {
-                let first = key.clone();
-                part.lay(Source::Member(Box::new(object), first.clone()));
-                self.lay_keys(value, &[first]);
-            }
-            None => self.lay_keys(object, &[]),
-        }
-    }
 }
 
 impl<'e> Part<'e> {
@@ -348,7 +332,7 @@ impl<'e> Part<'e> {
                 let under = std::mem::replace(beneath, Source::Slot(crate::core::batch::SLOT_LIVE));
                 *beneath = Source::Over(Box::new(value), Box::new(under));
             }
-            Part::Object(draft) => draft.lay_member(value),
+            Part::Object(draft) => draft.lay_keys(value, &[]),
         }
     }
 }

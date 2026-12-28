@@ -432,7 +432,7 @@ impl Plan {
 
 /// The name of the object that a parse gives, until it is written where it goes. It is a local's name
 /// (`inline::lexical`), so the record leaves it out. Code cannot spell it.
-const OBJECT_TEMP: &str = "__loc0_#object";
+const OBJECT_TEMP: &str = "__loc0___inl_object";
 
 /// Where the object that a parse or a lookup makes at `OBJECT_TEMP` goes. `path` is the name the author writes it to,
 /// `""` for the record: the pipeline's schemas type its fields by that name, and an exception cites them by it. `ty` is
@@ -1988,7 +1988,7 @@ impl Compiler<'_> {
                 path: &path,
                 ty: Some(&ty),
             };
-            return self.parsed(written, &call, dest, here, |c, object| {
+            return self.parsed(written, dest, here, |c, object| {
                 let mut value = value.clone();
                 match &mut value.kind {
                     ExprKind::Check { value, .. } if typed => **value = object.clone(),
@@ -2144,8 +2144,8 @@ impl Compiler<'_> {
         self.bind_writes(target, writes, declares, here);
     }
 
-    /// `Object.assign(p, a, …)`, `p` a name or `$`: each source is merged into `p` in turn. A parse is first made into
-    /// an object of its own, which reads each field that `p` has at that field's type in `p`.
+    /// `Object.assign(p, a, …)`, `p` a name or `$`: each source is merged into `p` in turn. A parse or a name is
+    /// first made into an object of its own, for `p` to take as it takes any object.
     fn object_assign(&mut self, target: &str, sources: &[Expr], here: Here) {
         for source in sources {
             let (path, held) = match self.syms.named(target) {
@@ -2155,28 +2155,31 @@ impl Compiler<'_> {
             if !matches!(held, DataType::Struct(..) | DataType::Variant) {
                 return self.err(Some(here.id), format!("a spread takes an object, not {}", held.spell()));
             }
-            match ParseCall::of(source) {
-                Some(call) => {
-                    let dest = Dest { path, ty: None };
-                    self.parsed(source, &call, dest, here, |c, object| c.merge(target, object, here));
-                }
-                None => self.merge(target, source, here),
+            let named = matches!((&source.kind, &held), (ExprKind::Field(_), DataType::Struct(..)));
+            if named || ParseCall::of(source).is_some() {
+                let dest = Dest { path, ty: None };
+                self.parsed(source, dest, here, |c, object| c.merge(target, object, here));
+            } else {
+                self.merge(target, source, here);
             }
         }
     }
 
-    /// Binds the object that `source`, which is `call`, gives to a name of its own, for `write` to put where it goes. An
-    /// error names `source`, not that name.
-    fn parsed(
-        &mut self,
-        source: &Expr,
-        call: &ParseCall,
-        dest: Dest,
-        here: Here,
-        write: impl FnOnce(&mut Self, &Expr),
-    ) {
+    /// Binds the object that `source`, a parse or a name, gives to a name of its own, for `write` to put where it
+    /// goes. An error names `source`, not that name.
+    fn parsed(&mut self, source: &Expr, dest: Dest, here: Here, write: impl FnOnce(&mut Self, &Expr)) {
         let scope = self.syms.open_scope(OBJECT_TEMP);
-        self.parse_call(call, dest, here);
+        match ParseCall::of(source) {
+            Some(call) => self.parse_call(&call, dest, here),
+            None => {
+                if let Some(writes) = self.resolve_writes(OBJECT_TEMP, source, here.id) {
+                    self.bind_writes(OBJECT_TEMP, writes, true, here);
+                }
+                for held in self.parse_fields(dest.path, None, None) {
+                    self.read_objects(OBJECT_TEMP, &held.name, &held.ty, here);
+                }
+            }
+        }
         if self.syms.node(OBJECT_TEMP).is_some() {
             let before = self.recorded();
             write(self, &Expr::new(source.span, ExprKind::Field(OBJECT_TEMP.to_string())));
@@ -2186,6 +2189,41 @@ impl Compiler<'_> {
             }
         }
         self.syms.close_scope(&scope);
+    }
+
+    /// Makes an object of the variant at `at`, and of each variant in it that `ty` has an object for. `name` is what an
+    /// exception calls it. A value that cannot be one of these objects raises one exception, and that object is null.
+    fn read_objects(&mut self, at: &str, name: &str, ty: &DataType, here: Here) {
+        let DataType::Struct(fields, open) = ty else {
+            return;
+        };
+        let span = Span::default();
+        let held = Expr::new(span, ExprKind::Field(at.to_string()));
+        if let Ok(value) = resolve(&held, &mut self.syms, &mut self.res)
+            && value.ty == DataType::Variant
+        {
+            let object = |value: Ir, fields: Vec<(String, DataType)>, open: bool| {
+                coerce_ir(value, &DataType::Struct(fields, open), span).expect("a variant may hold any object")
+            };
+            // A closed object takes text only where it has a `#text` field. Its type names its fields so that it
+            // refuses text otherwise.
+            let value = match open {
+                true => value,
+                false => {
+                    let named = fields.iter().map(|(key, _)| (key.clone(), DataType::Variant));
+                    object(value, named.collect(), false)
+                }
+            };
+            let keys = IrKind::Unclaimed(Box::new(object(value, Vec::new(), true)));
+            let keys = Ir::new(DataType::Variant, span, keys);
+            // Staged under `name`, which an exception then cites.
+            for (_, keys) in self.staged(vec![(Place::Unclaimed(name.to_string()), Resolved::Ir(keys))], here) {
+                self.bind_writes(at, vec![(Place::Unclaimed(at.to_string()), keys)], true, here);
+            }
+        }
+        for (key, ty) in fields {
+            self.read_objects(&tree::child(at, key), &tree::child(name, key), ty, here);
+        }
     }
 
     /// `target = {...target, ...source}`, `target` a name or `$`.
@@ -2801,7 +2839,7 @@ impl Compiler<'_> {
             Ok(f) => f,
             Err(message) => return self.err(Some(id), message),
         };
-        let declared = self.parse_fields(path, &kind, keys, ty);
+        let declared = self.parse_fields(path, keys, ty);
         // A name is a value or an object, so a parser declares one or the other.
         for d in &declared {
             if let Some(e) = declared.iter().find(|e| binding::is_under(&e.name, &d.name)) {
@@ -3276,7 +3314,6 @@ impl Compiler<'_> {
     fn parse_fields(
         &self,
         target: &str,
-        kind: &ParserKind,
         keys: Option<Vec<(String, Holds)>>,
         ty: Option<&DataType>,
     ) -> Vec<DeclaredField> {
@@ -3307,7 +3344,6 @@ impl Compiler<'_> {
             }
             return declared;
         }
-        debug_assert!(kind.is_dynamic());
         if let Some(ty) = ty {
             return vec![field(target.to_string(), ty.clone())];
         }

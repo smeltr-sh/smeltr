@@ -146,6 +146,82 @@ fn case(code: &str, input: &[&str], expect: Expect) {
     }
 }
 
+/// A value merged over an object raises one exception, or is the object's `#text` where the object takes text.
+#[test]
+fn a_value_merged_over_an_object_raises_one_exception() {
+    let kept = r#"{"id": 1, "in": {"x": 2, "y": 3}}"#;
+    for (rest, update, user, exceptions) in [
+        (
+            "",
+            r#"{"user": "bob"}"#,
+            kept,
+            r#""bob", which could not convert to {id: variant, in: variant} in user"#,
+        ),
+        (
+            "",
+            r#"{"user": 5}"#,
+            kept,
+            "5, which could not convert to {id: variant, in: variant} in user",
+        ),
+        (
+            "",
+            r#"{"user": {"in": 5}}"#,
+            kept,
+            "5, which could not convert to {x: variant, y: variant} in user.in",
+        ),
+        (
+            "",
+            r#"{"user": {"id": "x"}}"#,
+            kept,
+            r#""x", which could not convert to i64 in user.id"#,
+        ),
+        ("", r#"{"user": null}"#, kept, ""),
+        (
+            "",
+            r#"{"user": {"in": {"y": 4}, "q": 5}}"#,
+            r#"{"id": 1, "in": {"x": 2, "y": 4}}"#,
+            "",
+        ),
+        (
+            ", ...",
+            r#"{"user": "bob"}"#,
+            r##"{"id": 1, "in": {"x": 2, "y": 3}, "#text": "bob"}"##,
+            "",
+        ),
+        (
+            ", ...",
+            r#"{"user": 5}"#,
+            kept,
+            "5, which could not convert to {...} in user",
+        ),
+        (
+            r##", "#text": str"##,
+            r#"{"user": "bob"}"#,
+            r##"{"id": 1, "in": {"x": 2, "y": 3}, "#text": "bob"}"##,
+            "",
+        ),
+    ] {
+        for merge in [
+            "Object.assign($, u);",
+            "Object.assign(user, u.user);",
+            "let v = {}; Object.assign(v, u); Object.assign($, v);",
+            "if (n == 1) { Object.assign($, u); }",
+        ] {
+            let code = format!(
+                "n = 1; user: {{id: i64, in: {{x: i64, y: i64}}{rest}}} = {{id: 1, in: {{x: 2, y: 3}}}}; \
+                 Object.assign($, json(_raw)); {merge} delete(n, u);"
+            );
+            let got = run(&code, &[&format!(r#"{{"u": {update}}}"#)]).unwrap();
+            let user: Value = serde_json::from_str(user).unwrap();
+            assert_eq!(
+                got,
+                [(serde_json::json!({"user": user}), exceptions.to_string())],
+                "`{code}` on {update}"
+            );
+        }
+    }
+}
+
 /// A local object takes every write as a field of the same value does, outside an `if`, inside one and in a loop.
 #[test]
 fn a_local_object_takes_a_write_as_a_field_does() {
@@ -777,11 +853,6 @@ cases! {
     a_merge_writes_a_key_over_a_null_field:
         r#"Object.assign($, json(_raw)); s: str = $.s; x = null; Object.assign($, json(s)); delete(s);"#,
         [r#"{"s": "{\"x\": 5}"}"#], Rows(&[(r#"{"x": 5}"#, None)]);
-    a_merge_of_a_value_over_an_object_raises_one_exception:
-        r#"o: {a: i64, b: i64} = {a: 1, b: 2}; let v = json(_raw); Object.assign($, v);"#,
-        [r#"{"o": 5}"#, r#"{"o": {"b": 3}}"#, r#"{"o": null}"#],
-        Rows(&[(r#"{"o": {"a": 1, "b": 2}}"#, Some("5, which could not convert to {...} in o.a")),
-               (r#"{"o": {"a": 1, "b": 3}}"#, None), (r#"{"o": {"a": 1, "b": 2}}"#, None)]);
     a_destination_key_under_an_object_is_like_any_other:
         r#"let v = json(_raw); p = {__destination: {topic: "old"}}; Object.assign(p, v);"#,
         [r#"{"__destination": {"topic": "new"}}"#], Rows(&[(r#"{"p": {"__destination": {"topic": "new"}}}"#, None)]);
