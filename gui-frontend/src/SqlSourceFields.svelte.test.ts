@@ -119,3 +119,20 @@ it.each([
   const banner = document.querySelector('p.banner')!.textContent.replace(/\s+/g, ' ');
   expect(banner).toContain(says);
 });
+
+it('offers the wait for late commits to a position that is an id', () => {
+  const source = $state({
+    id: 'orders',
+    type: 'postgres',
+    host: 'db',
+    database: 'shop',
+    user: 'reader',
+    query: 'SELECT id FROM orders',
+    mode: { type: 'incrementing', position: ['id'] },
+    fields: [{ name: 'id', type: 'i64' }],
+  });
+  const props = { source } as unknown as ComponentProps<typeof SqlSourceFields>;
+  shown = mount(SqlSourceFields, { target: document.body, props });
+  flushSync();
+  expect(document.body.textContent).toContain('wait for late commits (seconds)');
+});

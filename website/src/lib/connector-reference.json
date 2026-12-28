@@ -3264,7 +3264,7 @@
                 "type": "everyPoll"
               }
             ],
-            "what": "How it knows a row is due. `position` is the field rows are read in the order of, then the fields that tell apart rows with the same value in it. A position that starts with a datetime waits `settleSecs` (default 30) behind the database's clock for late commits. A source with no progress begins where `start` says: `\"now\"` (default) at the largest position the query returns on its first poll, `\"beginning\"` at every row, or `\"from\"` at `startFrom`, an integer or an ISO 8601 time with its offset.",
+            "what": "How it knows a row is due. `position` is the field rows are read in the order of, then the fields that tell apart rows with the same value in it. Set `settleSecs` (default 30) longer than your longest transaction that writes these rows: the source waits that many seconds for transactions to commit before it reads their rows. A source with no progress begins where `start` says: `\"now\"` (default) at the largest position the query returns on its first poll, `\"beginning\"` at every row, or `\"from\"` at `startFrom`, an integer or an ISO 8601 time with its offset.",
             "values": [
               {
                 "value": {
@@ -3476,7 +3476,7 @@
                 "type": "everyPoll"
               }
             ],
-            "what": "How it knows a row is due. `position` is the field rows are read in the order of, then the fields that tell apart rows with the same value in it. A position that starts with a datetime waits `settleSecs` (default 30) behind the database's clock for late commits. A source with no progress begins where `start` says: `\"now\"` (default) at the largest position the query returns on its first poll, `\"beginning\"` at every row, or `\"from\"` at `startFrom`, an integer or an ISO 8601 time with its offset.",
+            "what": "How it knows a row is due. `position` is the field rows are read in the order of, then the fields that tell apart rows with the same value in it. Set `settleSecs` (default 30) longer than your longest transaction that writes these rows: the source waits that many seconds for transactions to commit before it reads their rows. A source with no progress begins where `start` says: `\"now\"` (default) at the largest position the query returns on its first poll, `\"beginning\"` at every row, or `\"from\"` at `startFrom`, an integer or an ISO 8601 time with its offset.",
             "values": [
               {
                 "value": {

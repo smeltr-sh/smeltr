@@ -390,7 +390,7 @@ export type SqlMode =
   | {
       type: 'incrementing' | 'updatedAt';
       position: string[];
-      /** How long to wait for late commits, for a time position. */
+      /** How long to wait for late commits. */
       settleSecs?: number;
       /** Where a source with no progress begins. Absent is `now`. */
       start?: 'now' | 'beginning' | 'from';
@@ -466,8 +466,8 @@ export type SqlVerdict =
   | { type: 'fullScan'; relation: string; rows: number };
 
 /** What fills one placeholder of an SQL statement: a column's value in the last row sent, or the value the source
- * starts from. */
-export type SqlBind = { last: string } | 'start';
+ * starts from, or the value a poll noted before it waited for late commits. */
+export type SqlBind = { last: string } | 'start' | 'noted';
 
 export interface SqlStatement {
   sql: string;
