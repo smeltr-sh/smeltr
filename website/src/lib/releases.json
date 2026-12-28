@@ -492,10 +492,6 @@
             "prs": [1698]
           },
           {
-            "text": "To see what still arrives over TCP at a blocked syslog, socket or S2S receiver, capture it as sent.",
-            "prs": [2173]
-          },
-          {
             "text": "On the Map, S3 via SQS and Azure Blob via Storage queue sources now show their lag in messages, and have a Backlog tab. Azure Event Hubs sources have one too.",
             "prs": [1698]
           },

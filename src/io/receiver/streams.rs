@@ -131,8 +131,8 @@ pub(in super::super) struct Inlet {
 
 impl Inlet {
     /// Offers a request this connection read, whose `bytes` it took of what the connection held (`Held::part`),
-    /// waiting while the source is blocked and nobody captures the receiver as sent. `waits` says the sender waits to
-    /// hear it delivered, and sends it again if it is not. `Closed` ends the connection.
+    /// waiting while the source is blocked. `waits` says the sender waits to hear it delivered, and sends it again if it
+    /// is not. `Closed` ends the connection.
     pub(in super::super) fn admit(
         &self,
         records: Cutter,

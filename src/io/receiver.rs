@@ -681,9 +681,6 @@ impl super::Fill for Filler {
     }
 }
 
-/// How often a connection waiting on a blocked source looks for a capture of the receiver as sent.
-const CAPTURE_LOOK: Duration = Duration::from_secs(1);
-
 /// What the server and the reader share.
 struct Shared {
     state: Mutex<Inbox>,
@@ -1006,8 +1003,7 @@ impl Shared {
     }
 
     /// Offers a request held for its answer, whose `bytes` its connection already took, and waits while the source is
-    /// blocked and nobody captures the receiver as sent. Taking the request lets its connection read on, so the capture
-    /// is shown what still arrives. The inbox keeps the request until the source is released.
+    /// blocked.
     ///
     /// A request whose sender `waits` for no answer is queued at once, even while the source is blocked, so a stop
     /// saves it.
@@ -1033,13 +1029,12 @@ impl Shared {
             // Enabled before the inbox is looked at, so room made between the look and the wait still wakes it.
             let mut room = std::pin::pin!(self.room.notified());
             room.as_mut().enable();
-            let captured = self.watching();
             {
                 let inbox = self.state.lock();
                 if inbox.closed {
                     return Err(Closed);
                 }
-                let reads_on = inbox.open() || (captured && !inbox.stopping);
+                let reads_on = inbox.open();
                 let ends = inbox.stopping && !waits;
                 if let Some((request, answer)) = offered.take_if(|_| reads_on || !waits) {
                     self.queue(inbox, request, answer);
@@ -1051,8 +1046,7 @@ impl Shared {
                     return Err(Closed);
                 }
             }
-            // Nothing wakes it when a capture opens, so it looks again.
-            let _ = tokio::time::timeout(CAPTURE_LOOK, room).await;
+            room.await;
         }
     }
 
