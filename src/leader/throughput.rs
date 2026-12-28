@@ -246,7 +246,7 @@ pub struct Reading {
     /// Each width that judges the source now, narrowest first.
     pub(crate) judged: Vec<Judged>,
     pub(crate) outside: Option<Outside>,
-    /// While outside, it raises a warning of its own. False for a sender whose source's warning covers the drop.
+    /// Whether it raises a warning of its own while outside. False for a sender whose source's warning covers the drop.
     pub(crate) warns: bool,
     /// The gap's reading, where the gap judges the source.
     pub(crate) gap: Option<Gap>,
