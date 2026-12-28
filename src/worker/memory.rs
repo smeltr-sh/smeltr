@@ -296,9 +296,11 @@ const COMPILED_PER_CACHE: usize = 2;
 
 /// What a deployment's regexes use, in lookup tables and in the rest of its pipelines and routes.
 pub(crate) struct RegexMemory {
-    /// The compiled deployment, and the estimate for the transform threads' caches of the regexes outside its lookup
-    /// tables. Nothing measures those caches.
-    fixed: usize,
+    /// The compiled deployment.
+    compiled: usize,
+    /// The estimate for the transform threads' caches of the regexes outside its lookup tables. Nothing measures those
+    /// caches.
+    other_caches: usize,
     /// The capacity of the bank the regex tables' caches are charged to.
     bank: usize,
     /// Each regex table's account on that bank.
@@ -323,7 +325,8 @@ impl RegexMemory {
             .collect();
         let others = compiled.saturating_sub(tables.iter().map(|t| t.compiled).sum());
         RegexMemory {
-            fixed: compiled + others / COMPILED_PER_CACHE * threads,
+            compiled,
+            other_caches: others / COMPILED_PER_CACHE * threads,
             bank: capacity,
             accounts,
         }
@@ -331,12 +334,12 @@ impl RegexMemory {
 
     /// The most the regexes may use: what a worker sets aside for them before [`fit`] divides the rest.
     pub(super) fn most(&self) -> usize {
-        self.fixed + self.bank
+        self.compiled + self.other_caches + self.bank
     }
 
-    /// What the regexes use now.
+    /// What the regexes are known to use now: all but the caches that nothing measures.
     pub(super) fn held(&self) -> usize {
-        self.fixed + self.accounts.iter().map(|a| a.held()).sum::<usize>()
+        self.compiled + self.accounts.iter().map(|a| a.held()).sum::<usize>()
     }
 }
 
@@ -701,7 +704,7 @@ mod tests {
             10 * MIB + THREADS * 4 * MIB,
             "a regex table's caches are counted once, in the bank"
         );
-        assert_eq!(regex.held(), regex.most() - regex.bank, "no thread has matched yet");
+        assert_eq!(regex.held(), 10 * MIB, "no thread has matched yet");
 
         let small = open(&[MIB / 8], 4096 * MIB);
         assert_eq!(small.most(), MIB / 8 + THREADS * MIB);

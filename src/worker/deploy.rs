@@ -1231,21 +1231,22 @@ mod tests {
                 gauge("smeltr_regex_memory_bytes", None).unwrap(),
             )
         };
-        let (most, none) = deploy(&spec);
-        assert_eq!(most, none, "without a regex table there are no caches to fill");
 
         write(
             &spec.repo_dir,
             "groups/west/lookup-tables.json",
             r#"[{"id":"owners","type":"inline","headers":["pattern","owner"],"fields":[{"name":"owner","type":"str"}],"rows":[["^\\w+ web",  "a"],["^\\w+ db","b"]]}]"#,
         );
-        write(
-            &spec.repo_dir,
-            "groups/west/pipelines/p.json",
-            r#"{"id":"p","name":"p","steps":[{"id":"l","type":"lookup","input":"_raw","table":"owners","keyColumn":"pattern","matchKind":"regex","outputs":["owner"]}]}"#,
-        );
-        spec.commit = commit(&spec.repo_dir, "a regex table");
-        let (most, compiled) = deploy(&spec);
+        let mut look_up = |kind: &str| {
+            let step = serde_json::json!({"id": "l", "type": "lookup", "input": "_raw", "table": "owners",
+                "keyColumn": "pattern", "matchKind": kind, "outputs": ["owner"]});
+            let pipeline = serde_json::json!({"id": "p", "name": "p", "steps": [step]});
+            write(&spec.repo_dir, "groups/west/pipelines/p.json", &pipeline.to_string());
+            spec.commit = commit(&spec.repo_dir, kind);
+            deploy(&spec)
+        };
+        let (_, none) = look_up("exact");
+        let (most, compiled) = look_up("regex");
         assert!(
             compiled > none,
             "the compiled patterns are held before anything is matched"
@@ -1284,6 +1285,8 @@ mod tests {
         ] {
             let bytes = deploy(body);
             assert!(bytes > least, "{body} sets aside {bytes} bytes");
+            // The Size a worker page says that `parseUserAgent` needs 64 MiB, plus 32 MiB per transform thread.
+            assert!(bytes < 100.0 * MIB, "{body} sets aside {bytes} bytes");
         }
     }
 
