@@ -880,7 +880,8 @@ test('the unrouted streams of a bucket are its directories, and a route from one
       .click();
     const panel = focus(admin, 'landing');
     const streams = panel.getByRole('listitem').filter({ hasText: /^landing\// });
-    await expect(streams).toHaveCount(3, { timeout: 40_000 });
+    // The leader writes what workers saw of their streams once a minute.
+    await expect(streams).toHaveCount(3, { timeout: 90_000 });
     for (const stream of ['AWSLogs/*/CloudTrail/', 'AWSLogs/*/vpcflowlogs/', 'logs/*/app/'])
       await expect(streams.filter({ hasText: `landing/${stream}` })).toBeVisible();
     await shoot(admin, admin.locator('body'), 'unrouted-bucket-streams');

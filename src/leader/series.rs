@@ -1,7 +1,7 @@
 //! The registry's own database (`RegistryStore`): one file, one connection, separate from `leader.db`
 //! (`store::Store`) because a per-heartbeat write must never queue behind an operator's config save.
 //! Two tables with opposite write patterns share this file without sharing a table (design brief for this work):
-//! `latest_state`, one row per (worker, thread), replaced by every beat and bounded by fleet size; and `series_points`,
+//! `latest_state`, one row per (worker, thread), replaced once a minute and bounded by fleet size; and `series_points`,
 //! append-only counters and gauges aggregated on arrival into fixed buckets, keyed by subject rather than by the
 //! thread that reported them (E2/E6 ask about a source or a destination, not a thread -- per-thread detail is a
 //! health question `latest_state` already answers), or by worker for a sample about the worker itself. A point names its series by id; `series` holds each series'
@@ -9,29 +9,32 @@
 //! same shape as `latest_state` and rides along for the same reason: `registry::Registry::observe_facts` needs its
 //! start times to survive a restart too.
 //!
-//! **What one heartbeat costs.** One transaction ([`RegistryStore::record_heartbeat`]), whatever it carries: a
-//! commit is what costs, and the statements inside it are microseconds each, so the fleet's write load follows its
-//! heartbeat rate rather than its sample rate. The connection runs at synchronous NORMAL, which gives up only the
-//! most recent commits after a power loss -- this file is the leader's operational view, and what belongs
-//! somewhere durable leaves as data through a smeltr logs or smeltr metrics source.
+//! **What one heartbeat costs.** One transaction ([`RegistryStore::record_heartbeat`]) that writes little to disk.
+//! Nearly every row a heartbeat changes lies on a page of its own, so its points and streams stay in memory, summed
+//! with those of the heartbeats before it, and are written once a minute ([`RegistryStore::maintain`]). A worker's
+//! latest state is written as often. A leader that stops writes what it has in memory
+//! (`housekeeping::stop_before_exit`); one that is killed loses up to a minute of it. The connection runs at
+//! synchronous NORMAL, which gives up only the most recent commits after a power loss -- this file is the leader's
+//! operational view, and what belongs somewhere durable leaves as data through a smeltr logs or smeltr metrics source.
 //!
 //! **Steps.** [`STEPS`] is the file's ordered list of forward steps, run at open (`steps`).
 //!
 //! **Retention.** [`Tier`] names the four windows E2 asks for: 10s buckets for 60 minutes, 1m for 24 hours, 5m for 29
-//! days and an hour, 1h for 30 days. A bucket is written only at the finest tier ([`write_point`], whether one sample
-//! seeds it or a heartbeat carries hundreds); [`RegistryStore::maintain`] is what moves data outward -- a fine bucket
-//! about to age out of its tier's window is summed (counter) or maxed (gauge) into the coarse bucket that covers it,
-//! then deleted, so it is counted exactly once on its way through. The last tier has nowhere to roll to and only
-//! expires. A bucket nothing landed in is a bucket with no row: there is nothing to promote and nothing to delete, so
-//! an outage reads as absent rather than as a zero.
+//! days and an hour, 1h for 30 days. A sample lands in the finest tier's open bucket, in memory ([`write_point`],
+//! whether one sample seeds it or a heartbeat carries hundreds). [`RegistryStore::maintain`] is what moves data
+//! outward. It writes each bucket that has ended to disk. A fine bucket about to age out of its tier's window is
+//! summed (counter) or maxed (gauge) into the coarse bucket that covers it, then deleted, so it is counted exactly
+//! once on its way through. The last tier has nowhere to roll to and only expires. A bucket nothing landed in is a
+//! bucket with no row: there is nothing to promote and nothing to delete, so an outage reads as absent rather than as
+//! a zero.
 
 use crate::core::time::millis;
 use crate::sync::Mutex;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::AtomicI64;
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::store::StoreError;
 
@@ -204,7 +207,7 @@ pub(crate) struct HeartbeatRows<'a> {
     pub(crate) threads: &'a [LatestRow<'a>],
     pub(crate) points: &'a [SeriesPoint<'a>],
     /// What the beat gathered beside `points`, and which window of the worker's life they are.
-    pub(crate) window: Window<'a>,
+    pub(crate) window: Window,
     /// The worker process's own settings, which ride beside each report rather than inside it.
     pub(crate) stop_after_unreachable_secs: Option<u64>,
     pub(crate) commit: Option<&'a str>,
@@ -669,6 +672,23 @@ pub(crate) struct Watch {
     pub(crate) quiet_ms: i64,
 }
 
+/// How often [`RegistryStore::maintain`] writes what heartbeats brought, and how often a worker's latest state is
+/// written: the most a killed leader loses.
+const WRITE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `held_points` is the points not yet on disk, laid out as `series_points` is, and `points` is every point, wherever
+/// it lies. Both are this connection's own and no part of the file. `held_points` is a SQLite table, so a heartbeat's
+/// points roll back with it.
+const HELD_POINTS: &str = "PRAGMA temp_store = MEMORY;
+     CREATE TEMP TABLE held_points (
+         series_id INTEGER NOT NULL,
+         tier      INTEGER NOT NULL,
+         bucket_ms INTEGER NOT NULL,
+         value     REAL NOT NULL,
+         PRIMARY KEY (series_id, tier, bucket_ms)
+     ) WITHOUT ROWID;
+     CREATE TEMP VIEW points AS SELECT * FROM series_points UNION ALL SELECT * FROM held_points;";
+
 /// [`RegistryStore::series_since`] on a connection the caller holds.
 fn series_since_on(
     conn: &Connection,
@@ -679,7 +699,7 @@ fn series_since_on(
     // A CROSS JOIN makes SQLite read the metric's series by index and then each one's points by primary key, which is
     // the order wanted. A plain JOIN lets it start from the tier's points of every metric and sort what is left.
     let mut stmt = conn.prepare(
-        "SELECT s.labels_json, p.bucket_ms, p.value FROM series s CROSS JOIN series_points p ON p.series_id = s.id \
+        "SELECT s.labels_json, p.bucket_ms, p.value FROM series s CROSS JOIN points p ON p.series_id = s.id \
          WHERE p.tier = ?1 AND s.metric = ?2 AND p.bucket_ms >= ?3 ORDER BY s.labels_json, p.bucket_ms",
     )?;
     let rows: Vec<(String, i64, f64)> = stmt
@@ -708,16 +728,28 @@ const INSERT_LATEST: &str = "INSERT OR REPLACE INTO latest_state
 /// Every row one worker has.
 const FORGET_WORKER_ROWS: &str = "DELETE FROM latest_state WHERE worker_id = ?1";
 
-/// Fold a counter's delta into whatever the bucket already holds: two samples landing in one bucket sum.
-const UPSERT_COUNTER: &str = "INSERT INTO series_points (series_id, tier, bucket_ms, value) VALUES (?1,?2,?3,?4)
-     ON CONFLICT(series_id, tier, bucket_ms) DO UPDATE SET value = value + excluded.value";
+/// Fold a sample into whatever its bucket in memory has: a counter's samples sum, and a gauge keeps its maximum, a
+/// level rather than an amount, so a spike survives the window.
+const HOLD_POINT: &str = "INSERT INTO held_points (series_id, tier, bucket_ms, value) VALUES (?1,?2,?3,?4)
+     ON CONFLICT DO UPDATE SET value = CASE WHEN ?5 THEN value + excluded.value ELSE MAX(value, excluded.value) END";
 
-/// Keep a gauge's maximum within the bucket: a level, not an amount, so a spike survives the window.
-const UPSERT_GAUGE: &str = "INSERT INTO series_points (series_id, tier, bucket_ms, value) VALUES (?1,?2,?3,?4)
-     ON CONFLICT(series_id, tier, bucket_ms) DO UPDATE SET value = MAX(value, excluded.value)";
-
-fn upsert_sql(kind: &str) -> &'static str {
-    if kind == COUNTER { UPSERT_COUNTER } else { UPSERT_GAUGE }
+/// Moves every bucket of `tier` that starts before `before_ms` from `table` into `into`'s bucket that covers it in
+/// `series_points`: a counter adds to what that bucket has, and a gauge keeps the higher.
+fn move_buckets(tx: &Connection, table: &str, tier: Tier, into: Tier, before_ms: i64) -> rusqlite::Result<()> {
+    // A CROSS JOIN reads each series' points in key order, so grouping them needs no sort.
+    tx.prepare_cached(&format!(
+        "INSERT INTO series_points (series_id, tier, bucket_ms, value) \
+         SELECT s.id, ?2, p.bucket_ms / ?3 * ?3 AS covering, \
+             CASE s.kind WHEN '{COUNTER}' THEN SUM(p.value) ELSE MAX(p.value) END \
+         FROM series s CROSS JOIN {table} p ON p.series_id = s.id \
+         WHERE p.tier = ?1 AND p.bucket_ms < ?4 GROUP BY s.id, covering \
+         ON CONFLICT DO UPDATE SET value = CASE (SELECT kind FROM series WHERE id = series_id) \
+             WHEN '{COUNTER}' THEN value + excluded.value ELSE MAX(value, excluded.value) END"
+    ))?
+    .execute(params![tier.code(), into.code(), into.bucket_ms(), before_ms])?;
+    tx.prepare_cached(&format!("DELETE FROM {table} WHERE tier = ?1 AND bucket_ms < ?2"))?
+        .execute(params![tier.code(), before_ms])?;
+    Ok(())
 }
 
 /// The id of the series `metric` and `subject_key` name, created on first use with the kind its first point has.
@@ -734,18 +766,18 @@ fn series_id(conn: &Connection, metric: &str, subject_key: &str, counter: bool) 
     Ok(conn.last_insert_rowid())
 }
 
-/// Write one point into the fine bucket covering `now_ms`, through [`UPSERT_COUNTER`] or [`UPSERT_GAUGE`],
-/// whichever the point's kind names. The one place a sample's tier, bucket and kind are decided, so a heartbeat's
-/// hundreds and a single seeded point cannot drift apart.
+/// Write one point into the fine bucket covering `now_ms`, in memory. The one place a sample's tier, bucket and kind
+/// are decided, so a heartbeat's hundreds and a single seeded point cannot drift apart.
 fn write_point(conn: &Connection, point: &SeriesPoint<'_>, now_ms: i64) -> rusqlite::Result<()> {
-    write_point_at(conn, point, Tier::TenSeconds, now_ms)
-}
-
-/// [`write_point`] into `tier`'s bucket covering `now_ms`: for a series kept no finer than that tier.
-fn write_point_at(conn: &Connection, point: &SeriesPoint<'_>, tier: Tier, now_ms: i64) -> rusqlite::Result<()> {
+    let tier = Tier::TenSeconds;
     let id = series_id(conn, point.metric, &point.subject_key, point.counter)?;
-    conn.prepare_cached(if point.counter { UPSERT_COUNTER } else { UPSERT_GAUGE })?
-        .execute(params![id, tier.code(), tier.align(now_ms), point.value])?;
+    conn.prepare_cached(HOLD_POINT)?.execute(params![
+        id,
+        tier.code(),
+        tier.align(now_ms),
+        point.value,
+        point.counter
+    ])?;
     Ok(())
 }
 
@@ -778,9 +810,9 @@ pub(crate) struct LatestState {
 pub struct RegistryStore {
     /// A panic that held this lock leaves the data consistent: a `Transaction` rolls back as it drops.
     conn: Mutex<Connection>,
-    /// When [`RegistryStore::maybe_maintain`] should next actually run `maintain` -- epoch milliseconds. Rollup and
-    /// expiry cost a table scan per promoting tier; throttling them to once per fine bucket, the same cadence data
-    /// arrives at, keeps that cost off every single heartbeat.
+    /// When [`RegistryStore::maybe_maintain`] should next actually run `maintain` -- epoch milliseconds. Every
+    /// pass writes about one page for each series, however many buckets it moves, so it runs once in
+    /// [`WRITE_EVERY`].
     next_maintenance_due_ms: AtomicI64,
     /// Logs kept, as [`LOGS_KEPT`] except where a test lowers it. A field rather than a constant so
     /// that `maintain` is what a test exercises, rather than a copy of its `DELETE`.
@@ -788,6 +820,8 @@ pub struct RegistryStore {
     /// The senders of the bucket not yet written, and the values whose rows are kept (`senders`). Lock order: taken
     /// after `conn` when both are held.
     senders: Mutex<super::senders::Held>,
+    /// The streams not yet written, in the order they came. Lock order as `senders`.
+    streams: Mutex<Vec<Streams>>,
     /// [`RegistryStore::points_this_bucket`]'s reads in the current ten-second bucket.
     points_read: Mutex<PointsRead>,
 }
@@ -827,11 +861,13 @@ impl RegistryStore {
         conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         super::steps::upgrade_sqlite(&mut conn, "registry.db", STEPS).map_err(StoreError::failed)?;
         conn.execute_batch(SPLIT_SITES)?;
+        conn.execute_batch(HELD_POINTS)?;
         Ok(RegistryStore {
             conn: Mutex::new(conn),
             next_maintenance_due_ms: AtomicI64::new(0),
             logs_kept: LOGS_KEPT,
             senders: Mutex::default(),
+            streams: Mutex::default(),
             points_read: Mutex::default(),
         })
     }
@@ -1031,21 +1067,18 @@ impl RegistryStore {
         Ok(())
     }
 
-    /// One heartbeat's durable mirror, in one transaction: each thread's latest state, and every point its samples
-    /// fold into and its streams, unless its window is one already recorded. A beat sent again because its answer
-    /// was lost carries fresh state and a window this holds: the state is written and the window is not counted
-    /// twice.
+    /// One heartbeat, in one transaction: each thread's latest state where it is due, and every point its samples fold
+    /// into and its streams, unless its window is one already recorded. A beat sent again because its answer was lost
+    /// carries a window already recorded, which is not counted twice.
     ///
-    /// One transaction rather than one per row. A commit is what costs -- the statements inside it are a few
-    /// microseconds each -- so a fleet's write load is its heartbeat rate, not its sample rate. It is also the
-    /// truthful unit: a half-written heartbeat is a claim about a window that never held. An error is the whole
-    /// beat unwritten, which the worker sends again under the same window.
+    /// The latest state is due when the worker says it is stopping, on the first beat after that, and otherwise once
+    /// in [`WRITE_EVERY`]: only a restarted leader reads it, until the worker's next beat.
     ///
-    /// Streams that will not write are the exception, left out and said: they fail on what they hold, so the same
-    /// window sent again would fail again, and the worker could never be heard.
-    pub(crate) fn record_heartbeat(&self, beat: &HeartbeatRows<'_>) -> Result<(), StoreError> {
+    /// One transaction, because a half-recorded heartbeat is a claim about a window that never was. An error is the
+    /// whole beat unrecorded, which the worker sends again under the same window.
+    pub(crate) fn record_heartbeat(&self, beat: HeartbeatRows<'_>) -> Result<(), StoreError> {
         let mut conn = self.conn.lock();
-        let mut tx = conn.transaction()?;
+        let tx = conn.transaction()?;
         let unseen;
         {
             unseen = match beat.window.seq {
@@ -1054,23 +1087,32 @@ impl RegistryStore {
             };
             // Cached on the connection, not compiled per beat: the same statements run for every heartbeat this
             // leader will ever take.
-            tx.prepare_cached(FORGET_WORKER_ROWS)?
-                .execute(params![beat.worker_id])?;
-            let mut latest = tx.prepare_cached(INSERT_LATEST)?;
-            for thread in beat.threads {
-                latest.execute(params![
-                    beat.worker_id,
-                    thread.thread_id,
-                    thread.report_json,
-                    beat.stop_after_unreachable_secs.map(|v| v as i64),
-                    beat.commit,
-                    beat.smeltr_version,
-                    beat.supervising_json,
-                    beat.authority_expires_millis,
-                    beat.stopped_at_ms,
-                    beat.now_ms,
-                    beat.release
-                ])?;
+            let written_ms: Option<i64> = tx
+                .prepare_cached(
+                    "SELECT last_seen_ms FROM latest_state WHERE worker_id = ?1 AND stopped_at_ms IS NULL LIMIT 1",
+                )?
+                .query_row(params![beat.worker_id], |r| r.get(0))
+                .optional()?;
+            let fresh = written_ms.is_some_and(|at| (at..at + millis(WRITE_EVERY)).contains(&beat.now_ms));
+            if beat.stopped_at_ms.is_some() || !fresh {
+                tx.prepare_cached(FORGET_WORKER_ROWS)?
+                    .execute(params![beat.worker_id])?;
+                let mut latest = tx.prepare_cached(INSERT_LATEST)?;
+                for thread in beat.threads {
+                    latest.execute(params![
+                        beat.worker_id,
+                        thread.thread_id,
+                        thread.report_json,
+                        beat.stop_after_unreachable_secs.map(|v| v as i64),
+                        beat.commit,
+                        beat.smeltr_version,
+                        beat.supervising_json,
+                        beat.authority_expires_millis,
+                        beat.stopped_at_ms,
+                        beat.now_ms,
+                        beat.release
+                    ])?;
+                }
             }
             if unseen {
                 for point in beat.points {
@@ -1078,41 +1120,12 @@ impl RegistryStore {
                 }
             }
         }
-        if unseen && let Some(streams) = &beat.window.streams {
-            let apart = tx.savepoint()?;
-            match write_streams(&apart, streams, beat.now_ms) {
-                Ok(()) => apart.commit()?,
-                // The store's own trouble, not the streams': the window goes again.
-                Err(e)
-                    if matches!(
-                        e.sqlite_error_code(),
-                        Some(
-                            ErrorCode::DatabaseBusy
-                                | ErrorCode::DatabaseLocked
-                                | ErrorCode::DiskFull
-                                | ErrorCode::SystemIoFailure
-                        )
-                    ) =>
-                {
-                    return Err(e.into());
-                }
-                // Dropped, the savepoint rolls back.
-                Err(e) => tracing::warn!(
-                    name: "streams_not_recorded", target: "status",
-                    subject = %beat.worker_id,
-                    group = %streams.group_id,
-                    error = %e,
-                    "a heartbeat's streams could not be recorded, so its window is missing from what the group's \
-                     streams counted; the rest of the heartbeat was recorded"
-                ),
-            }
-        }
         tx.commit()?;
-        let senders = match &beat.window.streams {
-            Some(streams) if unseen => Some((streams.group_id, streams.report.senders.as_slice())),
-            _ => None,
-        };
-        self.count_senders(&mut conn, senders, beat.now_ms);
+        let streams = beat.window.streams.filter(|_| unseen);
+        self.count_senders(&mut conn, streams.as_ref(), beat.now_ms);
+        if let Some(streams) = streams {
+            self.hold_streams(streams);
+        }
         Ok(())
     }
 
@@ -1122,7 +1135,7 @@ impl RegistryStore {
     pub(crate) fn points(&self, metric: &str, subject_key: &str, tier: Tier) -> Result<Vec<(i64, f64)>, StoreError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT p.bucket_ms, p.value FROM series s JOIN series_points p ON p.series_id = s.id \
+            "SELECT p.bucket_ms, p.value FROM series s JOIN points p ON p.series_id = s.id \
              WHERE p.tier = ?1 AND s.metric = ?2 AND s.labels_json = ?3 ORDER BY p.bucket_ms",
         )?;
         let rows = stmt
@@ -1266,7 +1279,7 @@ impl RegistryStore {
             since_ms,
             until_ms: i64::MAX,
         };
-        self.merged_at(metric, points, f64::max)
+        self.points_from(metric, false, points)
     }
 
     /// Every subject of `metric` with a point among `points`, its buckets added for a counter and the highest taken
@@ -1278,7 +1291,20 @@ impl RegistryStore {
         points: Points,
     ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
         let merge: fn(f64, f64) -> f64 = if counter { |sum, value| sum + value } else { f64::max };
-        self.merged_at(metric, points, merge)
+        Ok(self
+            .series_at_from(metric, points)?
+            .into_iter()
+            .map(|(subject_key, points)| {
+                let mut merged: SubjectPoints = Vec::new();
+                for (at, value) in points {
+                    match merged.last_mut() {
+                        Some((bucket, held)) if *bucket == at => *held = merge(*held, value),
+                        _ => merged.push((at, value)),
+                    }
+                }
+                (subject_key, merged)
+            })
+            .collect())
     }
 
     /// Whether `metric` is a counter, or `None` when the store holds no series of it.
@@ -1300,29 +1326,6 @@ impl RegistryStore {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)? == COUNTER)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
-    }
-
-    /// [`RegistryStore::series_at`] with each point's values merged into one by `merge`.
-    fn merged_at(
-        &self,
-        metric: &str,
-        points: Points,
-        merge: fn(f64, f64) -> f64,
-    ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
-        Ok(self
-            .series_at_from(metric, points)?
-            .into_iter()
-            .map(|(subject_key, points)| {
-                let mut merged: SubjectPoints = Vec::new();
-                for (at, value) in points {
-                    match merged.last_mut() {
-                        Some((bucket, held)) if *bucket == at => *held = merge(*held, value),
-                        _ => merged.push((at, value)),
-                    }
-                }
-                (subject_key, merged)
-            })
-            .collect())
     }
 
     /// Write `swings`, each over any already held for its source, width and bucket.
@@ -1443,10 +1446,10 @@ impl RegistryStore {
         Ok(rows)
     }
 
-    /// Roll every bucket that has aged out of its tier into the next one, then expire the last tier outright.
-    /// One transaction: a fine bucket is read, folded into its coarse bucket, and deleted together, so a bucket is
-    /// promoted exactly once no matter how many times `maintain` runs -- a later call finds nothing left to
-    /// re-process until more buckets age past the (moving) cutoff.
+    /// Write what heartbeats brought and has ended, roll every bucket that has aged out of its tier into the next one,
+    /// then expire the last tier outright. One transaction: a bucket is folded into the one that covers it and deleted
+    /// together, so it moves exactly once no matter how many times `maintain` runs -- a later call finds nothing left
+    /// to re-process until more buckets age past the (moving) cutoff.
     ///
     /// Also trims the logs table to its row cap, since that is the other thing here that grows.
     pub fn maintain(&self, now_ms: i64) -> Result<(), StoreError> {
@@ -1455,33 +1458,17 @@ impl RegistryStore {
                 .entered();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-
+        // The bucket still open stays in memory, so each bucket lies in one place.
+        move_buckets(
+            &tx,
+            "held_points",
+            Tier::TenSeconds,
+            Tier::TenSeconds,
+            Tier::TenSeconds.align(now_ms),
+        )?;
         for tier in [Tier::TenSeconds, Tier::OneMinute, Tier::FiveMinutes] {
             let next = tier.next().expect("every promoting tier has a next");
-            let cutoff = now_ms - tier.retention_ms();
-            let aged: Vec<(i64, i64, String, f64)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT p.series_id, p.bucket_ms, s.kind, p.value \
-                     FROM series_points p JOIN series s ON s.id = p.series_id \
-                     WHERE p.tier = ?1 AND p.bucket_ms < ?2",
-                )?;
-                stmt.query_map(params![tier.code(), cutoff], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?
-                .collect::<rusqlite::Result<_>>()?
-            };
-            for (series_id, bucket_ms, kind, value) in &aged {
-                tx.prepare_cached(upsert_sql(kind))?.execute(params![
-                    series_id,
-                    next.code(),
-                    next.align(*bucket_ms),
-                    value
-                ])?;
-            }
-            tx.execute(
-                "DELETE FROM series_points WHERE tier = ?1 AND bucket_ms < ?2",
-                params![tier.code(), cutoff],
-            )?;
+            move_buckets(&tx, "series_points", tier, next, now_ms - tier.retention_ms())?;
         }
 
         tx.execute(
@@ -1540,27 +1527,34 @@ impl RegistryStore {
         // A series whose last point just expired: a subject no longer reported, which would otherwise keep its
         // row for good as workers and subjects come and go.
         tx.execute(
-            "DELETE FROM series WHERE NOT EXISTS (SELECT 1 FROM series_points WHERE series_id = series.id)",
+            "DELETE FROM series WHERE NOT EXISTS (SELECT 1 FROM points WHERE series_id = series.id)",
             [],
         )?;
 
         tx.commit()?;
+        for held in self.streams.lock().drain(..) {
+            if let Err(e) = record_streams_of(&mut conn, &held) {
+                tracing::warn!(
+                    name: "streams_not_recorded", target: "status",
+                    group = %held.group_id,
+                    error = %e,
+                    "what a group's workers saw of their streams since the last write could not be recorded, so it is \
+                     missing from the group's counts"
+                );
+            }
+        }
         // Best-effort: reclaiming the pages `DELETE` freed is bookkeeping, not correctness, and must not fail a
         // heartbeat over it.
         let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
         Ok(())
     }
 
-    /// `maintain`, throttled to once per fine bucket -- the cadence data actually arrives at, so rollup never falls
-    /// behind ingestion but also never runs more than data justifies. Failure is reported and dropped: a heartbeat
-    /// must not fail because housekeeping did.
+    /// `maintain`, throttled to once in [`WRITE_EVERY`]. Failure is reported and dropped: a heartbeat must not fail
+    /// because housekeeping did.
     pub(crate) fn maybe_maintain(&self, now_ms: i64) {
-        let due = self.next_maintenance_due_ms.load(Ordering::Relaxed);
-        if now_ms < due {
+        if !super::registry::due(&self.next_maintenance_due_ms, now_ms, WRITE_EVERY) {
             return;
         }
-        self.next_maintenance_due_ms
-            .store(now_ms + Tier::TenSeconds.bucket_ms(), Ordering::Relaxed);
         if let Err(e) = self.maintain(now_ms) {
             tracing::warn!(
                 name: "maintenance_failed", target: "status",
@@ -1684,7 +1678,7 @@ mod tests {
 
     pub(super) fn temp_path(label: &str) -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("smeltr-series-test-{label}-{}-{n}.db", std::process::id()));
         cleanup(&path);
         path
@@ -1801,7 +1795,7 @@ mod tests {
             stopped_at_ms: None,
             now_ms: 10_000,
         };
-        store.record_heartbeat(&beat).unwrap();
+        store.record_heartbeat(beat).unwrap();
 
         let mut latest = store.load_latest_state().unwrap();
         latest.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
@@ -1844,7 +1838,7 @@ mod tests {
                 },
             ];
             store
-                .record_heartbeat(&HeartbeatRows {
+                .record_heartbeat(HeartbeatRows {
                     worker_id: "w1",
                     threads: &[],
                     points: &points,
@@ -2061,10 +2055,78 @@ mod tests {
         );
     }
 
+    /// How many points are on disk.
+    fn on_disk(store: &RegistryStore) -> i64 {
+        let conn = store.conn.lock();
+        conn.query_row("SELECT COUNT(*) FROM series_points", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// A sample is read back at once, and written once its bucket has ended. One that comes later for a bucket already
+    /// written joins it there.
+    #[test]
+    fn a_bucket_is_written_once_it_has_ended_and_reads_the_same_before_and_after() {
+        let store = memory_store();
+        let read = |metric: &str| store.points(metric, "k", Tier::TenSeconds).unwrap();
+        for at in [1_000, 2_500, 11_000] {
+            store.record_delta("rows", "k", at, 5.0).unwrap();
+            store.record_gauge_max("lag", "k", at, at as f64).unwrap();
+        }
+        let (rows, lag) = (vec![(0, 10.0), (10_000, 5.0)], vec![(0, 2_500.0), (10_000, 11_000.0)]);
+        assert_eq!((read("rows"), read("lag")), (rows.clone(), lag.clone()));
+        assert_eq!(on_disk(&store), 0, "nothing is written as it comes");
+
+        store.maintain(12_000).unwrap();
+        assert_eq!(on_disk(&store), 2, "the bucket that ended, and not the open one");
+        assert_eq!((read("rows"), read("lag")), (rows, lag));
+
+        store.record_delta("rows", "k", 9_000, 1.0).unwrap();
+        store.record_gauge_max("lag", "k", 9_000, 9.0).unwrap();
+        store.maintain(20_000).unwrap();
+        assert_eq!(on_disk(&store), 4);
+        assert_eq!(read("rows"), [(0, 11.0), (10_000, 5.0)]);
+        assert_eq!(read("lag"), [(0, 2_500.0), (10_000, 11_000.0)]);
+    }
+
+    /// A heartbeat that is not recorded leaves none of its points in memory, so its window sent again counts once.
+    #[test]
+    fn held_points_roll_back_with_their_heartbeat() {
+        let store = memory_store();
+        let point = SeriesPoint {
+            metric: "rows",
+            subject_key: "k".to_string(),
+            counter: true,
+            value: 5.0,
+        };
+        {
+            let mut conn = store.conn.lock();
+            let tx = conn.transaction().unwrap();
+            write_point(&tx, &point, 1_000).unwrap();
+        }
+        assert!(store.points("rows", "k", Tier::TenSeconds).unwrap().is_empty());
+    }
+
+    /// Heartbeats write once a minute, whatever the clock does, so a clock set back an hour does not delay every
+    /// write for that hour.
+    #[test]
+    fn a_clock_set_back_does_not_put_off_the_next_write() {
+        let store = memory_store();
+        let hour = 60 * 60_000;
+        store.maybe_maintain(2 * hour);
+        store.record_delta("rows", "k", 2 * hour, 5.0).unwrap();
+        store.maybe_maintain(2 * hour + 59_999);
+        assert_eq!(on_disk(&store), 0, "a minute has not passed");
+        store.maybe_maintain(2 * hour + 60_000);
+        assert_eq!(on_disk(&store), 1);
+        store.record_delta("rows", "k", hour, 5.0).unwrap();
+        store.maybe_maintain(hour + 10_000);
+        assert_eq!(on_disk(&store), 2);
+    }
+
     #[test]
     fn a_rollup_sums_counters_into_the_coarse_tier_without_double_counting() {
         let store = memory_store();
-        let coarse_bucket = Tier::OneMinute.align(-4_000_000);
+        let coarse_bucket = Tier::OneMinute.align(1_000_000);
         store
             .record_delta("smeltr_rows_polled_total", "k", coarse_bucket, 5.0)
             .unwrap();
@@ -2072,7 +2134,7 @@ mod tests {
             .record_delta("smeltr_rows_polled_total", "k", coarse_bucket + 10_000, 7.0)
             .unwrap();
 
-        store.maintain(0).unwrap();
+        store.maintain(5_000_000).unwrap();
         assert_eq!(
             store
                 .points("smeltr_rows_polled_total", "k", Tier::TenSeconds)
@@ -2086,7 +2148,7 @@ mod tests {
         );
 
         // Nothing left in the fine tier to roll a second time.
-        store.maintain(0).unwrap();
+        store.maintain(5_000_000).unwrap();
         assert_eq!(
             store.points("smeltr_rows_polled_total", "k", Tier::OneMinute).unwrap(),
             vec![(coarse_bucket, 12.0)],
@@ -2097,7 +2159,7 @@ mod tests {
     #[test]
     fn a_rollup_keeps_the_gauge_maximum_not_the_sum() {
         let store = memory_store();
-        let coarse_bucket = Tier::OneMinute.align(-4_000_000);
+        let coarse_bucket = Tier::OneMinute.align(1_000_000);
         store
             .record_gauge_max("smeltr_source_lag", "k", coarse_bucket, 3.0)
             .unwrap();
@@ -2108,7 +2170,7 @@ mod tests {
             .record_gauge_max("smeltr_source_lag", "k", coarse_bucket + 20_000, 4.0)
             .unwrap();
 
-        store.maintain(0).unwrap();
+        store.maintain(5_000_000).unwrap();
         assert_eq!(
             store.points("smeltr_source_lag", "k", Tier::OneMinute).unwrap(),
             vec![(coarse_bucket, 9.0)]
@@ -2119,7 +2181,7 @@ mod tests {
     #[test]
     fn peaks_since_reads_a_gauge_at_a_coarse_width_across_the_tiers_it_still_lies_in() {
         let store = memory_store();
-        let old = Tier::FiveMinutes.align(-4_000_000);
+        let old = Tier::FiveMinutes.align(1_000_000);
         let new = old + Tier::FiveMinutes.bucket_ms();
         for (at, lag) in [(old, 3.0), (old + 10_000, 9.0), (new, 5.0), (new + 70_000, 2.0)] {
             store.record_gauge_max("smeltr_source_lag", "k", at, lag).unwrap();
@@ -2129,7 +2191,7 @@ mod tests {
             .unwrap();
         assert_eq!(before, vec![("k".to_string(), vec![(old, 9.0), (new, 5.0)])]);
 
-        store.maintain(0).unwrap();
+        store.maintain(5_000_000).unwrap();
         assert!(
             store
                 .points("smeltr_source_lag", "k", Tier::TenSeconds)
@@ -2224,7 +2286,7 @@ mod tests {
         now_ms: i64,
     ) {
         store
-            .record_heartbeat(&HeartbeatRows {
+            .record_heartbeat(HeartbeatRows {
                 worker_id: "w1",
                 threads: &[LatestRow {
                     thread_id,
@@ -2299,17 +2361,51 @@ mod tests {
         assert_eq!(loaded, ["last", "other"]);
     }
 
+    /// A worker's state is written once a minute, and at once when it says it is stopping and when it is back.
+    #[test]
+    fn the_latest_state_is_written_when_it_is_due() {
+        let store = memory_store();
+        let beat = |said: &str, stopped_at_ms, now_ms| {
+            store
+                .record_heartbeat(HeartbeatRows {
+                    worker_id: "w1",
+                    threads: &[LatestRow {
+                        thread_id: "t0",
+                        report_json: said.to_string(),
+                    }],
+                    points: &[],
+                    window: Window::default(),
+                    stop_after_unreachable_secs: None,
+                    commit: None,
+                    smeltr_version: "",
+                    release: None,
+                    supervising_json: None,
+                    authority_expires_millis: None,
+                    stopped_at_ms,
+                    now_ms,
+                })
+                .unwrap();
+            store.load_latest_state().unwrap().remove(0).report_json
+        };
+        assert_eq!(beat("first", None, 100_000), "first");
+        assert_eq!(beat("soon", None, 159_999), "first");
+        assert_eq!(beat("a minute on", None, 160_000), "a minute on");
+        assert_eq!(beat("stopping", Some(161_000), 161_000), "stopping");
+        assert_eq!(beat("back", None, 162_000), "back");
+        assert_eq!(beat("clock set back", None, 90_000), "clock set back");
+    }
+
     #[test]
     fn recording_latest_state_again_for_the_same_thread_replaces_it() {
         let store = memory_store();
         record_latest(&store, "reader-0", "old", Some(60), Some("c0ffee"), Some(99_000), 1);
-        record_latest(&store, "reader-0", "new", None, None, None, 2);
+        record_latest(&store, "reader-0", "new", None, None, None, 60_001);
         let rows = store.load_latest_state().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].report_json, "new");
         assert_eq!(rows[0].stop_after_unreachable_secs, None);
         assert_eq!(rows[0].commit, None, "every column of the row, not only the report");
-        assert_eq!(rows[0].last_seen_ms, 2);
+        assert_eq!(rows[0].last_seen_ms, 60_001);
     }
 
     #[test]
@@ -2482,6 +2578,7 @@ mod tests {
             store
                 .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 1_000)
                 .unwrap();
+            store.maintain(Tier::TenSeconds.bucket_ms()).unwrap();
         }
         let store = RegistryStore::open(&path).unwrap();
         assert_eq!(

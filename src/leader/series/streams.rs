@@ -77,23 +77,32 @@ pub(crate) struct StoredStreamKey {
 /// What one beat gathered beyond its points, and which window of one worker process's life it is
 /// ([`crate::heartbeat::HeartbeatRequest`]'s `streams_window`), so a window sent twice is recorded once.
 #[derive(Default)]
-pub struct Window<'a> {
+pub struct Window {
     pub boot_id: u64,
     /// None from a worker too old to number its beats, whose every beat is recorded.
     pub seq: Option<u64>,
-    pub streams: Option<Streams<'a>>,
+    pub streams: Option<Streams>,
 }
 
-/// One beat's streams, and whose they are.
-pub struct Streams<'a> {
-    pub(crate) group_id: &'a str,
-    pub(crate) report: &'a crate::heartbeat::StreamReport,
+/// What one beat reported of its group's streams, or several beats summed ([`RegistryStore::hold_streams`]).
+pub struct Streams {
+    pub(crate) group_id: String,
+    pub(crate) report: crate::heartbeat::StreamReport,
     /// Whether the report comes from a commit that runs what its group is deployed at
     /// (`crate::leader::git::ContentId`).
     pub(crate) deployed: bool,
     /// What its group is deployed at, as [`crate::leader::git::ContentId::key`] names it. `None` with nothing
     /// deployed.
-    pub(crate) config: Option<&'a str>,
+    pub(crate) config: Option<String>,
+    /// When the beat came, the last of them where several are summed.
+    pub(crate) seen_ms: i64,
+}
+
+/// [`write_streams`] in a transaction of its own.
+pub(super) fn record_streams_of(conn: &mut Connection, streams: &Streams) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    write_streams(&tx, streams)?;
+    tx.commit()
 }
 
 /// Whether window `seq` of `boot_id` is one `worker_id` has not had recorded, and if so, records that it now has. A
@@ -123,6 +132,24 @@ pub(crate) struct StoredStreams {
 }
 
 impl RegistryStore {
+    /// Sums a beat's `streams` into those in memory, but for its senders, which [`RegistryStore::count_senders`]
+    /// counts.
+    pub(super) fn hold_streams(&self, mut streams: Streams) {
+        streams.report.senders.clear();
+        let mut held = self.streams.lock();
+        // Apart by configuration: one that declares other fields starts a step's counts over (`write_streams`).
+        let same = |h: &&mut Streams| {
+            h.group_id == streams.group_id && h.deployed == streams.deployed && h.config == streams.config
+        };
+        match held.iter_mut().find(same) {
+            Some(held) => {
+                held.report.absorb(streams.report);
+                held.seen_ms = streams.seen_ms;
+            }
+            None => held.push(streams),
+        }
+    }
+
     /// One beat's streams, recorded as [`RegistryStore::record_heartbeat`] records them but without the rest of a
     /// beat.
     #[cfg(test)]
@@ -134,25 +161,21 @@ impl RegistryStore {
         config: Option<&str>,
         now_ms: i64,
     ) -> Result<(), StoreError> {
+        let streams = Streams {
+            group_id: group_id.to_string(),
+            report: report.clone(),
+            deployed,
+            config: config.map(str::to_string),
+            seen_ms: now_ms,
+        };
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        write_streams(
-            &tx,
-            &Streams {
-                group_id,
-                report,
-                deployed,
-                config,
-            },
-            now_ms,
-        )?;
-        tx.commit()?;
-        self.count_senders(&mut conn, Some((group_id, &report.senders)), now_ms);
+        record_streams_of(&mut conn, &streams)?;
+        self.count_senders(&mut conn, Some(&streams), now_ms);
         Ok(())
     }
 }
 
-/// Add one beat's `report`, seen at `now_ms`, to what `group_id` has accumulated: every count summed, the
+/// Add `streams`' `report`, seen at `seen_ms`, to what `group_id` has accumulated: every count summed, the
 /// first and last seen times widened to take it in, and a field's type taken from the newest report. Beats of
 /// one group commit in whatever order they reach the lock, so an older one can follow a newer. The wire's caps
 /// hold here too: a field or key the table already holds the cap of is counted as dropped rather than added, so
@@ -162,13 +185,15 @@ impl RegistryStore {
 /// declarations differ from those held starts its counts over from such a report, and is left out of any other:
 /// during a rollout the workers still on the old configuration neither restart the new counts nor add to them. Rows
 /// no route took count only from such a report, and the run of them starts over when `config` changes.
-pub(super) fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64) -> rusqlite::Result<()> {
+pub(super) fn write_streams(tx: &Connection, streams: &Streams) -> rusqlite::Result<()> {
     let Streams {
         group_id,
         report,
         deployed,
         config,
-    } = *streams;
+        seen_ms: now_ms,
+    } = streams;
+    let now_ms = *now_ms;
     if report.is_empty() {
         return Ok(());
     }
@@ -196,7 +221,7 @@ pub(super) fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64)
                 at,
                 |row| row.get(0),
             )?;
-            if held && !deployed {
+            if held && !*deployed {
                 continue;
             }
             for table in [
@@ -331,7 +356,7 @@ pub(super) fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64)
         )?;
     }
     // A stream is unrouted by what is deployed, so rows another configuration left are not counted against it.
-    for streams in report.unmatched.iter().filter(|_| deployed) {
+    for streams in report.unmatched.iter().filter(|_| *deployed) {
         let held: i64 = tx.query_row(
             "SELECT COUNT(*) FROM stream_keys WHERE group_id = ?1 AND source = ?2",
             params![group_id, streams.source],
@@ -1170,7 +1195,7 @@ mod tests {
                 value: 5.0,
             }];
             store
-                .record_heartbeat(&HeartbeatRows {
+                .record_heartbeat(HeartbeatRows {
                     worker_id: "w1",
                     threads: &[LatestRow {
                         thread_id: "t1",
@@ -1181,10 +1206,11 @@ mod tests {
                         boot_id,
                         seq: Some(seq),
                         streams: Some(Streams {
-                            group_id: "prod",
-                            report: &report,
+                            group_id: "prod".to_string(),
+                            report: report.clone(),
                             deployed: true,
                             config: None,
+                            seen_ms: now_ms,
                         }),
                     },
                     stop_after_unreachable_secs: None,
@@ -1204,8 +1230,9 @@ mod tests {
                 .unwrap()
         };
         beat(7, 1, r#"{"a":1}"#, 1_000);
-        beat(7, 1, r#"{"a":2}"#, 1_000);
+        beat(7, 1, r#"{"a":2}"#, 61_000);
         assert_eq!(polled(), vec![(0, 5.0)], "the repeat's points were not counted");
+        store.maintain(61_000).unwrap();
         assert_eq!(
             store.streams(0).unwrap().parsers[0].rows,
             10,
@@ -1216,14 +1243,47 @@ mod tests {
             r#"{"a":2}"#,
             "the repeat's state was written"
         );
-        beat(7, 2, r#"{"a":3}"#, 2_000);
-        beat(8, 1, r#"{"a":4}"#, 3_000);
-        assert_eq!(polled(), vec![(0, 15.0)]);
+        beat(7, 2, r#"{"a":3}"#, 62_000);
+        beat(8, 1, r#"{"a":4}"#, 63_000);
+        assert_eq!(polled(), vec![(0, 5.0), (60_000, 10.0)]);
+        store.maintain(121_000).unwrap();
         assert_eq!(store.streams(0).unwrap().parsers[0].rows, 30);
     }
 
-    /// Streams that will not write are left out, wholly, and the rest of the beat is recorded: they fail on what
-    /// they hold, so refusing the beat would refuse the same window every time it came again.
+    /// Beats between two writes are summed and written as one, each configuration's apart: a step that declares other
+    /// fields in the later one starts its counts over there, and takes nothing from the earlier.
+    #[test]
+    fn held_streams_are_summed_for_each_configuration() {
+        let store = memory_store();
+        let hold = |suggested: &str, config: &str, seen_ms| {
+            let mut report = declared_window(10, 0);
+            report.parsers[0].fields[0].suggested = suggested.into();
+            store.hold_streams(Streams {
+                group_id: "prod".to_string(),
+                report,
+                deployed: true,
+                config: Some(config.to_string()),
+                seen_ms,
+            });
+        };
+        hold("datetime", "one", 1_000);
+        hold("datetime", "one", 2_500);
+        store.maintain(3_000).unwrap();
+        let parser = store.streams(0).unwrap().parsers.remove(0);
+        assert_eq!((parser.rows, parser.last_seen_ms), (20, 2_500));
+
+        hold("datetime", "one", 4_000);
+        hold("str", "two", 5_000);
+        hold("str", "two", 6_500);
+        store.maintain(7_000).unwrap();
+        let parser = store.streams(0).unwrap().parsers.remove(0);
+        assert_eq!((parser.rows, parser.fields[0].suggested.as_str()), (20, "str"));
+        store.maintain(8_000).unwrap();
+        assert_eq!(store.streams(0).unwrap().parsers[0].rows, 20, "written once");
+    }
+
+    /// Streams that will not write are left out, wholly, and everything else heartbeats brought is written: they fail
+    /// on what they carry, so they would fail again every time.
     #[test]
     fn streams_that_will_not_write_leave_the_rest_of_the_beat_recorded() {
         let store = memory_store();
@@ -1242,7 +1302,7 @@ mod tests {
             value: 5.0,
         }];
         store
-            .record_heartbeat(&HeartbeatRows {
+            .record_heartbeat(HeartbeatRows {
                 worker_id: "w1",
                 threads: &[LatestRow {
                     thread_id: "t1",
@@ -1253,10 +1313,11 @@ mod tests {
                     boot_id: 7,
                     seq: Some(1),
                     streams: Some(Streams {
-                        group_id: "prod",
-                        report: &report,
+                        group_id: "prod".to_string(),
+                        report: report.clone(),
                         deployed: true,
                         config: None,
+                        seen_ms: 1_000,
                     }),
                 },
                 stop_after_unreachable_secs: None,
@@ -1269,6 +1330,7 @@ mod tests {
                 now_ms: 1_000,
             })
             .expect("a beat whose streams will not write is still recorded");
+        store.maintain(60_000).expect("and so is the rest of a write");
 
         assert!(
             store.streams(0).unwrap().parsers.is_empty(),

@@ -942,6 +942,8 @@ fn stop_on_signal() {
 fn exit_after_stopping() {
     tracing::info!(name: "stopping", target: "processes", "Smeltr is stopping: a stop was requested");
     smeltr::worker::stop_before_exit();
+    // After the worker, whose last heartbeat may be to this process's own leader.
+    smeltr::leader::housekeeping::stop_before_exit();
     smeltr::logs::stop();
     service::stopped();
     std::process::exit(0)
@@ -1260,8 +1262,8 @@ async fn run_leader() {
     );
 
     // `open` rather than `default`: the durable registry is what makes a warning's start time survive a restart, and
-    // what gives `/api/series` anything to serve. Its own file, since the series is written per heartbeat and
-    // `leader.db` is for operator actions.
+    // what gives `/api/series` anything to serve. Its own file, so a heartbeat never waits for an
+    // operator's change to `leader.db`.
     let registry = smeltr::leader::registry::Registry::open(&data_dir.join("registry.db")).unwrap_or_else(|e| {
         eprintln!("smeltr: refusing to start -- {e}");
         std::process::exit(1);
