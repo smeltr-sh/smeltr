@@ -318,7 +318,6 @@ pub(crate) fn move_stmts(from: &str, to: &str, n: usize, span: Span) -> [Stmt; 3
         Stmt::local(tmp.clone(), Expr::new(span, ExprKind::Field(from.to_string()))),
         Stmt::Delete {
             names: vec![(from.to_string(), span)],
-            clears: true,
             span,
         },
         Stmt::write(to.to_string(), Expr::new(span, ExprKind::Field(tmp))),
@@ -691,25 +690,28 @@ impl<'s> Parser<'s> {
 
     /// The statement `e` begins, `start` the token it began at: a declaration, an assignment, or `e` itself.
     fn assignment(&mut self, e: Expr, start: usize) -> Result<Stmt, ParseError> {
-        // `name: type;` declares a field; `name: type = expr;` declares it and assigns, coercing the value.
+        // `name: type;` declares a field; `name: type = expr;` declares it and assigns, coercing the value; and
+        // `name := expr;` does so with the value's type.
         if let ExprKind::Field(_) = &e.kind
             && self.eat_punct(Punct::Colon)
         {
             let ExprKind::Field(name) = e.kind else { unreachable!() };
-            let ty = self.type_expr()?;
-            if self.eat_punct(Punct::Assign) {
-                let value = declared(&name, Some(ty), self.deeper_by(1, |p| p.expr_bp(0))?);
-                return Ok(Stmt::Assign {
+            let ty = match self.peek() {
+                Token::Punct(Punct::Assign) => None,
+                _ => Some(self.type_expr()?),
+            };
+            return Ok(match (ty, self.eat_punct(Punct::Assign)) {
+                (Some(ty), false) => Stmt::Declare {
+                    name,
+                    name_span: e.span,
+                    ty,
+                },
+                (ty, _) => Stmt::Assign {
+                    value: declared(&name, ty, self.deeper_by(1, |p| p.expr_bp(0))?),
                     target: name,
                     target_span: e.span,
-                    value,
                     typed: true,
-                });
-            }
-            return Ok(Stmt::Declare {
-                name,
-                name_span: e.span,
-                ty,
+                },
             });
         }
 
@@ -800,7 +802,6 @@ impl<'s> Parser<'s> {
                     .collect::<Result<_, ParseError>>()?;
                 out.push(Stmt::Delete {
                     names,
-                    clears: false,
                     span,
                 });
             }

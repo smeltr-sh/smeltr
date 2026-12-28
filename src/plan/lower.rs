@@ -133,7 +133,6 @@ pub(crate) fn remove(fields: &[String]) -> Vec<Stmt> {
     }
     vec![Stmt::Delete {
         names: names.into_iter().map(|n| (n, Span::default())).collect(),
-        clears: true,
         span: Span::default(),
     }]
 }

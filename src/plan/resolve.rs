@@ -90,17 +90,22 @@ pub struct SymbolTable {
     under: Object,
     /// Nothing may be bound here (`over_plan_output`), so a variant takes a type with `as`, never a declaration.
     reads_only: bool,
-    /// Inside an `if`, a loop or a `try`, the names it declared null ahead of itself that nothing on the way here has
-    /// written: a read of one is null on every row that reaches it.
-    pub(crate) unwritten: Option<Vec<String>>,
-    /// The names of `unwritten` read since the compiler last took them.
+    /// What each place that a construct wrote is on the rows that reach here: the type it was last written with, which a
+    /// write keeps unless it states another (Language), or `None` where the paths that met brought no one type. Its slot
+    /// may have a wider type. `None` where no row arrives.
+    pub(crate) versions: Option<Versions>,
+    /// What each place that the constructs being compiled write was before them: nothing yet, `null`, or what the record
+    /// arrived with, `None`.
+    pub(crate) before: Versions,
+    /// How many constructs, an `if`, a loop, a `try` or a step with a filter, are being compiled.
+    pub(crate) constructs: usize,
+    /// The names read where nothing bound them.
+    pub(crate) unbound: Vec<String>,
+    /// The names read ahead of any write on the way here, since the compiler last took them.
     pub(crate) read_unwritten: Vec<String>,
-    /// The places the construct being compiled has written on every row that reaches here, each with the type it was
-    /// written with: a read of a variant there takes that type. `None` outside a construct, and where no row arrives.
-    pub(crate) known: Option<Known>,
 }
 
-pub(crate) type Known = std::collections::BTreeMap<Place, DataType>;
+pub(crate) type Versions = std::collections::BTreeMap<Place, Option<DataType>>;
 
 /// A local's binding, opened before the local is bound and closed when its block ends. A local's name is its own
 /// (`inline::lexical`), so nothing outside the block is bound at it.
@@ -112,30 +117,74 @@ pub struct Scope {
 }
 
 impl SymbolTable {
+    /// The version at `place` on the rows that reach here, where a construct being compiled writes it.
+    pub(crate) fn version(&self, place: &Place) -> Option<&Option<DataType>> {
+        let here = self.versions.as_ref().and_then(|v| v.get(place));
+        here.or_else(|| self.before.get(place))
+    }
+
     /// The type of what `slot` holds on the rows that reach here.
     pub(crate) fn known_type(&self, slot: SlotId) -> &DataType {
-        let known = (self.known.iter().flatten()).find(|(p, _)| self.slot_of(p) == Some(slot));
-        match (self.type_of(slot), known) {
-            (DataType::Variant, Some((Place::Leaf(_), ty))) if *ty != DataType::Null => ty,
-            (ty, _) => ty,
+        let places = self.versions.iter().flat_map(|v| v.keys()).chain(self.before.keys());
+        let mut at = places.filter(|p| matches!(p, Place::Leaf(_)) && self.slot_of(p) == Some(slot));
+        match at.next().and_then(|p| self.version(p)) {
+            Some(Some(ty)) if *ty != DataType::Null => ty,
+            _ => self.type_of(slot),
         }
     }
 
-    /// Notes that `target` was just written with `types`, on every row that reaches here.
-    pub(crate) fn learn(&mut self, target: &str, types: Known) {
-        if let Some(known) = &mut self.known {
-            known.retain(|p, _| !binding::at_or_under(p.name(), target));
-            known.extend(types);
+    /// Whether the next write may give `name` any type: the paths that reach here brought no one type, or none wrote it.
+    pub(crate) fn is_free(&self, name: &str) -> bool {
+        let place = match self.node(name) {
+            Some(Node::Object(_)) => Place::Unclaimed(name.to_string()),
+            _ => Place::Leaf(name.to_string()),
+        };
+        matches!(self.version(&place), Some(None | Some(DataType::Null)))
+    }
+
+    /// Whether the slot of `name` has a wider type than `name` has here.
+    pub(crate) fn is_narrowed(&self, name: &str) -> bool {
+        self.lookup(name).is_some_and(|s| self.known_type(s) != self.type_of(s))
+    }
+
+    /// Notes a write on every row to `target`, whose slots then have its types.
+    pub(crate) fn settle_versions(&mut self, target: &str) {
+        if let Some(versions) = &mut self.versions {
+            versions.retain(|p, _| !binding::at_or_under(p.name(), target));
         }
     }
 
-    /// Notes a read of `name`, where it is one of `unwritten`.
+    /// The versions where `paths` meet: at each place, the type that the types they bring blend to, or `None` where that
+    /// is no one type. A path no row takes to its end brings nothing.
+    pub(crate) fn meet(&self, paths: impl IntoIterator<Item = Option<Versions>>) -> Option<Versions> {
+        paths.into_iter().flatten().reduce(|a, b| {
+            let at = |path: &Versions, p: &Place| path.get(p).or_else(|| self.before.get(p)).cloned().flatten();
+            let places: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).cloned().collect();
+            let meet = |p: Place| {
+                let (x, y) = (at(&a, &p)?, at(&b, &p)?);
+                x.unify(&y).filter(|ty| x == y || *ty != DataType::Variant)
+            };
+            places.into_iter().map(|p| (p.clone(), meet(p))).collect()
+        })
+    }
+
+    /// Notes a read of `name`: one that nothing binds, or one that is null, because no write on the way here reached it.
     pub(crate) fn note_read(&mut self, name: &str) {
-        let declared = (self.unwritten.iter().flatten())
-            .find(|&u| tree::overlaps(u, name))
-            .cloned();
-        if let Some(u) = declared.filter(|u| !self.read_unwritten.contains(u)) {
-            self.read_unwritten.push(u);
+        // A local's key is there once it is written.
+        if self.node(name).is_none() && !self.is_local(name) {
+            self.unbound.push(name.to_string());
+        }
+        let unwritten = |p: &Place, before: &Option<DataType>| {
+            matches!(p, Place::Leaf(_))
+                && *before == Some(DataType::Null)
+                && tree::overlaps(p.name(), name)
+                && !self.is_local(p.name())
+                && self.versions.as_ref().is_some_and(|v| !v.contains_key(p))
+        };
+        let first = self.before.iter().find(|(p, before)| unwritten(p, before));
+        let first = first.map(|(p, _)| p.name().to_string());
+        if let Some(name) = first.filter(|n| !self.read_unwritten.contains(n)) {
+            self.read_unwritten.push(name);
         }
     }
 
@@ -192,6 +241,7 @@ impl SymbolTable {
 
     pub(crate) fn new(ingest: &[(Place, DataType)]) -> SymbolTable {
         let mut t = SymbolTable::default();
+        t.versions = Some(Versions::new());
         for (i, (place, ty)) in ingest.iter().enumerate() {
             let slot = t.layout.push(ty.clone());
             match place {
@@ -300,11 +350,6 @@ impl SymbolTable {
     /// Whether `name` is an open local, and not a path under one.
     pub(crate) fn is_local_itself(&self, name: &str) -> bool {
         self.open.iter().any(|s| s.name == name)
-    }
-
-    /// Whether `name` is one of the engine's own fields, or a path under one.
-    pub(crate) fn is_engine(&self, name: &str) -> bool {
-        tree::is_internal(name) && !self.is_local(name)
     }
 
     /// Whether the head of `name` (`x` of `x.y`) is what the user wrote for an open local.
@@ -1525,12 +1570,13 @@ pub(crate) fn source_ir(
         Source::Expr(e) => resolve(e, syms, res)?,
         Source::Slot(s) => field_ir(*s, span, syms),
         Source::Unclaimed(s, removed) => unclaimed_ir(*s, removed, span),
-        // A key nothing names that is laid over a field takes the field's type, as a key a parse finds does.
+        // A key nothing names that is laid over a field takes the field's type, as a key a parse finds does. Under a
+        // field, a key keeps its value where some rows skip the write.
         Source::Over(top, beneath) => {
             let (mut laid, mut held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
             match (&**top, &**beneath) {
                 (Source::Member(..), _) if held.ty != DataType::Null => laid = coerce_ir(laid, &held.ty, span)?,
-                (_, Source::Member(..)) if laid.ty != DataType::Null && !may_be_object(&laid) => {
+                (_, Source::Member(..)) if syms.constructs == 0 && laid.ty != DataType::Null && !may_be_object(&laid) => {
                     held = coerce_ir(held, &laid.ty, span)?;
                 }
                 _ => {}
@@ -1574,9 +1620,13 @@ fn may_be_object(ir: &Ir) -> bool {
     matches!(ir.ty, DataType::Variant | DataType::Struct(..))
 }
 
-/// `top` merged over `beneath`: their keys on the rows where both are objects, else `top ?? beneath`.
+/// `top` merged over `beneath`: their keys on the rows where both are objects, else `top ?? beneath`, which is `top`
+/// where that is a value written out in the code.
 pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
     let span = top.span;
+    if matches!(&top.kind, IrKind::Literal(v) if *v != Value::Null) && !may_be_object(&top) {
+        return Ok(top);
+    }
     if may_be_object(&top) && may_be_object(&beneath) {
         let args = [beneath, top].map(|ir| coerce_ir(ir, &DataType::Variant, span));
         let args = args.into_iter().collect::<Result<_, _>>()?;
