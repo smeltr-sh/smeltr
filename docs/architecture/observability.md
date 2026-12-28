@@ -517,8 +517,8 @@ leader keeps series and the counts of streams in memory, and writes them once a
 minute and when it stops. It writes each worker's state once a minute.
 
 - A chart shows what is in memory and what is on disk together.
-- The leader writes the series in many transactions. Heartbeats get their turn
-  between two of them, so none waits for the whole write.
+- The leader writes the series in many transactions. Heartbeats are processed
+  between transactions, so none waits for the whole write.
 - What a group's streams show, and the warnings read from it, run up to a minute
   behind. Streams that cannot be written are dropped, since they would fail the
   same way every time, and the leader logs it.
