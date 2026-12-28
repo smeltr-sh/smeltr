@@ -36,9 +36,9 @@ While the source waits for a destination that has no room or is down, those are
 the batches that wait for it.
 
 A capture at a destination is shown the records it refused and still has, once,
-each with its reason, whatever its filter. A capture there of its **original
-records** is shown, in place of everything else, the source records the refused
-ones were made from.
+each with its reason, whatever its filter. Instead of standard records, a
+capture of original records shows the source records that produced the refused
+ones.
 
 A capture of a stream source starts where it asks, at the latest unless it
 names another start; one that names another start reads the source itself on

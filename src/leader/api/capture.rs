@@ -849,7 +849,7 @@ fn not_takeable(request: &CaptureRequest) -> Option<&'static str> {
         return Some("only a destination has original records to capture");
     }
     let unfiltered = request.raw || request.original;
-    (unfiltered && request.filter.is_some()).then_some("a capture as sent, or of original records, takes no filter")
+    (unfiltered && request.filter.is_some()).then_some("captures as sent or of original records do not accept a filter")
 }
 
 /// Whether whatever `request` captures has a position to start from, where it names a start. Anywhere else a start
@@ -916,13 +916,13 @@ mod tests {
             not_takeable(&ask(
                 serde_json::json!({"group":"g","source":syslog,"raw":true,"filter":"true"})
             )),
-            Some("a capture as sent, or of original records, takes no filter")
+            Some("captures as sent or of original records do not accept a filter")
         );
         for (what, why) in [
             (r#"{"group":"g","destination":"es","original":true}"#, None),
             (
                 r#"{"group":"g","destination":"es","original":true,"filter":"true"}"#,
-                Some("a capture as sent, or of original records, takes no filter"),
+                Some("captures as sent or of original records do not accept a filter"),
             ),
         ] {
             assert_eq!(not_takeable(&serde_json::from_str(what).unwrap()), why);
