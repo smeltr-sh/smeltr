@@ -211,31 +211,8 @@ pub struct IcebergDestinationDto {
     access: S3AccessDto,
     #[serde(flatten)]
     tls: TlsDto,
-    /// Absent is zstd.
-    #[serde(default = "CompressionDto::zstd", skip_serializing_if = "CompressionDto::is_zstd")]
-    pub(crate) compression: CompressionDto,
-    /// When absent, the codec's default level is used (`CompressionDto::levels`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    compression_level: Option<u8>,
-    /// Parts of one file uploading at once.
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub(crate) in_flight: InFlight,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub(crate) max_object_bytes: ObjectBytes,
-    /// Seconds one store or catalog call, or one commit, may take before it is a stall.
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub(crate) stall_after_secs: StallAfter,
-    /// Seconds files stay open before they are committed and their batches acknowledged.
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub(crate) file_interval_secs: FileInterval,
-    /// What the table holds of an object's other keys. Absent is `"column"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    other_keys: Option<OtherKeysDto>,
-    /// The column `"column"` writes the other keys in. Absent is `rest`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    other_keys_column: Option<String>,
     #[serde(flatten)]
-    pub(crate) changes: TableChangesDto,
+    pub(crate) settings: TableSettingsDto,
     /// Whether the destination maintains the table. Absent is on, or off for a table in S3 Tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maintain_table: Option<bool>,
@@ -258,40 +235,12 @@ impl DestinationSpec for IcebergDestinationDto {
             format_version,
             access,
             tls,
-            compression,
-            compression_level,
-            in_flight,
-            max_object_bytes,
-            stall_after_secs,
-            file_interval_secs,
-            other_keys,
-            other_keys_column,
-            changes: _,
+            settings,
             maintain_table: _,
             count_distinct_values: _,
         } = self;
         let id = d.id.as_str();
-        check_compression_level(id, *compression, *compression_level, Compressor::Parquet, errors);
-        check_http_delivery(
-            &HttpDelivery {
-                id,
-                address: Addressed::One {
-                    field: "catalog",
-                    url: &table.catalog,
-                },
-                request_field: "maxObjectBytes",
-                tls,
-                // A file's parts, not requests: checked below.
-                in_flight: None,
-                request_bytes: max_object_bytes.0,
-                request_limits: (ObjectBytes::MIN, ObjectBytes::MAX),
-                request_what: "a data file size",
-                limit_why: "a file is finished early at this size",
-                stall_after: *stall_after_secs,
-            },
-            errors,
-        );
-        check_file_limits(id, *in_flight, errors);
+        check_tables(id, settings, "catalog", &table.catalog, tls, errors);
         let what = format!("destination {id:?}");
         table.check(access, &what, errors);
         let mut names = std::collections::HashSet::new();
@@ -321,8 +270,6 @@ impl DestinationSpec for IcebergDestinationDto {
                 FORMAT_VERSIONS.end()
             ));
         }
-        check_file_interval(*file_interval_secs, &what, "committed", errors);
-        check_other_keys(id, true, *other_keys, other_keys_column, errors);
     }
 
     fn to_kind(&self) -> DestinationKind {
@@ -334,15 +281,7 @@ impl DestinationSpec for IcebergDestinationDto {
             format_version,
             access,
             tls: _,
-            compression,
-            compression_level,
-            in_flight,
-            max_object_bytes,
-            stall_after_secs: _,
-            file_interval_secs,
-            other_keys,
-            other_keys_column,
-            changes,
+            settings,
             maintain_table,
             count_distinct_values,
         } = self;
@@ -351,12 +290,14 @@ impl DestinationSpec for IcebergDestinationDto {
             partition_by: partition_by.clone(),
             sort_order: sort_order.clone(),
             format_version: format_version.unwrap_or(FORMAT_VERSION),
-            compression: compression.to_plan(*compression_level, Compressor::Parquet),
-            in_flight: in_flight.0,
-            max_object_bytes: max_object_bytes.0,
-            file_interval: std::time::Duration::from_secs(file_interval_secs.0),
-            other_keys: to_other_keys(*other_keys, other_keys_column),
-            changes: changes.to_plan(maintain_table.unwrap_or(!table.in_s3_tables())),
+            compression: settings
+                .compression
+                .to_plan(settings.compression_level, Compressor::Parquet),
+            in_flight: settings.in_flight.0,
+            max_object_bytes: settings.max_object_bytes.0,
+            file_interval: std::time::Duration::from_secs(settings.file_interval_secs.0),
+            other_keys: to_other_keys(settings.other_keys, &settings.other_keys_column),
+            changes: settings.changes(maintain_table.unwrap_or(!table.in_s3_tables())),
             count_distinct_values: *count_distinct_values,
             listed: Default::default(),
             comment: None,
@@ -384,7 +325,7 @@ impl DestinationSpec for IcebergDestinationDto {
     }
 
     fn stall_after(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.stall_after_secs.0)
+        std::time::Duration::from_secs(self.settings.stall_after_secs.0)
     }
 }
 
