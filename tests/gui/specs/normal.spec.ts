@@ -184,10 +184,14 @@ test('a source that drops below its normal is ranked and warned of, and an edito
     )
     .toBe(3);
 
-  // About 30 rows a second for a week, then about 5 for the last half hour: long enough for the leader's four
-  // readings in a row.
-  const dropped = Date.now() - 30 * 60_000;
+  // About 30 rows a second for a week, then about 5 for the last 45 minutes: longer than the source's Balanced preset
+  // and its senders' Quiet one wait.
+  const dropped = Date.now() - 45 * 60_000;
   history(leader, 'firewall-syslog', (at) => (at >= dropped ? 5 : 30));
+  sent(leader, 'firewall-syslog', 'devname', {
+    'fw-01': () => 5,
+    'fw-02': (at) => (at >= dropped ? 0 : 25),
+  });
   history(leader, 'nginx-access', () => 120);
   history(leader, 'linux-auth', () => 60);
 
@@ -212,6 +216,32 @@ test('a source that drops below its normal is ranked and warned of, and an edito
     .filter({ hasText: 'firewall-syslog' });
   await expect(row).toBeVisible({ timeout: 60_000 });
   await shoot(admin, '2-issue');
+
+  // The Senders tab shows which sender the drop came from, though only the source warns of it.
+  await goto(admin, leader, '#/map?group=edge&kind=source&id=firewall-syslog&panel=senders');
+  const senders = admin
+    .getByRole('complementary', { name: 'firewall-syslog', exact: true })
+    .getByRole('row')
+    .filter({ hasText: /fw-\d/ });
+  const cells = (row: number) => senders.nth(row).getByRole('cell');
+  await expect(cells(0).nth(0)).toContainText('fw-02');
+  await expect(cells(0).getByRole('img', { name: 'below normal' })).toBeVisible();
+  await expect(cells(0).nth(1)).toHaveText('0');
+  await expect(cells(0).nth(2)).toHaveText(/\d to \d/);
+  await expect(cells(1).nth(0)).toContainText('fw-01');
+  await expect(cells(1).getByRole('img', { name: 'below normal' })).toHaveCount(0);
+  await expect(cells(1).nth(1)).toHaveText(/^[45]/);
+  // Each value names its column, so a narrow table draws no heads.
+  await expect(senders.locator('xpath=ancestor::table/thead').first()).toHaveCSS(
+    'position',
+    'absolute',
+  );
+  await shoot(admin, '2a-senders-of-the-issue');
+  const warned = await api.get(
+    '/api/areas/edge/sources/firewall-syslog/senders/past?field=devname&value=fw-02',
+  );
+  expect(warned.warnings).toEqual([]);
+  await goto(admin, leader, '#/status/issues');
 
   // A warning nobody answered stays a warning, with neither answer pressed. Outage turns it into info.
   const was = row.getByRole('group', { name: 'firewall-syslog: the warning that is up' });

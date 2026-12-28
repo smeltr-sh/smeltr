@@ -615,6 +615,10 @@
           {
             "text": "The History page now reaches every commit on main that you can view. Each click of Show more adds the next 50. Before, the page stopped at 200.",
             "prs": [2110]
+          },
+          {
+            "text": "When a source is below normal but still receives records, open its Senders tab to see which senders stopped or slowed. The tab now shows each sender's rows per second and expected range then, and marks the senders below normal. Before, it showed no numbers until the source was back to normal.",
+            "prs": []
           }
         ]
       }

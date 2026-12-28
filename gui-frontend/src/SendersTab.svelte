@@ -10,12 +10,11 @@
   import ChevronIcon from './ChevronIcon.svelte';
   import Help from './Help.svelte';
   import PresetPicker from './PresetPicker.svelte';
-  import { askMark } from './WarningList.svelte';
   import RowsChart from './RowsChart.svelte';
   import Segmented from './Segmented.svelte';
   import Sparkline from './Sparkline.svelte';
   import StateMark from './StateMark.svelte';
-  import WarningList from './WarningList.svelte';
+  import WarningList, { askMark } from './WarningList.svelte';
   import { holds } from './access';
   import {
     errorMessage,
@@ -401,7 +400,7 @@
                       <td class="num mono" class:warn={s.below} data-label="Rows/s"
                         >{s.now === null ? '—' : perSecond(s.now)}</td
                       >
-                      <td class="num" data-label="Expected"
+                      <td class="num" data-label={s.low === null ? undefined : 'Expected'}
                         >{#if s.low !== null && s.high !== null}{perSecond(s.low)} to {perSecond(
                             s.high,
                           )}{/if}</td
@@ -416,20 +415,14 @@
                           {/if}
                           {#if s.sinceMillis !== null && editor}
                             {@const since = s.sinceMillis}
+                            {@const marked = s.saidNormal ? 'normal' : s.markedBy ? 'outage' : ''}
                             <Segmented
                               label="{f.field} {s.value}: the warning that is up"
                               options={WAS}
                               bind:value={
-                                () =>
-                                  (s.saidNormal ? 'normal' : s.markedBy ? 'outage' : '') as
-                                    'normal' | 'outage',
+                                () => marked as 'normal' | 'outage',
                                 (was) =>
-                                  void mark(
-                                    { field: f.field, value: s.value },
-                                    since,
-                                    was,
-                                    s.saidNormal ? 'normal' : s.markedBy ? 'outage' : '',
-                                  )
+                                  void mark({ field: f.field, value: s.value }, since, was, marked)
                               }
                             />
                           {/if}
