@@ -742,7 +742,7 @@ pub const MOST_REGEX_CACHE_BYTES: usize = 2 * REGEX_CACHE_BYTES;
 /// at up to 7 on six kinds of pattern, in tables of 1 to 1,000 patterns.
 const CACHE_PER_COMPILED_BYTE: usize = 8;
 
-/// A line of text like those a pipeline looks up: long enough that the `regex` crate builds a cache to match it.
+/// A line of text like those a pipeline looks up.
 const USUAL_KEY: &str = "2026-01-01T00:00:00Z web-1 GET /index.html from 10.0.0.1 took 25 ms";
 
 /// A regex table's patterns, and the set each transform thread matches them with. What the threads' caches use is
@@ -801,7 +801,10 @@ impl RegexTable {
     pub(crate) fn cache_least(&self) -> usize {
         let regexes = self.regexes.clone();
         let before = thread_allocated_bytes();
-        regexes.is_match(USUAL_KEY);
+        // Every length, because the `regex` crate builds no cache for a key too long or too short to match.
+        for end in 0..=USUAL_KEY.len() {
+            regexes.is_match(&USUAL_KEY[..end]);
+        }
         usize::try_from(thread_allocated_bytes() - before).unwrap_or(0)
     }
 
@@ -1870,6 +1873,15 @@ mod tests {
         let before = thread_allocated_bytes();
         batch.match_rows("0 value0x 0", Best, &mut Vec::new(), &mut Vec::new());
         assert!(thread_allocated_bytes() - before < 1 << 20, "it kept its cache");
+    }
+
+    /// Patterns that match only short keys still need a large cache, though the sample line is too long for them.
+    #[test]
+    fn a_regex_table_of_short_whole_keys_measures_its_first_cache() {
+        let rows = (0..300).map(|i| vec![format!(r"^srv{i}-\d{{1,3}}$")]).collect();
+        let table = RowTable::build(vec!["pat".into()], rows, "pat", MatchKind::Regex).unwrap();
+        let least = table.regex.as_ref().unwrap().cache_least();
+        assert!(least > 1 << 20, "{least} bytes");
     }
 
     /// A preview's table has no account, and keeps its caches from one key to the next.
