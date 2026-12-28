@@ -596,11 +596,11 @@ impl<L: TableLog> Queue for TableQueue<L> {
         let mut state = self.state();
         state.id = id;
         state.next = Some(read);
-        state.read.to_keep = (from.added.into_iter()).map(|kept| (kept.item, kept.entry)).collect();
         // What a finished read left behind is of an earlier version than the cursor's.
         state.read.draining = Some(generation(read.version()));
         drop(state);
-        self.settle().map_err(|why| self.failed(&why))
+        let kept = (from.added.iter()).map(|kept| (kept.item.as_str(), kept.entry.as_str()));
+        (self.ledger.lock().keep(kept, |name| generation(file_of(name).0))).map_err(|why| self.failed(&why))
     }
 
     /// How many commits the source has not finished. A table being read whole counts as one.
@@ -640,6 +640,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::heartbeat::LedgerEntry;
     use crate::io::ledger::GONE_AT_ONCE;
 
     const HOUR: Duration = Duration::from_secs(3600);
@@ -886,6 +887,32 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(receive(&queue, 10, HOUR), ["0/part/0"]);
+    }
+
+    #[test]
+    fn a_resume_in_parts_removes_one_batch_of_finished_files_at_a_time() {
+        let queue = queue(0, &commits(&[1]));
+        for part in 0..3 {
+            let files = part * GONE_AT_ONCE..(part + 1) * GONE_AT_ONCE;
+            let added = files.map(|at| LedgerEntry {
+                item: format!("0/part/{at}"),
+                entry: String::new(),
+            });
+            queue
+                .resume(Progress {
+                    added: added.collect(),
+                    ..at_commit(1)
+                })
+                .unwrap();
+        }
+        let mut removed = Vec::new();
+        for _ in 0..4 {
+            receive(&queue, 1, HOUR);
+            let batch = queue.take_progress().map_or_else(Vec::new, |progress| progress.removed);
+            assert!(batch.len() <= GONE_AT_ONCE, "{} at once", batch.len());
+            removed.extend(batch);
+        }
+        assert_eq!(removed.len(), 3 * GONE_AT_ONCE);
     }
 
     #[test]
