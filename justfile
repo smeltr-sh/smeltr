@@ -645,7 +645,7 @@ check-live: check-all live-tests
 [env("TELEMETRYGEN_TEST_IMAGE", "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.135.0")]
 [env("SYSLOG_SENDER_TEST_IMAGE", "debian:bookworm-slim")]
 [env("SOCKET_SENDER_TEST_IMAGE", "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7")]
-[env("S2S_FORWARDER_TEST_IMAGE", "splunk/universalforwarder:10.6.0.5@sha256:944fd52a8da3cb5709532a8d8e349732fdccaf6e09c165d1877be7c41f1c88e3")]
+[env("S2S_FORWARDER_TEST_IMAGE", "splunk/universalforwarder:10.6.2.5@sha256:fb73808011a463088931cf4766d8986e587737fd60bc3f68cf0a4ce1202a3c63")]
 [env("SMELTR_LIVE_TESTS", "required")]
 [env("SMELTR_NO_GUI", "1")]
 live-tests: need-docker

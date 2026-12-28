@@ -142,7 +142,7 @@ services:
   # Docker would create it owned by root. The app is copied in, not mounted, since the image's set-up takes ownership of
   # everything under the forwarder's home. Running it accepts Splunk's license and general terms.
   splunk-uf:
-    image: splunk/universalforwarder:10.6.0.5@sha256:944fd52a8da3cb5709532a8d8e349732fdccaf6e09c165d1877be7c41f1c88e3
+    image: splunk/universalforwarder:10.6.2.5@sha256:fb73808011a463088931cf4766d8986e587737fd60bc3f68cf0a4ce1202a3c63
     hostname: s2s-forwarder
     entrypoint:
       - /bin/sh
