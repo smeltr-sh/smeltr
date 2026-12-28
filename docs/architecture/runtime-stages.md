@@ -396,11 +396,11 @@ theirs again and again. Those threads match many times slower.
 
 Pipelines and routes run other regexes: Grok patterns, the language's regex
 functions and the rules of `parseUserAgent`. They have no bank, and nothing
-measures their caches as they fill. One thread loads and compiles a whole
-deployment, so a worker measures what that thread allocates. It sets that much
-aside, and adds half that for each transform thread's caches. A regex table's
-patterns are left out of that half, because the regex table bank counts their
-caches. Memory by part shows all of a worker's regexes as one part.
+measures their caches as they fill. One thread compiles a whole deployment, so a
+worker measures what compiling it allocates. It sets that much aside, and adds
+half that for each transform thread's caches. A regex table's patterns are left
+out of that half, because the regex table bank counts their caches. Memory by
+part shows all of a worker's regexes as one part.
 
 The half is an estimate. For one thread's caches, the measured regexes that need
 1 MB or more used 0.2 to 0.55 of their compiled size. The costs are:

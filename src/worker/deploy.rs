@@ -1268,6 +1268,12 @@ mod tests {
     fn a_deployment_sets_aside_memory_for_its_regexes() {
         let route = r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#;
         let mut spec = unanswered("regex-pipelines", &format!("[{}]", idle_source()), route);
+        let rows: Vec<_> = (0..20_000)
+            .map(|i| [format!("host-{i}"), format!("owner {i}")])
+            .collect();
+        let table = serde_json::json!([{"id": "owners", "type": "inline", "headers": ["host", "owner"],
+            "fields": [{"name": "owner", "type": "str"}], "rows": rows}]);
+        write(&spec.repo_dir, "groups/west/lookup-tables.json", &table.to_string());
         let mut deploy = |body: &str| {
             let step = serde_json::json!({"id": "c", "type": "code", "body": body});
             let pipeline = serde_json::json!({"id": "p", "name": "p", "steps": [step]});
@@ -1276,8 +1282,11 @@ mod tests {
             deployed_gauges(&spec)("smeltr_memory_part_bytes", Some("regexes")).unwrap()
         };
         const MIB: f64 = 1024.0 * 1024.0;
-        let none = deploy("x = 1;");
-        assert!(none < MIB, "a pipeline with no regex uses {none} bytes");
+        let none = deploy(r#"Object.assign($, lookup("owners", _raw, {column: "host", fields: {owner: "owner"}}));"#);
+        assert!(
+            none < MIB,
+            "a pipeline with a large table and no regex uses {none} bytes"
+        );
         for (body, least) in [
             (r#"x = replaceAll(_raw, /[\w-]{1,100}@[\w.]{1,100}/, "x");"#, 10.0 * MIB),
             (r#"x = grok(_raw, ["%{COMBINEDAPACHELOG}"]);"#, 5.0 * none),

@@ -2427,8 +2427,9 @@ fn committer_time(repo_dir: &Path, commit: &str) -> Result<i64, String> {
 /// Load a commit and start running it, in the process that will run it. Every refusal here happens before
 /// anything is consumed, and the supervisor tries the latest target again.
 pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime) -> Result<Deployment, String> {
-    let before = crate::core::buffer::thread_allocated_bytes();
     let mut system = load_target(&spec.repo_dir, &spec.commit, &spec.group_id)?;
+    // After the load: the configuration it reads can have large tables, and has no compiled regex.
+    let before = crate::core::buffer::thread_allocated_bytes();
     let topology = system.compile_runnable();
     let compiled = usize::try_from(crate::core::buffer::thread_allocated_bytes() - before).unwrap_or(0);
     // What differs between the workers of a group, which the bundle they all run cannot say.
