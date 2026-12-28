@@ -3134,6 +3134,11 @@ test('◎ pauses the records after a step', async ({ admin, leader, api }) => {
     name: 'orders',
     ...pasted(ORDERS.map((raw) => ({ _raw: raw }))),
   });
+  await api.put(`/api/areas/shared/samples/refunds-sample${ON}`, {
+    id: 'refunds-sample',
+    name: 'refunds',
+    ...pasted([{ _raw: '{"coupon":"A"}' }]),
+  });
 
   await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
   const grid = admin.getByRole('table');
@@ -3157,6 +3162,33 @@ test('◎ pauses the records after a step', async ({ admin, leader, api }) => {
   await expect(lock).toHaveAccessibleDescription(
     'Resume to lock: a test checks the pipeline’s output.',
   );
+
+  // Paused records follow an edit to a step that has run.
+  const drop = admin.locator('#step-no-coupon');
+  await drop.getByRole('button', { name: /^Drop/ }).click();
+  await drop.getByRole('button', { name: 'Pause the records after this step' }).click();
+  await expect(paused).toHaveText(/◉ After step 2 · DROP/);
+  await expect(dropped).toHaveClass(/dropped/);
+  const condition = drop.getByRole('textbox', { name: 'drop when this is true' });
+  await condition.fill('coupon != null');
+  await expect(dropped).not.toHaveClass(/dropped/);
+  await condition.fill('coupon == null');
+  await expect(dropped).toHaveClass(/dropped/);
+  // Choosing another sample puts the old one's records away before the new one runs.
+  const recompute = admin.getByRole('switch', { name: 'recompute as I type' });
+  const choose = async (sample: string) => {
+    await admin.getByRole('button', { name: 'Choose a sample' }).click();
+    await admin
+      .getByRole('listbox', { name: 'Samples' })
+      .getByRole('option', { name: new RegExp(`^${sample}\\b`) })
+      .click();
+  };
+  await recompute.click();
+  await choose('refunds');
+  await expect(dropped).toBeHidden();
+  await recompute.click();
+  await choose('orders');
+  await expect(dropped).toHaveClass(/dropped/);
 
   await paused.getByRole('button', { name: 'Show the whole pipeline' }).click();
   await expect(paused).toBeHidden();
