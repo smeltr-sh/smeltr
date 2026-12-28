@@ -689,8 +689,11 @@ pub(crate) fn deploy(
             .with_threads(thread_limit);
             let stop = Arc::new(Stop::default());
             let handle = crate::sync::spawn(format!("smeltr-{thread_id}"), {
-                let stop = stop.clone();
-                move || run_transform_loop(transform, stop)
+                let (stop, regex_caches) = (stop.clone(), deployment.regex.others.clone());
+                move || {
+                    crate::regex_cache::charge_this_thread_to(&regex_caches);
+                    run_transform_loop(transform, stop)
+                }
             });
             match handle {
                 Ok(h) => deployment.pool.push(PoolHandle {
@@ -898,7 +901,7 @@ mod tests {
             memory_warning: None,
             banks: (MemoryBank::new(0), MemoryBank::new(0)),
             maintenance: MemoryBank::new(0).open(0),
-            regex: memory::RegexMemory::open(&[], 0, 0, 0),
+            regex: memory::RegexMemory::open(&Default::default(), 0, 0, 0),
             registry: registry.clone(),
         });
 
@@ -1261,6 +1264,34 @@ mod tests {
         spec.commit = commit(&spec.repo_dir, "a regex table looked up in a loop");
         let (most, compiled) = deploy(&spec);
         assert!(most > compiled, "a lookup in a loop has a table too");
+    }
+
+    /// What the transform threads' caches use is in the memory the regexes use now, whatever step filled them.
+    #[test]
+    fn a_deployment_reports_the_caches_its_transform_threads_fill() {
+        let port = free_loopback().port();
+        let source = format!(
+            r#"{{"id":"m","type":"socketReceiver","framing":"syslog","transport":"udp","port":{port},"allowFrom":["127.0.0.1"]}}"#
+        );
+        let route = r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#;
+        let mut spec = unanswered("regex-caches", &format!("[{source}]"), route);
+        let step = serde_json::json!({"id": "c", "type": "code", "body": r"x = test(_raw, /\w+ user\d+ .*from/);"});
+        let pipeline = serde_json::json!({"id": "p", "name": "p", "steps": [step]});
+        write(&spec.repo_dir, "groups/west/pipelines/p.json", &pipeline.to_string());
+        spec.commit = commit(&spec.repo_dir, "a regex");
+
+        let deployment = crate::worker::supervisor::start_deployment(&spec, &child::Runtime::default()).unwrap();
+        let compiled = deployment.regex.held();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        eventually("no cache was counted", &|| {
+            // A datagram sent before the source is open is lost.
+            let _ = sender.send_to(
+                b"<34>Oct 11 22:14:15 web login of user7 from 10.0.0.1",
+                ("127.0.0.1", port),
+            );
+            deployment.regex.held() > compiled
+        });
+        stop_deployment(deployment);
     }
 
     /// Memory is set aside for every regex a pipeline runs, whatever runs it, and for each thread's caches.

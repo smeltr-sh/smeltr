@@ -142,7 +142,7 @@ fn pattern(src: &str, case_insensitive: bool) -> CompiledPattern {
         .case_insensitive(case_insensitive)
         .build()
         .unwrap();
-    CompiledPattern { regex }
+    CompiledPattern::new(regex)
 }
 
 fn read_bools(c: &Column) -> Vec<Option<bool>> {

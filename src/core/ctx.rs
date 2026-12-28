@@ -6,13 +6,11 @@ use crate::core::error::{ErrorSink, Exception, ExceptionKind};
 use crate::core::id::{ById, FunctionId, PatternId, SlotId};
 use crate::core::tally::FieldTally;
 use crate::core::time::DateTime;
+use crate::regex_cache::CachedRegex;
 
 /// One regex literal, compiled once at plan-compile time. Whether a replacement takes the first match or every one
 /// is the function called -- `replaceFirst` or `replaceAll` -- not a flag on the pattern.
-#[derive(Debug, Clone)]
-pub struct CompiledPattern {
-    pub regex: regex::Regex,
-}
+pub type CompiledPattern = CachedRegex<regex::Regex>;
 
 /// No patterns: what a context holds until `plan::exec` sets the plan's or a route sets its own.
 static NO_PATTERNS: ById<PatternId, CompiledPattern> = ById::new();

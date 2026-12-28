@@ -15,6 +15,7 @@ use super::stdfuncs::Field;
 use super::webops::{ObjectBuilder, Value};
 use crate::core::column::{Column, DataType};
 use crate::core::ctx::Ctx;
+use crate::regex_cache::{CachedRegex, captures_bytes};
 
 const REGEXES: &str = include_str!("useragent/regexes.yaml");
 
@@ -100,9 +101,9 @@ pub(crate) fn rules() -> &'static Rules {
 }
 
 pub(crate) struct Rules {
-    agents: Vec<Rule>,
-    systems: Vec<Rule>,
-    devices: Vec<Rule>,
+    agents: RuleList,
+    systems: RuleList,
+    devices: RuleList,
 }
 
 impl Rules {
@@ -183,10 +184,12 @@ impl Rules {
     }
 }
 
-struct Rule {
-    regex: Regex,
-    /// The name's replacement, then the four version parts'. `None` takes the capture group of that place.
-    replacements: [Option<String>; 5],
+/// One list of rules, in its order.
+struct RuleList {
+    regexes: CachedRegex<Vec<Regex>>,
+    /// For each regex, the name's replacement, then the four version parts'. `None` takes the capture group of that
+    /// place.
+    replacements: Vec<[Option<String>; 5]>,
 }
 
 /// What a rule read: the name, and the version's four parts.
@@ -213,32 +216,38 @@ impl Match {
 }
 
 /// Compiles `entries` into one list of rules, in their order.
-fn compile(entries: Vec<HashMap<&str, String>>, keys: [&'static str; 5]) -> Vec<Rule> {
+fn compile(entries: Vec<HashMap<&str, String>>, keys: [&'static str; 5]) -> RuleList {
     // A regex holds one copy of a repeated part for each time the part may repeat, so a limit in the hundreds makes a
     // rule many times larger and slower. Lifting the limit also lets a rule find a name that lies further into a header
     // than the limit.
     let limit = Regex::new(r"\{([01]),\d{3}\}").expect("a valid pattern");
-    entries
+    let (regexes, replacements) = entries
         .into_iter()
         .map(|e| {
             let source = limit.replace_all(&e["regex"], "{$1,}");
             let flags = e.get("regex_flag").map_or(String::new(), |f| format!("(?{f})"));
-            Rule {
-                regex: Regex::new(&format!("{flags}{source}")).unwrap_or_else(|err| panic!("regexes.yaml: {err}")),
-                replacements: keys.map(|k| e.get(k).cloned()),
-            }
+            let regex = Regex::new(&format!("{flags}{source}")).unwrap_or_else(|err| panic!("regexes.yaml: {err}"));
+            (regex, keys.map(|k| e.get(k).cloned()))
         })
-        .collect()
+        .unzip();
+    RuleList {
+        regexes: CachedRegex::new(regexes),
+        replacements,
+    }
 }
 
 /// What the first of `rules` that matches `text` reads from it. `None` when no rule matches.
-fn first(rules: &[Rule], text: &str) -> Option<Match> {
-    let rule = rules.iter().find(|rule| rule.regex.is_match(text))?;
-    let caps = rule.regex.captures(text)?;
+fn first(rules: &RuleList, text: &str) -> Option<Match> {
+    let (rule, caps) = rules.regexes.matching(|regexes| {
+        let rule = regexes.iter().position(|regex| regex.is_match(text));
+        let found = rule.and_then(|rule| Some((rule, regexes[rule].captures(text)?)));
+        let allocated = found.as_ref().map_or(0, |(_, caps)| captures_bytes(caps));
+        (found, allocated)
+    })?;
     let group = |n: usize| caps.get(n).map(|m| m.as_str()).filter(|s| !s.is_empty());
     // A replacement names a group as `$1`; the place's own group fills in where it has none.
     let fill = |place: usize| -> Option<String> {
-        let out = match &rule.replacements[place] {
+        let out = match &rules.replacements[rule][place] {
             Some(r) => substitute(r, &group),
             None => group(place + 1)?.to_string(),
         };
