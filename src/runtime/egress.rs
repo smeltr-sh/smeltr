@@ -271,8 +271,8 @@ impl Queue {
     }
 
     /// What `rows` hold of the queue's account: their bytes, and what sending them holds beside them.
-    fn charged(&self, rows: &[OwnedRecord], bytes: usize) -> usize {
-        bytes + (self.opened.get().and_then(|o| o.sending.as_ref())).map_or(0, |cost| cost(rows))
+    fn charged(&self, rows: &[OwnedRecord]) -> usize {
+        crate::io::held_bytes(rows) + (self.opened.get().and_then(|o| o.sending.as_ref())).map_or(0, |cost| cost(rows))
     }
 
     /// Whether the destination has failed or throttled, and taken no records, for its stall threshold.
@@ -284,7 +284,7 @@ impl Queue {
     /// is none: the destination has not opened, the pacing budget is full, or the account has no room. An empty queue
     /// passes the budget: a delivery unit larger than it goes in alone, and the budget stops a second joining it. A
     /// closed queue needs no room: it gives an empty grant, so the hand-over reaches the refusal that says so.
-    /// `TooLarge` is a delivery unit its account could never hold, in the bytes of its rows.
+    /// `TooLarge` means the delivery unit can never fit in its account.
     ///
     /// While the destination is down, the queue's reserve is its budget.
     fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
@@ -292,16 +292,12 @@ impl Queue {
         if self.opened.get().is_none() {
             return Ok((self.phase() == Phase::Closed).then(|| account.grant()));
         }
-        let bytes = crate::io::held_bytes(rows);
-        let charged = self.charged(rows, bytes);
-        // The most bytes of rows like these that `of` bytes of the account can hold: no more than `of`, since rows
-        // charge at least their bytes.
-        let in_rows = |of: usize| (of as u128 * bytes as u128 / charged.max(1) as u128) as usize;
+        let charged = self.charged(rows);
         let largest = account.largest();
         if charged > largest {
             return Err(TooLarge {
-                bytes,
-                most: in_rows(largest),
+                bytes: charged,
+                most: largest,
             });
         }
         // The lock is held while it looks and takes, so threads taking at once each see what the others took. What the
@@ -319,10 +315,7 @@ impl Queue {
         let over = held > 0 && held + charged > budget;
         let taken = match over {
             true => Ok(None),
-            false => account.try_take(charged).map_err(|e| TooLarge {
-                bytes,
-                most: in_rows(e.most),
-            }),
+            false => account.try_take(charged),
         };
         if matches!(taken, Ok(None)) {
             self.denied.store(true, Ordering::Relaxed);
@@ -364,9 +357,7 @@ impl Queue {
     /// Every lane waiting for room is woken, since a lane parked on another queue of the same bank may be waiting on
     /// these bytes too.
     fn release(&self, delivery_unit: &mut DeliveryUnit, keep: &[OwnedRecord]) {
-        let kept = self
-            .charged(keep, crate::io::held_bytes(keep))
-            .min(delivery_unit.grant.bytes());
+        let kept = self.charged(keep).min(delivery_unit.grant.bytes());
         // The kept bytes take the reserve first, so rows kept for a long time borrow no more than they must.
         delivery_unit.grant = delivery_unit.grant.split(kept);
         self.wake_for_room();
@@ -1584,7 +1575,7 @@ mod tests {
 
     /// What sending a delivery unit holds is taken with its rows, in its one grant: so a delivery unit is queued only
     /// with room for its own sending, and one whose rows and sending its account could never hold together is too
-    /// large, in the bytes of its rows.
+    /// large.
     #[test]
     fn a_delivery_unit_takes_what_its_sending_holds_with_its_rows() {
         let bank = bank(4 + 1);
@@ -1593,8 +1584,8 @@ mod tests {
         assert_eq!(
             queue.try_take(&rows(3)).map(|g| g.is_some()),
             Err(TooLarge {
-                bytes: 3 * ROW,
-                most: 5 * ROW / 2
+                bytes: 6 * ROW,
+                most: 5 * ROW
             }),
             "its 3 rows and the 3 that sending them holds are more than the account's 5"
         );
