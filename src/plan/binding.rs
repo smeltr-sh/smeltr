@@ -167,7 +167,7 @@ fn spread<'e>(
         Part::Object(over) => draft.lay(over, syms, res),
         Part::Leaf(over) => match over.ty(syms, res)? {
             DataType::Variant => {
-                draft.lay_keys(over, &[], syms);
+                draft.lay_keys(over, &[]);
                 Ok(())
             }
             // Nothing to lay.
@@ -247,7 +247,7 @@ impl<'e> Draft<'e> {
                 (Some(Part::Object(mut beneath)), Part::Leaf(top)) => {
                     match top.ty(syms, res)? {
                         DataType::Null => {}
-                        DataType::Variant | DataType::Struct(..) => beneath.lay_keys(top, &[], syms),
+                        DataType::Variant | DataType::Struct(..) => beneath.lay_keys(top, &[]),
                         t => return Err(unmet(&key, &t.spell(), "an object")),
                     }
                     Part::Object(beneath)
@@ -282,7 +282,7 @@ impl<'e> Draft<'e> {
         // The unclaimed fields laid over may hold a key that this object has as a field. On the rows that have it,
         // that key replaces the field.
         for keys in over.unclaimed {
-            self.lay_keys(keys, &named, syms);
+            self.lay_keys(keys, &named);
         }
         Ok(())
     }
@@ -303,12 +303,11 @@ impl<'e> Draft<'e> {
 
     /// Lay `value`, a variant, over this object: each field takes the value's key of its name on the rows the value
     /// holds one, and the value's keys are laid over the unclaimed fields. A key in `named` is not taken from the
-    /// value, and neither is one the runtime fills in the record, such as `_raw`: the data never replaces it.
-    fn lay_keys(&mut self, value: Source<'e>, named: &[String], syms: &SymbolTable) {
+    /// value.
+    fn lay_keys(&mut self, value: Source<'e>, named: &[String]) {
         for (key, part) in &mut self.fields {
-            let filled = matches!(part, Part::Leaf(Source::Slot(slot)) if syms.runtime_fills(key, *slot));
-            if !filled && !tree::is_destination(key) && !named.contains(key) {
-                part.lay(Source::Member(Box::new(value.clone()), key.clone()), syms);
+            if !tree::is_destination(key) && !named.contains(key) {
+                part.lay(Source::Member(Box::new(value.clone()), key.clone()));
             }
         }
         self.unclaimed.push(value);
@@ -317,13 +316,13 @@ impl<'e> Draft<'e> {
 
 impl<'e> Part<'e> {
     /// Lay `value`, a variant, over this part: a leaf takes it where it holds a value, and an object its keys.
-    fn lay(&mut self, value: Source<'e>, syms: &SymbolTable) {
+    fn lay(&mut self, value: Source<'e>) {
         match self {
             Part::Leaf(beneath) => {
                 let under = std::mem::replace(beneath, Source::Slot(crate::core::batch::SLOT_LIVE));
                 *beneath = Source::Over(Box::new(value), Box::new(under));
             }
-            Part::Object(draft) => draft.lay_keys(value, &[], syms),
+            Part::Object(draft) => draft.lay_keys(value, &[]),
         }
     }
 }

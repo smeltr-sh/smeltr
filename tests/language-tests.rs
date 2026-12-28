@@ -751,14 +751,20 @@ cases! {
         ["{}"], Rows(&[(r#"{"x": {"a": 1}}"#, None)]);
     a_merge_keeps_a_closed_object_under_the_record_closed: r#"x: {a: i64} = {a: 1}; Object.assign($, {x: {b: 2}});"#,
         ["{}"], Rows(&[(r#"{"x": {"a": 1}}"#, None)]);
-    a_key_in_the_data_never_replaces_what_the_source_gave: r#"Object.assign($, json(_raw)); $ = {kept: _raw != "x"};"#,
-        [r#"{"_raw": "x"}"#], Rows(&[(r#"{"kept": true}"#, None)]);
-    a_key_of_a_variant_never_replaces_what_the_source_gave:
-        r#"Object.assign($, json(_raw)); Object.assign($, v); $ = {kept: _raw != "x"};"#,
-        [r#"{"v": {"_raw": "x"}}"#], Rows(&[(r#"{"kept": true}"#, None)]);
-    a_merge_that_names_what_the_source_gave_writes_it:
-        r#"Object.assign($, {_raw: "x"}); $ = {written: _raw};"#,
-        ["{}"], Rows(&[(r#"{"written": "x"}"#, None)]);
+    a_merge_writes_raw_as_any_other_field:
+        r#"let d = json(_raw); Object.assign($, json(_raw)); a = _raw;
+           _raw = null; Object.assign($, d); b = _raw;
+           _raw = null; Object.assign($, d.v); $ = {a, b, c: _raw};"#,
+        [r#"{"_raw": "x", "v": {"_raw": "y"}}"#, r#"{"v": {"_raw": "y"}}"#],
+        Rows(&[(r#"{"a": "x", "b": "x", "c": "y"}"#, None),
+               (r#"{"a": "{\"v\": {\"_raw\": \"y\"}}", "c": "y"}"#, None)]);
+    a_merge_writes_a_key_over_a_null_field:
+        r#"Object.assign($, json(_raw)); s: str = $.s; x = null; Object.assign($, json(s)); delete(s);"#,
+        [r#"{"s": "{\"x\": 5}"}"#], Rows(&[(r#"{"x": 5}"#, None)]);
+    a_merge_writes_a_field_that_a_local_hides:
+        r#"host = "a"; let host = "b"; Object.assign($, json(_raw)); seen = host;"#,
+        [r#"{"host": "h"}"#, r#"{"q": 5}"#],
+        Rows(&[(r#"{"host": "h", "seen": "b"}"#, None), (r#"{"host": "a", "q": 5, "seen": "b"}"#, None)]);
     a_parse_adds_its_fields_to_an_object_made_in_a_loop:
         r#"t = ""; for (let c of ["7", "8"]) { let r = {}; Object.assign(r, csv(c, ["n"])); t = t + r.n; }"#,
         ["{}"], Rows(&[(r#"{"t": "78"}"#, None)]);

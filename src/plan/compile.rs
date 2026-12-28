@@ -2271,8 +2271,9 @@ impl Compiler<'_> {
     fn assign_object(&mut self, target: &str, writes: Vec<(Place, Resolved)>, here: Here) {
         let Here { guard, id } = here;
         let blended = guard.is_some() || self.in_loop();
-        // A local and a field of the record cannot share a name.
-        let local = (writes.iter()).find(|(p, _)| target.is_empty() && self.syms.names_a_local(p.name()));
+        // The record takes no new field with a local's name. One it has already may be hidden by the local.
+        let taken = |name: &str| self.syms.names_a_local(name) && self.syms.node(tree::head(name)).is_none();
+        let local = (writes.iter()).find(|(p, _)| target.is_empty() && taken(p.name()));
         if let Some((p, _)) = local {
             let local = tree::head(p.name());
             return self.err(
@@ -3318,12 +3319,7 @@ impl Compiler<'_> {
         };
         if let (true, DataType::Struct(fields, open)) = (target.is_empty(), &mut ty) {
             *open = true;
-            let filled = |name: &str| {
-                self.syms
-                    .lookup(name)
-                    .is_some_and(|slot| self.syms.runtime_fills(name, slot))
-            };
-            fields.retain(|(name, ty)| *ty != DataType::Null && !filled(name));
+            fields.retain(|(_, ty)| *ty != DataType::Null);
         }
         vec![field(target.to_string(), ty)]
     }

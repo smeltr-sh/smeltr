@@ -215,13 +215,6 @@ impl SymbolTable {
         t
     }
 
-    /// Whether `slot` is the record's field `name`, and the runtime fills that field before the pipeline runs, as it does
-    /// `_raw`.
-    pub(crate) fn runtime_fills(&self, name: &str, slot: SlotId) -> bool {
-        let mut filled = (self.origins.iter()).take_while(|o| o.origin == Origin::Ingest);
-        self.lookup(name) == Some(slot) && filled.any(|o| o.name == name)
-    }
-
     /// Whether a merge leaves `place` out: it is new, under an object that is closed. The record is open.
     pub(crate) fn is_closed_to(&self, place: &Place) -> bool {
         let closed = |name: &str| !name.is_empty() && self.object(name).is_some_and(|o| o.unclaimed.is_none());
@@ -1537,7 +1530,7 @@ pub(crate) fn source_ir(
         Source::Over(top, beneath) => {
             let (mut laid, mut held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
             match (&**top, &**beneath) {
-                (Source::Member(..), _) => laid = coerce_ir(laid, &held.ty, span)?,
+                (Source::Member(..), _) if held.ty != DataType::Null => laid = coerce_ir(laid, &held.ty, span)?,
                 (_, Source::Member(..)) if laid.ty != DataType::Null && !may_be_object(&laid) => {
                     held = coerce_ir(held, &laid.ty, span)?;
                 }

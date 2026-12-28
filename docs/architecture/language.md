@@ -583,11 +583,11 @@ or held as a value alike, and `o.key = 5` rebinds one of its leaves. A key the
 literal names twice is a compile error. A write under an object keeps the rest
 of it: `a.b.c = v` keeps the rest of `a.b`. Where `a.b` is still a key of `a`'s
 unclaimed fields, the write makes `a.b` an object whose unclaimed fields are
-that key's other keys; on a record where the key holds no object, the write replaces it. Under a guard
-it does so only on the records the guard takes: a record the guard leaves keeps the
-key's value, object or not. A write under a variant or a scalar is a compile
-error: convert the variant to an object first, `q: {...} = q`. A name that holds `null` gives way to the
-object.
+that key's other keys; on a record where the key holds no object, the write
+replaces it. Under a guard it does so only on the records the guard takes: a
+record the guard leaves keeps the key's value, object or not. A write under a
+variant or a scalar is a compile error: convert the variant to an object first,
+`q: {...} = q`. A name that holds `null` gives way to the object.
 
 `Object.assign(p, a)` writes each key of `a` that is not null into `p`, as
 `p.key = value` would. Where both hold an object under a key, it does the same
@@ -597,8 +597,7 @@ with that object's keys. `{...p, ...a}` makes a new object by the same rule.
   where that value is null keeps the key's own value, converted to that type.
 - A value that does not fit its field's type is a compile error. So is a scalar
   or an array written over an object, or an object written over a scalar or an
-  array.
-  `n: i64 = …` gives `n` a new type.
+  array. `n: i64 = …` gives `n` a new type.
 - A variant, such as what `json` returns, writes the keys its value has on each
   record, each converted to its field's type. A key that does not convert raises
   an exception, and the field keeps its value. The variant writes nothing where
