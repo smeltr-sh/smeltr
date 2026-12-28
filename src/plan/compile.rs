@@ -2253,7 +2253,7 @@ impl Compiler<'_> {
         // A closed object keeps only its fields.
         let mut writes = self.split_objects(writes, here);
         writes.retain(|(place, _)| !self.syms.is_closed_to(place));
-        // The author names no key of a parse, so a key that nothing reads is no mistake to warn of.
+        // The author names no key of a merged parse or name, so a key that nothing reads is no mistake to warn of.
         if self.syms.node(OBJECT_TEMP).is_some() {
             writes = self.staged(writes, here);
         }

@@ -600,8 +600,11 @@ with that object's keys. `{...p, ...a}` makes a new object by the same rule.
   array. `n: i64 = …` gives `n` a new type.
 - A variant, such as what `json` returns, writes the keys its value has on each
   record, each converted to its field's type. A key that does not convert raises
-  an exception, and the field keeps its value. The variant writes nothing where
-  its value is no object.
+  an exception, and the field keeps its value. A value that is no object, where
+  `p` has an object, does the same. An object that is open or has a `#text`
+  field takes text as its `#text` instead. In a merged literal, such as
+  `{user: v.user}` or `{...p, ...v}`, a value that is no object, where `p` has
+  an object, writes nothing and raises no exception.
 - A spread of anything but an object or a variant is a compile error.
 
 A key written in a literal, `{...p, k: v}`, replaces whatever `p` has under `k`,
