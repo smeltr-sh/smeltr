@@ -260,7 +260,7 @@ async fn completions(
     let (req, given) = body.opened(&state, &access, &actor).map_err(Refusal::conflict)?;
     let branch = q.name().to_string();
     let data_dir = crate::startup_config::leader_data_dir();
-    blocking(move || completions_on(&data_dir, &branch, &area, req, given).map(Envelope::ok)).await
+    blocking(move || completions_on(&data_dir, &branch, &area, &access, req, given).map(Envelope::ok)).await
 }
 
 /// The completions `req` asks for, over its config on `branch` and the columns of `given`, or of its sample if there is
@@ -270,13 +270,13 @@ fn completions_on(
     data_dir: &std::path::Path,
     branch: &str,
     scope: &str,
+    access: &Access,
     mut req: CompletionsRequest,
     given: Option<config_file::SampleDto>,
 ) -> Result<Completions, Refusal> {
     let (reading, declared_at) = as_it_runs_on(data_dir, branch, scope, &mut req.config)?;
-    let sample = sample_to_run(&reading, given, req.sample.as_deref())?;
-    let columns = sample.map(|s| s.table.columns).unwrap_or_default();
-    engine::completions(&req, &declared_at, &columns)
+    let tables = tables_to_run(&reading, access, given, req.sample.as_deref(), req.pipeline.as_deref())?;
+    engine::completions(&req, &declared_at, &tables)
 }
 
 /// The sample a preview runs: `given` if there is one, else the sample `id` names on the branch `reading` reads, else
@@ -294,6 +294,32 @@ fn sample_to_run(
         },
         (None, None) => Ok(None),
     }
+}
+
+/// The tables `pipeline` is checked over, at least one: its sample ([`sample_to_run`]), or with none chosen, a capture
+/// with no records of each of its sources. A pipeline that no route runs has no source, so it is checked over a
+/// capture with no columns.
+fn tables_to_run(
+    reading: &api::config::Reading,
+    access: &Access,
+    given: Option<config_file::SampleDto>,
+    sample: Option<&str>,
+    pipeline: Option<&str>,
+) -> Result<Vec<CaptureBatch>, Refusal> {
+    if let Some(sample) = sample_to_run(reading, given, sample)? {
+        return Ok(vec![sample.table]);
+    }
+    let object = config_file::Object::new(config_file::Kind::Pipeline, pipeline.unwrap_or_default());
+    let mut sources = api::connections::connections_of(reading, access, &object)?.source_columns;
+    if sources.is_empty() {
+        sources.push(Vec::new());
+    }
+    Ok((sources.into_iter())
+        .map(|columns| CaptureBatch {
+            columns,
+            rows: Vec::new(),
+        })
+        .collect())
 }
 
 /// The records of a captured sample, for `/api/preview/onboard`.
@@ -390,19 +416,8 @@ fn preview_on(
         .filter(|_| given.is_none())
         .and_then(|id| config_file::read_test(&mut reading.files(), id).ok().flatten())
         .filter(|test| Some(&test.sample) == req.sample.as_ref() && test.pipeline == req.pipeline);
-    let tables = match sample_to_run(&reading, given, req.sample.as_deref()) {
-        Ok(Some(sample)) => vec![sample.table],
-        Ok(None) => {
-            let pipeline = req.pipeline.as_deref().unwrap_or_default();
-            let object = config_file::Object::new(config_file::Kind::Pipeline, pipeline);
-            let sources = api::connections::connections_of(&reading, access, &object)?.source_columns;
-            (sources.into_iter())
-                .map(|columns| CaptureBatch {
-                    columns,
-                    rows: Vec::new(),
-                })
-                .collect()
-        }
+    let tables = match tables_to_run(&reading, access, given, req.sample.as_deref(), req.pipeline.as_deref()) {
+        Ok(tables) => tables,
         Err(refusal) => {
             let errors = vec![ApiError::new(refusal.message())];
             return Ok(Preview::failed("sample", errors, vec![]));
@@ -410,12 +425,11 @@ fn preview_on(
     };
     with_branch_schemas(&mut req.config, &reading);
     let declared_at = merge_shared_into(&mut req, &reading);
-    let over = |table: &CaptureBatch| run_preview(req.clone(), declared_at.clone(), table);
-    // An error shows only if the pipeline fits none of its sources. A pipeline that no route runs has no source, so
-    // it is checked over `_raw` alone.
-    Ok((tables.iter().map(over))
+    let previews = (tables.iter()).map(|table| run_preview(req.clone(), declared_at.clone(), table));
+    // An error shows only if the pipeline fits none of its sources.
+    Ok(previews
         .min_by_key(|preview| preview.errors.len())
-        .unwrap_or_else(|| over(&CaptureBatch::default())))
+        .expect("`tables_to_run` returns a table"))
 }
 
 /// A schema imported by a pipeline: `pipeline` of `config` run over the records of `text`, an uploaded file, on
@@ -1523,6 +1537,10 @@ mod tests {
         let data = std::env::temp_dir().join(format!("smeltr-completions-shared-{}", std::process::id()));
         let mut group = audit_calling_shared();
         (group.pipelines[0].steps).push(eval_step("last", "copied", "country"));
+        group.routes = serde_json::from_value(serde_json::json!([
+            {"id": "r", "source": "orders", "pipeline": "audit", "deliver": []}
+        ]))
+        .unwrap();
         let config = serde_json::to_string(&group).unwrap();
         let mut sample = config_file::SampleDto {
             id: "s".to_string(),
@@ -1541,8 +1559,8 @@ mod tests {
                 dot: text.len() - 1,
                 at: engine::DotAt::Step("last".to_string()),
             };
-            let answer =
-                super::completions_on(&data, "work", "west", asked, given).map(|c| serde_json::json!(c)["ty"].clone());
+            let answer = super::completions_on(&data, "work", "west", &Access::Administrator, asked, given)
+                .map(|c| serde_json::json!(c)["ty"].clone());
             answer.map_err(|refusal| refusal.message())
         };
         assert_eq!(
@@ -1555,6 +1573,12 @@ mod tests {
             Ok("variant".into()),
             "a shared table holds it"
         );
+        assert_eq!(
+            ask("__source.topic.", None, None),
+            Ok("str".into()),
+            "with no sample, its source gives it"
+        );
+        assert_eq!(ask("__source.topic.", Some("s"), None), Ok(serde_json::Value::Null));
         assert_eq!(ask("attempt.", Some("s"), None), Ok(serde_json::Value::Null));
 
         // The records of a capture stand in for the branch's sample.

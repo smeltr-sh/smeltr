@@ -7,7 +7,7 @@ use crate::leader::api;
 use crate::leader::api::config::BAD_NAME;
 use crate::leader::api::map::{group_bundles, visible_groups};
 use crate::leader::api::route_list::{Methods, Routes, refusing};
-use crate::leader::connections::{ObjectConnections, of};
+use crate::leader::connections::{self, ObjectConnections};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::{AppState, blocking};
 
@@ -93,7 +93,7 @@ pub(crate) fn connections_of(
         Some(group) => vec![group.to_string()],
         None => visible_groups(&shared, access)?,
     };
-    Ok(of(&shared.raw(), &group_bundles(&shared, groups)?, object))
+    Ok(connections::of(&shared.raw(), &group_bundles(&shared, groups)?, object))
 }
 
 // -- pipeline callers -------------------------------------------------------
