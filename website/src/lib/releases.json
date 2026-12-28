@@ -278,6 +278,10 @@
           {
             "text": "Lookup steps now match large `regex` tables faster. In our tests with 1,000 patterns that contain `.*`, a pipeline with such a table ran 3 to 10 times faster. Each large table can use more memory for this. In our tests, a table of 3,000 patterns used up to 27 MB for each of a worker's transform threads, where it used 2 MB before.",
             "prs": [2162]
+          },
+          {
+            "text": "Parser steps that use Grok now run up to twice as fast in our tests, and use more memory.",
+            "prs": [2184]
           }
         ]
       },
