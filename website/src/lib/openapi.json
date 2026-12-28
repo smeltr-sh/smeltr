@@ -40422,6 +40422,10 @@
                       "null"
                     ]
                   },
+                  "original": {
+                    "default": false,
+                    "type": "boolean"
+                  },
                   "raw": {
                     "default": false,
                     "type": "boolean"
@@ -40545,7 +40549,7 @@
         ],
         "summary": "Capture live records from a source or a destination",
         "x-smeltr-access": "Viewer in at least one area",
-        "x-smeltr-body": "{\n  \"deadlineSecs\"?: integer,\n  \"destination\"?: string,\n  \"filter\"?: string,\n  \"group\": string,\n  \"maxBytes\"?: integer,\n  \"maxMatches\"?: integer,\n  \"raw\"?: boolean = false,\n  \"source\"?: Source,\n  \"start\"?: StartPosition\n}",
+        "x-smeltr-body": "{\n  \"deadlineSecs\"?: integer,\n  \"destination\"?: string,\n  \"filter\"?: string,\n  \"group\": string,\n  \"maxBytes\"?: integer,\n  \"maxMatches\"?: integer,\n  \"original\"?: boolean = false,\n  \"raw\"?: boolean = false,\n  \"source\"?: Source,\n  \"start\"?: StartPosition\n}",
         "x-smeltr-query": null
       }
     },
