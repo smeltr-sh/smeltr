@@ -3,9 +3,8 @@
 //! string and array and is thrown away after one read. A value the sink copies is encoded straight into its bytes
 //! (`core::variant`).
 //!
-//! `_raw` is untrusted input. Nothing here panics on it: every path returns `Result`/`bool`, nesting is bounded by
-//! `MAX_DEPTH`, and string content is validated as UTF-8. The tests differential-test this scanner against `serde_json`
-//! (a dev-dependency).
+//! `_raw` is untrusted input. Nothing here panics on it: every path returns `Result`/`bool`, and nesting is
+//! bounded by `MAX_DEPTH`. The tests differential-test this scanner against `serde_json` (a dev-dependency).
 //!
 //! The scanner reads what log systems write beyond RFC 8259 and `serde_json`: a trailing comma before `}` or `]`, raw
 //! control bytes in a string, `\xHH` escapes (nginx, Apache), a surrogate escape without its partner, and `NaN` and
@@ -82,7 +81,7 @@ pub fn parse_object<'d>(text: &'d str, scratch: &mut Scratch<'d>, sink: &mut imp
 
 struct Scanner<'a> {
     b: &'a [u8],
-    /// `b`, validated once.
+    /// `b`, as text.
     t: &'a str,
     i: usize,
     lost: Lost,
@@ -690,8 +689,8 @@ pub(crate) enum Next<'d> {
 }
 
 impl<'d> Reader<'d> {
-    /// `bytes`, at their first value. `Malformed` where they are not UTF-8: one check of the whole document, as
-    /// `parse_object` makes.
+    /// `bytes`, at their first value. `Malformed` where they are not UTF-8, which is checked once for the whole
+    /// document.
     pub(crate) fn new(bytes: &'d [u8]) -> Result<Reader<'d>, Malformed> {
         Ok(Reader::of_str(
             simdutf8::basic::from_utf8(bytes).map_err(|_| Malformed)?,

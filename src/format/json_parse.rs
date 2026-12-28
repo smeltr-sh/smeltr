@@ -1,4 +1,4 @@
-//! A parse of `ParserKind::Json`: bytes in, columns out. Scanning is `json_scan`; the walk of the name tree is
+//! A parse of `ParserKind::Json`: text in, columns out. Scanning is `json_scan`; the walk of the name tree is
 //! `spread`.
 //!
 //! A key is one key unless the call splits keys at their dots. A declared name receives its value whole, an object or

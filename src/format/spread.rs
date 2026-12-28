@@ -841,7 +841,7 @@ pub(crate) trait Scanner {
 }
 
 /// Scan every row `taken` selects into `outputs` and the unclaimed fields of `objects`. A row that does not parse is
-/// marked on `input_slot`: a parse exception or, for a variant, a refused conversion.
+/// marked on `input_slot` with a parse exception.
 pub(crate) fn parse_batch<S: Scanner>(
     scanner: S,
     input_slot: SlotId,
