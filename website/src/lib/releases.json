@@ -482,6 +482,10 @@
           {
             "text": "A source with `afterCommit` set to `keep` that has read millions of objects or files can now start again after its worker restarts.",
             "prs": [2189]
+          },
+          {
+            "text": "A source no longer stays blocked until the next deploy when a destination refuses some records of a batch and fails to deliver others.",
+            "prs": [2190]
           }
         ]
       },
