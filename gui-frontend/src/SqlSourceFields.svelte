@@ -10,6 +10,7 @@
   import Button, { BUSY } from './Button.svelte';
   import { unreported } from './errors.svelte';
   import Field from './Field.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import InlineError from './InlineError.svelte';
   import Advanced from './Advanced.svelte';
   import SqlConnectionFields from './SqlConnectionFields.svelte';
@@ -351,14 +352,13 @@
                     ? 'Picked for you from the columns the query returned.'
                     : undefined}
                 >
-                  <select
+                  <PickOrNew
+                    mono
                     value={mode.position[0] ?? ''}
-                    onchange={(e) => setPosition(mode, shown, e.currentTarget.value)}
-                  >
-                    {#if mode.position[0] === undefined}<option value="">choose a column</option
-                      >{/if}
-                    {#each orderable as c (c.name)}<option value={c.name}>{c.name}</option>{/each}
-                  </select>
+                    choices={orderable.map((c) => c.name)}
+                    placeholder="choose a column"
+                    onpick={(name) => setPosition(mode, shown, name)}
+                  />
                 </Field>
                 {#if needsTie}
                   {@const tie = tieBreak(shown, mode.position[0])}
@@ -372,18 +372,14 @@
                       there. This is needed because {mode.position[0]} can repeat: it has no unique index.
                     {/snippet}
                     <span class="controls">
-                      <select
+                      <PickOrNew
+                        mono
                         value={mode.position[1] ?? ''}
-                        onchange={(e) =>
-                          (mode.position = [mode.position[0], e.currentTarget.value].filter(
-                            Boolean,
-                          ))}
-                      >
-                        <option value="">choose a column</option>
-                        {#each shown.filter((c) => c.name !== mode.position[0]) as c (c.name)}
-                          <option value={c.name}>{c.name}</option>
-                        {/each}
-                      </select>
+                        choices={shown.map((c) => c.name).filter((n) => n !== mode.position[0])}
+                        none="choose a column"
+                        onpick={(name) =>
+                          (mode.position = [mode.position[0], name].filter(Boolean))}
+                      />
                       {#if mode.position[1] === undefined && tie}
                         <button
                           type="button"
@@ -455,13 +451,13 @@
                 {@const mode = source.mode}
                 <Field field="mode.key" label="key">
                   {#snippet help()}Tells rows apart: a column no two rows share.{/snippet}
-                  <select
+                  <PickOrNew
+                    mono
                     value={mode.key[0] ?? ''}
-                    onchange={(e) => (mode.key = [e.currentTarget.value])}
-                  >
-                    {#if mode.key[0] === undefined}<option value="">choose a column</option>{/if}
-                    {#each shown as c (c.name)}<option value={c.name}>{c.name}</option>{/each}
-                  </select>
+                    choices={shown.map((c) => c.name)}
+                    placeholder="choose a column"
+                    onpick={(name) => (mode.key = [name])}
+                  />
                 </Field>
               {/if}
               <Field optional field="pollIntervalSecs" label="poll every (seconds)">

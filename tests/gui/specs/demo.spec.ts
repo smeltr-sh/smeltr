@@ -5,6 +5,7 @@ import { test, expect, type Page } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { REPO, startDemo, type Demo } from '../demo';
+import { pick } from '../pick';
 
 let demo: Demo;
 let base: string;
@@ -28,10 +29,11 @@ test('a visitor captures a sample, saves it on a branch and previews a pipeline 
   await page.getByRole('button', { name: 'Add sample' }).click();
   const dialog = page.locator('dialog[open]');
   await dialog.locator('button.tile', { hasText: 'Capture' }).click();
-  await dialog.getByRole('combobox', { name: 'Worker group', exact: true }).selectOption('network');
-  await dialog
-    .getByRole('combobox', { name: 'Capture target', exact: true })
-    .selectOption('panw-firewalls');
+  await pick(dialog.getByRole('combobox', { name: 'Worker group', exact: true }), 'network');
+  await pick(
+    dialog.getByRole('combobox', { name: 'Capture target', exact: true }),
+    'source:panw-firewalls',
+  );
   await dialog
     .getByRole('textbox', { name: 'Keep records where', exact: true })
     .fill('_raw.includes("TRAFFIC")');
@@ -85,13 +87,14 @@ test('a capture filter at a destination is completed and checked by the service'
   await page.getByRole('button', { name: 'Add sample' }).click();
   const dialog = page.locator('dialog[open]');
   await dialog.locator('button.tile', { hasText: 'Capture' }).click();
-  await dialog.getByRole('combobox', { name: 'Worker group', exact: true }).selectOption('network');
+  await pick(dialog.getByRole('combobox', { name: 'Worker group', exact: true }), 'network');
   const target = dialog.getByRole('combobox', { name: 'Capture target', exact: true });
-  const destination = await target
-    .locator('option[value^="destination:"]')
+  await target.click();
+  const destination = await page
+    .locator('[data-value^="destination:"]')
     .first()
-    .getAttribute('value');
-  await target.selectOption(destination!);
+    .getAttribute('data-value');
+  await pick(target, destination!);
   const filter = dialog.getByRole('textbox', { name: 'Keep records where', exact: true });
   await filter.click();
   await filter.pressSequentially('_raw.');

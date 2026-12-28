@@ -4,6 +4,7 @@
 // A fresh browser edits branch `work` in the `shared` scope, which is where `api` arranges things too.
 import { test, expect, goto } from '../fleet';
 import { pasted } from '../samples';
+import { pick } from '../pick';
 
 const ON = '?branch=work';
 const SHARED = '/api/areas/shared';
@@ -152,7 +153,7 @@ test('an export is imported, a taken id renamed and a secret matched to one here
   await goto(admin, leader, '#/build/pipelines');
   await admin.getByRole('button', { name: 'Import' }).click();
   const dialog = admin.getByRole('dialog', { name: /import pipeline/ });
-  await dialog.getByLabel('Import into').selectOption('Shared');
+  await pick(dialog.getByLabel('Import into'), { label: 'Shared' });
   await dialog.getByLabel('Export file').setInputFiles({
     name: 'firewall.zip',
     mimeType: 'application/zip',
@@ -173,7 +174,7 @@ test('an export is imported, a taken id renamed and a secret matched to one here
   );
   await common.getByLabel('Keep').selectOption('Both, rename imported');
   await common.getByLabel('New id').fill('common-fw');
-  await dialog.getByLabel('Match for FW_PASSWORD').selectOption('kafka-fw');
+  await pick(dialog.getByLabel('Match for FW_PASSWORD'), 'kafka-fw');
   await importButton.click();
   await expect(dialog).toBeHidden();
   await expect(admin.locator('.row', { hasText: 'Firewall' }).first()).toBeVisible();
@@ -204,7 +205,7 @@ test('only the ticked part of an export is imported, and leaving out what the re
   await goto(admin, leader, '#/build/pipelines');
   await admin.getByRole('button', { name: 'Import' }).click();
   const dialog = admin.getByRole('dialog', { name: /import pipeline/ });
-  await dialog.getByLabel('Import into').selectOption('Shared');
+  await pick(dialog.getByLabel('Import into'), { label: 'Shared' });
   await dialog.getByLabel('Export file').setInputFiles({
     name: 'firewall.zip',
     mimeType: 'application/zip',
@@ -225,7 +226,7 @@ test('only the ticked part of an export is imported, and leaving out what the re
   await api.delete(`${SHARED}/pipelines/firewall${ON}`);
   await api.delete(`${SHARED}/pipelines/common${ON}`);
   await admin.getByRole('button', { name: 'Import' }).click();
-  await dialog.getByLabel('Import into').selectOption('Shared');
+  await pick(dialog.getByLabel('Import into'), { label: 'Shared' });
   await dialog.getByLabel('Export file').setInputFiles({
     name: 'firewall.zip',
     mimeType: 'application/zip',

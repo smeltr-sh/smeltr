@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import SecretRefInput from './SecretRefInput.svelte';
-import type { SecretFormat } from './api';
+import type { SecretFormat, SecretRef } from './api';
 
 // happy-dom has no popovers; these empty stand-ins let the suggestion list open.
 HTMLElement.prototype.showPopover ??= function () {};
@@ -49,7 +49,11 @@ function shownChoices(): string[] {
   return [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent!.trim());
 }
 
-async function options(accepts: SecretFormat[], value?: string): Promise<string[]> {
+async function options(
+  accepts: SecretFormat[],
+  value?: SecretRef,
+  onchange: (v: SecretRef | undefined) => void = () => {},
+): Promise<string[]> {
   vi.stubGlobal(
     'fetch',
     vi.fn(
@@ -61,7 +65,7 @@ async function options(accepts: SecretFormat[], value?: string): Promise<string[
   );
   picker = mount(SecretRefInput, {
     target: document.body,
-    props: { value, accepts, onchange: () => {} },
+    props: { value, accepts, onchange },
   });
   await vi.waitFor(() => expect(shownChoices().length).toBeGreaterThan(2));
   await tick();
@@ -96,6 +100,14 @@ it('keeps the secret a field names', async () => {
     'HOST_VAR',
     'sftp-key',
   ]);
+});
+
+// Another branch may have stored a new value since the field was pointed at this one.
+it('moves a secret to its newest version when it is picked again', async () => {
+  const picked: unknown[] = [];
+  await options(['text'], { secret: 'token', version: 1 }, (v) => picked.push(v));
+  document.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')!.click();
+  expect(picked).toEqual([{ secret: 'token', version: 2 }]);
 });
 
 it('offers a new secret to an administrator alone', async () => {

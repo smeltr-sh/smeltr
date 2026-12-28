@@ -10,6 +10,7 @@
   import Button, { BUSY } from './Button.svelte';
   import Dialog from './Dialog.svelte';
   import Field from './Field.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import {
     PART_NAMES,
     SHARED_SCOPE,
@@ -167,13 +168,17 @@
 <Dialog {open} title="import pipeline" wide {oncancel}>
   <div class="body">
     <Field label="Import into" required>
-      <select bind:value={into} disabled={busy.on} onchange={list}>
-        <option value="" disabled>Choose</option>
-        <option value={SHARED_SCOPE}>Shared</option>
-        {#each groups as g (g.id)}
-          <option value={g.id}>Worker group {g.id}</option>
-        {/each}
-      </select>
+      <PickOrNew
+        value={into}
+        choices={[SHARED_SCOPE, ...groups.map((g) => g.id)]}
+        choiceLabel={(id) => (id === SHARED_SCOPE ? 'Shared' : `Worker group ${id}`)}
+        placeholder="Choose"
+        disabled={busy.on}
+        onpick={(id) => {
+          into = id;
+          void list();
+        }}
+      />
     </Field>
     <Field label="Export file" required>
       <input
@@ -287,14 +292,13 @@
               <td>{c.namedBy.join(', ')}</td>
               <td>
                 <Field label="Match for {c.name}" bare>
-                  <select bind:value={matches[credKey(c)]} disabled={busy.on}>
-                    <option value="" disabled
-                      >{c.certificate ? 'Choose a certificate' : 'Choose a secret'}</option
-                    >
-                    {#each c.certificate ? certificatesHere : secretsHere as name (name)}
-                      <option value={name}>{name}</option>
-                    {/each}
-                  </select>
+                  <PickOrNew
+                    value={matches[credKey(c)]}
+                    choices={c.certificate ? certificatesHere : secretsHere}
+                    placeholder={c.certificate ? 'Choose a certificate' : 'Choose a secret'}
+                    disabled={busy.on}
+                    onpick={(name) => (matches[credKey(c)] = name)}
+                  />
                 </Field>
               </td>
             </tr>

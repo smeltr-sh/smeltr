@@ -11,6 +11,7 @@
 -->
 <script lang="ts">
   import Button from './Button.svelte';
+  import PickOrNew from './PickOrNew.svelte';
   import ChevronIcon from './ChevronIcon.svelte';
   import { untrack } from 'svelte';
   import Help from './Help.svelte';
@@ -174,14 +175,14 @@
                 onclick={() => (adding = [...adding, row])}>+</button
               >
             {:else}
-              <select
-                class="chip"
-                aria-label="{row}: add destination"
-                onchange={(e) => deliverTo(row, [...own.deliver, e.currentTarget.value])}
-              >
-                <option value="">{own.deliver.length > 0 ? '+' : 'choose destination'}</option>
-                {#each left as t (t)}<option>{t}</option>{/each}
-              </select>
+              <PickOrNew
+                label="{row}: add destination"
+                mono
+                value=""
+                choices={left}
+                placeholder="choose destination"
+                onpick={(t) => deliverTo(row, [...own.deliver, t])}
+              />
             {/if}
           {/if}
         </div>

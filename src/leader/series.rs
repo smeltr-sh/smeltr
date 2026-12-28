@@ -621,6 +621,9 @@ pub(crate) const STEPS: &[&str] = &[
     // directories are forgotten, and learned again.
     "DELETE FROM sender_fields WHERE field = '__source.key';
      DELETE FROM sender_values WHERE field = '__source.key';",
+    // 21 -- points that move or expire are deleted by primary key (`delete_buckets`), so this index only added work:
+    // every point written or deleted changed it too.
+    "DROP INDEX series_points_tier_bucket;",
 ];
 
 /// Gives each log a build before lines had types wrote, before step 12 or after a rollback to it, its class and
@@ -716,8 +719,16 @@ fn move_buckets(tx: &Connection, table: &str, tier: Tier, into: Tier, before_ms:
              WHEN '{COUNTER}' THEN value + excluded.value ELSE MAX(value, excluded.value) END"
     ))?
     .execute(params![tier.code(), into.code(), into.bucket_ms(), before_ms])?;
-    tx.prepare_cached(&format!("DELETE FROM {table} WHERE tier = ?1 AND bucket_ms < ?2"))?
-        .execute(params![tier.code(), before_ms])?;
+    delete_buckets(tx, table, tier, before_ms)
+}
+
+/// Deletes every bucket of `tier` that starts before `before_ms` from `table`.
+fn delete_buckets(tx: &Connection, table: &str, tier: Tier, before_ms: i64) -> rusqlite::Result<()> {
+    // Naming every series lets SQLite seek each one's old buckets by primary key rather than read the whole table.
+    tx.prepare_cached(&format!(
+        "DELETE FROM {table} WHERE series_id IN (SELECT id FROM series) AND tier = ?1 AND bucket_ms < ?2"
+    ))?
+    .execute(params![tier.code(), before_ms])?;
     Ok(())
 }
 
@@ -1048,45 +1059,42 @@ impl RegistryStore {
     pub(crate) fn record_heartbeat(&self, beat: HeartbeatRows<'_>) -> Result<(), StoreError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let unseen;
-        {
-            unseen = match beat.window.seq {
-                Some(seq) => claim_window(&tx, beat.worker_id, beat.window.boot_id, seq)?,
-                None => true,
-            };
-            // Cached on the connection, not compiled per beat: the same statements run for every heartbeat this
-            // leader will ever take.
-            let written_ms: Option<i64> = tx
-                .prepare_cached(
-                    "SELECT last_seen_ms FROM latest_state WHERE worker_id = ?1 AND stopped_at_ms IS NULL LIMIT 1",
-                )?
-                .query_row(params![beat.worker_id], |r| r.get(0))
-                .optional()?;
-            let fresh = written_ms.is_some_and(|at| (at..at + millis(WRITE_EVERY)).contains(&beat.now_ms));
-            if beat.stopped_at_ms.is_some() || !fresh {
-                tx.prepare_cached(FORGET_WORKER_ROWS)?
-                    .execute(params![beat.worker_id])?;
-                let mut latest = tx.prepare_cached(INSERT_LATEST)?;
-                for thread in beat.threads {
-                    latest.execute(params![
-                        beat.worker_id,
-                        thread.thread_id,
-                        thread.report_json,
-                        beat.stop_after_unreachable_secs.map(|v| v as i64),
-                        beat.commit,
-                        beat.smeltr_version,
-                        beat.supervising_json,
-                        beat.authority_expires_millis,
-                        beat.stopped_at_ms,
-                        beat.now_ms,
-                        beat.release
-                    ])?;
-                }
+        let unseen = match beat.window.seq {
+            Some(seq) => claim_window(&tx, beat.worker_id, beat.window.boot_id, seq)?,
+            None => true,
+        };
+        // Cached on the connection, not compiled per beat: the same statements run for every heartbeat this
+        // leader will ever take.
+        let written_ms: Option<i64> = tx
+            .prepare_cached(
+                "SELECT last_seen_ms FROM latest_state WHERE worker_id = ?1 AND stopped_at_ms IS NULL LIMIT 1",
+            )?
+            .query_row(params![beat.worker_id], |r| r.get(0))
+            .optional()?;
+        let fresh = written_ms.is_some_and(|at| (at..at + millis(WRITE_EVERY)).contains(&beat.now_ms));
+        if beat.stopped_at_ms.is_some() || !fresh {
+            tx.prepare_cached(FORGET_WORKER_ROWS)?
+                .execute(params![beat.worker_id])?;
+            let mut latest = tx.prepare_cached(INSERT_LATEST)?;
+            for thread in beat.threads {
+                latest.execute(params![
+                    beat.worker_id,
+                    thread.thread_id,
+                    thread.report_json,
+                    beat.stop_after_unreachable_secs.map(|v| v as i64),
+                    beat.commit,
+                    beat.smeltr_version,
+                    beat.supervising_json,
+                    beat.authority_expires_millis,
+                    beat.stopped_at_ms,
+                    beat.now_ms,
+                    beat.release
+                ])?;
             }
-            if unseen {
-                for point in beat.points {
-                    write_point(&tx, point, beat.now_ms)?;
-                }
+        }
+        if unseen {
+            for point in beat.points {
+                write_point(&tx, point, beat.now_ms)?;
             }
         }
         tx.commit()?;
@@ -1474,10 +1482,7 @@ impl RegistryStore {
 
         // The last tier has nowhere to roll to: past its window a point is simply gone.
         let cutoff = now_ms - Tier::OneHour.retention_ms();
-        tx.execute(
-            "DELETE FROM series_points WHERE tier = ?1 AND bucket_ms < ?2",
-            params![Tier::OneHour.code(), cutoff],
-        )?;
+        delete_buckets(&tx, "series_points", Tier::OneHour, cutoff)?;
         // A warning older than the last tier keeps is older than any chart. One about a source or one of its senders
         // is kept a year, because two things read that year: the source's gap learns from a year of quiet spells, less
         // the spells the source warned through; and an editor marks each warning of the past year Normal or Outage
@@ -1533,8 +1538,10 @@ impl RegistryStore {
             }
         }
         // Best-effort: reclaiming the pages `DELETE` freed is bookkeeping, not correctness, and must not fail a
-        // heartbeat over it.
-        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        // heartbeat over it. At most 2,000 pages, 8 MB, in each pass: every page moved goes through the write-ahead
+        // log, which keeps the size it grew to, so giving back a large file at once could fill the disk. Read to its
+        // last row: SQLite frees one page for each row, and `execute_batch` stops after the first row.
+        let _ = conn.pragma(None, "incremental_vacuum", 2_000, |_| Ok(()));
         Ok(())
     }
 
@@ -2042,6 +2049,22 @@ mod tests {
             vec![(Tier::TenSeconds.align(now - 5_000), 5.0)],
             "well within the 60-minute window, so it stays in the fine tier"
         );
+    }
+
+    /// The pages of points that expired go back to the disk.
+    #[test]
+    fn maintain_gives_back_the_pages_it_frees() {
+        let store = memory_store();
+        for bucket in 0..2_000 {
+            store.record_delta("rows", "k", bucket * 10_000, 1.0).unwrap();
+        }
+        store.maintain(2_000 * 10_000).unwrap();
+        let pragma = |name| -> i64 { store.conn.lock().pragma_query_value(None, name, |r| r.get(0)).unwrap() };
+        let full = pragma("page_count");
+        store.maintain(2 * Tier::OneHour.retention_ms()).unwrap();
+        assert_eq!(on_disk(&store), 0);
+        assert_eq!(pragma("freelist_count"), 0);
+        assert!(pragma("page_count") < full - 1, "{} of {full}", pragma("page_count"));
     }
 
     /// How many points are on disk.
@@ -2698,6 +2721,37 @@ mod tests {
         let _ = std::fs::remove_file(&kept[0]);
     }
 
+    /// One damaged page of points in a file that otherwise reads is found as the store opens.
+    #[test]
+    fn a_damaged_page_of_points_is_found_at_the_start() {
+        let path = temp_path("damaged-page");
+        {
+            let store = RegistryStore::open(&path).unwrap();
+            for bucket in 0..2_000 {
+                store.record_delta("rows", "k", bucket * 10_000, 1.0).unwrap();
+            }
+            store.maintain(2_000 * 10_000).unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        let (root, page): (u32, u32) = conn
+            .query_row(
+                "SELECT rootpage, (SELECT page_size FROM pragma_page_size) FROM sqlite_schema WHERE name = 'series_points'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        drop(conn);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[((root - 1) * page) as usize..(root * page) as usize].fill(0xA5);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (_, aside) = super::super::sqlite_store::open_or_set_aside(&path).unwrap();
+        let kept = aside.expect("the damaged file is set aside").kept;
+        assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+        cleanup(&path);
+        let _ = std::fs::remove_file(&kept);
+    }
+
     /// Step 2 drops the points a file kept under the text-keyed layout, and the file takes new ones in the new
     /// layout straight after.
     #[test]
@@ -2723,6 +2777,41 @@ mod tests {
             store.points("smeltr_rows_polled_total", "k", Tier::TenSeconds).unwrap(),
             vec![(0, 3.0)]
         );
+        cleanup(&path);
+    }
+
+    /// Step 21 drops the index on bucket time, and a file's points move and expire without it.
+    #[test]
+    fn a_file_from_step_20_moves_its_points_without_the_index_on_time() {
+        let path = temp_path("step-20");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            super::super::steps::upgrade_sqlite(&mut conn, "registry.db", &STEPS[..20]).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO series (id, metric, labels_json, kind) VALUES (1, 'rows', 'k', '{COUNTER}');
+                 INSERT INTO series_points (series_id, tier, bucket_ms, value) VALUES (1, 0, 0, 2), (1, 0, 10000, 3);"
+            ))
+            .unwrap();
+        }
+        let store = RegistryStore::open(&path).unwrap();
+        let indexes: i64 = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = 'series_points_tier_bucket'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 0);
+        store.maintain(Tier::TenSeconds.retention_ms() + 20_000).unwrap();
+        assert_eq!(store.points("rows", "k", Tier::TenSeconds).unwrap(), vec![]);
+        assert_eq!(store.points("rows", "k", Tier::OneMinute).unwrap(), vec![(0, 5.0)]);
+        store
+            .maintain(Tier::OneHour.retention_ms() + 2 * Tier::OneHour.bucket_ms())
+            .unwrap();
+        assert_eq!(on_disk(&store), 0, "past the last tier it is gone");
+        drop(store);
         cleanup(&path);
     }
 

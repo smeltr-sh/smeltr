@@ -118,10 +118,10 @@ A key only the record knows is a path too.
   names it. At each open object it is also a set, in the object's unclaimed
   fields, of the rest of a key that runs under it and that none of its fields
   takes. A closed object refuses the write.
-- A loop that writes by key has its target bound before the loop. For a name
-  that nothing binds, or binds to null, that is an open object with nothing in
-  it. An open object has its unclaimed fields bound too. So each trip adds to
-  the last's.
+- A loop that writes by key has its target bound before the loop. An unbound
+  name is bound to an open object with the keys the record has under that name.
+  A name bound to null is bound to an open object with no keys. An open object
+  has its unclaimed fields bound too. So each trip adds to the last's.
 
 ## One plan per source metadata and pipeline
 

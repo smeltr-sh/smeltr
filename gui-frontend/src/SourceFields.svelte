@@ -463,6 +463,7 @@
     noun={listed.noun}
     within={listed.within}
     readWhen={listed.readWhen}
+    inRanges={listed.inRanges}
     show="main"
   />
   <AvroRead value={source} stream={false} />
@@ -476,6 +477,7 @@
       noun={listed.noun}
       within={listed.within}
       readWhen={listed.readWhen}
+      inRanges={listed.inRanges}
       show="advanced"
     />
     {@render objectFramingField(source)}
