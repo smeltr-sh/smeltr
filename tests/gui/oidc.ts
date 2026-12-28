@@ -23,6 +23,9 @@ export class Provider {
   private constructor(person: Person) {
     this.person = person;
     this.server = http.createServer((req, res) => this.answer(req, res));
+    // Never closes an idle connection. The leader keeps one open to the provider, and a sign-in it sends just as the
+    // provider closes it fails, until the person signs in again.
+    this.server.keepAliveTimeout = 0;
   }
 
   /** A provider on a free loopback port. */
