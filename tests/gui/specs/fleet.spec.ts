@@ -1351,7 +1351,10 @@ test('a capture at a destination shows each row its pipeline finished for it, an
     .click();
   // The same form as a source's capture, with the destination fixed.
   const dialog = admin.getByRole('dialog', { name: /search/ });
-  await dialog.getByRole('textbox', { name: /Keep records where/ }).fill('_raw != ""');
+  const filter = dialog.getByRole('textbox', { name: /Keep records where/ });
+  // Room to read an expression in: it is as wide as the form.
+  expect((await filter.boundingBox())!.width).toBeGreaterThan(300);
+  await filter.fill('_raw != ""');
   await dialog.getByRole('spinbutton', { name: 'records' }).fill('3');
   await admin.screenshot({ path: 'results/destination-capture-form.png' });
   await dialog.getByRole('button', { name: 'Start' }).click();

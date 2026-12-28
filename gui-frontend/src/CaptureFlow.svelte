@@ -522,7 +522,10 @@
     align-items: center;
     gap: 0.5rem;
   }
-  input,
+  input {
+    width: 100%;
+    box-sizing: border-box;
+  }
   input.narrow {
     width: 5rem;
   }
