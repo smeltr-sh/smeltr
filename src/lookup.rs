@@ -717,9 +717,10 @@ fn index(
     Ok(pack(match_kind, key, width, rows, text.len(), sections))
 }
 
-/// The limit on the memory one thread uses to remember how a regex table's patterns match. Patterns that need more
-/// fall back to a search many times slower, and a thousand can outgrow the `regex` crate's default of 2 MiB. The memory
-/// grows only as the text being matched needs it. `worker::memory::fit` does not count it.
+/// The limit the `regex` crate puts on one thread's cache for matching a regex table. The cache can take up to twice
+/// this, because the crate does not count the spare room in its lists. Patterns that need more fall back to a search
+/// many times slower, and a thousand can outgrow the crate's default of 2 MiB. The cache grows only as the text being
+/// matched needs it. `worker::memory::fit` does not count it.
 const REGEX_CACHE_BYTES: usize = 16 << 20;
 
 /// A regex table's set, row `i`'s key as pattern `i`.
