@@ -1348,10 +1348,12 @@ impl Gen {
                     (id, self.bindings[id].ty.clone())
                 }
             };
-            // A null lays nothing over a field that is there.
-            let value = match new.iter().all(|(n, _)| *n != id) && self.rng.chance(6) {
-                true => E::Lit("null".into()),
-                false => self.expr(&ty, 1),
+            let value = match new.iter().any(|(n, _)| *n == id) {
+                // Sometimes the new field is written from the key of its name that the record may have.
+                true if ty == DataType::Variant && self.rng.chance(2) => E::Var(id),
+                // A null lays nothing over a field that is there.
+                false if self.rng.chance(6) => E::Lit("null".into()),
+                _ => self.expr(&ty, 1),
             };
             out.push((Some(self.bindings[id].name.clone()), value));
         }

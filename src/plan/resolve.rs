@@ -1517,7 +1517,7 @@ pub(crate) fn source_ir(
         }
         // Taking keys out of the unclaimed fields changes no other key, so the column is read as it is.
         Source::Member(value, member) if let Source::Unclaimed(slot, removed) = &**value => {
-            match removed.contains(member) {
+            match removed.contains(member) || syms.is_null(*slot) {
                 true => Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)),
                 false => get_ir(field_ir(*slot, span, syms), str_ir(member, span), span),
             }
