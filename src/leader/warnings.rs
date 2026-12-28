@@ -2268,7 +2268,7 @@ fn lag_climbing(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
             continue; // climbing, but by less than a minute of what this source reads
         }
         out.push(Warning::new(Condition::LagClimbing, SubjectKind::Source, source_id.to_string(), Some(group.to_string()), Severity::Warning, Some(since), format!(
-                "source {source_id}{} in worker group {group:?} has lag climbing, {first_lag} to {last_lag} over the last \
+                "source {source_id}{} in worker group {group:?} has lag climbing from {first_lag} to {last_lag} over the last \
                  {}, {}; add workers if every worker reads this source, or reduce what is written to it",
                 if queue {
                     String::new()

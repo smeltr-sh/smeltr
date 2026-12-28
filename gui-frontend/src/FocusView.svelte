@@ -208,7 +208,7 @@
       "Bytes each worker holds for this destination against its own budget, from its latest heartbeat. The busiest current worker sets the overview's figure, so one full worker is never averaged away. A figure can pass 100%; only the bar stops there.",
     lag: 'Lag alone is not backpressure: intake is held only when a worker reports it.',
     behind:
-      'An estimate of how long the source needs to read what is waiting now, at its pace over the last 30 minutes, or since it started if that is shorter. It does not count records that arrive meanwhile. A source with several partitions shows the one furthest behind. Unknown means the source finished nothing in that time.',
+      'An estimate of how long the source needs to read what is waiting now, at its pace over the last 30 minutes, or since it started if that is shorter. It does not count records that arrive in the meantime. A source with several partitions shows the one furthest behind. Unknown means the source finished nothing in that time.',
     steps:
       "In the order they run. The bar is each step's share of the time; the counts are the rows it dropped or errored.",
     routes:
