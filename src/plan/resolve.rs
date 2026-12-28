@@ -84,8 +84,6 @@ pub struct SymbolTable {
     /// Slots null on every row: each was bound to null, or to a copy of another such slot, where nothing or only null
     /// was before.
     pub(crate) nulls: HashSet<SlotId>,
-    /// Slots a parse or a lookup wrote over what its name held before: its output, else the prior.
-    pub(crate) blends: HashSet<SlotId>,
     /// Names whose read is a slot's value where it holds one, else what the tree reads there (`over_plan_output`).
     laid: Vec<(String, SlotId)>,
     /// The tree without the laid names: what a laid name's own read falls back to. A read above one sees it in `root`.
@@ -191,6 +189,17 @@ impl SymbolTable {
             });
         }
         t
+    }
+
+    /// Whether a merge leaves `place` out: it is new, under an object that is closed. The record is open.
+    pub(crate) fn is_closed_to(&self, place: &Place) -> bool {
+        let closed = |name: &str| !name.is_empty() && self.object(name).is_some_and(|o| o.unclaimed.is_none());
+        match place {
+            Place::Unclaimed(name) if self.node(name).is_some() => closed(name),
+            place => std::iter::once(place.name())
+                .chain(tree::ancestors(place.name()))
+                .any(|name| self.node(name).is_none() && closed(tree::parent(name).0)),
+        }
     }
 
     /// The record: every name bound right now.
@@ -428,13 +437,6 @@ impl SymbolTable {
         );
         self.set_unclaimed(name, Some(slot));
         slot
-    }
-
-    /// Make `name` an empty object where nothing is bound there: it claims its key though it holds nothing.
-    pub(crate) fn make_object(&mut self, name: &str) {
-        if !name.is_empty() && self.root.get(name).is_none() {
-            self.root.put(name, Node::Object(Object::default()));
-        }
     }
 
     /// Set the slot of the object `name`'s unclaimed fields, making the object where it is not one yet. `None` takes
@@ -796,7 +798,9 @@ fn resolve_object_op(
             }
             Ok(omit_ir(ir, &key_irs, span))
         }
-        ObjectOp::NestedEntries | ObjectOp::FromEntries | ObjectOp::Get => unreachable!("not called by a name here"),
+        ObjectOp::NestedEntries | ObjectOp::FromEntries | ObjectOp::Get | ObjectOp::Lay => {
+            unreachable!("not called by a name here")
+        }
     }
 }
 
@@ -1431,7 +1435,7 @@ fn resolve_array(
 /// An object literal as a value: the object its entries lay down (`binding::part`), as a name bound to it would be,
 /// built on each row.
 fn resolve_object(value: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
-    let part = binding::part(value, syms).map_err(|message| CompileError::new(None, message))?;
+    let part = binding::part(value, false, syms, res).map_err(|message| CompileError::new(None, message))?;
     part_ir(part, "", value.span, syms, res)
 }
 
@@ -1499,21 +1503,76 @@ pub(crate) fn source_ir(
         Source::Expr(e) => resolve(e, syms, res)?,
         Source::Slot(s) => field_ir(*s, span, syms),
         Source::Unclaimed(s, removed) => unclaimed_ir(*s, removed, span),
-        // `top ?? beneath`, as an author would write it.
-        Source::Over(top, beneath) => blend(None, source_ir(top, syms, res)?, source_ir(beneath, syms, res)?)?,
+        // A key nothing names that is laid over a field takes the field's type, as a key a parse finds does.
+        Source::Over(top, beneath) => {
+            let (mut laid, mut held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
+            match (&**top, &**beneath) {
+                (Source::Member(..), _) if held.ty != DataType::Null => laid = coerce_ir(laid, &held.ty, span)?,
+                (_, Source::Member(..)) if laid.ty != DataType::Null && !may_be_object(&laid) => {
+                    held = coerce_ir(held, &laid.ty, span)?;
+                }
+                _ => {}
+            }
+            lay_ir(laid, held)?
+        }
+        // Taking keys out of the unclaimed fields changes no other key, so the column is read as it is.
+        Source::Member(value, member) if let Source::Unclaimed(slot, removed) = &**value => {
+            match removed.contains(member) || syms.is_null(*slot) {
+                true => Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)),
+                false => get_ir(field_ir(*slot, span, syms), str_ir(member, span), span),
+            }
+        }
         Source::Member(value, member) => {
-            let base = source_ir(value, syms, res)?;
+            let Some(base) = keys_ir(value, syms, res)? else {
+                return Ok(Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)));
+            };
             let (span, index) = (base.span, str_ir(member, base.span));
             read_at(DataType::Variant, base, index, span)
         }
         Source::Layers(layers) => {
             let mut spreads = Vec::with_capacity(layers.len());
             for layer in layers {
-                spreads.push(Layer::Spread(source_ir(layer, syms, res)?));
+                spreads.extend(keys_ir(layer, syms, res)?.map(Layer::Spread));
             }
-            Ir::new(DataType::Variant, span, IrKind::Merge(spreads))
+            let kind = match spreads.is_empty() {
+                true => IrKind::Literal(Value::Null),
+                false => IrKind::Merge(spreads),
+            };
+            Ir::new(DataType::Variant, span, kind)
+        }
+        Source::Whole(draft) => {
+            let object = part_ir(Part::Object(draft.clone()), "", span, syms, res)?;
+            coerce_ir(object, &DataType::Variant, span)?
         }
     })
+}
+
+/// Whether a row of `ir` may hold an object.
+fn may_be_object(ir: &Ir) -> bool {
+    matches!(ir.ty, DataType::Variant | DataType::Struct(..))
+}
+
+/// `top` merged over `beneath`: their keys on the rows where both are objects, else `top ?? beneath`.
+pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
+    let span = top.span;
+    if may_be_object(&top) && may_be_object(&beneath) {
+        let args = [beneath, top].map(|ir| coerce_ir(ir, &DataType::Variant, span));
+        let args = args.into_iter().collect::<Result<_, _>>()?;
+        let op = ObjectOp::Lay;
+        return Ok(Ir::new(DataType::Variant, span, IrKind::ObjectOp { op, args }));
+    }
+    blend(None, top, beneath)
+}
+
+/// `source` as a variant, whose keys can be laid over others. `None` where its type is no object, since such a value
+/// has no keys.
+fn keys_ir(source: &Source, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Option<Ir>, CompileError> {
+    let ir = source_ir(source, syms, res)?;
+    let empty = matches!(source, Source::Unclaimed(u, _) if syms.is_null(*u));
+    let object = !empty && may_be_object(&ir);
+    object
+        .then(|| coerce_ir(ir, &DataType::Variant, Span::default()))
+        .transpose()
 }
 
 /// `isNull(operand)`. An object is null where every leaf is and its unclaimed fields are, so it is the conjunction
@@ -1592,10 +1651,11 @@ fn tree_read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut Resour
 
 /// `name` read through the deepest object on its way to it, where that object is open and has no field of the next
 /// key: the key's value in its unclaimed fields, a variant, and on down the path from there; null where a step took
-/// the key out. `None` where that object holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
+/// the key out, and for a field of `__destination` the code has not written (`tree::is_destination`). `None` where that
+/// object holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
 fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
     let (o, at, rest) = syms.root().deepest(name);
-    if syms.no_keys(o) {
+    if syms.no_keys(o) && !tree::is_destination(name) {
         return Ok(None);
     }
     let mut keys = tree::segments(rest);
@@ -1605,7 +1665,9 @@ fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<I
     }
     // Taking keys out of the unclaimed fields changes no other key, so the column is read as it is.
     let ir = match o.unclaimed {
-        Some(u) if !o.removed.iter().any(|k| *k == *key) => get_ir(field_ir(u, span, syms), str_ir(&key, span), span),
+        Some(u) if !tree::is_destination(name) && !o.removed.iter().any(|k| *k == *key) => {
+            get_ir(field_ir(u, span, syms), str_ir(&key, span), span)
+        }
         _ => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),
     };
     path_under(ir, &tree::child(at, &key), keys, span).map(Some)
@@ -2090,6 +2152,11 @@ pub(crate) fn is_condition(t: &DataType) -> bool {
     matches!(t, DataType::Null | DataType::Bool)
 }
 
+/// Whether `ir` is a value the code writes out, which is null on no row.
+fn is_written_out(ir: &Ir) -> bool {
+    matches!(&ir.kind, IrKind::Array(_)) || matches!(&ir.kind, IrKind::Literal(value) if *value != Value::Null)
+}
+
 /// `cond ? then : else_`, or `then ?? else_` with no condition: the one blend, at `then`'s span. Its parts meet as
 /// `DataType::unify` says, `f64` for `i64` with `f64`; a pair that does not meet is a variant, which moves each row's
 /// value as it is (Language).
@@ -2105,6 +2172,8 @@ pub(crate) fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Result<Ir, Compile
             then,
             else_,
         },
+        // What is beneath a value that is null on no row is never read.
+        None if then.ty == ty && is_written_out(&then) => return Ok(*then),
         None => IrKind::Binary {
             op: BinOp::Coalesce,
             lhs: then,

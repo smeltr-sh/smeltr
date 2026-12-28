@@ -96,7 +96,8 @@ pub enum IrKind {
 /// One layer of an `IrKind::Merge`.
 #[derive(Clone, Debug)]
 pub enum Layer {
-    /// `...value`: each key of the value's object replaces the key of that name, on the rows where the value holds one.
+    /// `...value`: the keys of the value's object laid over the layers before it, on the rows where the value is an
+    /// object. Where both have an object at a key, the keys under it are laid the same way.
     Spread(Ir),
     /// `key: value`: the value, whole, at the key, a `str`. A key only the row knows lays nothing on a row where it
     /// is null. A null value takes the key out.

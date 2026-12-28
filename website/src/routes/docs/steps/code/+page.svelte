@@ -12,6 +12,7 @@
   const sections = [
     { id: 'settings', title: 'Settings' },
     { id: 'tasks', title: 'Common tasks' },
+    { id: 'performance', title: 'Performance tips' },
     { id: 'see-also', title: 'See also' },
   ];
 </script>
@@ -169,6 +170,25 @@
     Dividing by zero stops the <code>try</code> before <code>parseInt</code> runs, so the first catch
     takes the record. A record with packets but unreadable text would run the second catch.
   </p>
+
+  <h2 id="performance">Performance tips</h2>
+  <ul>
+    <li>
+      <strong>Use <code>for...of</code> to visit every item of an array.</strong> A
+      <code>while</code> loop that reads each item by its index takes longer, and the difference grows
+      with the array.
+    </li>
+    <li>
+      <strong
+        >Put a loop, or a call to a <a href="/docs/code-reference#parse">parse function</a>,
+        <a href="/docs/code-reference#parse-lookup"><code>lookup</code></a>, <code>map</code> or
+        <code>filter</code>, inside an
+        <code>if</code> when only some records need it.</strong
+      >
+      It runs only on the records that reach it. An <code>if</code> around any other assignment saves
+      little time.
+    </li>
+  </ul>
 
   <h2 id="see-also">See also</h2>
   <ul>

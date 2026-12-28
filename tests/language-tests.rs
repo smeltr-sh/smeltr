@@ -17,18 +17,18 @@ use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{DeclaredField, LookupSource, LookupTable};
-use smeltr::plan::fields::SourceMeta;
+use smeltr::plan::fields::{Placement, SourceMeta};
 use smeltr::plan::output::run_to_json_marked;
 
 use crate::harness;
 use harness::*;
 
 /// What a case must give.
-enum Expect {
+enum Expect<'a> {
     /// One output per input row, and the text its exception holds, if it has one.
-    Rows(&'static [(&'static str, Option<&'static str>)]),
+    Rows(&'a [(&'a str, Option<&'a str>)]),
     /// A compile error holding each of these.
-    Error(&'static [&'static str]),
+    Error(&'a [&'a str]),
 }
 use Expect::*;
 
@@ -143,6 +143,82 @@ fn case(code: &str, input: &[&str], expect: Expect) {
         };
         let want_row: Value = serde_json::from_str(want_row).unwrap();
         assert!(*row == want_row && note_ok, "`{code}` gave {row} ! {notes:?}");
+    }
+}
+
+/// A value merged over an object raises one exception, or is the object's `#text` where the object takes text.
+#[test]
+fn a_value_merged_over_an_object_raises_one_exception() {
+    let kept = r#"{"id": 1, "in": {"x": 2, "y": 3}}"#;
+    for (rest, update, user, exceptions) in [
+        (
+            "",
+            r#"{"user": "bob"}"#,
+            kept,
+            r#""bob", which could not convert to {id: variant, in: variant} in user"#,
+        ),
+        (
+            "",
+            r#"{"user": 5}"#,
+            kept,
+            "5, which could not convert to {id: variant, in: variant} in user",
+        ),
+        (
+            "",
+            r#"{"user": {"in": 5}}"#,
+            kept,
+            "5, which could not convert to {x: variant, y: variant} in user.in",
+        ),
+        (
+            "",
+            r#"{"user": {"id": "x"}}"#,
+            kept,
+            r#""x", which could not convert to i64 in user.id"#,
+        ),
+        ("", r#"{"user": null}"#, kept, ""),
+        (
+            "",
+            r#"{"user": {"in": {"y": 4}, "q": 5}}"#,
+            r#"{"id": 1, "in": {"x": 2, "y": 4}}"#,
+            "",
+        ),
+        (
+            ", ...",
+            r#"{"user": "bob"}"#,
+            r##"{"id": 1, "in": {"x": 2, "y": 3}, "#text": "bob"}"##,
+            "",
+        ),
+        (
+            ", ...",
+            r#"{"user": 5}"#,
+            kept,
+            "5, which could not convert to {...} in user",
+        ),
+        (
+            r##", "#text": str"##,
+            r#"{"user": "bob"}"#,
+            r##"{"id": 1, "in": {"x": 2, "y": 3}, "#text": "bob"}"##,
+            "",
+        ),
+    ] {
+        for merge in [
+            "Object.assign($, u);",
+            "Object.assign(user, u.user);",
+            "let v = {}; Object.assign(v, u); Object.assign($, v);",
+            "if (n == 1) { Object.assign($, u); }",
+        ] {
+            let code = format!(
+                "n = 1; user: {{id: i64, in: {{x: i64, y: i64}}{rest}}} = {{id: 1, in: {{x: 2, y: 3}}}}; \
+                 Object.assign($, json(_raw)); {merge} delete(n, u);"
+            );
+            let got = run(&code, &[&format!(r#"{{"u": {update}}}"#)]).unwrap();
+            let user: Value = serde_json::from_str(user).unwrap();
+            assert_eq!(
+                got,
+                [(serde_json::json!({"user": user}), exceptions.to_string())],
+                "`{code}` on {update}"
+            );
+        }
     }
 }
 
@@ -663,10 +739,12 @@ cases! {
     a_guarded_root_write_takes_known_keys: "a: i64; f: bool; Object.assign($, json(_raw)) if (f) $ = {a: a, g: 1};",
         [r#"{"a": 1, "f": true, "b": 2}"#, r#"{"a": 1, "f": false, "b": 2}"#],
         Rows(&[(r#"{"a": 1, "g": 1}"#, None), (r#"{"a": 1, "f": false, "b": 2}"#, None)]);
-    a_guarded_root_write_of_unnamed_keys_is_refused: "f: bool; Object.assign($, json(_raw)) if (f) $ = undeclared($);",
-        [r#"{}"#], Error(&["nothing names"]);
-    a_guarded_root_parse_is_refused: "f: bool; Object.assign($, json(_raw)) if (f) $ = json(_raw);",
-        [r#"{}"#], Error(&["nothing names"]);
+    a_guarded_root_write_of_unnamed_keys_runs_only_on_its_rows: "f: bool; Object.assign($, json(_raw)) if (f) $ = undeclared($);",
+        [r#"{"f": true, "b": 2}"#, r#"{"f": false, "b": 2}"#],
+        Rows(&[(r#"{"b": 2}"#, None), (r#"{"f": false, "b": 2}"#, None)]);
+    a_guarded_root_parse_runs_only_on_its_rows: "f: bool; s: str; Object.assign($, json(_raw)) if (f) $ = json(s);",
+        [r#"{"f": true, "s": "{\"b\": 1}", "b": 0, "w": 2}"#, r#"{"f": false, "s": "{\"b\": 1}", "b": 0, "w": 2}"#],
+        Rows(&[(r#"{"b": 1}"#, None), (r#"{"f": false, "s": "{\"b\": 1}", "b": 0, "w": 2}"#, None)]);
     a_root_write_in_a_loop_keeps_each_leafs_type: "Object.assign($, json(_raw)) a = 1; for (let x of [1]) { $ = {_raw: _raw}; }",
         [r#"{}"#], Rows(&[(r#"{}"#, None)]);
     a_root_write_that_fails_in_a_try_writes_nothing: "a = 1; caught = false; try { $ = {b: parseInt(_raw), caught: caught}; } catch { caught = true; }",
@@ -677,8 +755,15 @@ cases! {
         [r#"{"f": false, "b": 2}"#, r#"{"f": true, "b": 2}"#], Rows(&[(r#"{"f": false, "b": 2}"#, None), (r#"{"b": 1}"#, None)]);
     a_guarded_root_write_under_a_value_is_refused: "a = \"x\"; f: bool; Object.assign($, json(_raw)) if (f) $ = {a: {b: 1}};",
         [r#"{}"#], Error(&["`a` is a value here"]);
-    a_root_parse_in_a_try_is_refused: "a = 1; try { $ = json(_raw); } catch { }",
-        [r#"{}"#], Error(&["skip this `if`, loop or `try`"]);
+    a_root_parse_that_fails_in_a_try_keeps_the_record: "s: str; Object.assign($, json(_raw)) try { $ = json(s); } catch { bad = 1; }",
+        [r#"{"s": "{\"b\": 1}", "w": 2}"#, r#"{"s": "{\"b\": 1", "w": 2}"#],
+        Rows(&[(r#"{"b": 1}"#, None), (r#"{"s": "{\"b\": 1", "w": 2, "bad": 1}"#, None)]);
+    a_guarded_keyed_write_into_the_record_keeps_the_rows_it_skips: "f: bool; k: str; a: i64; Object.assign($, json(_raw)) if (f) { $[k] = 1; } delete(f, k);",
+        [r#"{"f": true, "k": "z", "z": 0, "a": 5}"#, r#"{"f": false, "k": "z", "z": 0, "a": 5}"#, r#"{"f": true, "k": "a", "z": 0, "a": 5}"#],
+        Rows(&[(r#"{"z": 1, "a": 5}"#, None), (r#"{"z": 0, "a": 5}"#, None), (r#"{"z": 0, "a": 1}"#, None)]);
+    a_keyed_write_into_the_record_in_a_loop_adds_to_the_last_trips: "ks: array<str>; Object.assign($, json(_raw)) for (let k of ks) { $[k] = 1; } delete(ks);",
+        [r#"{"ks": ["a", "b"], "a": 0, "c": 2}"#, r#"{"ks": [], "a": 0, "c": 2}"#],
+        Rows(&[(r#"{"a": 1, "b": 1, "c": 2}"#, None), (r#"{"a": 0, "c": 2}"#, None)]);
     a_guarded_object_write_keeps_the_objects_type: r#"f: bool; Object.assign($, json(_raw)) o = {a: 1}; if (f) { o = {a: "x"}; }"#,
         [r#"{"f": true}"#], Error(&["to change the type of `o`"]);
     a_root_write_replaces_the_records_types: r#"a: i64 = 1; $ = {a: "x"};"#,
@@ -756,6 +841,37 @@ cases! {
         [r#"{"b": "2"}"#], Rows(&[(r#"{"x": {"a": 1, "b": "2", "c": 3}, "y": 2}"#, None)]);
     object_assign_keeps_a_closed_object_closed: r#"x: {a: i64} = {a: 1}; Object.assign(x, {b: 2});"#,
         ["{}"], Rows(&[(r#"{"x": {"a": 1}}"#, None)]);
+    a_merge_keeps_a_closed_object_under_the_record_closed: r#"x: {a: i64} = {a: 1}; Object.assign($, {x: {b: 2}});"#,
+        ["{}"], Rows(&[(r#"{"x": {"a": 1}}"#, None)]);
+    a_merge_writes_raw_as_any_other_field:
+        r#"let d = json(_raw); Object.assign($, json(_raw)); a = _raw;
+           _raw = null; Object.assign($, d); b = _raw;
+           _raw = null; Object.assign($, d.v); $ = {a, b, c: _raw};"#,
+        [r#"{"_raw": "x", "v": {"_raw": "y"}}"#, r#"{"v": {"_raw": "y"}}"#],
+        Rows(&[(r#"{"a": "x", "b": "x", "c": "y"}"#, None),
+               (r#"{"a": "{\"v\": {\"_raw\": \"y\"}}", "c": "y"}"#, None)]);
+    a_merge_writes_a_key_over_a_null_field:
+        r#"Object.assign($, json(_raw)); s: str = $.s; x = null; Object.assign($, json(s)); delete(s);"#,
+        [r#"{"s": "{\"x\": 5}"}"#], Rows(&[(r#"{"x": 5}"#, None)]);
+    a_value_merged_into_the_record_raises_an_exception_or_is_its_text:
+        r#"Object.assign($, json(_raw)); Object.assign($, v); delete(v);"#, [r#"{"v": 5, "k": 1}"#, r#"{"v": "bob"}"#],
+        Rows(&[(r#"{"k": 1}"#, Some("5, which could not convert to {...}")), (r##"{"#text": "bob"}"##, None)]);
+    a_merge_writes_a_new_field_from_the_record_s_key_of_its_name:
+        r#"Object.assign($, json(_raw)); Object.assign($, {n: n});"#, [r#"{"n": 1, "k": 2}"#, r#"{"k": 2}"#],
+        Rows(&[(r#"{"n": 1, "k": 2}"#, None), (r#"{"k": 2}"#, None)]);
+    a_destination_key_under_an_object_is_like_any_other:
+        r#"let v = json(_raw); p = {__destination: {topic: "old"}}; Object.assign(p, v);"#,
+        [r#"{"__destination": {"topic": "new"}}"#], Rows(&[(r#"{"p": {"__destination": {"topic": "new"}}}"#, None)]);
+    a_record_literal_keeps_its_destination_from_the_data:
+        r#"let v = json(_raw); $ = {__destination: {topic: "a"}, ...v}; t = __destination.topic;"#,
+        [r#"{"__destination": {"topic": "z"}}"#], Rows(&[(r#"{"t": "a"}"#, None)]);
+    a_merge_writes_a_field_that_a_local_hides:
+        r#"host = "a"; let host = "b"; Object.assign($, json(_raw)); seen = host;"#,
+        [r#"{"host": "h"}"#, r#"{"q": 5}"#],
+        Rows(&[(r#"{"host": "h", "seen": "b"}"#, None), (r#"{"host": "a", "q": 5, "seen": "b"}"#, None)]);
+    a_parse_adds_its_fields_to_an_object_made_in_a_loop:
+        r#"t = ""; for (let c of ["7", "8"]) { let r = {}; Object.assign(r, csv(c, ["n"])); t = t + r.n; }"#,
+        ["{}"], Rows(&[(r#"{"t": "78"}"#, None)]);
     object_assign_converts_a_parse_to_the_target_s_fields: r#"let v = {a: 1}; Object.assign(v, grok(_raw, ["%{INT:a}"])); t = v.a;"#,
         ["200"], Rows(&[(r#"{"t": 200}"#, None)]);
     a_failed_parse_merges_nothing: r#"Object.assign($, json(_raw)); let v = {}; Object.assign(v, grok($.s, ["%{INT:status}"]));"#,
@@ -822,9 +938,29 @@ cases! {
         r#"kind: str; Object.assign($, json(_raw)); v = {n: 1}; if (kind == "a") { Object.assign($, v); }"#,
         [r#"{"kind": "a"}"#, r#"{"kind": "b"}"#],
         Rows(&[(r#"{"kind": "a", "v": {"n": 1}, "n": 1}"#, None), (r#"{"kind": "b", "v": {"n": 1}}"#, None)]);
-    object_assign_under_an_if_refuses_unknown_keys:
-        r#"kind: str; Object.assign($, json(_raw)); v = json(kind); if (kind == "a") { Object.assign($, v); }"#,
-        [r#"{"kind": "a"}"#], Error(&["`v` may hold keys nothing names"]);
+    object_assign_in_a_loop_lays_each_trips_object:
+        "xs: array<{...}>; Object.assign($, json(_raw)); o = {}; for (let x of xs) { Object.assign($, x); Object.assign(o, x); } delete(xs);",
+        [r#"{"xs": [{"a": 1}, {"b": 2}], "a": 0}"#, r#"{"xs": [], "a": 0}"#],
+        Rows(&[(r#"{"a": 1, "b": 2, "o": {"a": 1, "b": 2}}"#, None), (r#"{"a": 0}"#, None)]);
+    an_open_objects_keys_take_the_type_of_the_field_they_meet:
+        "f: bool; n: i64; m: i64; v: {m: i64, ...}; Object.assign($, json(_raw)); if (f) { Object.assign($, v); } n = n + m; delete(f, v);",
+        [r#"{"f": true, "n": 1, "m": 0, "v": {"m": 2, "n": "5"}}"#, r#"{"f": false, "n": 1, "m": 0, "v": {"m": 2, "n": "5"}}"#],
+        Rows(&[(r#"{"n": 7, "m": 2}"#, None), (r#"{"n": 1, "m": 0}"#, None)]);
+    a_merge_in_a_loop_keeps_each_fields_type:
+        "by: bytes; n: i64; xs: array<{...}>; Object.assign($, json(_raw)); for (let x of xs) { Object.assign($, x); Object.assign($, {l: length(by)}); } n = n + 1; delete(by, xs);",
+        [r#"{"by": "aGk=", "n": 1, "xs": [{"n": 2}, {"by": "aGkh", "k": 3}]}"#],
+        Rows(&[(r#"{"n": 3, "k": 3, "l": 3}"#, None)]);
+    a_record_write_that_changes_a_fields_type_in_a_loop_is_refused:
+        "n: i64; Object.assign($, json(_raw)); for (let x of [1, 2]) { $ = {n: $.v}; }",
+        [r#"{"n": 1, "v": "a"}"#], Error(&["`n`", "must keep one type"]);
+    a_literals_value_that_may_be_null_keeps_the_field_where_it_is:
+        "n: i64; q: i64; Object.assign($, json(_raw)); Object.assign($, {n: q}); m = n + 1;",
+        [r#"{"n": 1, "q": 5}"#, r#"{"n": 1}"#],
+        Rows(&[(r#"{"n": 5, "q": 5, "m": 6}"#, None), (r#"{"n": 1, "m": 2}"#, None)]);
+    a_guarded_merge_into_a_closed_object_keeps_it_closed:
+        "f: bool; Object.assign($, json(_raw)); o: {n: i64} = {n: 1}; if (f) { Object.assign(o, {n: 2, z: 3}); }",
+        [r#"{"f": true}"#, r#"{"f": false}"#],
+        Rows(&[(r#"{"f": true, "o": {"n": 2}}"#, None), (r#"{"f": false, "o": {"n": 1}}"#, None)]);
     a_null_over_an_object_keeps_its_fields_types:
         r#"o: {a: str, b: {c: str}, ...} = json(_raw); o.b = null; p = o; c: str = o.b.c ?? "none";"#,
         [r#"{"a": "x", "b": {"c": "y"}}"#],
@@ -859,8 +995,16 @@ cases! {
         ["5 a"], Rows(&[(r#"{"x": {"n": 5, "w": "a"}}"#, None)]);
     a_declared_parse_types_its_object: r#"x: {n: i64, ...} = json(_raw);"#,
         [r#"{"n": "5", "m": 1}"#], Rows(&[(r#"{"x": {"n": 5, "m": 1}}"#, None)]);
-    a_parse_into_a_bound_name_needs_a_declaration: "x = json(_raw); x = json(_raw);",
-        ["{}"], Error(&["`x: {...} = …`"]);
+    a_parse_into_a_name_replaces_the_object_it_holds: "x: {a: i64} = {a: 5}; x = json(_raw);",
+        [r#"{"b": 1}"#], Rows(&[(r#"{"x": {"b": 1}}"#, None)]);
+    a_parse_replaces_an_object_on_the_records_an_if_selects:
+        r#"x: {a: i64, ...} = {a: 5}; if (_raw != "") { x = json(_raw); }"#,
+        [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"x": {"a": 1, "b": 2}}"#, None)]);
+    a_parse_into_a_name_of_another_type_is_refused: r#"x: str = "s"; x = json(_raw);"#,
+        ["{}"], Error(&["`json(_raw)` is {...}, not str; to change the type of `x`, write `x: {...} = json(_raw)`"]);
+    a_spread_takes_a_key_only_the_record_knows: r#"Object.assign($, json(_raw)); t = {...v, k: 1};"#,
+        [r#"{"v": {"a": 1}}"#, r#"{"b": 2}"#],
+        Rows(&[(r#"{"v": {"a": 1}, "t": {"a": 1, "k": 1}}"#, None), (r#"{"b": 2, "t": {"k": 1}}"#, None)]);
     an_unknown_option_is_refused: r#"Object.assign($, kv(_raw, {sep: ";"}))"#,
         ["a=1"], Error(&["`pairSep`", "`kvSep`", "`quote`"]);
     a_dynamic_parse_inside_an_if_parses_the_rows_it_selects: r#"Object.assign($, json(_raw)) f: bool = $.f; s: str = $.s; if (f) { Object.assign($, json(s)) }"#,
@@ -982,4 +1126,388 @@ cases! {
         [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"f": true, "v": "a"}"#, None), (r#"{"f": false, "v": 1}"#, None)]);
     v4_mixed_numbers_are_a_variant: r#"v: variant; Object.assign($, json(_raw)) n: i64 = v;"#,
         [r#"{"v": 1}"#, r#"{"v": 2.5}"#], Rows(&[(r#"{"v": 1, "n": 1}"#, None), (r#"{"v": 2.5, "n": 3}"#, None)]);
+}
+
+/// `Object.assign` merges an object into the object of its name and lays no null, whatever gives the object, wherever
+/// the merge stands and wherever it writes. A record the merge skips keeps what it held.
+#[test]
+fn every_object_merges_alike_wherever_the_merge_stands() {
+    let sources = [
+        ("s: str;", "json(s)"),
+        ("", "v"),
+        ("v: {...};", "v"),
+        ("v: {a: {...}, ...};", "v"),
+        ("v: {a: {b: i64}, n: i64};", "v"),
+        ("", "{a: {b: 1}, n: null}"),
+    ];
+    let places = [
+        "#",
+        "if (f) { # }",
+        "for (let x of [1, 2]) { # }",
+        "try { # } catch { }",
+    ];
+    let targets = [
+        ("$", "", ""),
+        ("$", "a: {c: i64, ...}; n: i64;", ""),
+        ("o", "", "o = {a: {c: 9}, n: 4};"),
+    ];
+    for (declared, source) in sources {
+        for place in places {
+            for (target, fields, made) in targets {
+                let merge = place.replace('#', &format!("Object.assign({target}, {source});"));
+                let result = if target == "$" { "{a: $.a, n: $.n}" } else { "o" };
+                let code = format!(
+                    "f: bool; {declared} {fields} Object.assign($, json(_raw)); {made} {merge} $ = {{r: {result}, f: f}};"
+                );
+                let row = |f| {
+                    format!(
+                        r#"{{"f": {f}, "a": {{"c": 9}}, "n": 4, "v": {{"a": {{"b": 1}}, "n": null}}, "s": "{{\"a\": {{\"b\": 1}}, \"n\": null}}"}}"#
+                    )
+                };
+                let skipped = match place.starts_with("if") {
+                    true => r#"{"r": {"a": {"c": 9}, "n": 4}, "f": false}"#,
+                    false => r#"{"r": {"a": {"c": 9, "b": 1}, "n": 4}, "f": false}"#,
+                };
+                let taken = r#"{"r": {"a": {"c": 9, "b": 1}, "n": 4}, "f": true}"#;
+                case(
+                    &code,
+                    &[&row(true), &row(false)],
+                    Rows(&[(taken, None), (skipped, None)]),
+                );
+            }
+        }
+    }
+}
+
+/// A merge writes each key that is not null as `key = value` would: a field no code gave a type takes the value's, and
+/// a value that does not fit the field's type is refused.
+#[test]
+fn a_merge_writes_a_field_as_an_assignment_does() {
+    let rows = [r#"{"s": "5", "n": "7"}"#, r#"{"n": "7"}"#, r#"{"n": "old"}"#, "{}"];
+    let old = r#""old", which could not convert to i64 in n"#;
+    for write in [
+        "v = s as i64; if (v != null) { n = v; }",
+        "Object.assign($, {n: s as i64});",
+        "if (s != null) { Object.assign($, {n: s as i64}); }",
+        "$ = {...$, ...{n: s as i64}};",
+        "o: {n: i64} = {n: s as i64}; Object.assign($, o);",
+    ] {
+        case(
+            &format!("s: str; Object.assign($, json(_raw)); {write} $ = {{n: n, m: n + 1}};"),
+            &rows,
+            Rows(&[
+                (r#"{"n": 5, "m": 6}"#, None),
+                (r#"{"n": 7, "m": 8}"#, None),
+                ("{}", Some(old)),
+                ("{}", None),
+            ]),
+        );
+    }
+    for (held, value) in [
+        ("\"a\"", "5"),
+        ("\"a\"", "length(s)"),
+        ("1", "\"a\""),
+        ("1", "1.5"),
+        ("1", "{b: 1}"),
+        ("{b: 1}", "5"),
+        ("{b: 1}", "length(s)"),
+    ] {
+        for write in [format!("n = {value};"), format!("Object.assign($, {{n: {value}}});")] {
+            case(&format!("s: str; n = {held}; {write}"), &[], Error(&["`n`"]));
+        }
+    }
+    case(
+        "avg = 1.5; for (let x of [1, 2]) { Object.assign($, {avg: 2}); } $ = {avg: avg / 4};",
+        &["{}"],
+        Rows(&[(r#"{"avg": 0.5}"#, None)]),
+    );
+}
+
+/// `__destination` holds what the code wrote there and nothing else: a key of that name in a record's data does not say
+/// where the record goes.
+#[test]
+fn a_records_data_never_says_where_it_goes() {
+    let code = "Object.assign($, json(_raw));";
+    for written in [
+        "",
+        r#"__destination.table = "x";"#,
+        "if (f) { Object.assign($, json(_raw)); }",
+        "o = {__destination: {topic: null}}; $ = {...$, ...o};",
+        "o = {__destination: {topic: null}}; if (f) { $ = {...$, ...o}; }",
+    ] {
+        case(
+            &format!(r#"f: bool; {code} {written} __destination.topic ??= "z"; $ = {{topic: __destination.topic}};"#),
+            &[r#"{"f": true, "__destination": {"topic": "data"}}"#],
+            Rows(&[(r#"{"topic": "z"}"#, None)]),
+        );
+    }
+    case(
+        &format!("{code} delete(_raw); own = $; $ = {{topic: __destination.topic, own: own}};"),
+        &[r#"{"__destination": {"topic": "data"}}"#],
+        Rows(&[(r#"{"own": {"__destination": {"topic": "data"}}}"#, None)]),
+    );
+}
+
+/// A merge into the record merges `__destination` as it merges any field, wherever it stands.
+#[test]
+fn a_merge_into_the_record_reaches_its_destination() {
+    let row = |t| {
+        format!(
+            r#"{{"f": true, "t": {t}, "__destination": {{"topic": "data"}}, "v": {{"__destination": {{"topic": "data"}}}}}}"#
+        )
+    };
+    let merges = [
+        "Object.assign($, {__destination: {topic: t}});",
+        "Object.assign($, {__destination: {topic: t}, ...v});",
+        "Object.assign($, {__destination: {topic: t}}, v);",
+        "o = {__destination: {topic: t}}; Object.assign($, o);",
+    ];
+    for (place, merge) in ["#", "if (f) { # }", "try { # } catch { }"]
+        .iter()
+        .flat_map(|p| merges.map(|m| (p, m)))
+    {
+        for (made, kept) in [
+            ("", None),
+            (r#"__destination.table = "x";"#, None),
+            (r#"__destination = {topic: "z"};"#, Some("z")),
+        ] {
+            let code = format!(
+                "f: bool; t: str; v: {{...}}; Object.assign($, json(_raw)); {made} {}",
+                place.replace('#', merge)
+            );
+            assert_eq!(
+                topics(&code, &[&row(r#""a""#), &row("null")]),
+                [Some("a"), kept],
+                "{code}"
+            );
+        }
+    }
+}
+
+/// The topic `code` sends each of `input` to, as its destination reads it.
+fn topics(code: &str, input: &[&str]) -> Vec<Option<&'static str>> {
+    let plan = compile(&pipeline(vec![harness::code(0, code)]), &SourceMeta::KAFKA)
+        .unwrap_or_else(|e| panic!("`{code}`: {}", e[0]));
+    let slot = plan.placement_slots[Placement::Topic as usize];
+    let mut pool = BufferPool::new();
+    let mut errors = ErrorSink::new();
+    let mut batch = raw_batch(&plan, input, &mut pool);
+    let mut ctx = Ctx::new(&mut pool, &mut errors);
+    run_to_json_marked(&plan, &Default::default(), &mut batch, &mut ctx, false, None);
+    let topics = (0..input.len()).map(|row| {
+        let slot = slot.filter(|slot| batch.peek(*slot).is_valid(row))?;
+        let topic = batch.peek(slot).var().expect("a topic is text").get(row);
+        ["a", "z", "data"].into_iter().find(|t| t.as_bytes() == topic)
+    });
+    let topics = topics.collect();
+    batch.reclaim(&mut pool);
+    topics
+}
+
+/// An exception names what the author wrote to: a key of the record, or the object merged into.
+#[test]
+fn an_exception_in_a_literal_names_its_key() {
+    for (target, name) in [("$", "n"), ("o", "o")] {
+        case(
+            &format!(
+                "s: str; Object.assign($, json(_raw)); o = {{n: 1}}; Object.assign({target}, {{n: parseInt(s)}}); $ = {{o: o}};"
+            ),
+            &[r#"{"s": "x"}"#],
+            Rows(&[(
+                r#"{"o": {"n": 1}}"#,
+                Some(&format!(r#"s is "x", which could not convert to i64 in {name}"#)),
+            )]),
+        );
+    }
+}
+
+/// A spread of an object the code writes merges as a spread of any object does. A key written beside it replaces.
+#[test]
+fn a_spread_of_a_literal_merges_as_a_spread_of_a_name() {
+    for spread in ["o", "{n: s as i64, u: {a: 9}}"] {
+        case(
+            &format!(
+                "s: str; p = {{n: 1, u: {{a: 1, b: 2}}}}; o = {{n: s as i64, u: {{a: 9}}}}; $ = {{...p, ...{spread}}};"
+            ),
+            &["{}"],
+            Rows(&[(r#"{"n": 1, "u": {"a": 9, "b": 2}}"#, None)]),
+        );
+    }
+    case(
+        "p = {n: 1, u: {a: 1, b: 2}}; $ = {...p, n: null, u: {a: 9}, ...{n: null}};",
+        &["{}"],
+        Rows(&[(r#"{"u": {"a": 9}}"#, None)]),
+    );
+}
+
+/// An object merges into a variant where the variant is an object, and takes its place where it is not.
+#[test]
+fn an_object_merges_into_a_variant() {
+    let row = |u: &str| format!(r#"{{"f": true, "u": {u}}}"#);
+    for (made, kept) in [("x = $.u;", true), ("x = null;", false)] {
+        for merge in [
+            "Object.assign($, {x: {b: 1}});",
+            "o = {x: {b: 1}}; Object.assign($, o);",
+        ] {
+            let whole = r#"{"x": {"b": 1}}"#;
+            let both = r#"{"x": {"b": 1, "c": 9}}"#;
+            case(
+                &format!("Object.assign($, json(_raw)); {made} {merge} $ = {{x: x}};"),
+                &[&row(r#"{"c": 9, "b": 4}"#), &row("5"), &row("null")],
+                Rows(&[(if kept { both } else { whole }, None), (whole, None), (whole, None)]),
+            );
+        }
+    }
+}
+
+/// An object with nothing but nulls in it writes nothing, so a variant it merges into keeps its value.
+#[test]
+fn an_object_of_nulls_leaves_a_variant_as_it_is() {
+    case(
+        "s: str; Object.assign($, json(_raw)); x = $.u; Object.assign($, {x: {b: s, c: {d: s}}}); $ = {x: x};",
+        &[r#"{"u": 7}"#, r#"{"u": {"b": 1}}"#, r#"{"s": "a", "u": 7}"#],
+        Rows(&[
+            (r#"{"x": 7}"#, None),
+            (r#"{"x": {"b": 1}}"#, None),
+            (r#"{"x": {"b": "a", "c": {"d": "a"}}}"#, None),
+        ]),
+    );
+}
+
+/// An object that takes the place of a null holds the keys it gives and no other.
+#[test]
+fn an_object_that_replaces_a_null_has_only_its_own_keys() {
+    for merge in ["Object.assign($, {x: {b: 1}});", "$ = {...$, ...{x: {b: 1}}};"] {
+        case(
+            &format!("x = null; {merge} y = x.c;"),
+            &[],
+            Error(&["`x.c` is not a field"]),
+        );
+    }
+}
+
+/// What an object is laid over keeps its keys where it is an object, whatever gives it, and gives way where it is not.
+#[test]
+fn an_object_laid_over_any_value_keeps_the_keys_it_has() {
+    for (beneath, laid) in [
+        ("u.q", r#"{"m": 2, "n": 1}"#),
+        ("items[0]", r#"{"m": 3, "n": 1}"#),
+        ("u.k", r#"{"n": 1}"#),
+        ("null", r#"{"n": 1}"#),
+    ] {
+        case(
+            &format!(
+                "s = \"ab\"; items: array<{{m: i64}}> = [{{m: 3}}]; u = json(_raw); o = {{q: {{n: 1}}}}; \
+                 $ = {{x: {{q: {beneath}, ...o}}}};"
+            ),
+            &[r#"{"q": {"m": 2}, "k": 7}"#],
+            Rows(&[(&format!(r#"{{"x": {{"q": {laid}}}}}"#), None)]),
+        );
+    }
+}
+
+/// Where a merge skips records, a variant stays one: it takes the object merged into what it holds on the records the
+/// merge runs on, and keeps what it holds on the rest.
+#[test]
+fn an_object_merges_into_a_variant_on_the_records_the_merge_runs_on() {
+    for (place, skips) in [
+        ("if (f) { # }", true),
+        ("for (let i of [1, 2]) { # }", false),
+        ("try { # } catch { }", false),
+    ] {
+        for (made, target, laid) in [
+            ("x = $.u;", "x", "{x: {b: 1, d: null}}"),
+            ("a = {x: $.u};", "a.x", "{a: {x: {b: 1, d: null}}}"),
+        ] {
+            let merge = place.replace('#', &format!("Object.assign($, {laid});"));
+            let row = |f, u| format!(r#"{{"f": {f}, "u": {u}}}"#);
+            case(
+                &format!("f: bool; Object.assign($, json(_raw)); {made} {merge} $ = {{x: {target}}};"),
+                &[&row(true, r#"{"c": 9}"#), &row(true, "5"), &row(false, "5")],
+                Rows(&[
+                    (r#"{"x": {"b": 1, "c": 9}}"#, None),
+                    (r#"{"x": {"b": 1}}"#, None),
+                    (if skips { r#"{"x": 5}"# } else { r#"{"x": {"b": 1}}"# }, None),
+                ]),
+            );
+        }
+    }
+}
+
+/// Two values that only the record knows to be objects merge as two objects the compiler knows do.
+#[test]
+fn objects_only_the_record_knows_merge() {
+    let row = |x: &str, v: &str| format!(r#"{{"x": {x}, "v": {{"x": {v}}}, "items": [{{"m": 2}}]}}"#);
+    for merge in [
+        "Object.assign($, v);",
+        "Object.assign($, {x: v.x});",
+        "x = $.x; Object.assign($, v);",
+        "x = $.x; Object.assign($, {x: v.x});",
+    ] {
+        case(
+            &format!("Object.assign($, json(_raw)); {merge} $ = {{x: x}};"),
+            &[
+                &row(r#"{"c": 9}"#, r#"{"m": 2}"#),
+                &row(r#"{"c": 9}"#, "5"),
+                &row("5", r#"{"m": 2}"#),
+                &row(r#"{"c": 9}"#, "null"),
+            ],
+            Rows(&[
+                (r#"{"x": {"c": 9, "m": 2}}"#, None),
+                (r#"{"x": 5}"#, None),
+                (r#"{"x": {"m": 2}}"#, None),
+                (r#"{"x": {"c": 9}}"#, None),
+            ]),
+        );
+    }
+    case(
+        "Object.assign($, json(_raw)); x = $.x; Object.assign($, json($.s as str)); $ = {x: x};",
+        &[r#"{"x": {"c": 9}, "s": "{\"x\": {\"m\": 2}}"}"#],
+        Rows(&[(r#"{"x": {"c": 9, "m": 2}}"#, None)]),
+    );
+    case(
+        "items: array<{m: i64}>; Object.assign($, json(_raw)); Object.assign($, {x: items[0]}); $ = {x: x};",
+        &[&row(r#"{"c": 9}"#, "1")],
+        Rows(&[(r#"{"x": {"c": 9, "m": 2}}"#, None)]),
+    );
+    case(
+        "items: array<{m: i64}>; Object.assign($, json(_raw)); Object.assign($, {x: items[5]}); $ = {x: x};",
+        &[&row(r#"{"c": 9}"#, "1")],
+        Rows(&[(r#"{"x": {"c": 9}}"#, Some("5, which is outside items in x"))]),
+    );
+}
+
+/// A list the code writes out takes the type of the field it is merged into.
+#[test]
+fn a_merged_list_takes_its_fields_type() {
+    for merge in ["#", "for (let i of [1, 2]) { # }"] {
+        let merge = merge.replace('#', "Object.assign($, {xs: [1]});");
+        case(
+            &format!("xs: array<f64> = [2.5]; {merge} $ = {{t: typeOf(xs[0])}};"),
+            &["{}"],
+            Rows(&[(r#"{"t": "f64"}"#, None)]),
+        );
+    }
+}
+
+/// A key a step took out of the record is not read back by a merge.
+#[test]
+fn a_merge_does_not_bring_back_a_deleted_key() {
+    case(
+        "s: str; Object.assign($, json(_raw)); delete(n); Object.assign($, {n: s, m: s});",
+        &[r#"{"n": "a", "m": "b"}"#],
+        Rows(&[(r#"{"m": "b"}"#, None)]),
+    );
+}
+
+/// A value does not take the place of an object, whose fields would then be there on some records only.
+#[test]
+fn a_value_over_an_object_is_refused() {
+    for laid in ["{x: 5}", "{x: length(s)}", "o"] {
+        case(
+            &format!("s: str; Object.assign($, json(_raw)); x = {{b: 1}}; o = {{x: 5}}; Object.assign($, {laid});"),
+            &[],
+            Error(&["`x`"]),
+        );
+    }
 }

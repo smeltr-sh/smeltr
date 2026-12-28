@@ -305,6 +305,7 @@ mod tests {
         // A copy shares its value's slot, and is the copying step's.
         assert_eq!(writer(&plan, &keys(&["y"])), Some(FunctionId::new(2)));
         assert_eq!(writer(&plan, &keys(&["@t"])), Some(FunctionId::new(2)));
-        assert_eq!(writer(&plan, &keys(&["_raw"])), None);
+        // The data may hold a `_raw`, which the merge writes over the source's.
+        assert_eq!(writer(&plan, &keys(&["_raw"])), Some(FunctionId::new(0)));
     }
 }

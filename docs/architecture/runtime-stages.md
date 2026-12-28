@@ -303,7 +303,8 @@ queues, so a source never stops a queue from draining.
 - Pacing keeps each queue to its share of its bank, so a busy destination
   takes what idle ones leave.
 - A delivery unit too large for its account goes in parts that fit. A record
-  too large alone meets the `Unprocessable` answer.
+  too large alone meets the `Unprocessable` answer. A refused record too large
+  alone for its DLQ is lost, logged and counted.
 
 ### Giving memory back
 

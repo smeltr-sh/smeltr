@@ -83,8 +83,6 @@ pub(crate) struct ParseCall<'e> {
     table: Option<&'e Expr>,
     /// What follows the text.
     args: &'e [Expr],
-    /// A spread's formats, from the declaration it converts.
-    time: Option<&'e TimeSource>,
 }
 
 /// What a `lookup` call reads, and how.
@@ -114,19 +112,7 @@ impl<'e> ParseCall<'e> {
             input,
             table,
             args,
-            time: None,
         })
-    }
-
-    /// A spread of `input`, a variant: its keys on each row are the object it gives.
-    pub(crate) fn variant(input: &'e Expr, time: Option<&'e TimeSource>) -> ParseCall<'e> {
-        ParseCall {
-            name: "spread",
-            input,
-            table: None,
-            args: &[],
-            time,
-        }
     }
 
     /// The table and the options of a `lookup` call. `Err` says which argument is wrong.
@@ -215,9 +201,6 @@ impl<'e> ParseCall<'e> {
     /// says which argument is wrong.
     pub(crate) fn kind(&self, grok_patterns: &GrokPatterns) -> Result<(ParserKind, Option<Arc<Matcher>>), String> {
         let name = self.name;
-        if name == "spread" {
-            return Ok((ParserKind::Variant, None));
-        }
         let required = match name {
             "json" | "kv" | "cef" | "xml" => 0,
             "csv" | "grok" => 1,
@@ -341,9 +324,6 @@ impl<'e> ParseCall<'e> {
     /// object or array the formats inside it, shaped as it is. Read after `kind` or `lookup`, which check the options
     /// around it.
     pub(crate) fn formats(&self) -> Result<Vec<(String, TimeSource)>, String> {
-        if let Some(TimeSource::Fields(fields)) = self.time {
-            return Ok(fields.clone());
-        }
         let literal = match self.name {
             "lookup" | "json" | "kv" | "cef" | "xml" => self.args.first(),
             _ => self.args.get(1),
@@ -396,11 +376,7 @@ pub(crate) fn matcher_keys(kind: &ParserKind, matcher: &Option<Arc<Matcher>>) ->
                 .map(|n| (tree::name_of(n, c.split_dots).into_owned(), m.holds(n)))
                 .collect()
         }),
-        ParserKind::Json { .. }
-        | ParserKind::KeyValue(_)
-        | ParserKind::Cef { .. }
-        | ParserKind::Xml { .. }
-        | ParserKind::Variant => None,
+        ParserKind::Json { .. } | ParserKind::KeyValue(_) | ParserKind::Cef { .. } | ParserKind::Xml { .. } => None,
     }
 }
 

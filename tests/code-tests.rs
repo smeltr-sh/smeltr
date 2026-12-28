@@ -3866,8 +3866,6 @@ fn refused_constructs_are_compile_errors() {
         ("let o.key = 1; out = o.key;", "cannot be dotted"),
         ("for (let p.x of [1, 2]) { out = p.x; }", "cannot be dotted"),
         ("out = {a: 1, a: 2};", "duplicate key"),
-        ("out = {...{a: {b: 1}}, a: 2};", "duplicate key"),
-        ("out = {a: 1, ...{...{a: 2}}};", "duplicate key"),
         (
             "if (true) { let o = {a: {b: 1}}; } out = isNull(o.a);",
             "`o.a` is not a field",
@@ -5384,7 +5382,9 @@ fn a_spread_field_over_an_object_field_is_a_compile_error() {
     let v = || code(0, &json("v: {a: i64};"));
     let e = err(vec![v(), code(1, "u = {k: {a: {b: 1}, ...v}};")]);
     assert!(
-        e.contains("function 1: a spread lays `a` as i64 over an object, and the two do not meet"),
+        e.contains(
+            "function 1: `a` is an object, and this merges i64 into it; to change its type, write `name: type = …` with its whole name"
+        ),
         "{e}"
     );
     let plan = ok(vec![v(), code(1, "u = {k: {\"a.b\": 1, ...v}};")]);
@@ -5936,7 +5936,7 @@ fn a_later_parsers_declared_name_replaces_what_an_earlier_one_found_under_it() {
     let plan = ok(vec![code(0, &json("inner: str;")), inner(1)]);
     let rows = run(&plan, &[r#"{"o":{"a":1},"inner":"{\"o\":5}"}"#]);
     assert_eq!(rows[0]["o"], 5);
-    // A dynamic parser cannot sit under a guard; a Grok parser can, and declares its names the same way.
+    // A Grok parser declares its names the same way.
     let grok = func(
         1,
         FunctionKind::Parser {
@@ -6025,8 +6025,7 @@ fn a_later_parsers_declared_name_replaces_the_paths_declared_under_it() {
         code(0, &json("o: {a: i64, ...}; flag: bool; inner: str;")),
         guarded(2, "flag", grok),
     ]);
-    assert!(e.contains("function 1: `o`"), "{e}");
-    assert!(e.contains("a value or an object on every row"), "{e}");
+    assert!(e.contains("`o` is an object, and this merges i64 into it"), "{e}");
 }
 
 /// An array literal with a variant in it, or items whose types do not meet, is an array of variants: each item keeps
@@ -6308,11 +6307,16 @@ fn a_spread_of_anything_else_is_refused() {
     assert!(e.contains("Object.assign"), "{e}");
 }
 
-/// A spread of a name nothing binds is a compile error of the step that writes it, `Object.assign`'s target included.
+/// A spread of a name that is no field and no key of the record is a compile error of the step that writes it, and so is
+/// an `Object.assign` to a name nothing binds.
 #[test]
 fn a_spread_of_a_name_nothing_binds_is_a_compile_error() {
-    for (body, name) in [("t = {...d, k: 1};", "d"), ("Object.assign(t, {k: 1});", "t")] {
-        let e = err(vec![code(0, JSON), code(1, body)]);
+    let csv = r#"Object.assign($, csv(_raw, ["a"]));"#;
+    for (first, body, name) in [
+        (csv, "t = {...d, k: 1};", "d"),
+        (JSON, "Object.assign(t, {k: 1});", "t"),
+    ] {
+        let e = err(vec![code(0, first), code(1, body)]);
         assert!(
             e.contains(&format!("function 1: `{name}` is not a field")),
             "{body}: {e}"
