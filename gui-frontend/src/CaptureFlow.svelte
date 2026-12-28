@@ -18,7 +18,7 @@
 -->
 <script lang="ts">
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
-  import WorkerGroupIcon from './WorkerGroupIcon.svelte';
+  import { ICONS } from './icons';
   import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import { onDestroy, onMount, untrack } from 'svelte';
@@ -374,7 +374,7 @@
     {:else}
       <Field
         label="Worker group"
-        icon={WorkerGroupIcon}
+        icon={ICONS.workerGroup}
         error={groups.length === 0
           ? "No worker groups yet — a capture is asked of a worker group's workers."
           : null}

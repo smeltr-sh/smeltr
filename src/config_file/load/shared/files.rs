@@ -294,6 +294,49 @@ pub(in super::super) fn check_objects(
     check_file_interval(o.file_interval_secs, &format!("destination {id:?}"), "written", errors);
 }
 
+/// The checks every table destination shares: its delivery limits, compression level and `otherKeys`. `url` is the
+/// address the destination writes to, and `field` is the name of the setting it comes from.
+pub(in super::super) fn check_tables(
+    id: &str,
+    settings: &TableSettingsDto,
+    field: &'static str,
+    url: &str,
+    tls: &TlsDto,
+    errors: &mut ItemErrors<'_>,
+) {
+    check_compression_level(
+        id,
+        settings.compression,
+        settings.compression_level,
+        Compressor::Parquet,
+        errors,
+    );
+    check_http_delivery(
+        &HttpDelivery {
+            id,
+            address: Addressed::One { field, url },
+            request_field: "maxObjectBytes",
+            tls,
+            // A file's parts, not requests: checked below.
+            in_flight: None,
+            request_bytes: settings.max_object_bytes.0,
+            request_limits: (ObjectBytes::MIN, ObjectBytes::MAX),
+            request_what: "a data file size",
+            limit_why: "a file is finished early at this size",
+            stall_after: settings.stall_after_secs,
+        },
+        errors,
+    );
+    check_file_limits(id, settings.in_flight, errors);
+    check_file_interval(
+        settings.file_interval_secs,
+        &format!("destination {id:?}"),
+        "committed",
+        errors,
+    );
+    check_other_keys(id, true, settings.other_keys, &settings.other_keys_column, errors);
+}
+
 /// The upload concurrency of a destination that writes files.
 pub(in super::super) fn check_file_limits(id: &str, in_flight: InFlight, errors: &mut ItemErrors<'_>) {
     if in_flight.0 == 0 || in_flight.0 > crate::io::settings::MAX_SENDERS {

@@ -4,6 +4,7 @@
   it explains without filtering.
 -->
 <script lang="ts" module>
+  import GlyphMark from './GlyphMark.svelte';
   import type { Glyph } from './stepGlyphs';
 
   export type ChipItem<K extends string> = {
@@ -52,13 +53,10 @@
   {#each items as item (item.key)}
     <span class="chip" class:on={value === item.key} class:helped={item.help}>
       <button type="button" aria-pressed={value === item.key} onclick={() => pick(item.key)}
-        >{#if item.glyph}<svg viewBox="0 0 64 64" aria-hidden="true"
-            ><path
-              d={item.glyph.d}
-              fill="currentColor"
-              fill-rule={item.glyph.evenodd ? 'evenodd' : 'nonzero'}
-            /></svg
-          >{/if}{item.label}{#if item.count !== undefined}<span class="n">{item.count}</span
+        >{#if item.glyph}<GlyphMark
+            glyph={item.glyph}
+            size="0.95rem"
+          />{/if}{item.label}{#if item.count !== undefined}<span class="n">{item.count}</span
           >{/if}</button
       >
       {#if item.help}<Help label={item.label}>{item.help}</Help>{/if}
@@ -114,11 +112,6 @@
 
   .chip.helped button {
     padding-right: 0;
-  }
-
-  .chip svg {
-    width: 0.95rem;
-    height: 0.95rem;
   }
 
   .n {

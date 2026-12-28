@@ -7,11 +7,12 @@
 -->
 <script lang="ts">
   import { Busy } from './busy.svelte';
+  import { Load } from './load.svelte';
   import RowMenu from './RowMenu.svelte';
   import Button, { BUSY } from './Button.svelte';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
-  import { reported, unreported } from './errors.svelte';
+  import { unreported } from './errors.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import SecondaryTabs from './SecondaryTabs.svelte';
@@ -47,8 +48,7 @@
 
   let tests: TestSummary[] = $state([]);
   let samples: SampleSummary[] = $state([]);
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const pageLoad = new Load();
   let runError = $state('');
   /** The result of each test's run, by test id; absent while its run is in flight. */
   let results: Record<string, TestResult> = $state({});
@@ -106,18 +106,11 @@
   const tallied = (rank: number) => shown.filter((t) => standing(t) === rank).length;
 
   async function load() {
-    loading = true;
-    loadFailed = false;
-    try {
+    await pageLoad.run(async () => {
       const [testsRes, samplesRes] = await Promise.all([listTests(), listSamples()]);
       tests = testsRes.tests;
       samples = samplesRes.samples;
-    } catch (e) {
-      loadFailed = true;
-      reported(e);
-    } finally {
-      loading = false;
-    }
+    });
     if (!readOnly) void run();
   }
   load();
@@ -154,9 +147,9 @@
 
   {#if runError}<p class="warn">{runError}</p>{/if}
 
-  {#if loading}
+  {#if pageLoad.loading}
     <p class="dim">Loading…</p>
-  {:else if loadFailed}
+  {:else if pageLoad.loadFailed}
     <!-- The error bar says why. -->
   {:else if tests.length === 0}
     <p class="dim">
