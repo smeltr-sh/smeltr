@@ -773,7 +773,7 @@
             "prs": [2173]
           },
           {
-            "text": "After an outage or a burst, idle connections no longer keep memory that destinations need. Before, an Elasticsearch, Splunk HEC, HTTP, OTLP, Prometheus, Azure Log Analytics or PostgreSQL destination opened extra connections to catch up, and kept their memory until the next deployment. That could stop delivery to it and to the worker's other destinations. Now each extra connection closes once it is idle, and gives its memory back.",
+            "text": "Idle connections left over from an outage or a burst no longer take the memory destinations need to keep delivering.",
             "prs": [2183]
           }
         ]
