@@ -85,11 +85,11 @@ impl Scanner for Json {
         spread: &mut Spread<'d>,
         pool: &mut BufferPool,
     ) -> Option<bool> {
-        let bytes = spread::row_bytes(input, row)?;
+        let text = spread::row_text(input, row)?;
         spread.row(row, pool);
         let mut sink = RowSink { spread, pool };
         // False where malformed, or valid JSON whose top level is not an object.
-        let parsed = json_scan::parse_object(bytes, scratch, &mut sink);
+        let parsed = json_scan::parse_object(text, scratch, &mut sink);
         spread.lost = scratch.lost;
         Some(parsed)
     }

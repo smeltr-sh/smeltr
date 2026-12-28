@@ -4,7 +4,7 @@
 //! `Unparsable`; a row that matches but lacks one capture leaves that field null.
 
 use crate::core::buffer::BufferPool;
-use crate::core::column::{Column, DataType};
+use crate::core::column::Column;
 use crate::format::grok_scan::{Group, Matcher};
 use crate::format::spread::{self, Scanner, Spread};
 use crate::plan::compile::Output;
@@ -16,14 +16,12 @@ pub(crate) struct Grok<'m> {
     matcher: &'m Matcher,
     /// Which capture group each output reads, per candidate pattern, by the output's index.
     groups: Vec<Vec<Option<Group>>>,
-    /// A `Str` column is text already; only a `Bytes` input has to be checked.
-    trusted_utf8: bool,
 }
 
 impl<'m> Grok<'m> {
     /// Each output's capture group is resolved once here, so the row loop indexes captures and stages by output index,
     /// hashing no name per row. A capture's name is the output's name, its key split at dots where `split_dots` says.
-    pub(crate) fn new(matcher: &'m Matcher, split_dots: bool, outputs: &[Output], input: &Column) -> Self {
+    pub(crate) fn new(matcher: &'m Matcher, split_dots: bool, outputs: &[Output]) -> Self {
         let captures = matcher.capture_names();
         let capture = |name: &str| captures.iter().find(|c| tree::name_of(c, split_dots) == name).copied();
         let groups = (0..matcher.pattern_count())
@@ -34,11 +32,7 @@ impl<'m> Grok<'m> {
                     .collect()
             })
             .collect();
-        Grok {
-            matcher,
-            groups,
-            trusted_utf8: matches!(input.data_type(), DataType::Str),
-        }
+        Grok { matcher, groups }
     }
 }
 
@@ -54,13 +48,8 @@ impl Scanner for Grok<'_> {
         spread: &mut Spread<'d>,
         pool: &mut BufferPool,
     ) -> Option<bool> {
-        let bytes = spread::row_bytes(input, row)?;
-        let text = match self.trusted_utf8 {
-            // SAFETY: a `Str` column holds valid UTF-8 by the columnar model's invariant.
-            true => Some(unsafe { std::str::from_utf8_unchecked(bytes) }),
-            false => std::str::from_utf8(bytes).ok(),
-        };
-        let Some(matched) = text.and_then(|text| self.matcher.match_row(text)) else {
+        let text = spread::row_text(input, row)?;
+        let Some(matched) = self.matcher.match_row(text) else {
             return Some(false);
         };
         spread.row(row, pool);
@@ -173,7 +162,7 @@ mod tests {
         batch.put(SLOT_RAW, b.finish(), &mut pool);
 
         let mut ctx = Ctx::new(&mut pool, &mut errors);
-        let grok = Grok::new(&matcher, true, &fields, batch.peek(SLOT_RAW));
+        let grok = Grok::new(&matcher, true, &fields);
         let every = vec![true; batch.rows()];
         spread::parse_batch(grok, SLOT_RAW, &fields, &[], &every, &mut batch, &mut ctx);
         inspect(&plan, &batch);

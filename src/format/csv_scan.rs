@@ -15,27 +15,26 @@ pub struct Field<'d> {
     pub quoted: bool,
 }
 
-/// Split one record into fields on `delimiter`. `None` on an unterminated quote or invalid UTF-8.
-pub fn split_line(line: &[u8], delimiter: u8) -> Option<Vec<Field<'_>>> {
+/// Split one record into fields on `delimiter`. `None` on an unterminated quote or text after a closing quote.
+pub fn split_line(line: &str, delimiter: u8) -> Option<Vec<Field<'_>>> {
     let mut fields = Vec::new();
     let config = CsvConfig {
         delimiter,
         ..CsvConfig::default()
     };
-    split_line_into(line, &config, false, &mut fields).then_some(fields)
+    split_line_into(line, &config, &mut fields).then_some(fields)
 }
 
 /// The fields of `line` into a caller's vector, cleared first, so one allocation serves every row of a batch. `false`
-/// where the record is not whole, an unterminated quote or invalid UTF-8; the fields read before that are kept.
-/// `trusted_utf8` says the line is already known to be UTF-8 (it came out of a `Str` column), so an unquoted field is
-/// not validated again; a quoted field always is, since unescaping reads it as text anyway.
-pub fn split_line_into<'d>(line: &'d [u8], c: &CsvConfig, trusted_utf8: bool, fields: &mut Vec<Field<'d>>) -> bool {
-    split_record::<false>(trim_trailing_newline(line), 0, c, trusted_utf8, fields).0
+/// on an unterminated quote or text after a closing quote; the fields read before that are kept.
+pub fn split_line_into<'d>(line: &'d str, c: &CsvConfig, fields: &mut Vec<Field<'d>>) -> bool {
+    split_record::<false>(trim_trailing_newline(line.as_bytes()), 0, c, true, fields).0
 }
 
 /// Splits the record that starts at `start` into `fields`, as [`split_line_into`] does, and returns whether it split
 /// (what that `bool` means for `split_line_into`) with the index where the record ends. `DOCUMENT` is as on
-/// [`scan_field`]: a line end outside quotes ends the record.
+/// [`scan_field`]: a line end outside quotes ends the record. `trusted_utf8` says `line` is known to be UTF-8, so no
+/// field is checked for it.
 #[inline(always)]
 fn split_record<'d, const DOCUMENT: bool>(
     line: &'d [u8],
@@ -73,7 +72,8 @@ fn split_record<'d, const DOCUMENT: bool>(
 /// `line` with the text of each column `blank` names taken out, its delimiters and every other byte kept, so each
 /// column after a blank one keeps its place. A blank quoted column loses its quotes. `None` where `line` does not
 /// split whole, which leaves nothing safe to cut.
-pub(crate) fn blank_columns(line: &[u8], c: &CsvConfig, blank: impl Fn(usize) -> bool) -> Option<Vec<u8>> {
+pub(crate) fn blank_columns(line: &str, c: &CsvConfig, blank: impl Fn(usize) -> bool) -> Option<Vec<u8>> {
+    let line = line.as_bytes();
     let record = trim_trailing_newline(line);
     let mut out = Vec::with_capacity(line.len());
     let mut whole = true;
@@ -87,7 +87,7 @@ pub(crate) fn blank_columns(line: &[u8], c: &CsvConfig, blank: impl Fn(usize) ->
                 break;
             }
         }
-        let (_, next) = scan_field::<false>(record, i, c, false, &mut whole)?;
+        let (_, next) = scan_field::<false>(record, i, c, true, &mut whole)?;
         let end = match next {
             End::Delimiter(past) => past - 1,
             End::Record(end) => end,
@@ -145,7 +145,7 @@ fn scan_field<'d, const DOCUMENT: bool>(
         }
     }
     if line.get(start) == Some(&c.quote) {
-        scan_quoted_field::<DOCUMENT>(line, start, c, whole)
+        scan_quoted_field::<DOCUMENT>(line, start, c, trusted_utf8, whole)
     } else {
         scan_unquoted_field::<DOCUMENT>(line, start, c, trusted_utf8)
     }
@@ -184,6 +184,7 @@ fn scan_quoted_field<'d, const DOCUMENT: bool>(
     line: &'d [u8],
     start: usize,
     c: &CsvConfig,
+    trusted_utf8: bool,
     whole: &mut bool,
 ) -> Option<(Field<'d>, End)> {
     let q = c.quote;
@@ -209,10 +210,10 @@ fn scan_quoted_field<'d, const DOCUMENT: bool>(
         }
         break Some(i);
     };
-    let raw = &line[content_start..close.unwrap_or(line.len())];
+    let text = as_text(&line[content_start..close.unwrap_or(line.len())], trusted_utf8)?;
     let text = match escaped {
-        true => Cow::Owned(unescape(raw, c)?),
-        false => Cow::Borrowed(std::str::from_utf8(raw).ok()?),
+        true => Cow::Owned(unescape(text, c)),
+        false => Cow::Borrowed(text),
     };
     let Some(close) = close else {
         *whole = false;
@@ -273,18 +274,15 @@ fn find_byte(line: &[u8], start: usize, byte: u8) -> usize {
 
 /// A quoted field's content: an escaped quote or escape is itself, and any other escape keeps both bytes. Without
 /// `escape`, the quote escapes itself, so a doubled quote is one.
-fn unescape(raw: &[u8], c: &CsvConfig) -> Option<String> {
-    let e = c.escape.unwrap_or(c.quote);
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == e && raw.get(i + 1).is_some_and(|&n| n == c.quote || n == e) {
-            i += 1;
-        }
-        out.push(raw[i]);
-        i += 1;
+fn unescape(text: &str, c: &CsvConfig) -> String {
+    let (quote, escape) = (char::from(c.quote), char::from(c.escape.unwrap_or(c.quote)));
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let escaped = chars.next_if(|&next| ch == escape && (next == quote || next == escape));
+        out.push(escaped.unwrap_or(ch));
     }
-    String::from_utf8(out).ok()
+    out
 }
 
 /// The records of a CSV document, in order, each split into its fields as `split_line` splits one record. A line end
@@ -392,7 +390,7 @@ mod tests {
     }
 
     fn texts(line: &str, delimiter: u8) -> Vec<String> {
-        split_line(line.as_bytes(), delimiter)
+        split_line(line, delimiter)
             .unwrap()
             .into_iter()
             .map(|f| f.text.into_owned())
@@ -458,7 +456,7 @@ mod tests {
 
     #[test]
     fn quoted_flag_distinguishes_explicit_quoting() {
-        let fields = split_line(br#"1,"2""#, b',').unwrap();
+        let fields = split_line(r#"1,"2""#, b',').unwrap();
         assert!(!fields[0].quoted);
         assert!(fields[1].quoted);
     }
@@ -477,7 +475,7 @@ mod tests {
     /// The fields `config` reads from `line`, and whether the record was whole.
     fn read(line: &str, config: CsvConfig) -> (Vec<String>, bool) {
         let mut fields = Vec::new();
-        let whole = split_line_into(line.as_bytes(), &config, false, &mut fields);
+        let whole = split_line_into(line, &config, &mut fields);
         (fields.into_iter().map(|f| f.text.into_owned()).collect(), whole)
     }
 
@@ -510,15 +508,31 @@ mod tests {
         assert_eq!(read("'x,y',z", CsvConfig { quote: b'\'', ..c() }), ok(&["x,y", "z"]));
     }
 
+    /// A lookup file's first record is read before the file is known to be text.
     #[test]
-    fn invalid_utf8_keeps_the_fields_before_it() {
-        let mut fields = Vec::new();
-        assert!(!split_line_into(b"a,\xFF,b", &CsvConfig::default(), false, &mut fields));
-        assert_eq!(fields.len(), 1);
+    fn a_document_of_bytes_ends_at_a_record_that_is_not_utf8() {
+        for line in [&b"a,b\nc,\xFF"[..], b"a,b\n\"c\xFF\""] {
+            let mut records = Records::new(line, 1, b',');
+            assert_eq!(records.next().unwrap().1.unwrap().len(), 2);
+            assert!(records.next().unwrap().1.is_none());
+            assert!(records.next().is_none());
+        }
+    }
 
-        let mut line = br#"a,""#.to_vec();
-        line.push(0xFF);
-        line.extend_from_slice(br#"""#);
-        assert!(split_line(&line, b',').is_none());
+    #[test]
+    fn characters_of_every_length_are_read_beside_quotes_and_delimiters() {
+        assert_eq!(texts("é,\"€,\"\"😀\"\"\",ü\n", b','), ["é", "€,\"😀\"", "ü"]);
+        let config = CsvConfig {
+            delimiter: b';',
+            escape: Some(b'\\'),
+            trim: true,
+            ..CsvConfig::default()
+        };
+        let mut fields = Vec::new();
+        assert!(split_line_into(r#" é ;"\"€\\\ü""#, &config, &mut fields));
+        assert_eq!(fields[0].text, "é");
+        assert_eq!(fields[1].text, r#""€\\ü"#);
+        let blanked = blank_columns("é,\"€,😀\",ü", &CsvConfig::default(), |c| c == 1).unwrap();
+        assert_eq!(blanked, "é,,ü".as_bytes());
     }
 }

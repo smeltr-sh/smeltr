@@ -137,7 +137,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
                         spread::parse_batch(json, input, outputs, objects, &taken, batch, ctx)
                     }
                     ParserKind::Csv(config) => {
-                        let csv = csv_parse::Csv::new(config, outputs, batch.peek(input));
+                        let csv = csv_parse::Csv::new(config, outputs);
                         spread::parse_batch(csv, input, outputs, objects, &taken, batch, ctx)
                     }
                     ParserKind::KeyValue(config) => {
@@ -152,7 +152,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
                     }
                     ParserKind::Grok(config) => {
                         let matcher = matcher.as_deref().expect("a grok parse has its matcher");
-                        let grok = grok_parse::Grok::new(matcher, config.split_dots, outputs, batch.peek(input));
+                        let grok = grok_parse::Grok::new(matcher, config.split_dots, outputs);
                         spread::parse_batch(grok, input, outputs, objects, &taken, batch, ctx)
                     }
                 },

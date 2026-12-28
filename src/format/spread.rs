@@ -185,7 +185,7 @@ impl Discovered {
 /// `tag` with each text in it read as `sniff_scalar` reads it.
 fn sniffed<'t>(tag: &'t Tag<'_>) -> Tag<'t> {
     match tag {
-        Tag::Str(s) => sniff_scalar(s.as_bytes()),
+        Tag::Str(s) => sniff_scalar(s),
         Tag::Array(elements) => Tag::Array(elements.iter().map(|e| e.as_ref().map(sniffed)).collect()),
         tag => tag.clone(),
     }
@@ -1021,7 +1021,7 @@ impl<'d> Stage<'d> {
 fn text_tag(text: &str, quoted: bool) -> Tag<'_> {
     match quoted {
         true => Tag::Str(Cow::Borrowed(text)),
-        false => sniff_scalar(text.as_bytes()),
+        false => sniff_scalar(text),
     }
 }
 
@@ -1042,22 +1042,10 @@ fn keeps(mut ty: &DataType, path: &[Cow<'_, str>]) -> bool {
     true
 }
 
-/// This row's raw bytes, or `None` when there is nothing to parse: a null row, a variant row that holds no
-/// string, or an input column that is not text-shaped at all.
-pub(crate) fn row_bytes(col: &Column, row: usize) -> Option<&[u8]> {
-    if let Ok(v) = col.variant() {
-        return match v.validity.is_valid(row).then(|| variant::read(v.get(row)))? {
-            Value::Str(s) => Some(s.as_bytes()),
-            Value::Bytes(b) => Some(b),
-            _ => None,
-        };
-    }
-    let v = col.var().ok()?;
-    if v.validity.is_valid(row) {
-        Some(v.get(row))
-    } else {
-        None
-    }
+/// This row's text, or `None` when the row is null.
+pub(crate) fn row_text(col: &Column, row: usize) -> Option<&str> {
+    let text = col.str().ok()?;
+    text.rows().validity.is_valid(row).then(|| text.get(row))
 }
 
 // -- sniffing ------------------------------------------------------------------
@@ -1069,16 +1057,12 @@ pub(crate) fn row_bytes(col: &Column, row: usize) -> Option<&[u8]> {
 /// Type inference for an undeclared textual value. A number is recognized only in JSON's own number grammar (no leading
 /// zero, no `+`, no whitespace), so a ZIP code (`00501`) or a version (`1.2.3`) stays text; inference is a guess, and a
 /// declaration is not.
-pub fn sniff_scalar(text: &[u8]) -> Tag<'_> {
+pub fn sniff_scalar(text: &str) -> Tag<'_> {
     match text {
-        b"true" => return Tag::Bool(true),
-        b"false" => return Tag::Bool(false),
-        _ => {}
+        "true" => Tag::Bool(true),
+        "false" => Tag::Bool(false),
+        _ => json_scan::number(text).unwrap_or(Tag::Str(Cow::Borrowed(text))),
     }
-    let Ok(s) = std::str::from_utf8(text) else {
-        return Tag::Str(Cow::Owned(String::from_utf8_lossy(text).into_owned()));
-    };
-    json_scan::number(s).unwrap_or(Tag::Str(Cow::Borrowed(s)))
 }
 
 #[cfg(test)]
@@ -1087,29 +1071,26 @@ mod scalar_tests {
 
     #[test]
     fn sniff_scalar_recognizes_bool_and_number() {
-        assert!(matches!(sniff_scalar(b"true"), Tag::Bool(true)));
-        assert!(matches!(sniff_scalar(b"42"), Tag::I64(42)));
-        assert!(matches!(sniff_scalar(b"3.14"), Tag::F64(_)));
-        assert!(matches!(sniff_scalar(b"-3"), Tag::I64(-3)));
+        assert!(matches!(sniff_scalar("true"), Tag::Bool(true)));
+        assert!(matches!(sniff_scalar("42"), Tag::I64(42)));
+        assert!(matches!(sniff_scalar("3.14"), Tag::F64(_)));
+        assert!(matches!(sniff_scalar("-3"), Tag::I64(-3)));
     }
 
     #[test]
     fn sniff_scalar_keeps_zip_codes_and_versions_as_text() {
-        assert!(matches!(sniff_scalar(b"00501"), Tag::Str(s) if s == "00501"));
-        assert!(matches!(sniff_scalar(b"1.2.3"), Tag::Str(s) if s == "1.2.3"));
-        assert!(matches!(sniff_scalar(b"hello world"), Tag::Str(s) if s == "hello world"));
+        assert!(matches!(sniff_scalar("00501"), Tag::Str(s) if s == "00501"));
+        assert!(matches!(sniff_scalar("1.2.3"), Tag::Str(s) if s == "1.2.3"));
+        assert!(matches!(sniff_scalar("hello world"), Tag::Str(s) if s == "hello world"));
     }
 
     #[test]
     fn sniff_scalar_reads_a_number_only_as_json_writes_it() {
         for text in [" 1", "1 ", "+1", "1.", ".5", "1e", "-", "", "1e999"] {
-            assert!(
-                matches!(sniff_scalar(text.as_bytes()), Tag::Str(s) if s == text),
-                "{text:?}"
-            );
+            assert!(matches!(sniff_scalar(text), Tag::Str(s) if s == text), "{text:?}");
         }
-        assert!(matches!(sniff_scalar(b"-0"), Tag::I64(0)));
-        assert!(matches!(sniff_scalar(b"1E+2"), Tag::F64(f) if f == 100.0));
-        assert!(matches!(sniff_scalar(b"99999999999999999999"), Tag::F64(f) if f == 1e20));
+        assert!(matches!(sniff_scalar("-0"), Tag::I64(0)));
+        assert!(matches!(sniff_scalar("1E+2"), Tag::F64(f) if f == 100.0));
+        assert!(matches!(sniff_scalar("99999999999999999999"), Tag::F64(f) if f == 1e20));
     }
 }

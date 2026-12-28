@@ -64,17 +64,11 @@ pub struct Scratch<'d> {
     pub(crate) lost: Lost,
 }
 
-/// Parse `bytes` as one JSON document.
+/// Parse `text` as one JSON document.
 ///
 /// Returns `true` for a well-formed document whose top-level value is an object with nothing but whitespace after it.
 /// Everything else is `false`.
-pub fn parse_object<'d>(bytes: &'d [u8], scratch: &mut Scratch<'d>, sink: &mut impl Sink<'d>) -> bool {
-    // One check of the whole row: checking each string costs more in calls than in bytes. Any byte that is not UTF-8
-    // would fail the row anyway, inside a string or out.
-    let Ok(text) = simdutf8::basic::from_utf8(bytes) else {
-        scratch.lost = Lost::default();
-        return false;
-    };
+pub fn parse_object<'d>(text: &'d str, scratch: &mut Scratch<'d>, sink: &mut impl Sink<'d>) -> bool {
     let mut s = Scanner::of(text);
     s.skip_ws();
     let ok = s.peek() == Some(b'{') && scan_object(&mut s, scratch, sink, 0).is_ok() && {
@@ -919,7 +913,7 @@ mod tests {
 
     fn collect(doc: &str) -> Option<Collect<'_>> {
         let mut sink = Collect::default();
-        parse_object(doc.as_bytes(), &mut Scratch::default(), &mut sink).then_some(sink)
+        parse_object(doc, &mut Scratch::default(), &mut sink).then_some(sink)
     }
 
     fn decoded(got: Vec<(String, Vec<u8>)>) -> Vec<(String, Tag<'static>)> {
@@ -951,7 +945,7 @@ mod tests {
             fn leave(&mut self) {}
         }
         let mut sink = One(Vec::new(), false);
-        if !parse_object(doc.as_bytes(), &mut Scratch::default(), &mut sink) {
+        if !parse_object(doc, &mut Scratch::default(), &mut sink) {
             return None;
         }
         let bytes = Box::leak(sink.0.into_boxed_slice());
@@ -1145,15 +1139,6 @@ mod tests {
         assert!(scan(r#"{"a":-Inf}"#).is_none());
         assert!(scan(r#"{"a":1"#).is_none());
         assert!(scan(r#"{"a":1}}"#).is_none());
-    }
-
-    #[test]
-    fn invalid_utf8_in_raw_bytes_is_rejected_not_panicking() {
-        let mut doc = br#"{"a":""#.to_vec();
-        doc.push(0xFF);
-        doc.extend_from_slice(br#""}"#);
-        let mut sink = Collect::default();
-        assert!(!parse_object(&doc, &mut Scratch::default(), &mut sink));
     }
 
     #[test]
@@ -1535,7 +1520,7 @@ mod tests {
     fn read(doc: &str) -> (Option<Vec<(String, Tag<'static>)>>, Lost) {
         let mut sink = Collect::default();
         let mut scratch = Scratch::default();
-        let ok = parse_object(doc.as_bytes(), &mut scratch, &mut sink);
+        let ok = parse_object(doc, &mut scratch, &mut sink);
         (ok.then(|| decoded(sink.got)), scratch.lost)
     }
 

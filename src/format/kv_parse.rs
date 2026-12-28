@@ -30,9 +30,9 @@ impl Scanner for Kv<'_> {
         spread: &mut Spread<'d>,
         pool: &mut BufferPool,
     ) -> Option<bool> {
-        let bytes = spread::row_bytes(input, row)?;
+        let text = spread::row_text(input, row)?;
         // A record that is not whole keeps the pairs read before it broke off.
-        let whole = kv_scan::split_pairs(bytes, self.0, pairs);
+        let whole = kv_scan::split_pairs(text, self.0, pairs);
         if !self.0.skip.is_empty() {
             pairs.retain(|p| !self.0.skip.iter().any(|k| k == p.key));
         }
@@ -60,8 +60,8 @@ impl Scanner for Cef {
         spread: &mut Spread<'d>,
         pool: &mut BufferPool,
     ) -> Option<bool> {
-        let bytes = spread::row_bytes(input, row)?;
-        let whole = cef_scan::split_record(bytes, pairs);
+        let text = spread::row_text(input, row)?;
+        let whole = cef_scan::split_record(text, pairs);
         lay(row, pairs, spread, pool);
         Some(whole)
     }
