@@ -10,6 +10,7 @@
     choices,
     choiceLabel = (v) => v,
     choiceSection,
+    choiceDetail,
     placeholder = '',
     none,
     newLabel,
@@ -27,6 +28,7 @@
     choiceLabel?: (v: string) => string;
     /** The heading a choice is listed under. Choices under one heading are next to each other in `choices`. */
     choiceSection?: (v: string) => string;
+    choiceDetail?: (v: string) => string;
     /** The blank choice's text, shown while nothing is picked. */
     placeholder?: string;
     /** The text of a choice that picks nothing, offered in place of the placeholder and kept once something is
@@ -49,7 +51,7 @@
     class?: string;
   } = $props();
 
-  type Item = { value: string; text: string; section?: string };
+  type Item = { value: string; text: string; section?: string; detail?: string };
   /** No id is ever this, since it is not a word. */
   const NEW = '\u0000new';
   const id = $props.id();
@@ -64,8 +66,13 @@
     const typed = query === shown ? '' : query;
     const all = [
       ...(none !== undefined ? [{ value: '', text: none || placeholder }] : []),
-      ...choices.map((c) => ({ value: c, text: choiceLabel(c), section: choiceSection?.(c) })),
-    ].filter((c) => finds(typed, `${c.text}\n${c.value}`));
+      ...choices.map((c) => ({
+        value: c,
+        text: choiceLabel(c),
+        section: choiceSection?.(c),
+        detail: choiceDetail?.(c),
+      })),
+    ].filter((c: Item) => finds(typed, `${c.text}\n${c.value}\n${c.detail ?? ''}`));
     return onnew ? [...all, { value: NEW, text: newLabel ?? '' }] : all;
   });
 </script>
@@ -101,7 +108,8 @@
     }}
     onleave={() => (query = shown)}
   >
-    {#snippet option(c)}<span class:new={c.value === NEW} data-value={c.value}>{c.text}</span
+    {#snippet option(c)}<span class:new={c.value === NEW} data-value={c.value}
+        >{c.text}{#if c.detail}<small>{c.detail}</small>{/if}</span
       >{/snippet}
     {#snippet after()}<span class="caret" aria-hidden="true">&#9662;</span>{/snippet}
   </SearchBox>
@@ -120,10 +128,24 @@
     font-size: 0.8em;
   }
   /* An inert picker never opens, so it shows no sign of a list. */
-  :global([inert]) .caret {
+  :global([inert]) .caret,
+  .adds .caret {
     visibility: hidden;
   }
   .new {
+    color: var(--accent);
+  }
+  small {
+    display: block;
+    color: var(--dim);
+    font-size: var(--text-micro);
+  }
+  .adds :global(.field) {
+    border-color: transparent;
+    background: none;
+    font-size: var(--text-note);
+  }
+  .adds :global(input::placeholder) {
     color: var(--accent);
   }
 </style>

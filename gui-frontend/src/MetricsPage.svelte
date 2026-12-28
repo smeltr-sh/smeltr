@@ -243,42 +243,22 @@
 
   // -- the question -------------------------------------------------------------------------------------------------
 
-  let picking = $state(false);
-  /** Which of the view's metrics the open list picks, or `metrics.length` for one more. */
-  let pickingFor = $state(0);
-  function pick(at: number) {
-    picking = !(picking && pickingFor === at);
-    pickingFor = at;
+  function offered(at: number): string[] {
+    const others = view.metrics.filter((_, i) => i !== at).flatMap((n) => stored(n) ?? []);
+    const fits = (metrics ?? []).filter((m) => fitsBeside(m, others)).map((m) => m.name);
+    return [...Map.groupBy(fits, (name) => about(name).group).values()].flat();
   }
-  let search = $state('');
-  /** The metrics, in the website's reference groups, narrowed by `search`. */
-  let groups = $derived.by(() => {
-    // Beside others, the list offers only the metrics that fit beside them.
-    const others = view.metrics.filter((_, i) => i !== pickingFor).flatMap((n) => stored(n) ?? []);
-    const offered = (metrics ?? [])
-      .filter((m) => fitsBeside(m, others))
-      .map((m) => ({ m, ...described(m.name, Object.keys(m.labels)) }))
-      .filter(
-        ({ m, what }) =>
-          !search || `${m.name} ${what}`.toLowerCase().includes(search.toLowerCase()),
-      );
-    return [...Map.groupBy(offered, ({ group }) => group)];
-  });
-  function choose(m: StoredMetricDto) {
-    picking = false;
-    search = '';
-    const names =
-      pickingFor === view.metrics.length
-        ? [...view.metrics, m.name]
-        : view.metrics.with(pickingFor, m.name);
-    const chosen = names.flatMap((n) => (n === m.name ? [m] : (stored(n) ?? [])));
+  const about = (name: string) => described(name, Object.keys(stored(name)?.labels ?? {}));
+  function choose(at: number, name: string) {
+    const names = [...view.metrics.slice(0, at), name, ...view.metrics.slice(at + 1)];
+    const chosen = names.flatMap((n) => stored(n) ?? []);
     // A split or filter by a label none of the metrics carries would empty the chart.
     const has = (label: string) => label === GROUP || chosen.some((c) => label in c.labels);
     go({
       metrics: names,
       by: has(view.by) ? view.by : '',
       filter: view.filter.filter(([label]) => has(label)),
-      draw: m.counter ? view.draw : 'perSecond',
+      draw: stored(name)?.counter ? view.draw : 'perSecond',
     });
   }
 
@@ -561,6 +541,20 @@
   {/if}
 {/snippet}
 
+{#snippet metricPicker(at: number, value = '')}
+  <PickOrNew
+    class={value ? 'metric' : 'metric adds'}
+    label={value ? 'Metric' : '+ Metric'}
+    {value}
+    choices={offered(at)}
+    choiceSection={(name) => about(name).group}
+    choiceDetail={(name) => about(name).what}
+    placeholder="+ Metric"
+    mono
+    onpick={(name) => choose(at, name)}
+  />
+{/snippet}
+
 {#if inline}
   <figure class="inline" aria-label="Metric">
     <figcaption>
@@ -593,15 +587,7 @@
         <div class="picker">
           {#each view.metrics as m, k (k)}
             <span class="pick"
-              ><button
-                type="button"
-                class="metric-btn"
-                aria-haspopup="listbox"
-                aria-expanded={picking && pickingFor === k}
-                onclick={() => pick(k)}
-                ><span class="mono">{m}</span><span class="caret" aria-hidden="true">▾</span
-                ></button
-              >{#if view.metrics.length > 1}<button
+              >{@render metricPicker(k, m)}{#if view.metrics.length > 1}<button
                   type="button"
                   class="drop"
                   aria-label="Remove metric {m}"
@@ -609,32 +595,8 @@
                 >{/if}</span
             >
           {/each}
-          <button
-            type="button"
-            class="chip add"
-            aria-expanded={picking && pickingFor === view.metrics.length}
-            onclick={() => pick(view.metrics.length)}>+ Metric</button
-          >
-          {#if picking}
-            <div class="pop">
-              <!-- svelte-ignore a11y_autofocus -->
-              <input class="search" placeholder="Search metrics" bind:value={search} autofocus />
-              <div role="listbox" aria-label="Metric">
-                {#each groups as [group, items] (group)}
-                  <div class="pop-group">{group}</div>
-                  {#each items as { m, what } (m.name)}
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={m.name === view.metrics[pickingFor]}
-                      class="pop-item"
-                      onclick={() => choose(m)}
-                      ><span class="mono">{m.name}</span><span class="what">{what}</span></button
-                    >
-                  {/each}
-                {/each}
-              </div>
-            </div>
+          {#if offered(view.metrics.length).length > 0}
+            {@render metricPicker(view.metrics.length)}
           {/if}
         </div>
 
@@ -826,7 +788,6 @@
   }
 
   .picker {
-    position: relative;
     display: flex;
     flex-wrap: wrap;
     gap: 0.4rem;
@@ -846,74 +807,9 @@
     font-size: 1rem;
   }
 
-  .metric-btn {
-    display: inline-flex;
-    gap: 0.5rem;
-    align-items: center;
-    padding: 0.35rem 0.7rem;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--bg);
-    color: inherit;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .caret {
-    color: var(--dim);
-  }
-
-  .pop {
-    position: absolute;
-    z-index: 5;
-    top: calc(100% + 4px);
-    left: 0;
-    width: min(460px, 90vw);
-    max-height: 360px;
-    overflow: auto;
-    padding: 0.4rem;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--bg);
-    box-shadow: 0 6px 18px rgb(0 0 0 / 0.15);
-  }
-
-  .search {
-    width: 100%;
-    margin-bottom: 0.3rem;
-  }
-
-  .pop-group {
-    padding: 0.4rem 0.4rem 0.2rem;
-    color: var(--dim);
-    font-size: var(--text-micro);
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-  }
-
-  .pop-item {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    width: 100%;
-    padding: 0.3rem 0.5rem;
-    border: 0;
-    border-radius: 6px;
-    background: none;
-    color: inherit;
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .pop-item[aria-selected='true'],
-  .pop-item:hover {
-    background: var(--panel);
-  }
-
-  .what {
-    color: var(--dim);
-    font-size: var(--text-micro);
+  .picker :global(.metric) {
+    width: 27rem;
+    max-width: 90vw;
   }
 
   .chips {

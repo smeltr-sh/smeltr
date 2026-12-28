@@ -170,3 +170,15 @@ it('can still pick nothing when the choice it holds is the last one gone', () =>
   expect(box.disabled).toBe(false);
   expect(choices()).toEqual(['none']);
 });
+
+it('lists what a choice is under its name, and finds the choice by it', () => {
+  const box = open({
+    value: '',
+    choices: ['rows_total', 'bytes_total'],
+    choiceDetail: (v: string) =>
+      v === 'rows_total' ? 'Records read.' : 'The size of those records.',
+    onpick: () => {},
+  });
+  type(box, 'size');
+  expect(choices()).toEqual(['bytes_totalThe size of those records.']);
+});
