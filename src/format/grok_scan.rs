@@ -123,7 +123,8 @@ impl Part {
             capture = Some(c.index as usize);
             elements[0] = (*c.sub).clone();
         }
-        // Tracking captures is what the one-pass engine is for, and with a `\b`, as in `%{WORD}`, it takes 300 KB.
+        // The one-pass engine is mostly for tracking captures, so a part whose regex tracks none leaves it out. With a
+        // `\b`, as in `%{WORD}`, that engine takes 300 KB.
         let config = meta::Config::new().onepass(capture.is_none());
         let regex = meta::Regex::builder()
             .configure(config)
