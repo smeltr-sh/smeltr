@@ -119,10 +119,7 @@
     <dd>
       Raise <code>listConnections</code>. If the objects may be read later, raise
       <code>pollIntervalSecs</code>
-      instead. You can also list less with a longer <code>prefix</code>, or with
-      <code>afterCommit</code>
-      set to <code>delete</code> or <code>move</code>. After either change, the source can read
-      again an object it has already read.
+      instead.
       <a href="/docs/sources/gcs-pubsub">Google Cloud Storage via Pub/Sub</a> does not list the bucket.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>

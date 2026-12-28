@@ -111,11 +111,7 @@
     <dd>
       Raise <code>listConnections</code>. If the objects may be read later, raise
       <code>pollIntervalSecs</code>
-      instead. You can also list less with a longer <code>prefix</code>, or with
-      <code>afterCommit</code>
-      set to <code>delete</code> or <code>move</code>. After either change, the source can read
-      again an object it has already read. <a href="/docs/sources/s3-sqs">Amazon S3 via SQS</a> does not
-      list the bucket.
+      instead. <a href="/docs/sources/s3-sqs">Amazon S3 via SQS</a> does not list the bucket.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>Check that at least one worker in the group is running and can reach the leader.</dd>

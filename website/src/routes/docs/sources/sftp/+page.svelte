@@ -142,10 +142,7 @@
       >
     </dt>
     <dd>
-      If the files may be read later, raise <code>pollIntervalSecs</code>. You can also list less
-      with a longer <code>prefix</code>, or with <code>afterCommit</code> set to <code>delete</code>
-      or <code>move</code>. After either change, the source can read again a file it has already
-      read.
+      If the files may be read later, raise <code>pollIntervalSecs</code>.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>Check that at least one worker in the group is running and can reach the leader.</dd>

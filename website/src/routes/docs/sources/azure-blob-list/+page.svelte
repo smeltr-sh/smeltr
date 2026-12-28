@@ -136,11 +136,9 @@
       >
     </dt>
     <dd>
-      If the blobs may be read later, raise <code>pollIntervalSecs</code>. You can also list less
-      with a longer <code>prefix</code>, or with <code>afterCommit</code> set to <code>delete</code>
-      or <code>move</code>. After either change, the source can read again a blob it has already
-      read. <a href="/docs/sources/azure-blob-queue">Azure Blob Storage via Storage Queue</a> does not
-      list the container.
+      If the blobs may be read later, raise <code>pollIntervalSecs</code>.
+      <a href="/docs/sources/azure-blob-queue">Azure Blob Storage via Storage Queue</a> does not list
+      the container.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>
