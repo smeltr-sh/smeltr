@@ -508,6 +508,17 @@ cases! {
         [r#"{"g": true}"#], Error(&["`o.c` is not a field"]);
     a_keyed_write_to_a_new_name_makes_an_object: "Object.assign($, json(_raw)) let k: str = $.k; o[k] = 1;",
         [r#"{"k": "x"}"#], Rows(&[(r#"{"k": "x", "o": {"x": 1}}"#, None)]);
+    a_first_keyed_write_keeps_the_objects_other_keys: "Object.assign($, json(_raw)) let k: str = $.k; o[k] = 9; o.p[k] = 8;",
+        [r#"{"k": "x", "o": {"z": 1, "p": {"y": 2}}}"#, r#"{"k": "z", "o": {"z": 1}}"#, r#"{"k": "x", "o": 7}"#],
+        Rows(&[
+            (r#"{"k": "x", "o": {"z": 1, "x": 9, "p": {"y": 2, "x": 8}}}"#, None),
+            (r#"{"k": "z", "o": {"z": 9, "p": {"z": 8}}}"#, None),
+            (r#"{"k": "x", "o": {"x": 9, "p": {"x": 8}}}"#, None),
+        ]);
+    a_keyed_write_to_a_deleted_name_starts_with_no_keys:
+        "Object.assign($, json(_raw)) let k: str = $.k; let l = {a: 1}; delete(l); l[k] = 1; r = l; delete(o); o[k] = 9;",
+        [r#"{"k": "x", "l": {"z": 1}, "o": {"z": 1}}"#],
+        Rows(&[(r#"{"k": "x", "l": {"z": 1}, "r": {"x": 1}, "o": {"x": 9}}"#, None)]);
     a_variant_holds_a_datetime_exactly:
         r#"f: bool; Object.assign($, json(_raw)) let t = "2026-09-30T12:00:00Z" as datetime; let v = f ? t : 0; w: datetime = v;"#,
         [r#"{"f": true}"#], Rows(&[(r#"{"f": true, "w": "2026-09-30T12:00:00.000000Z"}"#, None)]);
