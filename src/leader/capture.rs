@@ -70,6 +70,10 @@ pub struct CaptureRequest {
     /// (`CaptureInvitation::raw`).
     #[serde(default)]
     pub raw: bool,
+    /// Capture the records that blocked a destination, as their sources read them, in place of the rows it is sent
+    /// (`CaptureInvitation::original`).
+    #[serde(default)]
+    pub original: bool,
     /// How many records the capture wants in all, at most what a sample holds. Each worker is handed the same
     /// number as its own bound, so any one of them can fill the capture alone, and the leader stops at that many
     /// whoever sent them.
@@ -646,6 +650,7 @@ impl Captures {
                 .start
                 .filter(|s| *s != crate::config_file::StartPositionDto::Latest {}),
             raw: request.raw,
+            original: request.original,
             // A capture ends as a sample, so it asks for no more than one holds.
             max_matches: request
                 .max_matches
@@ -704,6 +709,7 @@ impl Captures {
             filter: None,
             start: None,
             raw: false,
+            original: false,
             max_matches: rows,
             max_bytes: bytes,
             deadline_secs: 0,
@@ -1012,6 +1018,7 @@ mod tests {
     fn request(deadline_secs: Option<u64>) -> CaptureRequest {
         CaptureRequest {
             raw: false,
+            original: false,
             group: "prod-west".to_string(),
             source: Some(SourceDto {
                 folder: None,

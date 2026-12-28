@@ -243,6 +243,15 @@ impl Session {
         self.invitation.raw && self.invitation.tapped().is_some_and(|s| s.id == source)
     }
 
+    /// Whether this session is shown the source records a block keeps at `at`: a capture of the source there, or a
+    /// capture of the original records at the destination there.
+    fn takes_held(&self, at: &HeldAt) -> bool {
+        match at {
+            HeldAt::Source(source) => self.reads(source),
+            HeldAt::Destination(destination) => self.invitation.original && self.sends(destination),
+        }
+    }
+
     /// Whether this session captures the destination named `destination`.
     fn sends(&self, destination: &str) -> bool {
         self.invitation.destination.as_deref() == Some(destination)
@@ -262,9 +271,7 @@ impl Session {
         if self.awaiting_held && !held {
             return true;
         }
-        if let Some(seen) = &mut self.seen
-            && !held
-        {
+        if let Some(seen) = &mut self.seen {
             let at = |name: &str| columns.iter().position(|c| c.name == name).map(|c| &row.values[c]);
             // An object's rows are counted from its own start, so its name is part of it.
             let identity = [
@@ -275,7 +282,7 @@ impl Session {
                 "__source.offset",
             ]
             .map(at);
-            if !seen.insert(serde_json::json!(identity).to_string()) {
+            if !seen.insert(serde_json::json!(identity).to_string()) && !held {
                 return true;
             }
         }
@@ -534,8 +541,8 @@ impl Captures {
         self.sending.lock().contains(destination)
     }
 
-    /// Every capture at a destination still taking rows. Asked by a transform thread on every attempt, so a worker
-    /// running none answers from one atomic load and takes no lock.
+    /// Every capture of the processed records at a destination still taking rows. Asked by a transform thread on every
+    /// attempt, so a worker running none answers from one atomic load and takes no lock.
     pub fn at_destinations(&self) -> Vec<AtDestination> {
         if self.at_destinations.load(Ordering::Relaxed) == 0 {
             return Vec::new();
@@ -545,7 +552,7 @@ impl Captures {
             .iter_mut()
             .filter_map(|(id, s)| {
                 let destination = s.invitation.destination.clone()?;
-                s.open().then(|| AtDestination {
+                (s.open() && !s.invitation.original).then(|| AtDestination {
                     session: id.clone(),
                     admission: s.admission,
                     destination,
@@ -588,7 +595,7 @@ impl Captures {
         if self.at_destinations.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let owed = self.owed(shown, |s| s.sends(destination));
+        let owed = self.owed(shown, |s| s.sends(destination) && !s.invitation.original);
         if owed.is_empty() {
             return;
         }
@@ -705,25 +712,31 @@ impl Captures {
         }
     }
 
-    /// Whether a session watching `source` has an admission not in `shown`: one a block's records are still owed to.
-    pub(crate) fn owed_held(&self, source: &str, shown: &HashSet<u64>) -> bool {
-        self.reading.load(Ordering::Relaxed) > 0
-            && (self.sessions.lock().values_mut()).any(|s| s.open() && s.reads(source) && !shown.contains(&s.admission))
+    /// Whether a session that takes the source records a block keeps at `at` has an admission not in `shown`: one they
+    /// are still owed to.
+    pub(crate) fn owed_held(&self, at: &HeldAt, shown: &HashSet<u64>) -> bool {
+        let capturing = match at {
+            HeldAt::Source(_) => &self.reading,
+            HeldAt::Destination(_) => &self.at_destinations,
+        };
+        capturing.load(Ordering::Relaxed) > 0
+            && (self.sessions.lock().values_mut())
+                .any(|s| s.open() && s.takes_held(at) && !shown.contains(&s.admission))
     }
 
-    /// Offer the records a block holds on `source` to every session watching it whose admission is not in `shown`,
-    /// each keeping what its own filter matches under [`EXCEPTION_MESSAGE`], `why` of the same record, and add those
-    /// admissions to `shown`. An admission no longer open leaves `shown`.
+    /// Offer the source records a block keeps at `at` to every session that takes them and whose admission is not in
+    /// `shown`, each keeping what its own filter matches under [`EXCEPTION_MESSAGE`], `why` of the same record, and add
+    /// those admissions to `shown`. An admission no longer open leaves `shown`.
     pub(crate) fn tap_held(
         &self,
-        source: &str,
+        at: &HeldAt,
         shown: &mut HashSet<u64>,
         records: &[SourceRecord],
         meta: &SourceMeta,
         decoded: &DecodedBatch,
         why: &[Option<String>],
     ) {
-        let watching = self.owed(shown, |s| s.reads(source));
+        let watching = self.owed(shown, |s| s.takes_held(at));
         for (session, admission) in &watching {
             self.fill(session, *admission, records, meta, decoded, Some(why));
         }
@@ -778,10 +791,8 @@ impl Captures {
             if !s.open() {
                 return;
             }
-            let Some(filter) = s.filter.clone() else {
-                return;
-            };
-            filter
+            // A capture at a destination names no source, so it keeps every record as its own source declares it.
+            (s.filter.clone()).unwrap_or_else(|| Arc::new(Filter::none(meta.clone(), "")))
         };
         // A session invited with a source declaration that differs from the running one's reads the records as the
         // session's declaration has them.

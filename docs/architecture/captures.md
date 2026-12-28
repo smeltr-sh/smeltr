@@ -27,11 +27,18 @@ source without advancing it where the source supports that, or taps the records
 its pipelines finish for a destination, into a bounded buffer.
 
 Every capture takes a filter, read where it taps: the record as it arrived at a
-source, the record as its pipeline finished it at a destination.
+source, the record as its pipeline finished it at a destination. A capture of
+original records, or as sent, takes none.
 
-A capture of a source a block holds is shown the records that blocked, once,
-each with why. So is a capture at a destination the records it refused and
-keeps, whatever its filter.
+A capture of a blocked source is shown what waits there, once, each record with
+its reason: the records that blocked, and those of the batches behind them. While the
+source waits for a destination that has no room or is down, those are the
+batches that wait for it.
+
+A capture at a destination is shown the records it refused and still has, once,
+each with its reason, whatever its filter. A capture there of its **original records**
+is shown, in place of everything else, the source records the refused ones were
+made from.
 
 A capture of a stream source starts where it asks, at the latest unless it
 names another start; one that names another start reads the source itself on

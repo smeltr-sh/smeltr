@@ -263,7 +263,7 @@ async fn open_capture(
             "only a Kafka or Event Hubs source capture accepts a start position",
         ));
     }
-    if let Some(why) = not_as_sent(&request) {
+    if let Some(why) = not_takeable(&request) {
         return Err(Refusal::invalid(why));
     }
     let source = match (&request.source, &request.destination) {
@@ -837,20 +837,17 @@ fn discard(captures: &Captures, access: &Access, session: &str) -> bool {
     followed(captures, access, session) && captures.close(session).is_some()
 }
 
-/// Why `request` cannot be captured as sent, where it asks to be.
-fn not_as_sent(request: &CaptureRequest) -> Option<&'static str> {
-    if !request.raw {
-        return None;
-    }
-    if !request
-        .source
-        .as_ref()
-        .is_some_and(|s| s.kind.receiver_port().is_some())
-    {
+/// Why `request` asks for what cannot be captured as sent, or for original records there are none of, where it does.
+fn not_takeable(request: &CaptureRequest) -> Option<&'static str> {
+    let receiver = (request.source.as_ref()).is_some_and(|s| s.kind.receiver_port().is_some());
+    if request.raw && !receiver {
         return Some("only a receiver is captured as sent");
     }
-    // What it keeps arrives before there is a record for a filter to read.
-    request.filter.is_some().then_some("a capture as sent takes no filter")
+    if request.original && request.destination.is_none() {
+        return Some("only a destination has original records to capture");
+    }
+    let unfiltered = request.raw || request.original;
+    (unfiltered && request.filter.is_some()).then_some("a capture as sent, or of original records, takes no filter")
 }
 
 /// Whether whatever `request` captures has a position to start from, where it names a start. Anywhere else a start
@@ -892,32 +889,45 @@ mod tests {
     /// Only a receiver has bytes before records, and a filter reads a record, so a capture as sent is of a receiver and
     /// takes no filter.
     #[test]
-    fn only_a_receiver_is_captured_as_sent_and_without_a_filter() {
+    fn only_a_receiver_is_captured_as_sent_and_only_a_destination_for_its_original_records() {
         let ask = |json: serde_json::Value| -> CaptureRequest { serde_json::from_value(json).unwrap() };
         let syslog = serde_json::json!({"id":"s","type":"socketReceiver","framing":"syslog","port":1514,"allowFrom":["10.0.0.0/8"]});
         let metrics = serde_json::json!({"id":"s","type":"metrics","bucketSeconds":5});
 
         assert_eq!(
-            not_as_sent(&ask(serde_json::json!({"group":"g","source":syslog,"raw":true}))),
+            not_takeable(&ask(serde_json::json!({"group":"g","source":syslog,"raw":true}))),
             None
         );
         assert_eq!(
-            not_as_sent(&ask(serde_json::json!({"group":"g","source":metrics}))),
+            not_takeable(&ask(serde_json::json!({"group":"g","source":metrics}))),
             None
         );
         assert_eq!(
-            not_as_sent(&ask(serde_json::json!({"group":"g","source":metrics,"raw":true}))),
+            not_takeable(&ask(serde_json::json!({"group":"g","source":metrics,"raw":true}))),
             Some("only a receiver is captured as sent")
         );
         assert_eq!(
-            not_as_sent(&ask(serde_json::json!({"group":"g","destination":"es","raw":true}))),
+            not_takeable(&ask(serde_json::json!({"group":"g","destination":"es","raw":true}))),
             Some("only a receiver is captured as sent")
         );
         assert_eq!(
-            not_as_sent(&ask(
+            not_takeable(&ask(
                 serde_json::json!({"group":"g","source":syslog,"raw":true,"filter":"true"})
             )),
-            Some("a capture as sent takes no filter")
+            Some("a capture as sent, or of original records, takes no filter")
+        );
+        for (what, why) in [
+            (r#"{"group":"g","destination":"es","original":true}"#, None),
+            (
+                r#"{"group":"g","destination":"es","original":true,"filter":"true"}"#,
+                Some("a capture as sent, or of original records, takes no filter"),
+            ),
+        ] {
+            assert_eq!(not_takeable(&serde_json::from_str(what).unwrap()), why);
+        }
+        assert_eq!(
+            not_takeable(&ask(serde_json::json!({"group":"g","source":syslog,"original":true}))),
+            Some("only a destination has original records to capture")
         );
     }
 
@@ -1200,6 +1210,7 @@ mod tests {
             filter: None,
             start: None,
             raw: false,
+            original: false,
             max_matches: None,
             max_bytes: None,
             deadline_secs: None,

@@ -1114,7 +1114,7 @@ fn source_texts<'a>(
 ///
 /// The registry keeps a silent worker's last reports, so an old report says nothing about now.
 ///
-/// A source waiting on a destination that has no room or cannot be reached has no blocked records to show.
+/// A source blocked by a destination keeps none of the records that blocked it: the destination does.
 pub fn holding_for_capture(
     snapshot: &[ThreadHealth],
     group: &str,
@@ -1128,7 +1128,7 @@ pub fn holding_for_capture(
             label(&m.labels, "source") == Some(source)
                 && label(&m.labels, "cause")
                     .and_then(BlockCause::named)
-                    .is_none_or(|c| c != BlockCause::Waiting)
+                    .is_none_or(|c| c == BlockCause::Held)
         }
         (MetricValueDto::Gauge(rows), _, Some(destination)) if m.metric == DESTINATION_HELD_ROWS => {
             label(&m.labels, "destination") == Some(destination) && *rows > 0.0
@@ -6238,9 +6238,9 @@ mod tests {
     }
 
     /// A capture waits for the workers holding rows it is shown: a reader whose block keeps records, for a capture of
-    /// its source, and an egress thread keeping refused rows, for one at its destination. A source waiting on a
-    /// destination has no blocked records to show, and a worker not expected, in another group, or heard from only by a thread
-    /// long gone, is not waited for.
+    /// its source, and an egress thread keeping refused rows, for one at its destination. A source blocked by a
+    /// destination keeps none of them, and a worker not expected, in another group, or heard from only by a thread long
+    /// gone, is not waited for.
     #[test]
     fn a_capture_waits_for_the_workers_holding_its_rows() {
         const WITHIN: Duration = Duration::from_secs(30);
@@ -6291,7 +6291,7 @@ mod tests {
             .into_iter()
             .collect();
         source.sort();
-        assert_eq!(source, ["held", "refused", "unnamed"]);
+        assert_eq!(source, ["held", "unnamed"]);
         let destination = holding_for_capture(&snapshot, "g", &expected, WITHIN, None, Some("search"));
         assert_eq!(destination, HashSet::from(["keeps".to_string()]));
     }

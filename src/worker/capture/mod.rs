@@ -161,6 +161,7 @@ pub(crate) mod tests {
     ) -> CaptureInvitation {
         CaptureInvitation {
             raw: false,
+            original: false,
             session: session.to_string(),
             group: "prod-west".to_string(),
             source: Some(kafka_source("orders")),

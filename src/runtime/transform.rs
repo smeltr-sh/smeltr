@@ -149,24 +149,26 @@ impl Transform {
                 });
             }
             ParkedTake::Waiting(w) => {
-                if !w.hold_reported && w.since.elapsed() >= w.stall_after {
-                    self.lanes[i].note_hold_reported(w.dest, w.since);
-                    self.lanes[i].reports.send(Report::Block(
-                        BlockCause::Waiting,
-                        undeliverable(&format!(
-                            "destination {} has had no room for {:?}",
-                            dest_name(&self.destinations, w.dest),
-                            w.stall_after
-                        )),
-                    ));
+                if w.since.elapsed() >= w.stall_after {
+                    if !w.hold_reported {
+                        self.lanes[i].note_hold_reported(w.dest, w.since);
+                        self.lanes[i].reports.send(Report::Block(
+                            BlockCause::Waiting,
+                            undeliverable(&format!(
+                                "destination {} has had no room for {:?}",
+                                dest_name(&self.destinations, w.dest),
+                                w.stall_after
+                            )),
+                        ));
+                    }
+                    self.lanes[i].show_held(self.captures.as_ref());
                 }
                 self.lanes[i].batches.wake().wait_for_room();
                 return None;
             }
             ParkedTake::Held => {
-                if let Some(captures) = &self.captures {
-                    self.lanes[i].show_held(captures);
-                }
+                self.lanes[i].park_queued();
+                self.lanes[i].show_held(self.captures.as_ref());
                 return None;
             }
             ParkedTake::Nothing => {}

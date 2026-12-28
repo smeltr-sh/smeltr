@@ -1098,6 +1098,10 @@ pub struct CaptureInvitation {
     /// nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub raw: bool,
+    /// The capture at a destination takes the records that blocked it, as their sources read them, in place of the rows
+    /// it is sent. It takes no filter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub original: bool,
     /// Bounds, each holding back a different thing: how many records this worker may return, how much memory its
     /// buffer may hold, and how long it may wait. The first one reached ends the capture here, and an answer that
     /// no longer lists it ends it sooner.
@@ -2933,6 +2937,7 @@ mod tests {
 
         let invitation = CaptureInvitation {
             raw: false,
+            original: false,
             session: "s1".to_string(),
             group: "g".to_string(),
             source: serde_json::from_str(r#"{"id":"probe","type":"metrics","bucketSeconds":5}"#).unwrap(),

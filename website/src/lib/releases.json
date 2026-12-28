@@ -297,7 +297,7 @@
             "prs": [2148]
           },
           {
-            "text": "To see why a destination refuses records and blocks a source, capture the source. The capture now shows the refused records as they arrived, each with why it was refused.",
+            "text": "To see the records that block a destination as they arrived at their source, capture it and turn on Original records under Advanced.",
             "prs": [2180]
           }
         ]

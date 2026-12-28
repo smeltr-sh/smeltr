@@ -595,6 +595,7 @@ pub(crate) mod tests {
     pub(crate) fn capture_invitation(session: &str) -> crate::heartbeat::CaptureInvitation {
         crate::heartbeat::CaptureInvitation {
             raw: false,
+            original: false,
             session: session.to_string(),
             group: "g".to_string(),
             destination: None,

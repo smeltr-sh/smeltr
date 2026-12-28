@@ -999,7 +999,7 @@ test('a capture at a destination set to block shows the rows it refused, and why
   await admin.screenshot({ path: 'results/refused-destination-capture.png' });
 });
 
-test('a capture of a source blocked by refusals shows the records as they arrived, and why', async ({
+test('a capture of the original records at a blocked destination shows them as they arrived, and why', async ({
   admin,
   api,
   fleet,
@@ -1060,18 +1060,23 @@ test('a capture of a source blocked by refusals shows the records as they arrive
 
   await admin.getByRole('link', { name: 'Map' }).click();
   await band(admin, 'default')
-    .getByRole('link', { name: /firewalls/ })
+    .getByRole('link', { name: /search/ })
+    .first()
     .click();
-  await admin.getByRole('button', { name: 'Capture', exact: true }).click();
-  const dialog = admin.getByRole('dialog');
+  await focus(admin, 'search').getByRole('button', { name: 'Capture' }).click();
+  const dialog = admin.getByRole('dialog', { name: /search/ });
   await dialog.getByRole('spinbutton', { name: 'records' }).fill('1');
+  await dialog.getByRole('button', { name: /Advanced/ }).click();
+  await dialog.getByRole('switch', { name: 'Original records' }).check();
+  await expect(dialog.getByLabel(/^Keep records where/)).toBeHidden();
+  await admin.screenshot({ path: 'results/original-records-form.png' });
   await dialog.getByRole('button', { name: 'Start' }).click();
 
   const saving = admin.getByRole('dialog', { name: /^Captured (from|at) / });
   await expect(saving).toBeVisible({ timeout: 60_000 });
   await expect(saving).toContainText(sent);
   await expect(saving).toContainText('mapper_parsing_exception');
-  await admin.screenshot({ path: 'results/refused-source-capture.png' });
+  await admin.screenshot({ path: 'results/original-records-capture.png' });
 });
 
 test('a destination refusing rows and one that cannot be reached are each their own condition', async ({

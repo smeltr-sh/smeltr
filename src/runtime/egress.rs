@@ -52,7 +52,7 @@ use crate::memory_bank::{MemoryAccount, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::runtime::handoff::{BlockCause, Ready, Report, Reports, Returned};
 use crate::runtime::refusals::{RefusalRing, report_rejections};
-use crate::worker::capture::session::{Captures, HeldAt, Holding};
+use crate::worker::capture::session::{Captures, HeldAt};
 use pacing::{Completion, Pacer};
 
 /// A batch sent and not yet acknowledged: refusals seen so far, and the rows, kept for a re-send.
@@ -90,11 +90,8 @@ struct Held {
     backoff: Duration,
     /// Why the destination refused each of the delivery unit's rows, in row order.
     why: Vec<String>,
-    /// The capture admissions the rows have been shown to: a capture at this destination, or of their source, sees them
-    /// once.
+    /// The capture admissions the rows have been shown to: a capture at this destination sees them once.
     shown: HashSet<u64>,
-    /// Tells the captures that rows of their source are kept here, so a capture of it waits for them.
-    hold: Option<Holding>,
 }
 
 /// The first wait before refused rows are sent again, and the longest. A refusal is fixed by a person, so this is paced
@@ -889,9 +886,9 @@ fn finish(
     }
     // Refused by an earlier send of the batch, beside rows that did not land.
     rejections.append(&mut delivery_unit.carried);
-    let (since, backoff, shown, hold) = match delivery_unit.held.take() {
-        Some(h) => (h.since, (h.backoff * 2).min(HELD_RETRY_MAX), h.shown, h.hold),
-        None => (Instant::now(), HELD_RETRY_MIN, HashSet::new(), None),
+    let (since, backoff, shown) = match delivery_unit.held.take() {
+        Some(h) => (h.since, (h.backoff * 2).min(HELD_RETRY_MAX), h.shown),
+        None => (Instant::now(), HELD_RETRY_MIN, HashSet::new()),
     };
     let holds = queue.holds_refusals.load(Ordering::Relaxed);
     tracing::trace!(
@@ -928,7 +925,6 @@ fn finish(
         refused.push((r.doc, r.reason));
     }
     crate::io::own_sources(&mut rows);
-    let hold = hold.or_else(|| delivery_unit.to.facts.as_ref()?.holding(queue.captures.get()?));
     // The rest of the batch was delivered; what is kept still counts against the queue until it does too.
     queue.release(&mut delivery_unit, &rows);
     // Counted each time, as each is a refusal.
@@ -947,7 +943,6 @@ fn finish(
                 backoff,
                 why,
                 shown,
-                hold,
             })),
             carried: passed,
             retry: None,
@@ -956,14 +951,16 @@ fn finish(
     ));
 }
 
-/// Show each capture at this destination the rows it refused and keeps, and each capture of their source the source
-/// records they were made from. Each capture sees them once, whether they are waiting to be sent again or were sent.
+/// Show each capture at this destination the rows it refused and keeps, or the source records they were made from where
+/// it captures the original records. Each capture sees them once, whether they are waiting to be sent again or were
+/// sent.
 fn show_held<'a>(captures: &Captures, name: &str, delivery_units: impl Iterator<Item = &'a mut DeliveryUnit>) {
+    let at = HeldAt::Destination(name.to_string());
     for delivery_unit in delivery_units {
         if let Some(held) = &mut delivery_unit.held {
             captures.offer_held_at(name, &mut held.shown, &delivery_unit.rows, &held.why);
             if let Some(facts) = &delivery_unit.to.facts {
-                facts.show_held(captures, &mut held.shown, || {
+                facts.show_held(captures, &at, &mut held.shown, || {
                     let (records, refused) = refused_sources(&delivery_unit.rows, &held.why);
                     (records, move |payload, nth| refused.get(&(payload, nth)).cloned())
                 });
@@ -1983,7 +1980,6 @@ mod tests {
                 backoff: HELD_RETRY_MIN,
                 why: Vec::new(),
                 shown: HashSet::new(),
-                hold: None,
             }));
             (Instant::now(), unit)
         };

@@ -732,10 +732,19 @@ fn capturing_routes(
     routes: Vec<RouteConfig>,
     pipelines: Vec<PipelineConfig>,
 ) -> (Transform, Arc<Lane>, Target) {
+    capturing_to(async_target(DestId::new(0), dest), captures, routes, pipelines)
+}
+
+/// `capturing_routes`, to destination 0 as `target`.
+fn capturing_to(
+    mut target: Target,
+    captures: &Arc<smeltr::worker::capture::session::Captures>,
+    routes: Vec<RouteConfig>,
+    pipelines: Vec<PipelineConfig>,
+) -> (Transform, Arc<Lane>, Target) {
     let topology = Arc::new(compile_topology(&routes, &pipelines).unwrap());
     let ready = Arc::new(Ready::new());
     let (lane, _acks) = crate::harness::tick::lane(&topology, SourceId::new(0), Some("source-0"), ready.clone());
-    let mut target = async_target(DestId::new(0), dest);
     let transform = Transform::new(
         vec![lane.clone()],
         ready,
@@ -751,6 +760,7 @@ fn capturing_routes(
 fn at_destination(filter: Option<&str>) -> smeltr::heartbeat::CaptureInvitation {
     smeltr::heartbeat::CaptureInvitation {
         raw: false,
+        original: false,
         session: "s1".to_string(),
         group: "g".to_string(),
         source: None,
@@ -935,6 +945,15 @@ fn at_source() -> smeltr::heartbeat::CaptureInvitation {
     }
 }
 
+/// A capture of the original records that blocked the destination named `destination`.
+fn original_at(destination: &str) -> smeltr::heartbeat::CaptureInvitation {
+    smeltr::heartbeat::CaptureInvitation {
+        destination: Some(destination.to_string()),
+        original: true,
+        ..at_destination(None)
+    }
+}
+
 /// One batch of `values`, each at its own offset.
 fn push_each(lane: &Lane, batch: u64, values: &[&[u8]]) {
     let records = values
@@ -990,6 +1009,113 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
     assert_eq!(held_column(&report, "__source.offset"), [serde_json::json!(1)]);
 }
 
+/// A capture opened on a source a block holds is also shown, once, every record of the batches queued behind the one that
+/// blocked, each saying that it waits.
+#[test]
+fn a_capture_of_a_blocked_source_is_shown_the_batches_waiting_behind_the_one_that_blocked() {
+    let dest = AsyncDestination::new();
+    let captures = crate::harness::captures();
+    let route = RouteConfig {
+        id: "orders".to_string(),
+        name: "orders".to_string(),
+        source: SourceId::new(0),
+        cond: Some(r#"!_raw.includes("9")"#.to_string()),
+        pipeline: 0,
+        deliver: deliver_to(&[DestId::new(0)]),
+        on_exception: Default::default(),
+    };
+    let (mut transform, lane, _dest) = capturing_route(&dest, &captures, route);
+
+    push_each(&lane, 1, &[br#"{"n":9}"#]);
+    transform.step(Duration::ZERO).expect_err("the batch blocks");
+    push_each(&lane, 2, &[br#"{"n":1}"#, br#"{"n":2}"#]);
+    push_each(&lane, 3, &[br#"{"n":3}"#]);
+
+    captures.admit(&[at_source()]);
+    for _ in 0..3 {
+        transform
+            .step(Duration::ZERO)
+            .expect("nothing runs behind a held batch");
+    }
+
+    let report = captures.reports("w1").remove(0);
+    let raws = [9, 1, 2, 3].map(|n| serde_json::json!(format!(r#"{{"n":{n}}}"#)));
+    assert_eq!(held_column(&report, "_raw"), raws, "{report:?}");
+    let waiting = "waiting for its source to be unblocked";
+    assert_eq!(
+        held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
+        ["matched no route", waiting, waiting, waiting].map(|why| serde_json::json!(why))
+    );
+    assert!(dest.units().is_empty(), "none of them was handed over");
+}
+
+/// A capture opened on a source that waits for a destination with no room is shown the batch that waits once the source
+/// counts as blocked, and once. The batch goes out as it was when room returns.
+#[test]
+fn a_capture_of_a_source_waiting_for_a_full_destination_is_shown_the_batch_that_waits() {
+    let stall_after = Duration::from_millis(200);
+    let route = || RouteConfig {
+        id: "orders".to_string(),
+        name: "orders".to_string(),
+        source: SourceId::new(0),
+        cond: None,
+        pipeline: 0,
+        deliver: deliver_to(&[DestId::new(0)]),
+        on_exception: Default::default(),
+    };
+    let to = |dest: &AsyncDestination, room: usize, captures: &Arc<_>, registry: &Arc<Metrics>| {
+        let egress = Egress::start(
+            DestId::new(0),
+            "0",
+            Box::new(dest.clone()),
+            stall_after,
+            room,
+            crate::harness::account(room),
+            MetricsHandle::new(registry.clone(), "egress-0"),
+        );
+        let target = Target::of(DestId::new(0), egress);
+        capturing_to(target, captures, vec![route()], vec![pipeline(0, "seen = true;")])
+    };
+    let one_unit = {
+        let (dest, registry) = (AsyncDestination::new(), Arc::new(Metrics::new()));
+        let (mut transform, lane, _dest) = to(&dest, 16_000_000, &crate::harness::captures(), &registry);
+        push(&lane, 1, br#"{"n":1}"#);
+        until("the unit to reach its destination", || {
+            let _ = transform.step(Duration::ZERO);
+            !dest.units().is_empty()
+        });
+        crate::harness::tick::queue_bytes(&registry)
+    };
+
+    let (dest, captures) = (AsyncDestination::new(), crate::harness::captures());
+    let (mut transform, lane, _dest) = to(&dest, one_unit, &captures, &Arc::new(Metrics::new()));
+    push(&lane, 1, br#"{"n":1}"#);
+    push(&lane, 2, br#"{"n":2}"#);
+    until("the first batch to go out alone", || {
+        let _ = transform.step(Duration::ZERO);
+        dest.outstanding().len() == 1
+    });
+    captures.admit(&[at_source()]);
+    let mut shown = Vec::new();
+    until("the batch that waits to be shown", || {
+        let _ = transform.step(Duration::ZERO);
+        shown.extend(captures.reports("w1"));
+        shown.iter().any(|r| !r.batches.is_empty())
+    });
+    dest.complete(dest.outstanding()[0]);
+    until("the batch that waited to go out", || {
+        let _ = transform.step(Duration::ZERO);
+        dest.units().len() == 2
+    });
+    shown.extend(captures.reports("w1"));
+    let column = |name| shown.iter().flat_map(|r| held_column(r, name)).collect::<Vec<_>>();
+    assert_eq!(column("_raw"), [serde_json::json!(r#"{"n":2}"#)], "{shown:?}");
+    assert_eq!(
+        column(smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
+        [serde_json::json!("waiting for its source to be unblocked")]
+    );
+}
+
 /// A record no route took, under block, is shown saying so.
 #[test]
 fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
@@ -1033,10 +1159,11 @@ fn of_destination(registry: &Metrics, name: &str, id: u32) -> f64 {
         .sum()
 }
 
-/// A capture opened on a source whose destination, or that destination's DLQ, refuses its records and holds them for a
-/// block is shown those records as they arrived, each once however many rows it became, with why the first was refused.
+/// A capture of the original records at a destination, or at a DLQ, that refuses records and holds them for a block is
+/// shown those records as their source read them, each once however many rows it became, with why the first was refused.
+/// A capture there of the processed records is shown the rows, and one of the source none of them.
 #[test]
-fn a_capture_of_a_source_blocked_by_refusals_is_shown_the_records_refused() {
+fn a_capture_of_original_records_is_shown_the_records_a_destination_refused() {
     for dlq_blocks in [false, true] {
         let captures = crate::harness::captures();
         let (main, dlq) = (FakeDestination::new(), FakeDestination::new());
@@ -1104,17 +1231,38 @@ fn a_capture_of_a_source_blocked_by_refusals_is_shown_the_records_refused() {
         });
         refusing.reject_next_sends(usize::MAX);
 
-        captures.admit(&[at_source()]);
+        let processed = smeltr::heartbeat::CaptureInvitation {
+            session: "processed".to_string(),
+            ..original_at(&format!("dest-{refusing_id}"))
+        };
+        captures.admit(&[
+            original_at(&format!("dest-{refusing_id}")),
+            smeltr::heartbeat::CaptureInvitation {
+                original: false,
+                ..processed
+            },
+            smeltr::heartbeat::CaptureInvitation {
+                session: "source".to_string(),
+                ..at_source()
+            },
+        ]);
         let mut shown = Vec::new();
         crate::harness::wait_until("the refused record to be shown", Duration::from_secs(5), || {
             shown.extend(captures.reports("w1"));
-            shown.iter().any(|r| !r.batches.is_empty())
+            let sessions = ["s1", "processed"];
+            (sessions.iter()).all(|s| shown.iter().any(|r| r.session == *s && !r.batches.is_empty()))
         });
         crate::harness::wait_until("the rows to be refused again", Duration::from_secs(10), || {
             metric("smeltr_rows_rejected_total") >= 4.0
         });
         shown.extend(captures.reports("w1"));
-        let column = |name| shown.iter().flat_map(|r| held_column(r, name)).collect::<Vec<_>>();
+        let of = |session: &str, name| {
+            let reports = shown.iter().filter(|r| r.session == session);
+            reports.flat_map(|r| held_column(r, name)).collect::<Vec<_>>()
+        };
+        assert_eq!(of("processed", "tags"), [1, 2].map(|tag| serde_json::json!(tag)));
+        assert!(of("source", "_raw").is_empty(), "{shown:?}");
+        let column = |name| of("s1", name);
         assert_eq!(column("_raw"), [serde_json::json!(r#"{"tags":[1,2]}"#)], "{dlq_blocks}");
         assert_eq!(column("__source.offset"), [serde_json::json!(0)]);
         assert_eq!(
@@ -1127,7 +1275,7 @@ fn a_capture_of_a_source_blocked_by_refusals_is_shown_the_records_refused() {
 /// A payload that decodes into several records, as an OTLP export does, shows only those of them that were refused, each
 /// with its own reason.
 #[test]
-fn a_capture_of_a_source_shows_only_the_refused_records_of_an_export() {
+fn a_capture_of_original_records_shows_only_the_refused_records_of_an_export() {
     use smeltr::io::settings::{Receiver, ReceiverConfig, SourceKind};
     use smeltr::plan::fields::Signal;
     use std::io::{Read, Write};
@@ -1215,13 +1363,7 @@ fn a_capture_of_a_source_shows_only_the_refused_records_of_an_export() {
     });
     dest.reject_next_sends(usize::MAX);
 
-    let declared = serde_json::json!({
-        "id": "source-0", "type": "otlpReceiver", "port": listen.port(), "signal": "logs",
-    });
-    captures.admit(&[smeltr::heartbeat::CaptureInvitation {
-        source: Some(serde_json::from_value(declared).unwrap()),
-        ..at_source()
-    }]);
+    captures.admit(&[original_at("dest-0")]);
     let mut shown = Vec::new();
     crate::harness::wait_until("the refused record to be shown", Duration::from_secs(5), || {
         shown.extend(captures.reports("w1"));

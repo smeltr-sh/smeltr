@@ -21,7 +21,7 @@ use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
 use crate::plan::fields::{Placement, SourceMeta};
 use crate::runtime::commit::CommitTracker;
-use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, LaneId, Ready, Reports};
+use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, LaneId, Ready, Reports, Taken};
 use crate::topology::CompiledTopology;
 use crate::worker::capture::session::{Captures, HeldAt, Holding};
 
@@ -94,6 +94,9 @@ const PANICKED: &str = "its pipelines panicked";
 /// What a capture says of a record that blocked its source because no route took it and `Unmatched` is answered with
 /// block.
 const UNMATCHED_MESSAGE: &str = "matched no route";
+
+/// Why a capture of a blocked source is shown a record that did not block it.
+const WAITING_MESSAGE: &str = "waiting for its source to be unblocked";
 
 /// What a capture says of a record that blocked its source because no condition of its route took it and
 /// `Unmatched` is answered with block.
@@ -249,17 +252,32 @@ struct Undelivered {
     unprocessable: bool,
     /// While `held`: the records that blocked, by index into `records`, and why. Empty otherwise.
     blocking: Vec<(usize, String)>,
-    /// The capture admissions already shown `blocking`. Each is shown it once.
+    /// The capture admissions already shown its records. Each is shown them once.
     shown: HashSet<u64>,
     /// What its pipelines already made, while it waits only for room: handed over again without running them.
     processed: Option<Processed>,
     /// While `held`: that this worker holds records for a capture of the source, until the batch is gone. Kept for its
     /// drop.
-    _hold: Option<crate::worker::capture::session::Holding>,
+    _hold: Option<Holding>,
 }
 
-/// What one run of a batch's pipelines made and has not handed over yet.
 impl Undelivered {
+    /// One to run again: it neither waits for room nor blocks.
+    fn new(batch: BatchId, mut records: Vec<SourceRecord>) -> Undelivered {
+        crate::io::own_rows(records.iter_mut());
+        Undelivered {
+            batch,
+            records,
+            waiting: None,
+            held: false,
+            unprocessable: false,
+            blocking: Vec::new(),
+            shown: HashSet::new(),
+            processed: None,
+            _hold: None,
+        }
+    }
+
     /// The rows of the part that waits on `w`'s destination.
     fn waiting_rows(&self, w: &Waiting) -> &[OwnedRecord] {
         let rows = (self.processed.as_ref()).and_then(|p| p.rows.get(&w.dest));
@@ -267,6 +285,7 @@ impl Undelivered {
     }
 }
 
+/// What one run of a batch's pipelines made and has not handed over yet.
 struct Processed {
     /// The destinations still to be handed their rows, in hand-off order.
     dests: Vec<DestId>,
@@ -335,34 +354,37 @@ pub(crate) struct SourceFacts {
 }
 
 impl SourceFacts {
-    /// Note that something here holds records of this source for a block, for as long as what it returns is kept.
-    fn holding(&self, captures: &Arc<Captures>) -> Option<Holding> {
-        Some(captures.holding(HeldAt::Source(self.name.clone()?)))
+    /// Where a capture of this source is shown the records its block keeps.
+    fn held_at(&self) -> Option<HeldAt> {
+        Some(HeldAt::Source(self.name.clone()?))
     }
 
-    /// Show the records `blocking` gives to each capture of this source whose admission is not in `shown`. It also gives
+    /// Show the records `blocking` gives to each capture that takes the source records a block keeps at `at`, of this
+    /// source or at a destination that refused them, and whose admission is not in `shown`. It also gives
     /// why each record decoded from them blocked, by [`DecodedBatch::place`](crate::io::DecodedBatch::place). A record
     /// with no reason is not shown. Called for as long as a block lasts, so `blocking` runs only for a capture that has
     /// not yet seen them.
     fn show_held<Why: Fn(usize, usize) -> Option<String>>(
         &self,
         captures: &Captures,
+        at: &HeldAt,
         shown: &mut HashSet<u64>,
         blocking: impl FnOnce() -> (Vec<SourceRecord>, Why),
     ) {
-        let Some(name) = self.name.as_deref().filter(|name| captures.owed_held(name, shown)) else {
+        if !captures.owed_held(at, shown) {
             return;
-        };
+        }
         let (records, why) = blocking();
+        let name = self.name.as_deref();
         let mut pool = BufferPool::new();
         let decoded = self
             .meta
-            .decode(&records, None::<&[&str]>, self.writers.as_ref(), Some(name), &mut pool);
+            .decode(&records, None::<&[&str]>, self.writers.as_ref(), name, &mut pool);
         let why: Vec<Option<String>> = (0..decoded.rows())
             .map(|row| decoded.place(row))
             .map(|(payload, nth)| why(payload, nth))
             .collect();
-        captures.tap_held(name, shown, &records, &self.meta, &decoded, &why);
+        captures.tap_held(at, shown, &records, &self.meta, &decoded, &why);
         decoded.batch.reclaim(&mut pool);
     }
 }
@@ -464,31 +486,39 @@ impl Lane {
 
     /// Kept and re-run, never dropped: the offsets are uncommitted, and a running worker must not move past data it
     /// has not delivered.
-    fn park_retry(&self, batch: BatchId, mut records: Vec<SourceRecord>, unprocessable: bool) {
-        crate::io::own_rows(records.iter_mut());
+    fn park_retry(&self, batch: BatchId, records: Vec<SourceRecord>, unprocessable: bool) {
         self.parked.lock().retry.push_front(Undelivered {
-            batch,
-            records,
-            waiting: None,
-            held: false,
             unprocessable,
-            blocking: Vec::new(),
-            shown: HashSet::new(),
-            processed: None,
-            _hold: None,
+            ..Undelivered::new(batch, records)
         });
         self.batches.wake().wake();
     }
 
-    /// Show the records the held batch blocked on to each capture of this source that has not been shown them. Under the
-    /// lock, so two threads serving this source cannot show a capture the same records twice.
-    fn show_held(&self, captures: &Captures) {
-        if let Some(held) = self.parked.lock().retry.front_mut().filter(|u| u.held) {
-            self.source.show_held(captures, &mut held.shown, || {
-                let records = held.blocking.iter().map(|(i, _)| held.records[*i].clone());
-                (records.collect(), |payload: usize, _| {
-                    Some(held.blocking[payload].1.clone())
-                })
+    /// Queued batches never run once a batch is held, so they are parked behind it, for a capture of the source to be
+    /// shown.
+    fn park_queued(&self) {
+        let mut parked = self.parked.lock();
+        while let Taken::Batch(queued) = self.batches.pop(Duration::ZERO) {
+            parked.retry.push_back(Undelivered::new(queued.batch, queued.records));
+        }
+    }
+
+    /// Show what waits at this blocked source to each capture of it that has not been shown it: the records a held batch
+    /// blocked on, and every record of the other parked batches. Under the lock, so two threads serving this source
+    /// cannot show a capture the same records twice.
+    fn show_held(&self, captures: Option<&Arc<Captures>>) {
+        let (Some(captures), Some(at)) = (captures, self.source.held_at()) else {
+            return;
+        };
+        for parked in &mut self.parked.lock().retry {
+            self.source.show_held(captures, &at, &mut parked.shown, || {
+                let waiting = |i| (i, WAITING_MESSAGE.to_string());
+                let shown = match parked.held {
+                    true => parked.blocking.clone(),
+                    false => (0..parked.records.len()).map(waiting).collect(),
+                };
+                let records = shown.iter().map(|(i, _)| parked.records[*i].clone()).collect();
+                (records, move |payload: usize, _| Some(shown[payload].1.clone()))
             });
         }
     }
@@ -498,22 +528,16 @@ impl Lane {
     fn park_held(
         &self,
         batch: BatchId,
-        mut records: Vec<SourceRecord>,
+        records: Vec<SourceRecord>,
         blocking: Vec<(usize, String)>,
         captures: Option<&Arc<Captures>>,
     ) {
-        crate::io::own_rows(records.iter_mut());
-        let hold = captures.and_then(|c| self.source.holding(c));
+        let hold = captures.and_then(|c| Some(c.holding(self.source.held_at()?)));
         self.parked.lock().retry.push_front(Undelivered {
-            batch,
-            records,
-            waiting: None,
             held: true,
-            unprocessable: false,
             blocking,
-            shown: HashSet::new(),
-            processed: None,
             _hold: hold,
+            ..Undelivered::new(batch, records)
         });
     }
 
@@ -522,22 +546,16 @@ impl Lane {
     fn park_waiting(
         &self,
         batch: BatchId,
-        mut records: Vec<SourceRecord>,
+        records: Vec<SourceRecord>,
         waiting: Waiting,
         unprocessable: bool,
         processed: Option<Processed>,
     ) {
-        crate::io::own_rows(records.iter_mut());
         self.parked.lock().retry.push_front(Undelivered {
-            batch,
-            records,
             waiting: Some(waiting),
-            held: false,
             unprocessable,
-            blocking: Vec::new(),
-            shown: HashSet::new(),
             processed,
-            _hold: None,
+            ..Undelivered::new(batch, records)
         });
         self.batches.wake().wait_for_room();
     }
