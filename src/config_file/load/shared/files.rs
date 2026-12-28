@@ -3,7 +3,7 @@
 use super::*;
 
 /// The listing of `prefix` in `place`.
-pub(in super::super) fn to_list(place: ListPlace, listing: &ListingDto) -> ObjectQueue {
+pub(in super::super) fn to_list(place: ListPlace, listing: &ListingDto, connections: ListConnections) -> ObjectQueue {
     let read_when = match listing.read_when {
         Some(ReadWhenDto::Immediately) => ReadWhen::Immediately,
         Some(ReadWhenDto::Unchanged) => ReadWhen::Unchanged,
@@ -14,6 +14,7 @@ pub(in super::super) fn to_list(place: ListPlace, listing: &ListingDto) -> Objec
         },
     };
     ObjectQueue::List {
+        connections: connections.0,
         read_when,
         place,
         prefix: listed_prefix(&listing.prefix).to_string(),
@@ -434,7 +435,7 @@ mod tests {
             prefix,
             after_commit: AfterCommit::Move { prefix: to },
             ..
-        } = to_list(place, &listing)
+        } = to_list(place, &listing, ListConnections::default())
         else {
             panic!("a listing that moves what it reads");
         };

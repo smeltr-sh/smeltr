@@ -25,7 +25,7 @@
     "height": 1160,
     "clip": { "x": 0, "y": 95, "width": 1440, "height": 1050 },
     "wait": ".node",
-    "steps": [{ "select": ["select[aria-label='filter by worker group']", "network"] }],
+    "steps": [{ "fill": ["input[aria-label='filter by worker group']", "network"], "press": "Enter", "blur": true }],
     "delay": 3000
   },
   {
@@ -35,7 +35,7 @@
     "themes": ["light", "dark"],
     "clip": { "x": 0, "y": 95, "width": 1440, "height": 730 },
     "wait": ".node",
-    "steps": [{ "select": ["select[aria-label='filter by worker group']", "network"] }, { "blur": true }],
+    "steps": [{ "fill": ["input[aria-label='filter by worker group']", "network"], "press": "Enter", "blur": true }],
     "delay": 3500
   },
   {
@@ -930,8 +930,8 @@
       { "delay": 1500 },
       { "text": "+ Add sample" },
       { "click": "dialog button.tile:has-text('Capture')" },
-      { "select": ["dialog label:has(> .name :text-is('Worker group')) select", "network"] },
-      { "select": ["dialog label:has(> .name :text-is('Capture target')) select", "panw-firewalls"] },
+      { "fill": ["dialog label:has(> .name :text-is('Worker group')) input", "network"], "press": "Enter" },
+      { "fill": ["dialog label:has(> .name :text-is('Capture target')) input", "panw-firewalls"], "press": "Enter" },
       {
         "fill": [
           "dialog >> internal:role=textbox[name=\"Keep records where\"s]",
@@ -954,8 +954,8 @@
       { "delay": 1500 },
       { "text": "+ Add sample" },
       { "click": "dialog button.tile:has-text('Capture')" },
-      { "select": ["dialog label:has(> .name :text-is('Worker group')) select", "network"] },
-      { "select": ["dialog label:has(> .name :text-is('Capture target')) select", "panw-firewalls"] },
+      { "fill": ["dialog label:has(> .name :text-is('Worker group')) input", "network"], "press": "Enter" },
+      { "fill": ["dialog label:has(> .name :text-is('Capture target')) input", "panw-firewalls"], "press": "Enter" },
       {
         "fill": [
           "dialog >> internal:role=textbox[name=\"Keep records where\"s]",
@@ -979,8 +979,8 @@
       { "delay": 1500 },
       { "text": "+ Add sample" },
       { "click": "dialog button.tile:has-text('Capture')" },
-      { "select": ["dialog label:has(> .name :text-is('Worker group')) select", "network"] },
-      { "select": ["dialog label:has(> .name :text-is('Capture target')) select", "panw-firewalls"] },
+      { "fill": ["dialog label:has(> .name :text-is('Worker group')) input", "network"], "press": "Enter" },
+      { "fill": ["dialog label:has(> .name :text-is('Capture target')) input", "panw-firewalls"], "press": "Enter" },
       {
         "fill": [
           "dialog >> internal:role=textbox[name=\"Keep records where\"s]",

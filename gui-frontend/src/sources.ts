@@ -56,16 +56,16 @@ function isListingType(type: SourceType): type is ListingSource['type'] {
 export function isListing(s: SourceDto): s is ListingSource {
   return isListingType(s.type);
 }
-/** For each listing source: what one listed entry is called, what holds them, and when it reads what it lists by
- * default. */
+/** For each listing source: what one listed entry is called, what holds them, when it reads what it lists by
+ * default, and whether it can list several ranges of the keys at once. */
 export const LISTED: Record<
   ListingSource['type'],
-  { noun: string; within: string; readWhen: ReadWhen }
+  { noun: string; within: string; readWhen: ReadWhen; inRanges: boolean }
 > = {
-  s3List: { noun: 'object', within: 'bucket', readWhen: 'immediately' },
-  gcsList: { noun: 'object', within: 'bucket', readWhen: 'immediately' },
-  azureBlobList: { noun: 'blob', within: 'container', readWhen: 'unchanged' },
-  sftp: { noun: 'file', within: 'directory', readWhen: 'unchanged' },
+  s3List: { noun: 'object', within: 'bucket', readWhen: 'immediately', inRanges: true },
+  gcsList: { noun: 'object', within: 'bucket', readWhen: 'immediately', inRanges: true },
+  azureBlobList: { noun: 'blob', within: 'container', readWhen: 'unchanged', inRanges: false },
+  sftp: { noun: 'file', within: 'directory', readWhen: 'unchanged', inRanges: false },
 };
 /** A listing source is named for the store and that it lists it, as the queue source on the same store is named
  * for its queue. SFTP has only the one way in, so its name is enough. */

@@ -10,6 +10,10 @@ vi.mock('./Confirm.svelte', () => ({ ask }));
 import CertificatesSettings from './CertificatesSettings.svelte';
 import { errors } from './errors.svelte';
 
+// happy-dom has no popovers; these empty stand-ins let the suggestion list open.
+HTMLElement.prototype.showPopover ??= function () {};
+HTMLElement.prototype.hidePopover ??= function () {};
+
 let page: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 let posts: string[];
@@ -337,10 +341,11 @@ describe('the source', () => {
     await vi.waitFor(() => expect(button('Rotate authority')).toBeDefined());
     option('Uploaded')!.click();
     flushSync();
-    const chooser = target.querySelector('select')!;
-    await vi.waitFor(() => expect(chooser.options).toHaveLength(2));
-    chooser.value = 'corporate';
-    chooser.dispatchEvent(new Event('change', { bubbles: true }));
+    const chooser = target.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    await vi.waitFor(() => expect(chooser.disabled).toBe(false));
+    chooser.click();
+    flushSync();
+    target.querySelector<HTMLElement>('[role="option"]:has([data-value="corporate"])')!.click();
     flushSync();
     button('Serve this certificate')!.click();
     await vi.waitFor(() =>

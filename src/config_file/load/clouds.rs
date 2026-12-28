@@ -56,6 +56,10 @@ pub(super) trait AccessDto {
 pub(super) trait StoreNameDto {
     /// The name, without the spaces around it.
     fn name(&self) -> &str;
+    /// How many ranges of its keys a listing source lists at once.
+    fn connections(&self) -> ListConnections {
+        ListConnections::default()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -66,6 +70,25 @@ pub struct BucketDto {
 impl StoreNameDto for BucketDto {
     fn name(&self) -> &str {
         self.bucket.trim()
+    }
+}
+
+/// A bucket a listing source reads, whose cloud can start a listing at any key.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedBucketDto {
+    bucket: String,
+    #[serde(default, skip_serializing_if = "is_default")]
+    list_connections: ListConnections,
+}
+
+impl StoreNameDto for ListedBucketDto {
+    fn name(&self) -> &str {
+        self.bucket.trim()
+    }
+
+    fn connections(&self) -> ListConnections {
+        self.list_connections
     }
 }
 
@@ -81,9 +104,8 @@ impl StoreNameDto for ContainerDto {
 }
 
 /// Refuses a store name its cloud does not allow.
-pub(super) fn check_store_name<Access: AccessDto>(store: &Access::Store, what: &str, errors: &mut ItemErrors<'_>) {
+pub(super) fn check_store_name<Access: AccessDto>(name: &str, what: &str, errors: &mut ItemErrors<'_>) {
     let NameRule { noun, scheme, fits } = Access::NAME;
-    let name = store.name();
     if name.is_empty() {
         errors.at(noun).push(format!("{what} names no `{noun}`"));
     } else if !fits(name) {
