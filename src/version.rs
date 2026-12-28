@@ -1,6 +1,6 @@
-//! The build's own version: a date, not a bump, so it moves whenever the binary is rebuilt rather than
-//! when someone remembers to touch `Cargo.toml`. `build.rs` composes it once, at compile time. The leader
-//! reports it as its own, and each worker carries it onto every heartbeat.
+//! The build's own version: the date it was compiled and the commit it was built from. `build.rs` composes it once, at
+//! compile time. The leader reports it as its own, and each worker carries it onto every heartbeat. The version in
+//! `Cargo.toml` is a different one: the name of the last release cut, which the SBOM lists.
 
 /// `YYYY.M.D+<branch>.<first 12 of the sha>`, with `-dirty-<first 12 of a hash>` after it for a build with
 /// uncommitted edits. See `build.rs` for how it is built.

@@ -205,7 +205,8 @@ fn read_message(name: &str, message: &[u8]) -> Result<(), String> {
     .map_err(|e| format!("{name}: {e}"))
 }
 
-/// Write `tests/fixtures/releases/$SMELTR_RECORD_RELEASE/` from this build, and record its steps as released.
+/// Write `tests/fixtures/releases/$SMELTR_RECORD_RELEASE/` from this build, record its steps as released, and set
+/// smeltr's version to the release in each of [`VERSIONED`].
 #[test]
 #[ignore = "run by `just record-release`, once per release"]
 fn record_release() {
