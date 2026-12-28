@@ -1459,7 +1459,7 @@ fn resolve_array(
 /// An object literal as a value: the object its entries lay down (`binding::part`), as a name bound to it would be,
 /// built on each row.
 fn resolve_object(value: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
-    let part = binding::part(value, syms, res).map_err(|message| CompileError::new(None, message))?;
+    let part = binding::part(value, false, syms, res).map_err(|message| CompileError::new(None, message))?;
     part_ir(part, "", value.span, syms, res)
 }
 
@@ -1571,6 +1571,7 @@ pub(crate) fn source_ir(
             };
             Ir::new(DataType::Variant, span, kind)
         }
+        Source::Object(value) => coerce_ir(source_ir(value, syms, res)?, &DataType::Struct(Vec::new(), true), span)?,
         Source::Whole(draft) => {
             let object = part_ir(Part::Object(draft.clone()), "", span, syms, res)?;
             coerce_ir(object, &DataType::Variant, span)?

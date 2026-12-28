@@ -28,6 +28,8 @@ pub(crate) enum Source<'e> {
     /// Unclaimed fields laid key by key, first to last, a later key winning. Each layer is a slot of unclaimed
     /// fields, or a variant whose value on a row, where it is an object, lays its keys.
     Layers(Vec<Source<'e>>),
+    /// What the source holds on each row, where that is an object. Any other value but null raises an exception.
+    Object(Box<Source<'e>>),
     /// An object built whole on each row, as a variant.
     Whole(Draft<'e>),
 }
@@ -40,6 +42,8 @@ pub(crate) struct Draft<'e> {
     pub(crate) unclaimed: Vec<Source<'e>>,
     /// Whether a literal builds it: bound, it is open, its unclaimed fields holding no key where nothing lays any.
     built: bool,
+    /// Whether it is laid down as the record, whose `__destination` takes no key of the data.
+    record: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -59,7 +63,7 @@ pub(crate) fn writes<'e>(
     res: &mut ResourceBuilder,
 ) -> Result<Vec<(Place, Source<'e>)>, String> {
     let mut out = Vec::new();
-    let part = part(value, syms, res)?;
+    let part = part(value, target.is_empty(), syms, res)?;
     // A literal's object takes the shape of a closed one it is written over.
     let closed = |name: &str| syms.object(name).is_some_and(|o| o.unclaimed.is_none());
     flatten(target, part, &closed, &mut out);
@@ -105,11 +109,17 @@ pub(crate) fn layered(mut layers: Vec<Source<'_>>) -> Option<Source<'_>> {
 }
 
 /// What `value` lays down: an object literal's object, a named object's copy, or one leaf. `Err` says why it cannot.
-pub(crate) fn part<'e>(value: &'e Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Part<'e>, String> {
+pub(crate) fn part<'e>(
+    value: &'e Expr,
+    record: bool,
+    syms: &mut SymbolTable,
+    res: &mut ResourceBuilder,
+) -> Result<Part<'e>, String> {
     match &value.kind {
         ExprKind::Object(entries) => {
             let mut draft = Draft {
                 built: true,
+                record,
                 ..Draft::default()
             };
             lay_entries(&mut draft, entries, syms, res)?;
@@ -142,7 +152,7 @@ fn lay_entries<'e>(
             return Err(format!("object literal has a duplicate key `{key}`"));
         }
         seen.push(key);
-        draft.put(key, part(value, syms, res)?)?;
+        draft.put(key, part(value, false, syms, res)?)?;
     }
     Ok(())
 }
@@ -163,7 +173,7 @@ fn spread<'e>(
             );
         }
     }
-    match part(value, syms, res)? {
+    match part(value, draft.record, syms, res)? {
         Part::Object(over) => draft.lay(over, syms, res),
         Part::Leaf(over) => match over.ty(syms, res)? {
             DataType::Variant => {
@@ -197,6 +207,7 @@ pub(crate) fn copied<'e>(o: &Object) -> Draft<'e> {
             .into_iter()
             .collect(),
         built: false,
+        record: false,
     }
 }
 
@@ -247,7 +258,7 @@ impl<'e> Draft<'e> {
                 (Some(Part::Object(mut beneath)), Part::Leaf(top)) => {
                     match top.ty(syms, res)? {
                         DataType::Null => {}
-                        DataType::Variant | DataType::Struct(..) => beneath.lay_keys(top, &[]),
+                        DataType::Variant | DataType::Struct(..) => beneath.lay_member(top),
                         t => return Err(unmet(&key, &t.spell(), "an object")),
                     }
                     Part::Object(beneath)
@@ -294,10 +305,11 @@ impl<'e> Draft<'e> {
             unclaimed: self
                 .unclaimed
                 .iter()
-                .filter(|_| !tree::is_destination(key))
+                .filter(|_| !(self.record && tree::is_destination(key)))
                 .map(|u| Source::Member(Box::new(u.clone()), key.to_string()))
                 .collect(),
             built: self.built,
+            record: false,
         }
     }
 
@@ -306,11 +318,25 @@ impl<'e> Draft<'e> {
     /// value.
     fn lay_keys(&mut self, value: Source<'e>, named: &[String]) {
         for (key, part) in &mut self.fields {
-            if !tree::is_destination(key) && !named.contains(key) {
+            if !(self.record && tree::is_destination(key)) && !named.contains(key) {
                 part.lay(Source::Member(Box::new(value.clone()), key.clone()));
             }
         }
         self.unclaimed.push(value);
+    }
+
+    /// Lay `value`, a variant, over this object, which is itself a field of an outer object. A value that is no object
+    /// raises one exception, at the first place that reads it.
+    fn lay_member(&mut self, value: Source<'e>) {
+        let object = Source::Object(Box::new(value.clone()));
+        match self.fields.iter_mut().next() {
+            Some((key, part)) => {
+                let first = key.clone();
+                part.lay(Source::Member(Box::new(object), first.clone()));
+                self.lay_keys(value, &[first]);
+            }
+            None => self.lay_keys(object, &[]),
+        }
     }
 }
 
@@ -322,7 +348,7 @@ impl<'e> Part<'e> {
                 let under = std::mem::replace(beneath, Source::Slot(crate::core::batch::SLOT_LIVE));
                 *beneath = Source::Over(Box::new(value), Box::new(under));
             }
-            Part::Object(draft) => draft.lay_keys(value, &[]),
+            Part::Object(draft) => draft.lay_member(value),
         }
     }
 }
