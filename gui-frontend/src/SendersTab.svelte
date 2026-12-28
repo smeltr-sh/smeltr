@@ -11,12 +11,11 @@
   import ChevronIcon from './ChevronIcon.svelte';
   import Help from './Help.svelte';
   import PresetPicker from './PresetPicker.svelte';
-  import { askMark } from './WarningList.svelte';
   import RowsChart from './RowsChart.svelte';
   import Segmented from './Segmented.svelte';
   import Sparkline from './Sparkline.svelte';
   import StateMark from './StateMark.svelte';
-  import WarningList from './WarningList.svelte';
+  import WarningList, { WAS, askMark } from './WarningList.svelte';
   import { holds } from './access';
   import {
     errorMessage,
@@ -61,10 +60,6 @@
     'Fields whose values name who sends this source its rows. Each value that sent steadily for a week is watched, and warns when it sends below its normal.';
   const WARNINGS_HELP =
     'Below normal warnings about this sender in the past year. Until it is marked, the one that is up stays a warning. Mark it Outage to turn it into info until it ends, or Normal to turn it into info and learn the level the sender sends now. A warning is learned only if it is marked Normal.';
-  const WAS: { value: 'normal' | 'outage'; label: string }[] = [
-    { value: 'normal', label: 'Normal' },
-    { value: 'outage', label: 'Outage' },
-  ];
 
   let fields = $state<FieldNowDto[] | null>(null);
   let watchesNew = $state(true);
@@ -140,13 +135,19 @@
     if (errors.length > 0) problem = errorText(errors);
   }
 
-  async function mark(sender: Sender, sinceMillis: number, was: 'normal' | 'outage', now: string) {
-    if (busy.on || was === now || !(await askMark(was, sinceMillis, true))) return;
+  /** Makes one change at a time, then reads the tab again, saying what the leader refused. */
+  function save(change: () => Promise<{ ok: boolean; errors: ApiError[] }>) {
+    if (busy.on) return;
     void busy.run(async () => {
-      const answer = await markWarning(group, source, sinceMillis, was, sender);
+      const answer = await change();
       problem = answer.ok ? '' : errorText(answer.errors);
       await read();
     });
+  }
+
+  async function mark(sender: Sender, sinceMillis: number, was: 'normal' | 'outage', now: string) {
+    if (busy.on || was === now || !(await askMark(was, sinceMillis, true))) return;
+    save(() => markWarning(group, source, sinceMillis, was, sender));
   }
 
   type Edited = Pick<FieldNowDto, 'field' | 'checked' | 'added' | 'new'>;
@@ -170,11 +171,7 @@
         ? null
         : edited.filter((f) => f.checked && !f.added).map((f) => f.field),
     };
-    void busy.run(async () => {
-      const answer = await putSenderFields(group, source, edits);
-      problem = answer.ok ? '' : errorText(answer.errors);
-      await read();
-    });
+    save(() => putSenderFields(group, source, edits));
   }
 
   function watch(field: string, on: boolean) {
@@ -208,12 +205,7 @@
   }
 
   function pickPreset(picked: Preset) {
-    if (busy.on) return;
-    void busy.run(async () => {
-      const answer = await putSourcePreset(group, source, { senders: picked });
-      problem = answer.ok ? '' : errorText(answer.errors);
-      await read();
-    });
+    save(() => putSourcePreset(group, source, { senders: picked }));
   }
 
   function below(f: FieldNowDto): number {
@@ -398,38 +390,30 @@
                           {times}
                         />
                       </td>
-                      <td class="num mono" class:warn={s.below} data-label="Rows/s"
+                      <td class="num mono" class:warn={s.below}
                         >{s.now === null ? '—' : perSecond(s.now)}</td
                       >
-                      <td class="num" data-label="Expected"
-                        >{#if s.low !== null && s.high !== null}{perSecond(s.low)} to {perSecond(
-                            s.high,
-                          )}{/if}</td
+                      <td class="num"
+                        >{s.low === null || s.high === null
+                          ? '—'
+                          : `${perSecond(s.low)} to ${perSecond(s.high)}`}</td
                       >
-                      <td class="num" data-label={s.warned === 0 ? undefined : 'Warnings'}
-                        >{s.warned === 0 ? '' : `${s.warned} in 30 days`}</td
-                      >
-                      <td class="num">
+                      <td class="num">{s.warned === 0 ? '' : `${s.warned} in 30 days`}</td>
+                      <td class="num whole">
                         <div class="acts">
                           {#if s.markedBy}
                             <span class="dim small">Marked by {s.markedBy}</span>
                           {/if}
                           {#if s.sinceMillis !== null && editor}
                             {@const since = s.sinceMillis}
+                            {@const marked = s.saidNormal ? 'normal' : s.markedBy ? 'outage' : ''}
                             <Segmented
                               label="{f.field} {s.value}: the warning that is up"
                               options={WAS}
                               bind:value={
-                                () =>
-                                  (s.saidNormal ? 'normal' : s.markedBy ? 'outage' : '') as
-                                    'normal' | 'outage',
+                                () => marked as 'normal' | 'outage',
                                 (was) =>
-                                  void mark(
-                                    { field: f.field, value: s.value },
-                                    since,
-                                    was,
-                                    s.saidNormal ? 'normal' : s.markedBy ? 'outage' : '',
-                                  )
+                                  void mark({ field: f.field, value: s.value }, since, was, marked)
                               }
                             />
                           {/if}
@@ -596,18 +580,36 @@
     width: 45%;
   }
 
-  /* A narrow panel has no room for a day's chart beside each sender. */
-  @container (max-width: 32rem) {
-    .chart-col {
-      display: none;
-    }
-  }
-
   .more {
     display: flex;
     align-items: center;
     gap: 0.6rem;
     margin: 0 0 0.6rem 1.6rem;
+  }
+
+  /* A narrow panel has no room for a day's chart beside each sender, nor for a host name: a sender's name takes a line
+     of its own, and its values line up under their heads on the next. */
+  @container (max-width: 32rem) {
+    .chart-col {
+      display: none;
+    }
+
+    .senders tr {
+      display: grid;
+      grid-template-columns: 1fr 3.2rem 4.4rem 4.6rem;
+      gap: 0.2rem 0.5rem;
+    }
+
+    .value,
+    .whole {
+      grid-column: 1 / -1;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+
+    .value + .chart-col + td {
+      grid-column: 2;
+    }
   }
 
   .add {
@@ -620,10 +622,6 @@
   .add input {
     flex: 1;
     max-width: 24rem;
-  }
-
-  .small {
-    font-size: var(--text-label);
   }
 
   .problem {

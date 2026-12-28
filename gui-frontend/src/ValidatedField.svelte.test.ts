@@ -187,3 +187,29 @@ describe('a wrap field', () => {
     expect(enter.defaultPrevented).toBe(true);
   });
 });
+
+describe('the suggestions of a code field', () => {
+  /** Types `text` in the field, and returns whether its list opens. */
+  function type(text: string) {
+    bound.value = '';
+    const input = show({ autocomplete: 'condition' });
+    input.focus();
+    input.value = text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    return target.querySelector('.suggestions') !== null;
+  }
+
+  beforeEach(() => {
+    HTMLElement.prototype.showPopover ??= () => {};
+  });
+
+  it.each(['ho', 'user.', 'user.le', 'user.a1', '`hi ${us'])('open where a name goes: %s', (text) =>
+    expect(type(text)).toBe(true),
+  );
+
+  it.each(['"sm', '"a.b', 'x // no', 'f(/us', 'status == 200', '1.5'])(
+    'stay shut in text and numbers: %s',
+    (text) => expect(type(text)).toBe(false),
+  );
+});

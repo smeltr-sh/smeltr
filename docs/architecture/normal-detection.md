@@ -157,10 +157,11 @@ until an editor picks another on the Senders tab: each sender warns on its own,
 so a source with many senders has that many chances for a dip to warn. It is
 judged only where its field was counted, so a field that a pipeline change
 takes out leaves its senders unjudged rather than all below, and so does a
-bucket the leader lost to a restart. It is not judged while its source warns
+bucket the leader lost to a restart. It raises no warning while its source warns
 that its records are below normal or that it is blocked, refused, waiting or
-unreachable, nor on the reading its source crosses: the source's own warning
-says more.
+unreachable, nor on the reading its source crosses: one drop raises one warning,
+the source's. The Senders tab still shows the sender's rate against its range
+then, and marks it if it is below, so it shows which senders the drop came from.
 
 Senders of one source that cross on one reading raise one warning that names
 them, and a sender that crosses later raises another. The warning says which of

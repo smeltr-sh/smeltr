@@ -51,13 +51,9 @@
     memberSuggestions,
     type Member,
     inGrokMacroName,
+    wordIn,
   } from './autocomplete';
-  import {
-    highlight,
-    KEYWORDS,
-    LITERALS,
-    tokenize,
-  } from '../../website/src/lib/highlight/highlight';
+  import { highlight, KEYWORDS, LITERALS } from '../../website/src/lib/highlight/highlight';
   import { wrapCondition, wrapWords } from './conditionWrap';
   import type { Attachment } from 'svelte/attachments';
   import {
@@ -305,12 +301,11 @@
 
   let grokActive = $derived(autocomplete === 'grok' && inGrokMacroName(value, currentWord().pos));
 
-  /** The `.` the word follows, or null where it follows none: a dot in a string, a comment or a number is not one. */
+  let within = $derived(functions && wordIn(value, currentWord().start));
+  /** The `.` the word follows, or null where it follows none. */
   let dot = $derived.by(() => {
-    const { start } = currentWord();
-    if (!functions || value[start - 1] !== '.') return null;
-    const last = tokenize(value.slice(0, start)).at(-1);
-    return last?.kind === 'plain' && last.text === '.' ? start - 1 : null;
+    const at = currentWord().start - 1;
+    return within === 'code' && value[at] === '.' ? at : null;
   });
 
   /** The engine's answers, by the text up to the dot they are about, kept while the field is being written in. */
@@ -421,7 +416,8 @@
       pathsAll = false;
     } else if (functions) {
       // A dot is where a list helps most: what can follow it depends on what is before it.
-      open = currentWordText.length > 0 || member !== null;
+      const named = /^\D/.test(currentWordText) || (member !== null && currentWordText === '');
+      open = within !== 'text' && named;
     } else if (autocomplete === 'grok') {
       open = grokActive && currentWordText.length > 0;
     } else {

@@ -5,6 +5,7 @@ import {
   inGrokMacroName,
   memberSuggestions,
   rankedSuggestions,
+  wordIn,
   type Member,
 } from './autocomplete';
 import { CODE_FUNCTIONS, CONDITION_FUNCTIONS } from './stdlib';
@@ -24,6 +25,34 @@ describe('currentWord', () => {
     expect(currentWord('sta == 200', 3)).toEqual({ word: 'sta', start: 0, pos: 3 });
     expect(currentWord('status == ', 10)).toEqual({ word: '', start: 10, pos: 10 });
   });
+});
+
+describe('wordIn', () => {
+  /** What the word at the end of `code` is part of. */
+  const at = (code: string) => wordIn(code, currentWord(code, code.length).start);
+
+  it.each(['ho', '"done" + ho', 'a / us', 'x.', '"a".le', '/* c */ us', 'f(/a/, us'])(
+    'code: %s',
+    (code) => expect(at(code)).toBe('code'),
+  );
+
+  it.each(['`hi ${us', '`hi ${a} and ${b.le'])("a template's hole: %s", (code) =>
+    expect(at(code)).toBe('hole'),
+  );
+
+  it.each([
+    '"sm',
+    "{ 'us",
+    '"it\\"s us',
+    '"a.b',
+    'a["ke',
+    'x // no',
+    'x /* no',
+    'f(/us',
+    '`hi us',
+    '`hi ${a} th',
+    '`hi ${"us',
+  ])('text: %s', (code) => expect(at(code)).toBe('text'));
 });
 
 describe('rankedSuggestions', () => {

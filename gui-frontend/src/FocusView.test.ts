@@ -17,6 +17,7 @@ function panel(system: MapSystem): string {
   const { body } = render(FocusView, {
     props: {
       node,
+      system: '',
       tab: 'overview',
       alsoIn: [],
       connected: [],

@@ -1858,6 +1858,7 @@ fn outside_normal<'a>(
                 .collect();
             !running.is_empty() && running.iter().all(|t| is_current(t, stale_after))
         })
+        .filter(|r| r.warns)
         .filter_map(|r| r.outside.map(|side| (r, side)))
         .collect()
 }
@@ -4525,6 +4526,7 @@ mod tests {
             } else {
                 None
             },
+            warns: true,
             gap: None,
         }
     }
@@ -4823,6 +4825,25 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A sender below normal whose source's own warning covers the drop raises nothing.
+    #[test]
+    fn a_sender_its_sources_warning_covers_raises_none() {
+        let snapshot = [thread_health_in("g", "w1", "t0", 0, vec![rows_metric("s")])];
+        let sender = Sender {
+            field: "devname".into(),
+            value: "fw-01".into(),
+        };
+        let facts = |warns| {
+            let below = throughput::Reading {
+                sender: Some(sender.clone()),
+                warns,
+                ..reading_of("s", 0.0)
+            };
+            outside_normal_facts(&[below], &snapshot, INTERVAL).len()
+        };
+        assert_eq!((facts(true), facts(false)), (1, 0));
     }
 
     // -- running_deployments ---------------------------------------------------

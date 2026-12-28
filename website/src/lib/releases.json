@@ -649,6 +649,10 @@
             "prs": [2110]
           },
           {
+            "text": "When a source is below normal but still receives records, open its Senders tab to see which senders stopped or slowed. The tab now shows each sender's rows per second and expected range at that time, and marks senders below normal. Before, it showed no numbers until the source was back to normal.",
+            "prs": [2154]
+          },
+          {
             "text": "On the Map, a source's Overview and Backlog tabs now show Time behind, an estimate of how long the source needs to read what is waiting.",
             "prs": [2152]
           }
@@ -694,6 +698,10 @@
           {
             "text": "In a Code step, a number, text or an object that you add to an `array<variant>` with `push` or `insert` now keeps its value. Before, a number or an object became null, and text made the whole batch fail.",
             "prs": [2020]
+          },
+          {
+            "text": "Fixed: pressing Tab or Enter inside quoted text in an expression could replace the text with a function.",
+            "prs": [2168]
           }
         ]
       },
@@ -832,6 +840,10 @@
           {
             "text": "The SBOM now lists Smeltr by its release version. In earlier releases, it listed Smeltr as version 0.1.0.",
             "prs": [2155, 2157]
+          },
+          {
+            "text": "On the Map, the side panel for a source or destination now shows the same type name as its card. Before, the panel for a syslog receiver said `http`.",
+            "prs": [2169]
           }
         ]
       }
