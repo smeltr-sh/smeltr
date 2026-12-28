@@ -476,6 +476,10 @@
             "prs": [1670]
           },
           {
+            "text": "Idle connections left over from an outage or a burst no longer take the memory destinations need to keep delivering.",
+            "prs": [2183]
+          },
+          {
             "text": "On workers with little memory, a large batch no longer becomes hundreds of tiny Parquet, Iceberg or Delta files, and is no longer refused as too large.",
             "prs": [2185]
           },
