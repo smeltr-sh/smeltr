@@ -49,8 +49,8 @@
 //!
 //! A window that holds a stop is not judged either. Its reading is the stop, which a warning naming the cause has
 //! already raised. The short widths judge again within half an hour of the stop's end; the long ones wait up to 24
-//! hours. The gap counts the quiet spell from the stop's end. A sender's is still read, for the Senders tab, but raises
-//! no warning. This rule is the leader's own: the detector was measured on sources with no stops.
+//! hours. The gap counts the quiet spell from the stop's end. A sender's reading is still taken, for the Senders tab,
+//! but raises no warning. This rule is the leader's own: the detector was measured on sources with no stops.
 //!
 //! A chart draws the range behind its points, and a point finer than a window swings wider than a window does. So each
 //! [`BUCKET`] also records how far each source's rate swung inside it at each of [`SWING_WIDTHS`] (`series::Swing`),
@@ -968,7 +968,7 @@ impl Warned {
 
     /// [`Warned::of`] for each of `senders`, each source's warnings read once. A source's below-normal warnings count
     /// as stops for its senders, as the source's own stops do, but for those an editor said were normal. What a sender
-    /// reads then raises no warning and teaches its normal nothing.
+    /// reads during such a stop raises no warning and teaches its normal nothing.
     fn of_senders<'a>(
         store: &RegistryStore,
         senders: impl IntoIterator<Item = &'a SenderKey>,
