@@ -1986,7 +1986,7 @@ impl Upload {
     }
 
     /// Waits for the parts on their way to the store, which frees their memory.
-    fn land_parts(&mut self) -> Result<(), String> {
+    pub(crate) fn land_parts(&mut self) -> Result<(), String> {
         if let Some(parts) = &mut self.parts {
             wait(&self.runtime, self.stall_after, parts.wait_for_capacity(1))
                 .map_err(|e| format!("uploading {}: {e}", self.name))?;

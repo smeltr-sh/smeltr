@@ -1037,7 +1037,11 @@ impl Rewrite<'_> {
             };
             let row_group_full = file.write(batch, threads, most_in_progress)?;
             let held = file_held.bytes().max(file.holds_at_take());
-            files.resize(&mut file_held, held)?;
+            if files.resize(&mut file_held, held).is_err() {
+                file.upload.land_parts()?;
+                let held = file_held.bytes().max(file.holds_at_take());
+                files.resize(&mut file_held, held)?;
+            }
             // The rows may take more bytes than in the inputs, so the last file of the split has a limit too.
             let most = match (files.done.len() as u64) + 1 < most_files {
                 true => file_bytes,
@@ -3571,7 +3575,20 @@ mod tests {
     /// Merges `files` files of `columns` number columns and `rows` rows in `mib` MiB of memory. Every value is new to its
     /// column's dictionary. Gives how many files it took, and how many row groups the new file has.
     fn merged_in(mib: usize, columns: usize, files: usize, rows: usize) -> (usize, usize) {
+        merged_in_a_store_that_takes(std::time::Duration::ZERO, mib, columns, files, rows)
+    }
+
+    fn merged_in_a_store_that_takes(
+        part_takes: std::time::Duration,
+        mib: usize,
+        columns: usize,
+        files: usize,
+        rows: usize,
+    ) -> (usize, usize) {
+        let mut store = crate::io::delta::fake_store::FakeStore::default();
+        store.part_takes = part_takes;
         let objects = Objects {
+            store: Arc::new(store),
             memory: crate::memory_bank::MemoryBank::new(mib << 20).open(0),
             ..objects()
         };
@@ -3617,6 +3634,12 @@ mod tests {
         let written = bytes_of(&objects, &file.path);
         let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(written).unwrap();
         (rewritten.inputs, reader.metadata().num_row_groups())
+    }
+
+    #[test]
+    fn a_merge_short_of_memory_waits_for_its_uploads() {
+        let slow = std::time::Duration::from_millis(500);
+        assert_eq!(merged_in_a_store_that_takes(slow, 96, 25, 2, 60_000).0, 2);
     }
 
     #[test]
