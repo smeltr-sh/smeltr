@@ -341,7 +341,7 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
         &Poll {
             position: &[],
             from: ReadFrom::Beginning,
-            settle_secs: None,
+            settle: None,
             batch: wanted,
             fields: &typed,
         },
@@ -371,27 +371,18 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
     } else {
         match source_config_of(dto.clone()).map(|s| s.kind) {
             Ok(crate::io::settings::SourceKind::Sql(sql)) => {
-                let mut config = sql.source;
-                if let Mode::Incrementing(p) | Mode::UpdatedAt(p) = &mut config.mode {
-                    p.start = crate::io::sql_source::Start::Beginning;
-                }
-                // The batch stays the source's own until the plan is asked, so the plan is a real poll's.
-                (config, sql.meta)
+                // The batch stays the source's own until the plan is asked, so the plan is a real poll's, but for the
+                // value an ID is read up to.
+                (sql.source, sql.meta)
             }
             Ok(_) => unreachable!("an SQL source loads as an SQL one"),
             Err(why) => return cold.fail(why),
         }
     };
     let reads_past = matches!(config.mode, Mode::Incrementing(_) | Mode::UpdatedAt(_));
-    if !reads_past {
-        // A mode that reads the whole result is bounded by how large a result may be, and refuses one past it. With
-        // no position, a poll is the query's first `wanted` rows, unordered: what Run shows of any query.
-        config.mode = Mode::Incrementing(crate::io::sql_source::Position {
-            columns: Vec::new(),
-            settle_secs: None,
-            start: crate::io::sql_source::Start::Beginning,
-        });
-    }
+    // A mode that reads the whole result is bounded by how large a result may be, and refuses one past it. Run reads
+    // any query's first `wanted` rows.
+    config.mode = config.mode.for_run();
     // A capture commits nothing, so its source keeps no ledger.
     let mut source = SqlSource::new(
         driver,

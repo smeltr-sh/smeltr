@@ -119,6 +119,10 @@
             "prs": [1640, 1648]
           },
           {
+            "text": "PostgreSQL and MySQL sources that read by an integer ID: check before you upgrade how long your transactions that write these rows can stay open. After the upgrade, each row waits 30 seconds by default before it is read, so new rows arrive later. If a transaction can stay open longer than that, set `wait for late commits (seconds)` higher after the upgrade. To remove the wait, set it to `0`. A row can then be skipped if its transaction commits after a row with a higher ID does. Before, the source never waited. It does not go back for rows that it skipped before the upgrade.",
+            "prs": [2150]
+          },
+          {
             "text": "PostgreSQL and MySQL sources that set no `batch`: after the upgrade, a poll reads up to 100,000 rows instead of 5,000. Queries take longer, and keep their transactions open longer. To keep reading 5,000 rows a poll, set `batch` to `5000` and deploy after the upgrade. Set it then, because 1.5.0 does not save a value that equals its default.",
             "prs": [1708]
           },
@@ -495,6 +499,10 @@
           {
             "text": "Iceberg and Delta tables can now show what each column means. If the pipeline that writes a table produces a schema, Smeltr adds the schema's field descriptions to the table as column comments. It does this when it opens the table, if evolve schema is on, which is the default. So tables that you already have get comments after the upgrade too. Smeltr never changes a comment that a column already has.",
             "prs": [2057]
+          },
+          {
+            "text": "A pipeline can now describe the Iceberg or Delta table that it writes. Set `__destination.tableDescription` to the text. Smeltr adds it as the table's comment when it opens the table, if evolve schema is on. Smeltr never changes a comment that a table already has.",
+            "prs": [2094]
           },
           {
             "text": "A receiver can now admit a sender by the sender's own certificate, such as a self-signed one. Paste the certificate into trusted authorities.",

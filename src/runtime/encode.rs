@@ -91,6 +91,8 @@ pub(crate) struct EncodedRecord {
     pub(crate) placements: [Option<String>; Placement::ALL.len()],
     /// The pipeline's `__destination.id`, if set.
     pub(crate) doc_id: Option<String>,
+    /// The pipeline's `__destination.tableDescription`, if set.
+    pub(crate) table_description: Option<String>,
     /// The columns it lists for its table, if any: one copy for all the batch's rows that list the same.
     pub(crate) listed: Option<Arc<ListedColumns>>,
     /// Each interested destination that names its own `id_field`, and that field's value on this row. Per destination
@@ -546,6 +548,7 @@ pub(crate) fn run_and_encode(
                 .placement_slots
                 .map(|slot| slot.and_then(|slot| read_text(&batch, slot, row))),
             doc_id: plan.id_out_slot.and_then(|slot| read_text(&batch, slot, row)),
+            table_description: (plan.table_description_slot).and_then(|slot| read_text(&batch, slot, row)),
             listed,
             doc_id_by_dest: (id_fields.iter())
                 .map(|(dest, name)| (*dest, encoder.text(name, row)))

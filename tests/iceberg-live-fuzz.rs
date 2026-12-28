@@ -674,6 +674,7 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         changes: case.changes,
         count_distinct_values: true,
         listed: Default::default(),
+        comment: None,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -816,15 +817,22 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
     }
     let reopened = || {
         let (d, plan) = build(&config, &case.columns);
-        let rows = handed(&plan, has_tags(&case.columns), &case.writers[0][0]);
+        let mut rows = handed(&plan, has_tags(&case.columns), &case.writers[0][0]);
+        rows[0].table_description = Some("Rows of one kind".into());
         d.prepare(&rows).expect("opened");
         comments(polaris, &namespace, &case.table)
     };
     let given: BTreeMap<String, String> = (leaves(&case.columns).into_iter())
         .map(|(leaf, _)| (leaf.clone(), format!("the {leaf} of a row")))
         .collect();
+    let table_comment = || {
+        let metadata = &polaris.table(&namespace, &case.table)["metadata"];
+        metadata["properties"]["comment"].as_str().map(str::to_string)
+    };
     let before = comments(polaris, &namespace, &case.table);
     let after = reopened();
+    let table_given = case.changes.evolve_schema.then(|| "Rows of one kind".to_string());
+    assert_eq!(table_comment(), table_given, "the table's comment");
     if case.changes.evolve_schema {
         assert_eq!(after, given, "the columns' comments");
         let (name, _) = case
@@ -835,8 +843,12 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         let table = quoted_table(&namespace, &case.table);
         live::trino_query(trino, &format!("COMMENT ON COLUMN {table}.\"{name}\" IS NULL"))
             .unwrap_or_else(|e| panic!("Trino clears a comment: {e}"));
+        live::trino_query(trino, &format!("COMMENT ON TABLE {table} IS NULL"))
+            .unwrap_or_else(|e| panic!("Trino clears the table's comment: {e}"));
+        assert_eq!(table_comment(), None);
         assert!(!comments(polaris, &namespace, &case.table).contains_key(*name));
         assert_eq!(reopened(), given, "the comments given again");
+        assert_eq!(table_comment(), table_given, "the table's comment given again");
     } else {
         assert_eq!(after, before, "the comments with evolve schema off");
     }

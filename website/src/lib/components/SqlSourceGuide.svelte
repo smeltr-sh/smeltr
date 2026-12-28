@@ -76,9 +76,10 @@
   <dl>
     <dt><strong>Incrementing</strong></dt>
     <dd>
-      Use this for append-only data. Set <code>position</code> to a field that increases as rows arrive,
-      such as a sequential ID. Smeltr reads rows in that order and resumes after the last value it sent.
-      A late row with a smaller value will be skipped.
+      Use this for append-only data. Set <code>position</code> to a field that increases as rows
+      arrive, such as a sequential ID. Smeltr reads rows in that order and resumes after the last
+      value it sent. A row that appears later with a smaller value can be skipped. See
+      <a href="#skipped-rows">Prevent skipped rows</a>.
     </dd>
     <dt><strong>Updated at</strong></dt>
     <dd>
@@ -98,7 +99,25 @@
       a whole, such as current settings.
     </dd>
   </dl>
-  <h3>Prevent skipped rows</h3>
+  <h3 id="skipped-rows">Prevent skipped rows</h3>
+  <p>
+    Set <code>settleSecs</code> longer than your longest transaction that writes these rows. The source
+    waits this long for transactions to commit before it reads their rows. The default is 30 seconds.
+    A longer wait delays every row.
+  </p>
+  <p>The source can still skip:</p>
+  <ul>
+    <li>A row whose transaction commits after the wait.</li>
+    <li>
+      A row inserted late with an ID lower than ones already read, such as an ID from a sequence's
+      cache.
+    </li>
+    <li>
+      With an integer <code>position</code> and <code>start</code> set to <code>now</code>, a row
+      that is not yet committed when the source starts, if its ID is lower than the highest
+      committed ID.
+    </li>
+  </ul>
   <p>
     If several rows can share a timestamp, add a unique ID as the next field in <code>position</code
     >. This lets Smeltr resume within a group of rows that share a timestamp.
@@ -107,11 +126,6 @@
     Without a tie-breaker, Smeltr defers rows tied at the end of a full batch and reads up to twice <code
       >batch</code
     > on the next poll. If more rows share that value, Smeltr skips the excess and logs a warning.
-  </p>
-  <p>
-    For a datetime position, <code>settleSecs</code> delays reads relative to the database clock. Allow
-    enough time for transactions to finish out of order. Increasing the delay also increases the time
-    before rows reach the destination.
   </p>
   <p>
     <code>:last.&lt;field&gt;</code> in the query is the value that field held in the last row sent,
@@ -139,8 +153,10 @@
     </li>
     <li>
       Once the source is deployed, add a row the query returns. It reaches the destination within
-      <code>pollIntervalSecs</code>, plus <code>settleSecs</code> for a datetime position. On the
-      Routes page, the <strong>worker</strong> column names the worker the source is assigned to.
+      <code>pollIntervalSecs</code>, plus <code>settleSecs</code> in Incrementing and Updated at. If
+      <code>pollIntervalSecs</code> is shorter than <code>settleSecs</code>, a row read by an
+      integer position can take up to twice <code>settleSecs</code>. On the Routes page, the
+      <strong>worker</strong> column names the worker the source is assigned to.
     </li>
   </ol>
 
@@ -254,9 +270,14 @@
     The form shows the exact statement for your settings under <strong
       >what smeltr runs instead</strong
     >. The query is one <code>SELECT</code> or <code>WITH</code>, with no <code>ORDER BY</code>,
-    <code>LIMIT</code> or placeholders of its own. The source runs the statement in a read-only
-    transaction, with the session's time zone set to UTC, and reads a time without a zone as UTC.
-    The settle test compares with <code>{clock}</code>, the database's own clock.
+    <code>LIMIT</code> or placeholders of its own. The source runs the statement in a read-only transaction,
+    with the session's time zone set to UTC, and reads a time without a zone as UTC.
+  </p>
+  <p>
+    For an integer position, each poll first finds the highest new value. It waits
+    <code>settleSecs</code>, then runs the statement above to read up to that value. For a datetime
+    position, the statement reads rows at least <code>settleSecs</code> behind <code>{clock}</code>,
+    the database's own clock.
   </p>
   <p>
     A poll that fills <code>batch</code> reads the next at once. Otherwise the next poll starts

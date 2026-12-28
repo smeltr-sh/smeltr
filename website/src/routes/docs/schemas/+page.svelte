@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { highlight } from '#lib/highlight/highlight.ts';
   import GuideLayout from '#lib/components/GuideLayout.svelte';
   import ProductScreenshot from '#lib/components/ProductScreenshot.svelte';
   import WorkflowDiagram from '#lib/components/WorkflowDiagram.svelte';
@@ -206,13 +207,19 @@
     Describe a field in a schema, and add the schema to the pipeline that writes the table. Smeltr
     then makes the description the comment of that column in an Iceberg or Delta table.
   </p>
+  <p>
+    To describe the table itself, set <code>__destination.tableDescription</code> in the pipeline. Smeltr
+    makes it the table's comment:
+  </p>
+  <pre><code>{@html highlight('__destination.tableDescription = "One row for each login";')}</code
+    ></pre>
   <ul>
     <li>
       Keep <code>evolveSchema</code> on in the destination. With it off, Smeltr adds no comments.
     </li>
     <li>
-      To change a comment that a column already has, use your query engine. Smeltr never changes it,
-      even if you edit the description in the schema.
+      To change a comment that a table or column already has, use your query engine. Smeltr never
+      changes it, even if you edit the description.
     </li>
     <li>
       To have Smeltr write the new description, clear the comment in your query engine. Smeltr fills
@@ -221,6 +228,10 @@
     <li>
       To leave a column without a comment, remove its field's description from every schema the
       pipeline produces. Then clear the comment.
+    </li>
+    <li>
+      To leave a table without a comment, remove <code>__destination.tableDescription</code> from every
+      pipeline that writes it. Then clear the comment.
     </li>
     <li>
       If two of the pipeline's schemas describe one field, the column gets the description from the

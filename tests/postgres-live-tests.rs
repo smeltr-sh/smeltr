@@ -22,7 +22,7 @@ use smeltr::io::postgres::{PostgresConnection, PostgresDriver};
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{DestinationKind, PostgresDestinationConfig, Records};
 use smeltr::io::settings::{SecretRef, Tls};
-use smeltr::io::sql::{Dialect, Poll, Query, ReadFrom, Statement};
+use smeltr::io::sql::{Dialect, Poll, Query, ReadFrom, Settle, Statement};
 use smeltr::io::sql_connection::Encrypted;
 use smeltr::io::sql_source::{Driver, Mode, Position, SqlSource, SqlSourceConfig, Start, Verdict};
 use smeltr::io::trust::Side;
@@ -219,7 +219,7 @@ fn incrementing_reads_typed_rows_in_order_and_resumes_past_the_last_committed() 
     ];
     let mode = Mode::Incrementing(Position {
         columns: vec!["id".to_string()],
-        settle_secs: None,
+        settle: None,
         start: Start::Beginning,
     });
     let query = format!("SELECT id, name, stamp, amount, doc, ok FROM {table}");
@@ -276,7 +276,7 @@ fn a_source_starting_now_skips_the_rows_already_there() {
     let at = |start: Start| {
         Mode::Incrementing(Position {
             columns: vec!["id".to_string()],
-            settle_secs: None,
+            settle: None,
             start,
         })
     };
@@ -314,7 +314,7 @@ fn a_source_starting_now_skips_the_rows_already_there() {
     let fields = [("id", DataType::I64), ("at", DataType::DateTime)];
     let mode = Mode::Incrementing(Position {
         columns: vec!["at".to_string(), "id".to_string()],
-        settle_secs: Some(30),
+        settle: Some(Settle::Clock(30)),
         start: Start::Now,
     });
     let mut now = source(
@@ -331,6 +331,39 @@ fn a_source_starting_now_skips_the_rows_already_there() {
     assert!(begun.starts_with(r#"{"__from":{"time":"#), "{begun}");
 }
 
+/// Two transactions take their ids in one order and commit in the other. Reading by an id waits for the first.
+#[test]
+fn an_id_whose_transaction_commits_after_a_higher_one_is_read() {
+    let Some((host, port)) = live::postgres("an_id_whose_transaction_commits_after_a_higher_one_is_read") else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let late = Owner::connect(&host, port);
+    let table = unique("late_commit");
+    owner.table(&table, "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text");
+    late.run(&format!("BEGIN; INSERT INTO {table} (name) VALUES ('late');"));
+    owner.run(&format!("INSERT INTO {table} (name) VALUES ('quick');"));
+    let fields = [("id", DataType::I64), ("name", DataType::Str)];
+    let mode = Mode::Incrementing(Position {
+        columns: vec!["id".to_string()],
+        settle: Some(Settle::Noted(Duration::from_secs(1))),
+        start: Start::Beginning,
+    });
+    let mut s = source(
+        &host,
+        port,
+        config(&format!("SELECT id, name FROM {table}"), mode, &fields),
+    );
+    let noted = fake::poll(&mut s, 100, usize::MAX, Duration::from_secs(30)).expect("a poll");
+    assert!(noted.is_empty(), "the first poll notes id 2 and waits");
+    late.run("COMMIT;");
+    owner.run(&format!("INSERT INTO {table} (name) VALUES ('after');"));
+    let read = records(&mut s);
+    assert_eq!(ids(&objects(&fields, &read)), [1, 2], "up to the id it noted");
+    commit(&mut s, &read);
+    assert_eq!(ids(&objects(&fields, &records(&mut s))), [3], "the next poll's");
+}
+
 #[test]
 fn updated_at_sends_an_updated_row_again() {
     let Some((host, port)) = live::postgres("updated_at_sends_an_updated_row_again") else {
@@ -345,7 +378,7 @@ fn updated_at_sends_an_updated_row_again() {
     let fields = [("id", DataType::I64), ("name", DataType::Str)];
     let mode = Mode::UpdatedAt(Position {
         columns: vec!["updated".to_string(), "id".to_string()],
-        settle_secs: Some(0),
+        settle: Some(Settle::Clock(0)),
         start: Start::Beginning,
     });
     let mut s = source(
@@ -490,7 +523,7 @@ fn plain_statement(query: &str) -> Statement {
         &Poll {
             position: &[],
             from: ReadFrom::Beginning,
-            settle_secs: None,
+            settle: None,
             batch: 1000,
             fields: &[],
         },
@@ -645,7 +678,7 @@ fn a_column_smeltr_cannot_read_arrives_as_its_text() {
 
     let mode = Mode::Incrementing(Position {
         columns: vec!["price".to_string()],
-        settle_secs: None,
+        settle: None,
         start: Start::Beginning,
     });
     let mut s = source(&host, port, config(&query, mode, &fields));
@@ -975,7 +1008,7 @@ fn a_query_its_source_stops_reading_closes_and_no_row_is_lost() {
     let fields = [("id", DataType::I64), ("line", DataType::Str)];
     let mode = Mode::Incrementing(Position {
         columns: vec!["id".to_string()],
-        settle_secs: None,
+        settle: None,
         start: Start::Beginning,
     });
     let mut config = config(&format!("SELECT id, line FROM {table}"), mode, &fields);

@@ -677,6 +677,8 @@ pub struct OutgoingRecord<'a> {
     pub placement: Option<&'a str>,
     /// `__destination.id`, for a destination that can key a document on one.
     doc_id: Option<&'a str>,
+    /// `__destination.tableDescription`, for a destination that writes tables.
+    table_description: Option<&'a str>,
     /// The columns it lists for the table it goes to, for a destination that writes tables.
     listed: Option<&'a Arc<ListedColumns>>,
     /// The partition key. Nothing in the pipeline sets it yet.
@@ -739,6 +741,7 @@ impl<'a> OutgoingRecord<'a> {
             unfit: None,
             placement: None,
             doc_id: None,
+            table_description: None,
             listed: None,
             key: None,
             salvaged: false,
@@ -783,6 +786,7 @@ impl<'a> OutgoingRecord<'a> {
             + self.key.map_or(0, <[u8]>::len)
             + self.placement.map_or(0, str::len)
             + self.doc_id.map_or(0, str::len)
+            + self.table_description.map_or(0, str::len)
             + self.unfit.as_deref().map_or(0, str::len)
             + self
                 .salvage_to
@@ -802,6 +806,7 @@ pub struct OwnedRecord {
     pub unfit: Option<String>,
     pub placement: Option<String>,
     pub doc_id: Option<String>,
+    pub table_description: Option<String>,
     pub listed: Option<Arc<ListedColumns>>,
     pub key: Option<Vec<u8>>,
     pub salvaged: bool,
@@ -827,6 +832,7 @@ impl OwnedRecord {
             unfit: r.unfit.as_deref().map(str::to_string),
             placement: r.placement.map(str::to_string),
             doc_id: r.doc_id.map(str::to_string),
+            table_description: r.table_description.map(str::to_string),
             listed: r.listed.cloned(),
             key: r.key.map(<[u8]>::to_vec),
             salvaged: r.salvaged,
@@ -845,6 +851,7 @@ impl OwnedRecord {
             unfit: self.unfit.as_deref().map(Cow::Borrowed),
             placement: self.placement.as_deref(),
             doc_id: self.doc_id.as_deref(),
+            table_description: self.table_description.as_deref(),
             listed: self.listed.as_ref(),
             key: self.key.as_deref(),
             salvaged: self.salvaged,
@@ -876,6 +883,8 @@ impl OwnedRecord {
             unfit,
             placement,
             doc_id,
+            // It describes the table the record was meant for, not the one `dlq` writes.
+            table_description: None,
             listed: self.listed.as_ref(),
             key: self.key.as_deref(),
             salvaged: true,
