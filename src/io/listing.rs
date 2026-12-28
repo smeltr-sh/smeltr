@@ -1378,6 +1378,8 @@ mod tests {
         assert_eq!(first, crate::io::ledger::GONE_AT_ONCE);
         assert!(receive(&listing).is_empty());
         assert_eq!(listing.take_progress().unwrap().removed.len(), 5, "the rest");
+        assert!(receive(&listing).is_empty());
+        assert_eq!(listing.take_progress(), None);
         assert!(listing.state().read.draining.is_none());
     }
 
