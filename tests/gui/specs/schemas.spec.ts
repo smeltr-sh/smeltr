@@ -1390,6 +1390,290 @@ test("the Fields menu lists the produced schema's fields the rows lack, and assi
   await expect(admin.getByPlaceholder('target field').last()).toHaveValue('src_endpoint.ip');
 });
 
+test('an opened record describes its fields, and shows what their schema and the steps say', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const field = (name: string, description: string) => ({ field: name, type: 'str', description });
+  await api.put(`${SHARED}/schemas${ON}`, [
+    { id: 'login', title: 'Login', fields: [field('user', 'Who signed in.')] },
+  ]);
+  await api.put(`${SHARED}/pipelines/described${ON}`, {
+    id: 'described',
+    name: 'Described',
+    produces: ['login'],
+    steps: [
+      {
+        type: 'code',
+        id: 'map',
+        disabled: false,
+        filter: 'true',
+        body: `$ = { user: _raw, risk_score: 7, campus: "North" };
+__destination.columnDescriptions.campus = "The campus of the sensor";`,
+      },
+    ],
+  });
+  await api.put(`${SHARED}/samples/described-sample${ON}`, {
+    id: 'described-sample',
+    name: 'described-sample',
+    ...pasted([{ _raw: 'ana' }]),
+  });
+  await goto(admin, leader, '#/build/pipelines/described/for/described-sample');
+  const record = admin.getByRole('row', { name: 'record 0' });
+  const described = (path: string) =>
+    record.getByRole('textbox', { name: `description of ${path}` });
+  await expect(record.getByText('The campus of the sensor')).toBeVisible();
+
+  await record.getByRole('button', { name: 'describe risk_score' }).click();
+  await described('risk_score').fill('Risk from 0 to 100');
+  await admin.keyboard.press('Enter');
+  await record.getByRole('button', { name: 'Who signed in.' }).click();
+  await expect(described('user')).toHaveAttribute('placeholder', 'Who signed in.');
+  await described('user').fill('The "real" user');
+  await admin.keyboard.press('Enter');
+  const map = [
+    ['risk_score', 'Risk from 0 to 100'],
+    ['user', 'The "real" user'],
+  ];
+  // Escape leaves the text as it was, and the pipeline open.
+  await record.getByRole('button', { name: map[0][1] }).click();
+  await described('risk_score').fill('not this');
+  await admin.keyboard.press('Escape');
+  await expect(record.getByRole('button', { name: map[0][1] })).toBeVisible();
+  await saveAndWait(admin);
+  const assigned = async () => {
+    const saved = await api.get(`${SHARED}/pipelines/described${ON}`);
+    return saved.pipeline.steps.slice(1).map((s: { assignments: unknown }) => s.assignments);
+  };
+  const target = (path: string) => `__destination.columnDescriptions.${path}`;
+  expect(await assigned()).toEqual([
+    [
+      { target: target('risk_score'), expr: JSON.stringify(map[0][1]) },
+      { target: target('user'), expr: JSON.stringify(map[1][1]) },
+    ],
+  ]);
+
+  // Cleared, a field shows its schema's description again.
+  for (const [path, text] of map) {
+    await record.getByRole('button', { name: text }).click();
+    await described(path).fill('');
+    await admin.keyboard.press('Enter');
+  }
+  await expect(record.getByRole('button', { name: 'Who signed in.' })).toBeVisible();
+  await record.getByRole('button', { name: 'Show step' }).click();
+  await expect(admin.locator('#step-map').getByRole('textbox', { name: 'body' })).toBeVisible();
+
+  await admin.getByRole('button', { name: 'View', exact: true }).click();
+  await admin.getByText('Descriptions', { exact: true }).click();
+  await expect(record.getByText('The campus of the sensor')).toHaveCount(0);
+  await saveAndWait(admin);
+  expect(await assigned()).toEqual([]);
+});
+
+test('an opened record describes an object, the fields in it, and a field whose key needs quotes', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`${SHARED}/pipelines/nested${ON}`, {
+    id: 'nested',
+    name: 'Nested',
+    steps: [
+      {
+        type: 'code',
+        id: 'map',
+        disabled: false,
+        filter: 'true',
+        body: `$ = { user: { name: _raw, id: 7 }, labels: { "app.id": "a", tier: "web" } };
+extra: variant = { key: "x", more: "y" };
+__destination.columnDescriptions.extra = "Anything else";`,
+      },
+    ],
+  });
+  await api.put(`${SHARED}/samples/nested-sample${ON}`, {
+    id: 'nested-sample',
+    name: 'nested-sample',
+    ...pasted([{ _raw: 'ana' }]),
+  });
+  await goto(admin, leader, '#/build/pipelines/nested/for/nested-sample');
+  const record = admin.getByRole('row', { name: 'record 0' });
+  await expect(record.getByText('Anything else')).toBeVisible();
+  const given = [
+    ['user', 'Who signed in'],
+    ['user.name', 'The name'],
+    ['labels.app.id', 'The app'],
+  ];
+  for (const [path, text] of given) {
+    await record.getByRole('button', { name: `describe ${path}`, exact: true }).click();
+    await record.getByRole('textbox', { name: `description of ${path}`, exact: true }).fill(text);
+    await admin.keyboard.press('Enter');
+    await expect(record.getByRole('button', { name: text })).toBeVisible();
+  }
+  // Nothing declares a field in a variant, so it makes no column.
+  await expect(record.getByText('key', { exact: true })).toBeVisible();
+  await expect(record.getByRole('button', { name: 'describe extra.key' })).toHaveCount(0);
+
+  // An object's line folds from beside its name too.
+  const labels = record.getByRole('button', { name: /^labels/ });
+  await labels.click({ position: { x: 300, y: 5 } });
+  await expect(labels).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('the expressions of a step line up, under a target too long to stand beside one, and grow with their text', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const long = '__destination.columnDescriptions["source.geo.location.name"]';
+  await api.put(`${SHARED}/pipelines/sized${ON}`, {
+    id: 'sized',
+    name: 'Sized',
+    steps: [
+      {
+        type: 'eval',
+        id: 'set',
+        disabled: false,
+        filter: 'true',
+        assignments: [
+          { target: 'severity', expr: '3' },
+          { target: long, expr: '"Where it is"' },
+        ],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/sized');
+  const step = admin.locator('#step-set');
+  await step.getByRole('button').first().click();
+  const targets = step.getByPlaceholder('target field');
+  const exprs = step.getByPlaceholder('expression');
+  await expect(targets).toHaveCount(2);
+  const boxes = async (row: number) => ({
+    target: (await targets.nth(row).boundingBox())!,
+    expr: (await exprs.nth(row).boundingBox())!,
+  });
+  const [short, under] = [await boxes(0), await boxes(1)];
+  expect(under.expr.x).toBeCloseTo(short.expr.x, 0);
+  expect(short.expr.x).toBeGreaterThan(short.target.x + short.target.width);
+  expect(under.expr.y).toBeGreaterThan(under.target.y + under.target.height);
+  // The whole target shows.
+  expect(await targets.nth(1).evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
+
+  await exprs.nth(0).fill(`"${'word '.repeat(15)}"`);
+  await targets.nth(0).focus();
+  // Left, it shows its lines colored, the string that goes on from one to the next included.
+  await expect
+    .poll(async () => (await boxes(0)).expr.height)
+    .toBeGreaterThan(short.expr.height * 1.5);
+  await expect(step.locator('.wrapview .tok-string').first()).toHaveText(/^"(word\s+)+"$/);
+});
+
+test("an assignment stays in its card, at the top and in an If step's branches, however long its expression", async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  const set = (id: string) => ({
+    type: 'eval',
+    id,
+    disabled: false,
+    filter: 'true',
+    assignments: [
+      { target: 'severity', expr: '3' },
+      // It has no space to break at.
+      { target: 'url', expr: `"https://example.com/${'a'.repeat(90)}"` },
+    ],
+  });
+  await api.put(`${SHARED}/pipelines/branched${ON}`, {
+    id: 'branched',
+    name: 'Branched',
+    steps: [
+      set('top'),
+      {
+        type: 'if',
+        id: 'fork',
+        condition: '_raw == "a"',
+        then: [set('left')],
+        else: [set('right')],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/branched');
+  for (const id of ['top', 'left', 'right']) {
+    const step = admin.locator(`#step-${id}`);
+    if ((await step.getByPlaceholder('expression').count()) === 0)
+      await step.getByRole('button').first().press('Enter');
+    await expect(step.getByPlaceholder('expression')).toHaveCount(2);
+    const card = (await step.boundingBox())!;
+    for (const row of [0, 1]) {
+      const cross = step.getByRole('button', { name: 'Remove assignment' }).nth(row);
+      const { x, width } = (await cross.boundingBox())!;
+      expect(x + width, `${id} ${row}`).toBeLessThanOrEqual(card.x + card.width);
+      const target = (await step.getByPlaceholder('target field').nth(row).boundingBox())!;
+      const expr = (await step.getByPlaceholder('expression').nth(row).boundingBox())!;
+      expect(expr.width, `${id} ${row}`).toBeGreaterThan(250);
+      // In a branch's narrow card it is under its target, indented a little.
+      if (id !== 'top') {
+        expect(expr.y, `${id} ${row}`).toBeGreaterThan(target.y + target.height);
+        expect(expr.x - target.x, `${id} ${row}`).toBeGreaterThan(20);
+        expect(expr.x - target.x, `${id} ${row}`).toBeLessThan(60);
+      }
+    }
+  }
+});
+
+test('descriptions show once the pipeline reaches a table that takes them', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`${SHARED}/schemas${ON}`, [
+    {
+      id: 'login',
+      title: 'Login',
+      fields: [{ field: 'user', type: 'str', description: 'Who signed in.' }],
+    },
+  ]);
+  await api.put(`${SHARED}/pipelines/plain${ON}`, {
+    id: 'plain',
+    name: 'Plain',
+    produces: ['login'],
+    steps: [{ type: 'code', id: 'map', disabled: false, filter: 'true', body: '$.user = _raw;' }],
+  });
+  await api.put(`${SHARED}/samples/plain-sample${ON}`, {
+    id: 'plain-sample',
+    name: 'plain-sample',
+    ...pasted([{ _raw: 'ana' }]),
+  });
+  const record = admin.getByRole('row', { name: 'record 0' });
+  const open = async () => {
+    await admin.goto('about:blank');
+    await goto(admin, leader, '#/build/pipelines/plain/for/plain-sample');
+    await expect(record.getByText('ana').first()).toBeVisible();
+  };
+  await open();
+  await expect(record.getByText('Who signed in.')).toHaveCount(0);
+
+  await api.put(`${SHARED}/destinations${ON}`, [
+    {
+      id: 'tables',
+      type: 'iceberg',
+      catalog: 'http://127.0.0.1:9',
+      namespace: 'logs',
+      table: 'logins',
+    },
+  ]);
+  await api.put(`${SHARED}/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'web', type: 'kafka', brokers: '127.0.0.1:9', topics: ['logins'], groupId: 'g' },
+    ],
+    routes: [{ id: 'web', source: 'web', pipeline: 'plain', deliver: [{ to: ['tables'] }] }],
+  });
+  await open();
+  await expect(record.getByText('Who signed in.')).toBeVisible();
+});
+
 test('the Fields menu lists the first fifty fields, and a button under them lists the rest', async ({
   admin,
   leader,

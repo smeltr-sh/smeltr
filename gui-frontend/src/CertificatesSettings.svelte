@@ -13,7 +13,8 @@
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import StateMark from './StateMark.svelte';
   import { follow, SITE } from './docs.svelte';
-  import { reported, unreported } from './errors.svelte';
+  import { reported } from './errors.svelte';
+  import { Busy } from './busy.svelte';
   import InlineError from './InlineError.svelte';
   import InlineSaveBar from './InlineSaveBar.svelte';
   import {
@@ -65,11 +66,25 @@
   import { NOT_IN_DEMO } from './access';
   import { Polled } from './poll.svelte';
 
+  /** What differs between rotating the authority and switching source, in words. */
+  type UnderWay = {
+    heading: string;
+    /** What its `?` is about. */
+    topic: string;
+    /** What this leader does until the cutover. */
+    meanwhile: string;
+    noun: string;
+    /** What abandoning it does. */
+    abandoning: string;
+    /** What to say once it has cut over. */
+    cutOver: string;
+  };
+
   let certificates = $state<CertificatesDto | null>(null);
   let loadFailed = $state(false);
+  const busy = new Busy();
+  /** What to say of the last change that went through. */
   let message = $state('');
-  let formError = $state('');
-  let busy = $state(false);
 
   const SOURCES: { value: CertificateSource; label: string }[] = [
     { value: 'own', label: 'Leader issued' },
@@ -200,9 +215,6 @@
   // Rotation is the one intentional authority mint. Default to the platform
   // policy, while making any shorter-lived authority a deliberate choice.
   let authorityValidityDays = $state(10 * 365);
-  let rotationBusy = $state(false);
-  let rotationError = $state('');
-  let rotationMessage = $state('');
 
   $effect(() => {
     Promise.all([getCertificates(), getAcme()])
@@ -280,32 +292,6 @@
         : served;
   }
 
-  /** Runs `call` under the form's busy flag and says how it went: `formError` on a refusal or a throw, else
-   * `ok` takes what the call answered and `message` is what it returns. Whether it went. */
-  async function attempt<T extends object>(
-    call: () => Promise<T | AccountRefusal>,
-    ok: (result: T) => string,
-  ): Promise<boolean> {
-    if (busy) return false;
-    busy = true;
-    formError = '';
-    message = '';
-    try {
-      const result = await call();
-      if (refused(result)) {
-        formError = result.error;
-        return false;
-      }
-      message = ok(result);
-      return true;
-    } catch (e) {
-      formError = unreported(e);
-      return false;
-    } finally {
-      busy = false;
-    }
-  }
-
   /** What a supplied certificate has to cover, as the leader checks it (`tls::check_supplied`): the names the worker
    * inside this leader and this browser reach it by, or failing both, one of its names. */
   function mustCover(
@@ -328,16 +314,34 @@
     return { names: `It must cover ${roles.join(' and ')}.`, loopback: loopback ? worker : null };
   }
 
-  /** A change to what is served: takes the certificates it answers with, and the choice is spent. */
-  function act(
-    call: () => Promise<CertificatesDto | AccountRefusal>,
-    done: string | ((c: CertificatesDto) => string),
-  ) {
-    return attempt(call, (c) => {
-      certificates = c;
-      chosen = c.entry ?? undefined;
-      return typeof done === 'string' ? done : done(c);
+  /** Makes one change. On success, `message` is what `ok` returns. True when the change went through. */
+  async function attempt<T extends object>(
+    call: () => Promise<T | AccountRefusal>,
+    ok: (result: T) => string,
+  ): Promise<boolean> {
+    if (busy.on) return false;
+    message = '';
+    let went = false;
+    await busy.run(async () => {
+      const result = await call();
+      if (refused(result)) return;
+      message = ok(result);
+      went = true;
     });
+    return went;
+  }
+
+  /** Serves the certificate `entry`, and the choice is spent. `served` is what to say once it is served. */
+  function serve(entry: string, served: string) {
+    const say = switched(served);
+    return attempt(
+      () => putCertificate(entry),
+      (c) => {
+        certificates = c;
+        chosen = c.entry ?? undefined;
+        return say(c);
+      },
+    );
   }
 
   /** Saves the ACME form. Whether it was saved. */
@@ -373,6 +377,8 @@
   const orderStatus = $derived(
     acme?.ordering ? `${STEPS[acme.ordering.step]} ${orderWait}` : orderWait,
   );
+
+  const note = $derived(ordering && source === 'acme' ? orderStatus : message);
 
   /** Begins an order with what the form says. The page follows it from there. */
   async function order() {
@@ -432,24 +438,11 @@
       .catch(() => {});
   }
 
-  async function rotationAct(call: () => Promise<CertificatesDto | AccountRefusal>, done: string) {
-    if (rotationBusy) return;
-    rotationBusy = true;
-    rotationError = '';
-    rotationMessage = '';
-    try {
-      const result = await call();
-      if (refused(result)) {
-        rotationError = result.error;
-        return;
-      }
-      certificates = result;
-      rotationMessage = done;
-    } catch (e) {
-      rotationError = unreported(e);
-    } finally {
-      rotationBusy = false;
-    }
+  function rotationAct(call: () => Promise<CertificatesDto | AccountRefusal>, done: string) {
+    return attempt(call, (c) => {
+      certificates = c;
+      return done;
+    });
   }
 </script>
 
@@ -504,7 +497,7 @@
     <InlineSaveBar
       dirty={deadlineDirty(rotation)}
       label="Save"
-      disabled={rotationBusy ? BUSY : (problem ?? '')}
+      disabled={busy.on ? BUSY : (problem ?? '')}
       ondiscard={() => (cutOverBy = rotation.deadlineMillis)}
     />
   </form>
@@ -533,12 +526,65 @@
   </div>
 {/snippet}
 
-{#snippet status(error: string, done: string)}
-  {#if error}
-    <!-- The error bar says why. -->
-  {:else if done}
-    <p class="message" role="status">{done}</p>
-  {/if}
+<!-- A rotation under way, and the buttons that end it. -->
+{#snippet underWay(rotation: RotationDto, says: UnderWay)}
+  <div class="setting">
+    <h3>
+      {says.heading}
+      <Help label={says.topic}
+        >Workers are being given the incoming authority; this leader {says.meanwhile}.</Help
+      >
+    </h3>
+  </div>
+
+  <div class="setting">
+    {@render who(rotation.incoming, `expires ${on(rotation.incoming.notAfterMillis)}`)}
+  </div>
+
+  {@render progress(rotation)}
+
+  <div class="setting actions">
+    <p class="critical">
+      Only cut over after every worker holds the incoming authority: a worker without it can no
+      longer connect, and enrollment codes minted under the current one stop enrolling workers.
+    </p>
+    <div class="buttons">
+      <Button
+        class="danger"
+        type="button"
+        disabled={busy.on ? BUSY : ''}
+        onclick={async () => {
+          // Read when pressed: the rotation the administrator was looking at.
+          const incoming = rotation.incoming.fingerprint;
+          const ok = await ask({
+            title: 'cut over',
+            body: 'A worker that does not hold the incoming authority can no longer connect.',
+            action: 'Cut over now',
+            danger: true,
+          });
+          if (ok) rotationAct(() => cutOverRotation(incoming), says.cutOver);
+        }}
+      >
+        Cut over now
+      </Button>
+      <Button
+        type="button"
+        disabled={busy.on ? BUSY : ''}
+        onclick={async () => {
+          const incoming = rotation.incoming.fingerprint;
+          const ok = await ask({
+            title: `abandon the ${says.noun}`,
+            body: says.abandoning,
+            action: `Abandon ${says.noun}`,
+            danger: true,
+          });
+          if (ok) rotationAct(() => abandonRotation(incoming), `${says.noun} abandoned`);
+        }}
+      >
+        Abandon {says.noun}
+      </Button>
+    </div>
+  </div>
 {/snippet}
 
 <div class="stack">
@@ -623,168 +669,47 @@
       </div>
 
       {#if switching}
-        <div class="setting">
-          <h3>
-            {newRoot ? 'Moving workers to a new root' : `Switch to ${switchingTo} in progress`}
-            <Help label="Source switch"
-              >Workers are being given the incoming authority; this leader still serves the current
-              certificate.</Help
-            >
-          </h3>
-        </div>
-
-        <div class="setting">
-          {@render who(switching.incoming, `expires ${on(switching.incoming.notAfterMillis)}`)}
-        </div>
-
-        {@render progress(switching)}
-
-        <div class="setting actions">
-          <p class="critical">
-            Only cut over after every worker holds the incoming authority: a worker without it can
-            no longer connect, and enrollment codes minted under the current one stop enrolling
-            workers.
-          </p>
-          <div class="buttons">
-            <Button
-              class="danger"
-              type="button"
-              disabled={rotationBusy ? BUSY : ''}
-              onclick={async () => {
-                // Read when pressed: the rotation the administrator was looking at.
-                const incoming = switching.incoming.fingerprint;
-                const ok = await ask({
-                  title: 'cut over',
-                  body: 'A worker that does not hold the incoming authority can no longer connect.',
-                  action: 'Cut over now',
-                  danger: true,
-                });
-                if (ok)
-                  rotationAct(
-                    () => cutOverRotation(incoming),
-                    newRoot ? 'serving under the new root' : `switched to ${switchingTo}`,
-                  );
-              }}
-            >
-              Cut over now
-            </Button>
-            <Button
-              type="button"
-              disabled={rotationBusy ? BUSY : ''}
-              onclick={async () => {
-                const incoming = switching.incoming.fingerprint;
-                const ok = await ask({
-                  title: 'abandon the switch',
-                  body: 'This leader keeps serving the current certificate and drops the switch. To switch later, start it again.',
-                  action: 'Abandon switch',
-                  danger: true,
-                });
-                if (ok) rotationAct(() => abandonRotation(incoming), 'switch abandoned');
-              }}
-            >
-              Abandon switch
-            </Button>
-          </div>
-        </div>
-
-        {@render status(rotationError, rotationMessage)}
-        {#if source === 'own' || (source === 'acme' && !newRoot)}
-          <!-- The form that opened this switch is out of view, so what it said shows here. -->
-          {@render status(formError, message)}
-        {/if}
+        {@render underWay(switching, {
+          heading: newRoot
+            ? 'Moving workers to a new root'
+            : `Switch to ${switchingTo} in progress`,
+          topic: 'Source switch',
+          meanwhile: 'still serves the current certificate',
+          noun: 'switch',
+          abandoning:
+            'This leader keeps serving the current certificate and drops the switch. To switch later, start it again.',
+          cutOver: newRoot ? 'serving under the new root' : `switched to ${switchingTo}`,
+        })}
       {/if}
 
       {#if source === 'own' && !switching}
-        {#if choseAnother || formError || message}
+        {#if choseAnother}
           <div class="setting actions">
-            {@render status(formError, message)}
-            {#if choseAnother}
-              <div class="buttons">
-                <Button
-                  class="primary"
-                  type="button"
-                  disabled={busy ? BUSY : ''}
-                  onclick={() =>
-                    act(
-                      () => putCertificate(OWN_CERTIFICATE),
-                      switched('back to this leader’s own authority'),
-                    )}
-                >
-                  Switch to Leader issued
-                </Button>
-              </div>
-            {/if}
-          </div>
-        {/if}
-        {#if certificates.rotation}
-          {@const rotation = certificates.rotation}
-          <div class="setting">
-            <h3>
-              Authority rotation in progress
-              <Help label="Authority rotation"
-                >Workers are being given the incoming authority; this leader still signs under the
-                current one.</Help
-              >
-            </h3>
-          </div>
-
-          <div class="setting">
-            {@render who(rotation.incoming, `expires ${on(rotation.incoming.notAfterMillis)}`)}
-          </div>
-
-          {@render progress(rotation)}
-
-          <div class="setting actions">
-            <p class="critical">
-              Only cut over after every worker holds the incoming authority: a worker without it can
-              no longer connect, and enrollment codes minted under the current one stop enrolling
-              workers.
-            </p>
             <div class="buttons">
               <Button
-                class="danger"
+                class="primary"
                 type="button"
-                disabled={rotationBusy ? BUSY : ''}
-                onclick={async () => {
-                  const incoming = rotation.incoming.fingerprint;
-                  const ok = await ask({
-                    title: 'cut over',
-                    body: 'A worker that does not hold the incoming authority can no longer connect.',
-                    action: 'Cut over now',
-                    danger: true,
-                  });
-                  if (ok)
-                    rotationAct(
-                      () => cutOverRotation(incoming),
-                      'signing under the incoming authority',
-                    );
-                }}
+                disabled={busy.on ? BUSY : ''}
+                onclick={() => serve(OWN_CERTIFICATE, 'back to this leader’s own authority')}
               >
-                Cut over now
-              </Button>
-              <Button
-                type="button"
-                disabled={rotationBusy ? BUSY : ''}
-                onclick={async () => {
-                  const incoming = rotation.incoming.fingerprint;
-                  const ok = await ask({
-                    title: 'abandon the rotation',
-                    body: 'This leader keeps signing under the current authority and deletes the incoming one. Rotating again makes a new authority, which every worker must be given again.',
-                    action: 'Abandon rotation',
-                    danger: true,
-                  });
-                  if (ok) rotationAct(() => abandonRotation(incoming), 'rotation abandoned');
-                }}
-              >
-                Abandon rotation
+                Switch to Leader issued
               </Button>
             </div>
           </div>
-
-          {@render status(rotationError, rotationMessage)}
+        {/if}
+        {#if certificates.rotation}
+          {@render underWay(certificates.rotation, {
+            heading: 'Authority rotation in progress',
+            topic: 'Authority rotation',
+            meanwhile: 'still signs under the current one',
+            noun: 'rotation',
+            abandoning:
+              'This leader keeps signing under the current authority and deletes the incoming one. Rotating again makes a new authority, which every worker must be given again.',
+            cutOver: 'signing under the incoming authority',
+          })}
         {:else if !choseAnother}
           <div class="setting">
-            <Collapsible open={!!rotationError || !!rotationMessage}>
+            <Collapsible>
               {#snippet summary()}Rotate authority{/snippet}
               <div class="rotation-settings">
                 <Field label="Authority lifetime">
@@ -816,7 +741,7 @@
                 <Button
                   class="primary"
                   type="button"
-                  disabled={rotationBusy
+                  disabled={busy.on
                     ? BUSY
                     : waitHours < ROTATION_WAIT_HOURS.min || waitHours > ROTATION_WAIT_HOURS.max
                       ? `Set the wait to between ${ROTATION_WAIT_HOURS.min} and ${ROTATION_WAIT_HOURS.max} hours.`
@@ -830,7 +755,6 @@
                   Start rotation
                 </Button>
               </div>
-              {@render status(rotationError, rotationMessage)}
             </Collapsible>
           </div>
         {/if}
@@ -853,17 +777,12 @@
               A switch to {switchingTo} is open. When it cuts over, it replaces this certificate.
             </p>
           {/if}
-          {@render status(formError, message)}
           <div class="buttons">
             <Button
               class="primary"
               type="button"
-              disabled={busy ? BUSY : !chosen ? 'Choose a certificate first.' : ''}
-              onclick={() =>
-                act(
-                  () => putCertificate(chosen!),
-                  switched(`this leader is serving the certificate "${chosen}"`),
-                )}
+              disabled={busy.on ? BUSY : !chosen ? 'Choose a certificate first.' : ''}
+              onclick={() => serve(chosen!, `this leader is serving the certificate "${chosen}"`)}
             >
               Serve this certificate
             </Button>
@@ -871,7 +790,7 @@
         </div>
       {:else if source === 'acme' && acme && (!switching || newRoot)}
         <div class="setting">
-          {#if acme.lastError && !formError && !ordering}
+          {#if acme.lastError && !ordering}
             <InlineError>
               The order of {on(acme.lastAttemptMillis ?? Date.now())} failed:
               <Ticked text={acme.lastError} />
@@ -994,20 +913,19 @@
                 'the names above'} must reach this leader.
             </p>
           {/if}
-          {@render status(formError, ordering ? orderStatus : message)}
           <div class="buttons">
             {#if inForce === 'acme'}
               <Button
                 class="primary"
                 type="button"
-                disabled={busy || ordering ? BUSY : !orderable ? INCOMPLETE : ''}
+                disabled={busy.on || ordering ? BUSY : !orderable ? INCOMPLETE : ''}
                 onclick={() => save()}
               >
                 Save
               </Button>
               <Button
                 type="button"
-                disabled={busy || ordering ? BUSY : !orderable ? INCOMPLETE : ''}
+                disabled={busy.on || ordering ? BUSY : !orderable ? INCOMPLETE : ''}
                 onclick={() => order()}
               >
                 {ordering ? 'Renewing…' : 'Renew now'}
@@ -1016,7 +934,7 @@
               <Button
                 class="primary"
                 type="button"
-                disabled={busy || ordering
+                disabled={busy.on || ordering
                   ? BUSY
                   : !orderable
                     ? INCOMPLETE
@@ -1030,6 +948,10 @@
             {/if}
           </div>
         </div>
+      {/if}
+
+      {#if note}
+        <p class="message" role="status">{note}</p>
       {/if}
     </Panel>
   {/if}

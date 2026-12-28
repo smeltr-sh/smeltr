@@ -11,7 +11,7 @@
 // pages compare rows with, and this is a second reading of the same idea
 // rather than a replacement for it.
 
-import { formatDiffValue } from './diff';
+import { formatDiffValue, sameValue } from './diff';
 import { joinName, keySpans, pushKey } from './names';
 
 export type FieldState = 'unchanged' | 'added' | 'removed' | 'changed';
@@ -105,12 +105,6 @@ export function pathsOf(maps: Iterable<Map<string, unknown>>): string[] {
   const paths = new Set<string>();
   for (const m of maps) for (const p of m.keys()) paths.add(p);
   return [...paths].sort();
-}
-
-/** Whether two values draw the same. Most are the same scalar, which `===`
- * settles without serializing either. */
-export function sameValue(a: unknown, b: unknown): boolean {
-  return a === b || JSON.stringify(a) === JSON.stringify(b);
 }
 
 /** One field, before and after a step, from each side's `leafMap`; undefined
@@ -385,6 +379,12 @@ function node(
     }
     if (children.length === 0) return null;
   }
+  return { key, path, kind, type, children, ...totals(children) };
+}
+
+/** The totals over `children`, for the struct or array that contains them. */
+function totals(children: DiffNode[]): Pick<DiffNode, 'marks' | 'lines' | 'leaves'> {
+  const marks = { added: 0, changed: 0, removed: 0 };
   let lines = 1;
   let leaves = 0;
   for (const c of children) {
@@ -394,7 +394,7 @@ function node(
     lines += c.lines;
     leaves += c.leaves;
   }
-  return { key, path, kind, type, children, marks, lines, leaves };
+  return { marks, lines, leaves };
 }
 
 /** Whether nothing of `n` is left after the step. */
@@ -415,31 +415,18 @@ export function withoutRemoved(root: DiffNode): { tree: DiffNode; removed: DiffN
       if (gone(c)) removed.push(c);
       else children.push(prune(c));
     }
-    const marks = { added: 0, changed: 0, removed: 0 };
-    let lines = 1;
-    let leaves = 0;
-    for (const c of children) {
-      marks.added += c.marks.added;
-      marks.changed += c.marks.changed;
-      marks.removed += c.marks.removed;
-      lines += c.lines;
-      leaves += c.leaves;
-    }
-    return { ...n, children, marks, lines, leaves };
+    return { ...n, children, ...totals(children) };
   };
   return { tree: prune(root), removed };
 }
 
 /** Each leaf of `nodes`, by its whole path. */
 export function leafLines(nodes: DiffNode[]): RecordLine[] {
-  const out: RecordLine[] = [];
-  const walk = (n: DiffNode) => {
-    if (n.kind === 'leaf')
-      out.push({ ...n.leaf!, kind: 'field', depth: 0, label: fromRecord(n.path), type: n.type });
-    else n.children.forEach(walk);
-  };
-  nodes.forEach(walk);
-  return out;
+  return nodes.flatMap((n) =>
+    n.kind === 'leaf'
+      ? { ...n.leaf!, kind: 'field', depth: 0, label: fromRecord(n.path), type: n.type }
+      : leafLines(n.children),
+  );
 }
 
 function leavesOf(n: DiffNode): string[] {
@@ -575,17 +562,12 @@ export function pathLines(
   choices: Choices = {},
   changedOnly = false,
 ): RecordLine[] {
-  const fields: DiffNode[] = [];
-  const walk = (n: DiffNode) => {
-    if (changedOnly && !changed(n)) return;
-    if (n.kind === 'leaf') fields.push(n);
-    else n.children.forEach(walk);
-  };
-  walk(root);
+  const all = leafLines([root]);
+  const fields = changedOnly
+    ? all.filter((l) => l.kind === 'field' && l.state !== 'unchanged')
+    : all;
   const shown = Math.min(fields.length, PAGE_LINES * (1 + (choices.pages?.(root.path) ?? 0)));
-  const out: RecordLine[] = fields
-    .slice(0, shown)
-    .map((n) => ({ ...n.leaf!, kind: 'field', depth: 0, label: fromRecord(n.path), type: n.type }));
+  const out = fields.slice(0, shown);
   if (shown < fields.length)
     out.push({
       kind: 'more',

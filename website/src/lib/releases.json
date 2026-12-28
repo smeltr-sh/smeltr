@@ -274,6 +274,10 @@
           {
             "text": "In the pipeline editor's Fields menu, Export Elasticsearch mapping now uses a field's mapping even when another of the pipeline's schemas lists the field without one. Before, the field got the default mapping for its type.",
             "prs": [2056]
+          },
+          {
+            "text": "Lookup steps now match large `regex` tables faster. In our tests with 1,000 patterns that contain `.*`, a pipeline with such a table ran 3 to 10 times faster. Each large table can use more memory for this. In our tests, a table of 3,000 patterns used up to 27 MB for each of a worker's transform threads, where it used 2 MB before.",
+            "prs": [2162]
           }
         ]
       },
@@ -505,6 +509,10 @@
             "prs": [2094]
           },
           {
+            "text": "You can now describe a pipeline's fields without a schema. If the pipeline writes to an Iceberg or Delta table, open a record in the pipeline editor and click the description beside a field, or + describe if it has none. Smeltr uses this text as the column comment in the table. It takes the place of the description in the pipeline's schemas.",
+            "prs": [2144]
+          },
+          {
             "text": "A receiver can now admit a sender by the sender's own certificate, such as a self-signed one. Paste the certificate into trusted authorities.",
             "prs": [2103]
           },
@@ -639,6 +647,10 @@
           {
             "text": "The History page now reaches every commit on main that you can view. Each click of Show more adds the next 50. Before, the page stopped at 200.",
             "prs": [2110]
+          },
+          {
+            "text": "On the Map, a source's Overview and Backlog tabs now show Time behind, an estimate of how long the source needs to read what is waiting.",
+            "prs": [2152]
           }
         ]
       }
@@ -819,7 +831,7 @@
           },
           {
             "text": "The SBOM now lists Smeltr by its release version. In earlier releases, it listed Smeltr as version 0.1.0.",
-            "prs": [2155]
+            "prs": [2155, 2157]
           }
         ]
       }

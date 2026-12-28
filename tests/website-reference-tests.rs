@@ -253,9 +253,22 @@ fn the_record_fields_table_matches_the_engine() {
         assert_eq!(row(field).set_by, "pipeline", "{field}");
     }
     for f in r.record_fields.iter().filter(|f| f.set_by == "pipeline") {
-        let value = if f.ty == "str" { r#""x""# } else { r#"["out"]"# };
+        let value = match f.ty.as_str() {
+            "str" => r#""x""#,
+            "{field: str}" => r#"{ gone: "x" }"#,
+            _ => r#"["out"]"#,
+        };
         let plan = compile(&out_is(&format!("{} = {value};\n", f.name), "1"), &SourceMeta::KAFKA)
             .unwrap_or_else(|_| panic!("`{}` cannot be written", f.name));
+        // Read as the pipeline compiles, not from a slot: a field the record lacks is warned of.
+        if f.ty == "{field: str}" {
+            assert!(
+                plan.warnings[0].message.contains("describes `gone`"),
+                "{:?}",
+                plan.warnings
+            );
+            continue;
+        }
         let slot = plan
             .slot_names()
             .into_iter()

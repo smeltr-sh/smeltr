@@ -18,9 +18,13 @@
   of its page starts folded (`recordLines`). With full paths the tree is
   dropped and each field states its whole path (`pathLines`). Either way it
   can be filtered to what changed.
+
+  Where a pipeline describes its fields, each field's description lines up beside its value.
 -->
 <script lang="ts">
   import ChevronIcon from './ChevronIcon.svelte';
+  import { describedField, type Describing } from './columnDescriptions';
+  import FieldColumnDescription from './FieldColumnDescription.svelte';
   import { tick } from 'svelte';
   import type { FieldDifference } from './api';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
@@ -55,6 +59,7 @@
     touched,
     locked,
     onjump,
+    describing,
   }: {
     before: unknown;
     after: unknown;
@@ -72,6 +77,8 @@
     /** The values this record holds differently from what the test locks, by path; each line says what the test locks. */
     locked?: Map<string, FieldDifference>;
     onjump?: (step: Step) => void;
+    /** What describes the pipeline's fields; absent where no descriptions show. */
+    describing?: Describing;
   } = $props();
 
   let split = $derived(withoutRemoved(diffTree(before, after, keep, declared)));
@@ -239,6 +246,13 @@
   </div>
 {/snippet}
 
+{#snippet description(line: Exclude<RecordLine, { kind: 'more' }>)}
+  <!-- A field without a declared type is not one of the pipeline's record, and makes no column. -->
+  {@const declared = line.type !== null && line.type !== 'undeclared'}
+  {@const field = declared ? describedField(line.path) : null}
+  {#if describing && field !== null}<FieldColumnDescription path={field} {describing} />{/if}
+{/snippet}
+
 {#snippet run(mark: RunMark<Touched>)}
   {#if mark.state !== 'unchanged'}<span
       class="bar state-{mark.state}"
@@ -361,6 +375,7 @@
         >the test locks: {'locked' in lock ? formatDiffValue(lock.locked) : 'no value'}</span
       >
     {/if}
+    {#if line.state !== 'removed'}{@render description(line)}{/if}
   </div>
   {#if line.state === 'changed' && !inline}
     <!-- The old value did not fit beside the new one, so it keeps the
@@ -398,30 +413,25 @@
       {#if line.kind === 'group'}
         {@const differs = line.branch === 'array' ? differing(line.path) : []}
         {@const lock = locked?.get(line.path)}
-        {#if differs.length > 0 || lock}
-          <!-- The jumps sit beside the fold button, not in it: a button holds no other button. -->
-          <div class="line differs group-row">
-            {@render group(line, mark)}
-            {#if lock}
-              <span class="locks"
-                >the test locks: {'locked' in lock
-                  ? formatDiffValue(lock.locked)
-                  : 'no value'}</span
-              >
-            {:else}
-              <span class="locks"
-                >{differs.length} {differs.length === 1 ? 'differs' : 'differ'}:</span
-              >
-            {/if}
-            {#each differs.slice(0, JUMPS) as index (index)}
-              <button type="button" class="link accent more" onclick={() => jump(line.path, index)}
-                >[{index}]</button
-              >
-            {/each}
-          </div>
-        {:else}
+        <!-- The jumps and the description sit beside the fold button, not in it: a button holds no other button. -->
+        <div class="line group-row" class:differs={differs.length > 0 || lock}>
           {@render group(line, mark)}
-        {/if}
+          {#if lock}
+            <span class="locks"
+              >the test locks: {'locked' in lock ? formatDiffValue(lock.locked) : 'no value'}</span
+            >
+          {:else if differs.length > 0}
+            <span class="locks"
+              >{differs.length} {differs.length === 1 ? 'differs' : 'differ'}:</span
+            >
+          {/if}
+          {#each differs.slice(0, JUMPS) as index (index)}
+            <button type="button" class="link accent more" onclick={() => jump(line.path, index)}
+              >[{index}]</button
+            >
+          {/each}
+          {@render description(line)}
+        </div>
       {:else if line.kind === 'more'}
         {@const path = line.path}
         {@const next =
@@ -518,6 +528,23 @@
 
   .group-row > .group {
     width: auto;
+  }
+
+  /* The descriptions start at one place on every line, whatever the values' lengths. */
+  .line:has(> :global(.described)) > :global(.clamp),
+  .line:has(> :global(.described)) > .value,
+  .group-row:has(> :global(.described)) > .group,
+  .group-row:not(.differs) > .group {
+    flex: 1 1 0;
+  }
+
+  /* An offer on every line would crowd the record, so a line makes it when it is pointed at or reached by keyboard. */
+  .line > :global(.add:not(:focus-visible)) {
+    opacity: 0;
+  }
+
+  .line:hover > :global(.add) {
+    opacity: 1;
   }
 
   /* Runs apart by a gap, so two in a row read as two. */

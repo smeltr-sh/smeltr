@@ -22,7 +22,7 @@ pub struct ObjectSourceDto<Store, Access, Queue> {
     #[serde(default, flatten)]
     read: ReadFormatDto,
     /// How this source's record bytes become text. See [`EncodingLabel`].
-    #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     encoding: EncodingLabel,
     #[serde(flatten)]
     queue: Queue,

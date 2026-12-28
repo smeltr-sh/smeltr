@@ -161,6 +161,23 @@ pub(crate) fn fields(record: &DataType) -> Vec<(String, String)> {
     out
 }
 
+/// Whether `ty` has the field at `path`, its keys dotted. A list's elements have the list's path. An open object may
+/// hold any field.
+pub(crate) fn has_field(ty: &DataType, path: &str) -> bool {
+    match ty {
+        DataType::Array(element) => has_field(element, path),
+        DataType::Struct(fields, open) => {
+            let under = |(key, t): &(String, DataType)| match path.strip_prefix(key.as_str()) {
+                Some("") => true,
+                Some(rest) => rest.strip_prefix('.').is_some_and(|rest| has_field(t, rest)),
+                None => false,
+            };
+            *open || fields.iter().any(under)
+        }
+        _ => false,
+    }
+}
+
 fn leaves(ty: &DataType, path: &mut String, out: &mut Vec<(String, String)>) {
     let DataType::Struct(fields, open) = ty else {
         out.push((path.clone(), ty.spell()));

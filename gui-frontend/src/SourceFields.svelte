@@ -46,7 +46,7 @@
     type Framing,
     type FramingSettings,
   } from './api';
-  import { brokersWarning, SECTION_PROPS } from './kafka';
+  import { brokersWarning, setByHand } from './kafka';
   import TimePicker from './TimePicker.svelte';
   import { exactBytes } from './bytes';
   import {
@@ -91,22 +91,12 @@
 
   provideDocs(() => docsOfType('source', typeOf(source)));
 
-  /** Properties set by hand: the security section's own are its business,
-   * and Advanced's marker speaks only for what Advanced hides. */
-  function hasProps(s: SourceDto): boolean {
-    if (s.type !== 'kafka') return false;
-    const byHand = (m: Record<string, unknown> | undefined) =>
-      Object.keys(m ?? {}).filter((k) => !SECTION_PROPS.includes(k)).length > 0;
-    return byHand(s.properties) || byHand(s.credentials);
-  }
-
   /** Drives the Advanced header's marker (STYLE_GUIDE, "Advanced
    * settings"): a collapsed section must say when it hides a live
    * setting. */
   function streamModified(s: StreamSource): boolean {
     return (
-      hasProps(s) ||
-      (s.type === 'kafka' && (s.groupId ?? '') !== '') ||
+      (s.type === 'kafka' && (setByHand(s) || (s.groupId ?? '') !== '')) ||
       (s.type === 'eventHubs' && accessModified('eventHubs', s)) ||
       (s.encoding ?? 'auto') !== 'auto'
     );
@@ -567,7 +557,7 @@
         label="body"
         value={source.body}
         set={(v) => {
-          if (source.type === 'httpApi') source.body = v;
+          source.body = v;
         }}
         placeholder={'{"batchSize": 1000}'}
       >
@@ -624,7 +614,6 @@
       type="text"
       value={source.sinceParam ?? ''}
       oninput={(e) => {
-        if (source.type !== 'httpApi') return;
         source.sinceParam = e.currentTarget.value.trim() || undefined;
         if (source.sinceParam === undefined) {
           source.sinceOverlapSecs = undefined;
@@ -645,8 +634,7 @@
             type="text"
             value={source.keyId ?? ''}
             oninput={(e) => {
-              if (source.type === 'httpApi')
-                source.keyId = e.currentTarget.value.trim() || undefined;
+              source.keyId = e.currentTarget.value.trim() || undefined;
             }}
           />
         </Field>
@@ -659,7 +647,7 @@
           type="text"
           value={source.scope ?? ''}
           oninput={(e) => {
-            if (source.type === 'httpApi') source.scope = e.currentTarget.value.trim() || undefined;
+            source.scope = e.currentTarget.value.trim() || undefined;
           }}
           placeholder="read:events"
         />
@@ -674,7 +662,7 @@
         <LimitedInput
           value={source.sinceOverlapSecs}
           limit={{ min: 0, default: 0 }}
-          onchange={(n) => source.type === 'httpApi' && (source.sinceOverlapSecs = n)}
+          onchange={(n) => (source.sinceOverlapSecs = n)}
         />
       </Field>
     {/if}
@@ -711,7 +699,7 @@
           type="text"
           value={source.clientId ?? ''}
           oninput={(e) => {
-            if (source.type === 'httpApi') source.clientId = e.currentTarget.value.trim();
+            source.clientId = e.currentTarget.value.trim();
           }}
           placeholder="0oa1b2c3d4"
         />
@@ -726,7 +714,7 @@
             value={source.clientSecret}
             label="client secret"
             onchange={(v) => {
-              if (source.type === 'httpApi') source.clientSecret = v ?? '';
+              source.clientSecret = v ?? '';
             }}
           />
         </Field>
@@ -741,7 +729,7 @@
             label="private key"
             accepts={['private-key']}
             onchange={(v) => {
-              if (source.type === 'httpApi') source.privateKey = v ?? '';
+              source.privateKey = v ?? '';
             }}
           />
         </Field>
@@ -831,7 +819,7 @@
           type="text"
           value={source.clientId ?? ''}
           oninput={(e) => {
-            if (source.type === 'oktaLogs') source.clientId = e.currentTarget.value.trim();
+            source.clientId = e.currentTarget.value.trim();
           }}
           placeholder="0oa1b2c3d4e5f6g7h8i9"
         />
@@ -846,7 +834,7 @@
           label="private key"
           accepts={['private-key']}
           onchange={(v) => {
-            if (source.type === 'oktaLogs') source.privateKey = v ?? '';
+            source.privateKey = v ?? '';
           }}
         />
       </Field>
@@ -860,7 +848,7 @@
           value={source.token}
           label="token"
           onchange={(v) => {
-            if (source.type === 'oktaLogs') source.token = v ?? '';
+            source.token = v ?? '';
           }}
         />
       </Field>
@@ -876,8 +864,7 @@
           type="text"
           value={source.keyId ?? ''}
           oninput={(e) => {
-            if (source.type === 'oktaLogs')
-              source.keyId = e.currentTarget.value.trim() || undefined;
+            source.keyId = e.currentTarget.value.trim() || undefined;
           }}
         />
       </Field>
