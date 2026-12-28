@@ -1015,8 +1015,7 @@ pub(crate) fn own_sources(rows: &mut [OwnedRecord]) {
     own_rows(sources(rows).flatten().map(|source| &mut source.record));
 }
 
-/// Let go of the source records of `rows`, which only a capture reads. Called when the rows are too large to be handed
-/// over with them. False when there were none.
+/// Let go of the source records of `rows`, which only a capture reads. False when there were none.
 pub(crate) fn drop_sources(rows: &mut [OwnedRecord]) -> bool {
     sources(rows).filter_map(Option::take).count() > 0
 }
