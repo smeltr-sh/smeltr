@@ -15,6 +15,45 @@
 
   /** The step a jump asks to open. Its card opens itself and clears this. */
   export const opening = $state<{ id: string | null }>({ id: null });
+
+  /** What a pipeline's editor gives every step, at any depth. */
+  export type StepContext = {
+    errorsByStep?: Map<Step, PreviewError[]>;
+    /** What compiles but is likely a mistake, by step, as `errorsByStep` places errors. */
+    warningsByStep?: Map<Step, PreviewError[]>;
+    pipelineIds?: string[];
+    pipelineNames?: Record<string, string>;
+    /** The pipelines among `pipelineIds` that `shared/` declares, marked so where a Call picks one. */
+    sharedPipelineIds?: Set<string>;
+    lookupTables?: LookupTableDto[];
+    /** The tables among `lookupTables` that `shared/` declares, whose files are read from `shared/`. */
+    sharedLookupTableIds?: Set<string>;
+    /** The bundle's grok patterns, `shared/`'s and the scope's own, which a grok step may name. */
+    grokPatterns?: GrokPatternDto[];
+    /** Each grok step's fields as the pipeline types them, by step id (`PreviewResult.parsed_fields`). */
+    parsedFields?: PreviewResult['parsed_fields'];
+    /** The warnings a declared field's type answers (`PreviewResult.fixes`). */
+    fixes?: PreviewResult['fixes'];
+    /** The field a new parse step reads. */
+    parseInput?: string;
+    /** The step the records are paused after. */
+    pausedAt?: Step | null;
+    /** The steps the records have been through, while they are paused; the rest are dimmed. */
+    ran?: Set<Step> | null;
+    /** How many records each step dropped and failed, in the records shown. */
+    counts?: Map<Step, { dropped: number; failed: number }>;
+    /** Filter the records to those the step dropped or failed. */
+    onCount?: (step: Step, kind: 'dropped' | 'failed') => void;
+    onPause?: (step: Step | null) => void;
+    /** Ask the parser step to propose its declared fields from the sample. */
+    onPropose?: (step: Step) => void;
+    /** The field proposal open on some parser step, shown in that step's card. */
+    proposal?: OpenProposal | null;
+    /** Asks the engine what may follow a dot in an expression at `at` (`completions`). */
+    askAt?: AskAt;
+    /** The record before a step, as the preview's data dictionary lists it (`fetchPreview` up to the step). */
+    recordBefore?: (step: Step) => Promise<DictionaryOut | null>;
+  };
 </script>
 
 <script lang="ts">
@@ -90,9 +129,8 @@
   import { unfinishedRows } from './unfinished.svelte';
   import { editable } from './access';
 
+  let { steps, index, ...context }: { steps: Step[]; index: number } & StepContext = $props();
   let {
-    steps,
-    index,
     errorsByStep = new Map(),
     warningsByStep = new Map(),
     pipelineIds = [],
@@ -113,45 +151,7 @@
     proposal = null,
     askAt,
     recordBefore,
-  }: {
-    steps: Step[];
-    index: number;
-    errorsByStep?: Map<Step, PreviewError[]>;
-    /** What compiles but is likely a mistake, by step, as `errorsByStep` places errors. */
-    warningsByStep?: Map<Step, PreviewError[]>;
-    pipelineIds?: string[];
-    pipelineNames?: Record<string, string>;
-    /** The pipelines among `pipelineIds` that `shared/` declares, marked so where a Call picks one. */
-    sharedPipelineIds?: Set<string>;
-    lookupTables?: LookupTableDto[];
-    /** The tables among `lookupTables` that `shared/` declares, whose files are read from `shared/`. */
-    sharedLookupTableIds?: Set<string>;
-    /** The bundle's grok patterns, `shared/`'s and the scope's own, which a grok step may name. */
-    grokPatterns?: GrokPatternDto[];
-    /** Each grok step's fields as the pipeline types them, by step id (`PreviewResult.parsed_fields`). */
-    parsedFields?: PreviewResult['parsed_fields'];
-    /** The warnings a declared field's type answers (`PreviewResult.fixes`). */
-    fixes?: NonNullable<PreviewResult['fixes']>;
-    /** The field a new parse step reads. */
-    parseInput?: string;
-    /** The step the records are paused after. */
-    pausedAt?: Step | null;
-    /** The steps the records have been through, while they are paused; the rest are dimmed. */
-    ran?: Set<Step> | null;
-    /** How many records each step dropped and failed, in the records shown. */
-    counts?: Map<Step, { dropped: number; failed: number }>;
-    /** Filter the records to those the step dropped or failed. */
-    onCount?: (step: Step, kind: 'dropped' | 'failed') => void;
-    onPause?: (step: Step | null) => void;
-    /** Ask the parser step to propose its declared fields from the sample. */
-    onPropose?: (step: Step) => void;
-    /** The field proposal open on some parser step, shown in that step's card. */
-    proposal?: OpenProposal | null;
-    /** Asks the engine what may follow a dot in an expression at `at` (`completions`). */
-    askAt?: AskAt;
-    /** The record before a step, as the preview's data dictionary lists it (`fetchPreview` up to the step). */
-    recordBefore?: (step: Step) => Promise<DictionaryOut | null>;
-  } = $props();
+  }: StepContext = $derived(context);
 
   const readOnly = !editable();
   let step = $derived(steps[index]);
@@ -167,8 +167,6 @@
   /** Every compile error of this step, each message once. The step lists them, and a field marks the first one that
    * quotes a name in the field. */
   let stepErrorMessages = $derived([...new Set(stepErrors.map((e) => e.message))]);
-  /** The step's first error the compiler places in its setting `field`, with where in the text it is. */
-  const placedIn = (field: string) => stepErrors.find((e) => e.field === field && e.span);
   let stepWarnings = $derived(warningsByStep.get(step) ?? []);
   let stepWarningMessages = $derived([...new Set(stepWarnings.map((w) => w.message))]);
   /** Where an error or a warning naming an assignment by row number points after rows
@@ -179,6 +177,17 @@
    * each it places nowhere. */
   const warningsFor = (field?: string, i: number | null = null) =>
     stepWarnings.filter((w) => !w.span || (w.field === field && rowOf(w) === i));
+  /** What the box of the setting `field` marks in its text, and where it gets completions. */
+  function marksOf(field: string) {
+    const placed = stepErrors.find((e) => e.field === field && e.span);
+    return {
+      errors: stepErrorMessages,
+      warnings: warningsFor(field),
+      forced: placed?.message,
+      at: placed?.span,
+      ask: askAt?.({ step: step.id }),
+    };
+  }
   const unfinished = unfinishedRows();
   /** Focus left a box of `row`: blank, it is now a mistake the preview shows.
    * The remove button is neither box. */
@@ -651,12 +660,8 @@
           <ValidatedField
             placeholder="condition, e.g. status >= 400"
             bind:value={step.condition}
-            errors={stepErrorMessages}
-            warnings={warningsFor('condition')}
-            forced={placedIn('condition')?.message ?? null}
-            at={placedIn('condition')?.span ?? null}
+            {...marksOf('condition')}
             autocomplete="condition"
-            ask={askAt?.({ step: step.id })}
             wrap
           />
         </Locked>
@@ -665,58 +670,12 @@
     </div>
     {@render stepErrorList()}
     <div class="branches">
-      <div class="branch" {@attach moves.shows(step.then)}>
-        <div class="branch-label uppercase-label">then</div>
-        <StepList
-          steps={step.then}
-          {errorsByStep}
-          {warningsByStep}
-          {pipelineIds}
-          {pipelineNames}
-          {sharedPipelineIds}
-          {sharedLookupTableIds}
-          {lookupTables}
-          {grokPatterns}
-          {parsedFields}
-          {fixes}
-          {parseInput}
-          {pausedAt}
-          {ran}
-          {counts}
-          {onCount}
-          {onPause}
-          {onPropose}
-          {proposal}
-          {askAt}
-          {recordBefore}
-        />
-      </div>
-      <div class="branch" {@attach moves.shows(step.else)}>
-        <div class="branch-label uppercase-label">else</div>
-        <StepList
-          steps={step.else}
-          {errorsByStep}
-          {warningsByStep}
-          {pipelineIds}
-          {pipelineNames}
-          {sharedPipelineIds}
-          {sharedLookupTableIds}
-          {lookupTables}
-          {grokPatterns}
-          {parsedFields}
-          {fixes}
-          {parseInput}
-          {pausedAt}
-          {ran}
-          {counts}
-          {onCount}
-          {onPause}
-          {onPropose}
-          {proposal}
-          {askAt}
-          {recordBefore}
-        />
-      </div>
+      {#each [{ label: 'then', steps: step.then }, { label: 'else', steps: step.else }] as branch (branch.label)}
+        <div class="branch" {@attach moves.shows(branch.steps)}>
+          <div class="branch-label uppercase-label">{branch.label}</div>
+          <StepList steps={branch.steps} {...context} />
+        </div>
+      {/each}
     </div>
   </div>
 {:else}
@@ -785,12 +744,8 @@
               <ValidatedField
                 placeholder="true"
                 bind:value={step.filter}
-                errors={stepErrorMessages}
-                warnings={warningsFor('filter')}
-                forced={placedIn('filter')?.message ?? null}
-                at={placedIn('filter')?.span ?? null}
+                {...marksOf('filter')}
                 autocomplete="condition"
-                ask={askAt?.({ step: step.id })}
                 wrap
               />
             </Field>
@@ -859,12 +814,8 @@
                 rows={6}
                 placeholder={'let n = status; n += 1; msg = `status=${n}`;'}
                 bind:value={step.body}
-                errors={stepErrorMessages}
-                warnings={warningsFor('body')}
-                forced={placedIn('body')?.message ?? null}
-                at={placedIn('body')?.span ?? null}
+                {...marksOf('body')}
                 autocomplete="code"
-                ask={askAt?.({ step: step.id })}
               />
             </Field>
           {:else if step.type === 'drop'}
@@ -877,12 +828,8 @@
               <ValidatedField
                 placeholder="e.g. status == 500"
                 bind:value={step.condition}
-                errors={stepErrorMessages}
-                warnings={warningsFor('condition')}
-                forced={placedIn('condition')?.message ?? null}
-                at={placedIn('condition')?.span ?? null}
+                {...marksOf('condition')}
                 autocomplete="condition"
-                ask={askAt?.({ step: step.id })}
                 wrap
               />
             </Field>
@@ -1157,12 +1104,8 @@
                 <ValidatedField
                   placeholder="true"
                   bind:value={ps.filter}
-                  errors={stepErrorMessages}
-                  warnings={warningsFor('filter')}
-                  forced={placedIn('filter')?.message ?? null}
-                  at={placedIn('filter')?.span ?? null}
+                  {...marksOf('filter')}
                   autocomplete="condition"
-                  ask={askAt?.({ step: step.id })}
                   wrap
                 />
               </Field>
