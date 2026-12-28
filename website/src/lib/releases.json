@@ -814,7 +814,7 @@
             "prs": [1771]
           },
           {
-            "text": "The SBOM now lists Smeltr by its release version. In earlier releases, it lists Smeltr as version 0.1.0.",
+            "text": "The SBOM now lists Smeltr by its release version. In earlier releases, it listed Smeltr as version 0.1.0.",
             "prs": [2155]
           }
         ]
