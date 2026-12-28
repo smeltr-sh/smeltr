@@ -8,11 +8,15 @@
         "items": [
           {
             "text": "Stop the leader and back up its whole data directory. Once 1.5.1 has opened its databases, 1.5.0 refuses to start on them. To roll back, stop the leader and replace the data directory with the backup, instead of copying the backup over it. You lose what changed since the backup.",
-            "prs": [1640, 1648]
+            "prs": [1640, 1648, 2089]
           },
           {
             "text": "If you query old Iceberg snapshots, set `history.expire.max-snapshot-age-ms` on the table to how long you need them. Smeltr now expires old snapshots every hour, and you can't query an expired one. By default it keeps five days of snapshots, and no more than 10,000 on each branch. To keep every snapshot, set `gc.enabled` to `false`.",
             "prs": [1618, 1894]
+          },
+          {
+            "text": "If you query old versions of a Delta table, set `delta.deletedFileRetentionDuration` on the table to how long you need them, such as `interval 30 days`. Smeltr now deletes the files that only old versions use, by default 7 days after the table stops using them. You can't query a version whose files are gone.",
+            "prs": [1633]
           },
           {
             "text": "Move any files that aren't part of the table out of your Iceberg and Delta tables' locations. Smeltr now deletes files there that the table does not use, once they are 3 days old in Iceberg or, by default, 7 days old in Delta.",
