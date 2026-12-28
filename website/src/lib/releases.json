@@ -474,6 +474,10 @@
           {
             "text": "On workers with little memory, a large batch no longer becomes hundreds of tiny Parquet, Iceberg or Delta files, and is no longer refused as too large.",
             "prs": [2185]
+          },
+          {
+            "text": "A source no longer stays blocked until the next deploy when a destination refuses some records of a batch and fails to deliver others.",
+            "prs": [2190]
           }
         ]
       },
