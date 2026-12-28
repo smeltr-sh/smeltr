@@ -13,8 +13,8 @@
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import StateMark from './StateMark.svelte';
   import { follow, SITE } from './docs.svelte';
-  import { reported } from './errors.svelte';
   import { Busy } from './busy.svelte';
+  import { Load } from './load.svelte';
   import InlineError from './InlineError.svelte';
   import InlineSaveBar from './InlineSaveBar.svelte';
   import {
@@ -81,7 +81,7 @@
   };
 
   let certificates = $state<CertificatesDto | null>(null);
-  let loadFailed = $state(false);
+  const pageLoad = new Load();
   const busy = new Busy();
   /** What to say of the last change that went through. */
   let message = $state('');
@@ -217,16 +217,12 @@
   let authorityValidityDays = $state(10 * 365);
 
   $effect(() => {
-    Promise.all([getCertificates(), getAcme()])
-      .then(([c, a]) => {
-        certificates = c;
-        chosen = c.entry ?? undefined;
-        showAcme(a);
-      })
-      .catch((e) => {
-        loadFailed = true;
-        reported(e);
-      });
+    void pageLoad.run(async () => {
+      const [c, a] = await Promise.all([getCertificates(), getAcme()]);
+      certificates = c;
+      chosen = c.entry ?? undefined;
+      showAcme(a);
+    });
   });
 
   // A rotation ends on its own once every worker holds the incoming authority or the
@@ -588,7 +584,7 @@
 {/snippet}
 
 <div class="stack">
-  {#if loadFailed}
+  {#if pageLoad.loadFailed}
     <!-- The error bar says why. -->
   {:else if certificates === null}
     <p>Reading what this leader serves…</p>

@@ -49,6 +49,45 @@ impl Granted {
     }
 }
 
+impl ResumePoint {
+    /// Resumes `source` from here. After an error, a source opened afresh can be resumed from here again.
+    fn resume(&self, source: &mut dyn Source) -> Result<(), IoError> {
+        let unreadable = |e: std::io::Error| IoError::transient(format!("its ledger: {e}"));
+        let ledger = self
+            .ledger
+            .as_ref()
+            .map(ledger_entries)
+            .transpose()
+            .map_err(unreadable)?;
+        let mut entries = ledger.into_iter().flatten().peekable();
+        loop {
+            let part = entries.by_ref().take(RESUMED_AT_ONCE);
+            source.resume(Progress {
+                cursor: self.cursor.clone(),
+                added: part.collect::<Result<_, _>>().map_err(unreadable)?,
+                removed: Vec::new(),
+            })?;
+            if entries.peek().is_none() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// The entries of `ledger`, from its first, each parsed as it is asked for.
+fn ledger_entries(mut ledger: &std::fs::File) -> std::io::Result<impl Iterator<Item = std::io::Result<LedgerEntry>>> {
+    std::io::Seek::rewind(&mut ledger)?;
+    let entries = serde_json::Deserializer::from_reader(std::io::BufReader::new(ledger)).into_iter();
+    Ok(entries.map(|entry| entry.map_err(std::io::Error::from)))
+}
+
+/// Opens the ledger `file` and reads it through, so a grant is made only from one that can be read.
+fn open_ledger(file: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let ledger = std::fs::File::open(file)?;
+    ledger_entries(&ledger)?.try_for_each(|entry| entry.map(drop))?;
+    Ok(ledger)
+}
+
 /// Whether one source is assigned now, shared between the frame thread that hears it and the reader thread that acts
 /// on it. Each grant and each revoke is a new generation, so a reader that missed both still sees the change.
 #[derive(Default)]
@@ -60,14 +99,29 @@ struct Slot {
 #[derive(Default)]
 struct Grant {
     generation: u64,
-    /// Where to resume from while assigned. `None` is not assigned.
-    from: Option<Progress>,
+    assigned: bool,
+    /// Where the reader resumes from, until it takes it.
+    from: Option<ResumePoint>,
+}
+
+/// How many entries of a ledger one [`Source::resume`] call is given. A source then resumes in the memory these take,
+/// however large its ledger is.
+const RESUMED_AT_ONCE: usize = 8192;
+
+/// Where a source resumes from: the default is the start.
+#[derive(Default)]
+struct ResumePoint {
+    cursor: Option<String>,
+    /// The ledger the supervisor fetched, one [`LedgerEntry`] per line. It has no name on the disk any more, so it is
+    /// gone once this is dropped.
+    ledger: Option<std::fs::File>,
 }
 
 impl Slot {
-    fn grant(&self, from: Progress) {
+    fn grant(&self, from: ResumePoint) {
         let mut grant = self.grant.lock();
         grant.generation += 1;
+        grant.assigned = true;
         grant.from = Some(from);
         self.changed.notify_all();
     }
@@ -75,12 +129,13 @@ impl Slot {
     fn revoke(&self) {
         let mut grant = self.grant.lock();
         grant.generation += 1;
+        grant.assigned = false;
         grant.from = None;
         self.changed.notify_all();
     }
 
     fn is_assigned(&self) -> bool {
-        self.grant.lock().from.is_some()
+        self.grant.lock().assigned
     }
 
     fn generation(&self) -> u64 {
@@ -143,7 +198,7 @@ impl Assigned {
     /// and revoke each assigned one it leaves out. A source already assigned is left reading, whatever the list says it
     /// resumes from: the leader's copy of its progress trails what it has read.
     ///
-    /// A ledger file is read and removed. A grant comes with its ledger file; one without it, or whose file cannot
+    /// A ledger file is opened and removed. A grant comes with its ledger file; one without it, or whose file cannot
     /// be read, is not made: the source stays unassigned rather than reading everything again.
     /// The supervisor sees it missing from [`Assigned::granted`] and offers it again, with the ledger fetched afresh.
     pub(crate) fn apply(&self, seq: u64, granted: Vec<Granted>) {
@@ -155,7 +210,6 @@ impl Assigned {
             }
         }
         for granted in &granted {
-            // A ledger file is this runtime's to remove, whatever comes of the grant: nothing else reads it.
             let slot = match slots.get(&granted.assignment.key) {
                 Some(slot) if !slot.is_assigned() => slot,
                 _ => {
@@ -166,8 +220,14 @@ impl Assigned {
             let Some(file) = &granted.ledger_file else {
                 continue;
             };
-            match resume_point(&granted.assignment, file) {
-                Ok(from) => slot.grant(from),
+            let ledger = open_ledger(file);
+            // A ledger file is this runtime's to remove, whatever comes of the grant: nothing else reads it.
+            granted.discard_ledger();
+            match ledger {
+                Ok(ledger) => slot.grant(ResumePoint {
+                    cursor: granted.assignment.cursor.clone(),
+                    ledger: Some(ledger),
+                }),
                 Err(e) => tracing::warn!(
                     name: "ledger_unreadable", target: "pipelines",
                     source = %granted.assignment.key.source,
@@ -293,35 +353,6 @@ impl Outbox {
     }
 }
 
-/// The cursor an assignment names and the ledger written beside it, as one resume point. The file is removed once read:
-/// a later grant fetches the ledger afresh, since this worker's own reports will have moved it.
-fn resume_point(assignment: &Assignment, file: &std::path::Path) -> Result<Progress, String> {
-    let mut from = Progress {
-        cursor: assignment.cursor.clone(),
-        ..Default::default()
-    };
-    let read = read_ledger(file, &mut from.added);
-    let _ = std::fs::remove_file(file);
-    read.map_err(|e| format!("{}: {e}", file.display()))?;
-    Ok(from)
-}
-
-/// Each line of `file` into `into`, one at a time, so a large ledger is held once, parsed.
-fn read_ledger(file: &std::path::Path, into: &mut Vec<LedgerEntry>) -> std::io::Result<()> {
-    use std::io::BufRead;
-    let mut lines = std::io::BufReader::new(std::fs::File::open(file)?);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if lines.read_line(&mut line)? == 0 {
-            return Ok(());
-        }
-        if !line.trim().is_empty() {
-            into.push(serde_json::from_str(&line).map_err(std::io::Error::other)?);
-        }
-    }
-}
-
 /// Takes from the front of `pending` while its JSON fits in `bytes`, counting a fixed allowance for each progress's
 /// field names and punctuation. A progress that does not fit whole is split, and its cursor rides the remainder,
 /// since a cursor says everything before it was delivered. The first entry is always taken, whatever it weighs, so
@@ -429,7 +460,7 @@ pub(crate) struct DeployedSource {
     open: Opener<dyn Source>,
     inner: Option<Box<dyn Source>>,
     /// Where to resume from once opened. `None` when it is open or not assigned.
-    resume_from: Option<Progress>,
+    resume_from: Option<ResumePoint>,
     blocked: bool,
 }
 
@@ -445,10 +476,10 @@ struct Assignee {
 impl DeployedSource {
     /// A source every worker reads.
     pub(crate) fn unassigned(open: Opener<dyn Source>) -> DeployedSource {
-        DeployedSource::new(None, open, Some(Progress::default()))
+        DeployedSource::new(None, open, Some(ResumePoint::default()))
     }
 
-    fn new(assignee: Option<Assignee>, open: Opener<dyn Source>, resume_from: Option<Progress>) -> DeployedSource {
+    fn new(assignee: Option<Assignee>, open: Opener<dyn Source>, resume_from: Option<ResumePoint>) -> DeployedSource {
         DeployedSource {
             assignee,
             open,
@@ -463,12 +494,12 @@ impl DeployedSource {
         let Some(assignee) = &mut self.assignee else {
             return;
         };
-        let grant = assignee.slot.grant.lock();
+        let mut grant = assignee.slot.grant.lock();
         if grant.generation == assignee.seen {
             return;
         }
         assignee.seen = grant.generation;
-        self.resume_from = grant.from.clone();
+        self.resume_from = grant.from.take();
         drop(grant);
         // Its batches still in flight never commit: the source a regrant opens did not read them, so it knows none of
         // their ids.
@@ -477,11 +508,11 @@ impl DeployedSource {
 
     /// Opens the source when it is due to be read and is not open. Answers whether it opened it.
     fn open_due(&mut self) -> Result<bool, IoError> {
-        let Some(from) = self.resume_from.clone() else {
+        let Some(from) = &self.resume_from else {
             return Ok(false);
         };
         let mut source = (self.open)()?;
-        source.resume(from)?;
+        from.resume(source.as_mut())?;
         if self.blocked {
             source.block()?;
         }
@@ -504,7 +535,7 @@ impl DeployedSource {
             // One revoked or granted since is `follow`'s to act on.
             Some(assignee) if assignee.slot.generation() == assignee.seen => assignee.slot.revoke(),
             Some(_) => {}
-            None => self.resume_from = Some(Progress::default()),
+            None => self.resume_from = Some(ResumePoint::default()),
         }
         GivenBack::Lost(0)
     }
@@ -550,7 +581,7 @@ impl Source for DeployedSource {
         let records = inner.poll_batch(batch, max_rows, max_bytes, timeout);
         if records.as_ref().is_err_and(IoError::is_replaced) {
             self.inner = None;
-            self.resume_from = Some(Progress::default());
+            self.resume_from = Some(ResumePoint::default());
         }
         let records = records?;
         // A poll can make progress with nothing to commit: a listing's first, which marks where a start from new
@@ -1190,32 +1221,74 @@ mod tests {
         }
     }
 
-    /// A ledger is parsed a line at a time, blank lines skipped, and a line that is not an entry refuses the grant.
+    /// A line that is not an entry refuses the grant.
     #[test]
-    fn a_ledger_is_read_line_by_line_and_refused_whole_on_a_bad_line() {
-        let dir = std::env::temp_dir().join(format!("smeltr-assigned-lines-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let good = dir.join("good.ndjson");
-        let lines: String = (0..1000)
-            .map(|i| format!("{{\"item\":\"i{i}\",\"entry\":\"e\"}}\n\n"))
-            .collect();
-        std::fs::write(&good, lines).unwrap();
-        let mut read = Vec::new();
-        read_ledger(&good, &mut read).expect("a ledger reads");
-        assert_eq!(read.len(), 1000);
-        assert_eq!(read[999].item, "i999");
-
+    fn a_ledger_with_a_bad_line_is_refused_whole() {
         let assigned = Assigned::default();
-        let fake = Ledgered::default();
-        let (_source, _) = assigned_source(&assigned, &fake);
-        let bad = dir.join("bad.ndjson");
+        let (_source, _) = assigned_source(&assigned, &Ledgered::default());
+        let granted = assignment(None);
+        let bad = granted.ledger_file.clone().unwrap();
         std::fs::write(&bad, "{\"item\":\"a\",\"entry\":\"e\"}\nnot an entry\n").unwrap();
-        let mut granted = assignment(None);
-        granted.ledger_file = Some(bad.clone());
         assigned.apply(1, vec![granted]);
         assert!(assigned.granted().is_empty(), "a ledger with a bad line was granted");
         assert!(!bad.exists(), "a refused ledger was left behind");
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A large ledger resumes its source in parts, each entry once and in order, and a source that could not be opened or
+    /// resumed starts again from the first.
+    #[test]
+    fn a_large_ledger_is_resumed_in_parts_and_from_its_start_again() {
+        /// Fails the second `resume` call it gets, partway through the ledger.
+        struct Fails(Ledgered);
+        impl Source for Fails {
+            fn poll_batch(
+                &mut self,
+                _: BatchId,
+                _: usize,
+                _: usize,
+                _: Duration,
+            ) -> Result<Vec<SourceRecord>, IoError> {
+                Ok(Vec::new())
+            }
+            fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
+                Ok(())
+            }
+            fn resume(&mut self, from: Progress) -> Result<(), IoError> {
+                self.0.resume(from)?;
+                match self.0.resumed.lock().len() {
+                    2 => Err(IoError::transient("the disk is full")),
+                    _ => Ok(()),
+                }
+            }
+        }
+        let assigned = Assigned::default();
+        let fake = Ledgered::default();
+        let opened = fake.clone();
+        let mut source = assigned.source(key(), Box::new(move || Ok(Box::new(Fails(opened.clone())))));
+        let granted = assignment(Some("c7"));
+        let names: Vec<String> = (0..2 * RESUMED_AT_ONCE + 1).map(|i| format!("i{i}")).collect();
+        let lines: String = names
+            .iter()
+            .map(|i| format!("{{\"item\":\"{i}\",\"entry\":\"e\"}}\n"))
+            .collect();
+        std::fs::write(granted.ledger_file.as_ref().unwrap(), lines).unwrap();
+        assigned.apply(1, vec![granted]);
+
+        assert!(source.poll_batch(BATCH, 10, 1 << 20, Duration::ZERO).is_err());
+        assert!(source.poll_batch(BATCH, 10, 1 << 20, Duration::ZERO).is_ok());
+        let resumed = fake.resumed.lock();
+        let parts: Vec<usize> = resumed.iter().map(|p| p.added.len()).collect();
+        assert_eq!(
+            parts,
+            [RESUMED_AT_ONCE, RESUMED_AT_ONCE, RESUMED_AT_ONCE, RESUMED_AT_ONCE, 1]
+        );
+        assert!(resumed.iter().all(|p| p.cursor.as_deref() == Some("c7")));
+        let items: Vec<&str> = resumed[2..]
+            .iter()
+            .flat_map(|p| &p.added)
+            .map(|e| e.item.as_str())
+            .collect();
+        assert_eq!(items, names);
     }
 
     /// Past the bound, assigned sources read nothing new while what they read still commits and reports; they read

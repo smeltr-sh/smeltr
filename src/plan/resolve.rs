@@ -2268,9 +2268,7 @@ mod tests {
             let col = rows_of(&mut pool, ty);
             batch.put(t.lookup(name).unwrap(), col, &mut pool);
         }
-        let patterns = ById::from(vec![CompiledPattern {
-            regex: regex::Regex::new("x").unwrap(),
-        }]);
+        let patterns = ById::from(vec![CompiledPattern::new(regex::Regex::new("x").unwrap())]);
         let mut errors = ErrorSink::new();
         let out = {
             let mut ctx = Ctx::new(&mut pool, &mut errors);

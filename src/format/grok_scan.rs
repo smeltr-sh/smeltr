@@ -1,7 +1,9 @@
 //! Compiling a `GrokConfig` into regexes and matching one row against them.
 //!
 //! A `RegexSet` finds every candidate that matches in one pass; only the first match in declared order then pays for
-//! capture extraction.
+//! capture extraction. Extraction reads the captures one after another, each with a small regex of its own (`Part`),
+//! because one regex that tracks every capture at once is slower. When a part fails to match, one regex reads all
+//! the captures.
 //!
 //! Every pattern is built with `.` matching a newline. One `_raw` is one record and the source sets that boundary, so
 //! a newline inside it is data like any other byte; line-bounded `.` is inherited from tools where the newline *is*
@@ -10,132 +12,206 @@
 
 use std::collections::HashMap;
 
-use regex::{Captures, Regex, RegexBuilder, RegexSet, RegexSetBuilder};
-use regex_syntax::ast::{self, Ast};
-use regex_syntax::hir::{self, HirKind};
+use regex::{RegexBuilder, RegexSet, RegexSetBuilder};
+use regex_automata::{Anchored, Input, Span, meta};
+use regex_syntax::hir::{Hir, HirKind, Look};
 
 use crate::format::grok_pattern::{self, GrokError, Holds};
 use crate::plan::config::{GrokConfig, GrokPatterns};
+use crate::regex_cache::CachedRegex;
 
 #[derive(Debug)]
 pub struct Matcher {
-    set: RegexSet,
-    /// Each candidate's head: the whole pattern, or everything before a trailing greedy capture.
-    patterns: Vec<Regex>,
-    /// Per candidate, the name of a trailing greedy capture the head leaves off. Its value is whatever follows
-    /// the head's match. The regex engine finds the same captures either way: the capture accepts every suffix,
-    /// so the head's captures under the whole pattern are the head's own leftmost-first captures -- but
-    /// resolving them over a long tail is what makes captures cost ten times a match. `split_tail` says which
-    /// candidates qualify.
-    tails: Vec<Option<String>>,
+    regexes: CachedRegex<Regexes>,
     /// What each capture holds: its pattern's type where every candidate that captures it gives it the same one, else
     /// text.
     holds: HashMap<String, Holds>,
 }
 
-/// Which part of a candidate holds a named capture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Group {
-    Capture(usize),
-    Tail,
+/// What a matcher matches a row with.
+#[derive(Clone, Debug)]
+struct Regexes {
+    set: RegexSet,
+    patterns: Vec<Pattern>,
+}
+
+/// One candidate, cut into the parts that read its captures.
+#[derive(Clone, Debug)]
+struct Pattern {
+    /// The capture names by index, `None` for a capture without one.
+    names: Vec<Option<String>>,
+    /// The pattern without `rest`, as one part.
+    whole: Part,
+    /// `whole`, cut at its captures.
+    parts: Vec<Part>,
+    /// The capture that ends the pattern and takes all the text left, such as `%{GREEDYDATA:message}`. No regex
+    /// includes it, because a regex that did would read to the end of the text to match it.
+    rest: Option<usize>,
+}
+
+/// A stretch of a pattern, matched from where the part before it ended.
+#[derive(Clone, Debug)]
+struct Part {
+    regex: meta::Regex,
+    /// The capture this part reads: the part's match less its last `literal` bytes. `None` where the part has no
+    /// capture, or where its own regex reads the ones it has.
+    capture: Option<usize>,
+    /// The length of the literal that follows the capture. The part's regex matches it too, so that a capture that can
+    /// contain that literal, such as `%{DATA}` or `%{NOTSPACE}`, ends where the whole pattern would end it.
+    literal: usize,
 }
 
 /// One row's match: the candidate that matched and what it captured.
-pub struct Matched<'m, 't> {
+pub struct Matched<'t> {
     pub(crate) pattern: usize,
-    caps: Captures<'t>,
-    tail: Option<(&'m str, &'t str)>,
+    text: &'t str,
+    /// Where each capture is in `text`, by its index in the pattern. `None` where it took no part in the match.
+    captures: Vec<Option<Span>>,
+    #[cfg(test)]
+    names: Vec<Option<String>>,
 }
 
-impl<'t> Matched<'_, 't> {
+impl<'t> Matched<'t> {
     /// A named capture's text, or `None` where the group did not participate.
     #[cfg(test)]
     pub(crate) fn name(&self, name: &str) -> Option<&'t str> {
-        match self.tail {
-            Some((tail, text)) if tail == name => Some(text),
-            _ => self.caps.name(name).map(|m| m.as_str()),
-        }
+        self.get(self.names.iter().position(|n| n.as_deref() == Some(name))?)
     }
 
-    /// A capture's text by the index `Matcher::group_index` gave.
-    pub(crate) fn get(&self, group: Group) -> Option<&'t str> {
-        match group {
-            Group::Capture(i) => self.caps.get(i).map(|m| m.as_str()),
-            Group::Tail => self.tail.map(|(_, text)| text),
-        }
+    /// The text of the capture at the index that `Matcher::capture_index` gave.
+    pub(crate) fn get(&self, capture: usize) -> Option<&'t str> {
+        self.captures[capture].map(|span| &self.text[span.range()])
     }
 }
 
-/// Split `expanded` into a head and the name of its trailing greedy capture.
-///
-/// The tail stands in for the capture only when two things hold: the capture really is the pattern's last
-/// top-level element, and it accepts every suffix. Both views of the pattern are needed to say so. The AST
-/// carries the byte offset the head ends at, which the HIR drops. The HIR resolves the inline flags the AST
-/// leaves as written, so `(?U)` arrives as a lazy repetition and `(?-s)` as a class without `\n`. They must
-/// agree on the name, and a pattern either view refuses is compiled whole.
-fn split_tail(expanded: &str) -> (&str, Option<String>) {
-    let Some((offset, name)) = ast_tail(expanded) else {
-        return (expanded, None);
-    };
-    match hir_tail(expanded) {
-        Some(resolved) if resolved == name => (&expanded[..offset], Some(name)),
-        _ => (expanded, None),
+/// `pattern` as the `regex` crate parses it with the options a `Matcher` compiles it with.
+fn parse(pattern: &str) -> Hir {
+    regex_syntax::ParserBuilder::new()
+        .dot_matches_new_line(true)
+        .build()
+        .parse(pattern)
+        .expect("the `regex` crate compiled it")
+}
+
+/// The elements of a pattern that match one after another.
+fn elements(pattern: &Hir) -> &[Hir] {
+    match pattern.kind() {
+        HirKind::Concat(elements) => elements,
+        _ => std::slice::from_ref(pattern),
     }
 }
 
-/// Where the pattern's last top-level element starts, and its capture name, when that element is a named group.
-///
-/// A top-level alternation answers `None`: `a|(?P<rest>.*)` ends in the group textually, but the group is one
-/// branch of the whole pattern, not a piece that follows the rest of it. So does a group that only looks like
-/// one, such as the trailing text of an `(?x)` comment, which parses to no node at all.
-fn ast_tail(expanded: &str) -> Option<(usize, String)> {
-    let ast = ast::parse::Parser::new().parse(expanded).ok()?;
-    let last = match &ast {
-        Ast::Concat(concat) => concat.asts.last()?,
-        // A lone group is the whole pattern: `%{GREEDYDATA:rest}` on its own leaves an empty head.
-        other => other,
-    };
-    let Ast::Group(group) = last else { return None };
-    let ast::GroupKind::CaptureName { name, .. } = &group.kind else {
-        return None;
-    };
-    Some((last.span().start.offset, name.name.clone()))
-}
-
-/// The name of the pattern's trailing capture, when the resolved pattern makes it a greedy `.*`.
-fn hir_tail(expanded: &str) -> Option<String> {
-    // The same `.` the compiled regex gets. A parse without it reads `.` as line-bounded and splits nothing.
-    let mut parser = regex_syntax::ParserBuilder::new().dot_matches_new_line(true).build();
-    let hir = parser.parse(expanded).ok()?;
-    let last = match hir.kind() {
-        HirKind::Concat(parts) => parts.last()?,
-        _ => &hir,
-    };
-    let HirKind::Capture(capture) = last.kind() else {
-        return None;
-    };
-    let name = capture.name.as_deref()?;
-    let HirKind::Repetition(repetition) = capture.sub.kind() else {
-        return None;
-    };
-    if !repetition.greedy || repetition.min != 0 || repetition.max.is_some() {
-        return None;
+/// `pattern` without the capture that ends it and takes all the text left, and that capture's index, if `pattern` ends
+/// with one.
+fn split_rest(pattern: Hir) -> (Hir, Option<usize>) {
+    let all = elements(&pattern);
+    if let [before @ .., last] = all.strip_suffix(&[Hir::look(Look::End)]).unwrap_or(all)
+        && let HirKind::Capture(c) = last.kind()
+        && *c.sub == parse(".*")
+    {
+        return (Hir::concat(before.to_vec()), Some(c.index as usize));
     }
-    accepts_every_char(repetition.sub.kind()).then(|| name.to_string())
+    (pattern, None)
 }
 
-/// Whether `kind` is a class holding every character, which is what makes the tail the whole rest of the text.
-/// `(?-s)` narrows the class to everything but `\n` and fails here. Classes are canonical, so one range covers
-/// everything or nothing does.
-fn accepts_every_char(kind: &HirKind) -> bool {
-    match kind {
-        HirKind::Class(hir::Class::Unicode(class)) => {
-            matches!(class.ranges(), [range] if range.start() == '\0' && range.end() == char::MAX)
+impl Part {
+    fn new(elements: &[Hir]) -> Result<Part, Box<meta::BuildError>> {
+        let mut elements = elements.to_vec();
+        let mut capture = None;
+        let literal = match elements.get(1).map(Hir::kind) {
+            Some(HirKind::Literal(l)) => l.0.len(),
+            _ => 0,
+        };
+        // A regex with no captures in it finds where its match ends more quickly than one that tracks them.
+        if elements.len() == 1 + usize::from(literal > 0)
+            && let HirKind::Capture(c) = elements[0].kind()
+            && captures_in(&c.sub) == 0
+        {
+            capture = Some(c.index as usize);
+            elements[0] = (*c.sub).clone();
         }
-        HirKind::Class(hir::Class::Bytes(class)) => {
-            matches!(class.ranges(), [range] if range.start() == 0 && range.end() == u8::MAX)
+        // The one-pass engine is mostly for tracking captures, so a part whose regex tracks none leaves it out. With a
+        // `\b`, as in `%{WORD}`, that engine takes 300 KB.
+        let config = meta::Config::new().onepass(capture.is_none());
+        let regex = meta::Regex::builder()
+            .configure(config)
+            .build_from_hir(&Hir::concat(elements))?;
+        Ok(Part {
+            regex,
+            capture,
+            literal,
+        })
+    }
+}
+
+fn captures_in(pattern: &Hir) -> usize {
+    pattern.properties().explicit_captures_len()
+}
+
+impl Pattern {
+    /// Cuts `whole` into parts at its top-level captures. Captures with nothing between them share a part, because
+    /// where one ends depends on what the next can match.
+    fn new(names: Vec<Option<String>>, whole: &Hir, rest: Option<usize>) -> Result<Pattern, Box<meta::BuildError>> {
+        let mut parts = Vec::new();
+        let mut left = elements(whole);
+        while !left.is_empty() {
+            let capturing = left.iter().take_while(|h| captures_in(h) > 0).count();
+            let (part, after) = left.split_at(match left.get(capturing).map(Hir::kind) {
+                _ if capturing == 0 => left.iter().take_while(|h| captures_in(h) == 0).count(),
+                Some(HirKind::Literal(_)) => capturing + 1,
+                _ => capturing,
+            });
+            parts.push(Part::new(part)?);
+            left = after;
         }
-        _ => false,
+        let whole = Part::new(elements(whole))?;
+        Ok(Pattern {
+            names,
+            whole,
+            parts,
+            rest,
+        })
+    }
+
+    /// Where the captures of the first match in `text` are, by index, or `None` where nothing matches.
+    fn captures(&self, text: &str) -> Option<Vec<Option<Span>>> {
+        self.read(&self.parts, text, 0).or_else(|| {
+            let start = self.whole.regex.find(text)?.start();
+            let moved = (start > 0).then(|| self.read(&self.parts, text, start)).flatten();
+            moved.or_else(|| self.read(std::slice::from_ref(&self.whole), text, start))
+        })
+    }
+
+    /// Match `parts` one after another from `start`, each taking the match it prefers. A regex chooses its match
+    /// by what its first part prefers, then its second, and so on, so when every part matches this way the whole regex
+    /// would have captured the same. `None` where a part does not match, though the whole pattern still may: an
+    /// earlier part may need a shorter or longer match.
+    fn read(&self, parts: &[Part], text: &str, start: usize) -> Option<Vec<Option<Span>>> {
+        let mut captures = vec![None; self.names.len()];
+        let mut slots = vec![None; 2 * self.names.len()];
+        let mut at = start;
+        for part in parts {
+            let input = Input::new(text).range(at..).anchored(Anchored::Yes);
+            let end = if part.regex.captures_len() == 1 {
+                part.regex.search_half(&input)?.offset()
+            } else {
+                part.regex.search_slots(&input, &mut slots)?;
+                for (capture, ends) in captures.iter_mut().zip(slots.as_chunks::<2>().0) {
+                    if let [Some(start), Some(end)] = ends {
+                        *capture = Some(Span::from(start.get()..end.get()));
+                    }
+                }
+                slots[1]?.get()
+            };
+            if let Some(index) = part.capture {
+                captures[index] = Some(Span::from(at..end - part.literal));
+            }
+            at = end;
+        }
+        if let Some(index) = self.rest {
+            captures[index] = Some(Span::from(at..text.len()));
+        }
+        Some(captures)
     }
 }
 
@@ -164,11 +240,9 @@ impl Matcher {
         }
         let mut exprs = Vec::with_capacity(config.patterns.len());
         let mut patterns = Vec::with_capacity(config.patterns.len());
-        let mut tails = Vec::with_capacity(config.patterns.len());
         let mut holds: HashMap<String, Holds> = HashMap::new();
         for p in &config.patterns {
             let (expanded, typed) = grok_pattern::expand_with(p, config, shared)?;
-            // The whole pattern compiles first, so a bad tail is still the author's error to see.
             let whole = RegexBuilder::new(&expanded)
                 .dot_matches_new_line(true)
                 .build()
@@ -183,23 +257,19 @@ impl Matcher {
                     *held = Holds::text();
                 }
             }
-            let (head, tail) = split_tail(&expanded);
-            let regex = RegexBuilder::new(head)
-                .dot_matches_new_line(true)
-                .build()
-                .map_err(|e| GrokError(format!("pattern `{p}` is not a valid regex: {e}")))?;
-            exprs.push(head.to_string());
-            patterns.push(regex);
-            tails.push(tail);
+            let names = whole.capture_names().map(|n| n.map(String::from)).collect();
+            let (before, rest) = split_rest(parse(&expanded));
+            let pattern = Pattern::new(names, &before, rest)
+                .map_err(|e| GrokError(format!("pattern `{p}` failed to compile: {e}")))?;
+            exprs.push(before.to_string());
+            patterns.push(pattern);
         }
         let set = RegexSetBuilder::new(&exprs)
             .dot_matches_new_line(true)
             .build()
             .map_err(|e| GrokError(format!("pattern set failed to compile: {e}")))?;
         Ok(Matcher {
-            set,
-            patterns,
-            tails,
+            regexes: CachedRegex::new(Regexes { set, patterns }),
             holds,
         })
     }
@@ -228,9 +298,9 @@ impl Matcher {
     /// top-level text never names, so this reads the compiled regexes rather than the pattern strings.
     pub(crate) fn capture_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = Vec::new();
-        for (pattern, tail) in self.patterns.iter().zip(&self.tails) {
-            for name in pattern.capture_names().flatten().chain(tail.as_deref()) {
-                if !names.contains(&name) {
+        for pattern in &self.regexes.compiled().patterns {
+            for name in pattern.names.iter().flatten() {
+                if !names.contains(&name.as_str()) {
                     names.push(name);
                 }
             }
@@ -246,41 +316,45 @@ impl Matcher {
 
     /// The first candidate (declared order) that matches `text`, with its captures, or `None`. One pattern needs no
     /// set pass: its own capture search already answers whether it matches.
-    pub(crate) fn match_row<'t>(&self, text: &'t str) -> Option<Matched<'_, 't>> {
-        let pattern = if self.patterns.len() == 1 {
-            0
-        } else {
-            let hits = self.set.matches(text);
-            (0..self.patterns.len()).find(|i| hits.matched(*i))?
-        };
-        let caps = self.patterns[pattern].captures(text)?;
-        let tail = self.tails[pattern].as_deref().map(|name| {
-            let end = caps.get(0).expect("group 0 is the whole match").end();
-            (name, &text[end..])
-        });
-        Some(Matched { pattern, caps, tail })
+    pub(crate) fn match_row<'t>(&self, text: &'t str) -> Option<Matched<'t>> {
+        let (pattern, captures) = self.regexes.matching(|Regexes { set, patterns }| {
+            let pattern = match patterns.len() {
+                1 => Some(0),
+                _ => set.matches(text).iter().next(),
+            };
+            let found = pattern.and_then(|pattern| Some((pattern, patterns[pattern].captures(text)?)));
+            let allocated = found.as_ref().map_or(0, |(_, captures)| size_of_val(&captures[..]));
+            (found, allocated)
+        })?;
+        Some(Matched {
+            pattern,
+            text,
+            captures,
+            #[cfg(test)]
+            names: self.regexes.compiled().patterns[pattern].names.clone(),
+        })
     }
 
     /// How many candidate patterns there are.
     pub(crate) fn pattern_count(&self) -> usize {
-        self.patterns.len()
+        self.regexes.compiled().patterns.len()
     }
 
-    /// Where candidate `pattern` keeps the capture `name`, if it captures it.
-    pub(crate) fn group_index(&self, pattern: usize, name: &str) -> Option<Group> {
-        if self.tails[pattern].as_deref() == Some(name) {
-            return Some(Group::Tail);
-        }
-        self.patterns[pattern]
-            .capture_names()
-            .position(|n| n == Some(name))
-            .map(Group::Capture)
+    /// The index of the capture `name` in candidate `pattern`, if it has one.
+    pub(crate) fn capture_index(&self, pattern: usize, name: &str) -> Option<usize> {
+        self.regexes.compiled().patterns[pattern]
+            .names
+            .iter()
+            .position(|n| n.as_deref() == Some(name))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use regex::Regex;
+
     use super::*;
+    use crate::fuzz;
 
     fn cfg(patterns: &[&str]) -> GrokConfig {
         GrokConfig {
@@ -381,6 +455,13 @@ mod tests {
             ("(?x) ^a\\ # (?P<rest>.*)", "a bcdef"),
             ("(?<U>x)(?:y)%{GREEDYDATA:rest}", "xyz rest here"),
             ("^%{INT:n}$", "42"),
+            // The capture can contain the literal after it, so it ends at the last one that lets the rest match.
+            ("^%{NOTSPACE:host}: %{GREEDYDATA:rest}", "web:1: up"),
+            ("^%{GREEDYDATA:text} user=%{WORD:user}$", "a user=b user=é"),
+            // The match a capture prefers at first leaves nothing for the next one.
+            ("^%{NOTSPACE:a}%{INT:n}$", "ab12"),
+            ("^%{WORD:w}(?: %{INT:n})?%{GREEDYDATA:rest}$", "ab 12 cd"),
+            ("^%{WORD:w}(?: %{INT:n})?%{GREEDYDATA:rest}$", "ab cd"),
         ] {
             let config = cfg(&[pattern]);
             let expanded = grok_pattern::expand(pattern, &config).unwrap();
@@ -472,7 +553,7 @@ mod tests {
     fn numbered_groups_keep_their_index() {
         let m = Matcher::compile(&cfg(&["^(a)(?<w>b)$"])).unwrap();
         let caps = m.match_row("ab").unwrap();
-        assert_eq!(caps.get(Group::Capture(1)).unwrap(), "a");
+        assert_eq!(caps.get(1).unwrap(), "a");
         assert_eq!(caps.name("w").unwrap(), "b");
     }
 
@@ -510,5 +591,102 @@ mod tests {
         assert_eq!(caps.name("path").unwrap(), "/index.html");
         assert_eq!(caps.name("status").unwrap(), "200");
         assert_eq!(caps.name("bytes").unwrap(), "1043");
+    }
+
+    /// Random patterns against random texts: the parts must read what the whole pattern, compiled as one regex, reads.
+    #[test]
+    fn grok_fuzz_the_parts_read_what_the_whole_pattern_reads() {
+        const ELEMENTS: &[&str] = &[
+            "(.*?)",
+            "(.*)",
+            r"(\S+)",
+            r"(\S*?)",
+            r"(\b\w+\b)",
+            "([+-]?[0-9]+)",
+            "([a-b]+)",
+            "(a|ab)",
+            "(ab|a)",
+            "(a*?)",
+            "(b{0,2})",
+            "()",
+            "(?i:(A))",
+            r"(?-s:(.*))",
+            "(a(b)?)",
+            "(a){0}",
+            r"((\w)+ )",
+            "(?:(a)|b)",
+            "(?: (a+))?",
+            "(?:(a)|(b)|c)*",
+            "(?:(.*?)-)?",
+            "(?:a|é )",
+            r"\s*",
+            " ",
+            "a",
+            "b",
+            "-",
+            ":",
+            "é",
+            r"\b",
+            r"\B",
+            "^",
+            "$",
+            "(?m:$)",
+            "|",
+        ];
+        const TEXT: &[&str] = &["a", "b", "ab", " ", "-", ":", "é", "日", "1", "\n", "A", "c"];
+        /// Which of the three ways of reading a pattern gave the answer.
+        const WAYS: [&str; 3] = ["from the start", "from where the match starts", "by the whole pattern"];
+        let mut coverage = fuzz::Coverage::new(WAYS);
+        fuzz::run(0..10_000, |seed| {
+            let mut rng = fuzz::Rng::seeded(seed);
+            let exprs: Vec<String> = (0..=rng.below(2))
+                .map(|_| (0..=rng.below(6)).map(|_| *rng.pick(ELEMENTS)).collect())
+                .collect();
+            let candidates: Vec<&str> = exprs.iter().map(String::as_str).collect();
+            let m = Matcher::compile(&cfg(&candidates)).map_err(|e| e.to_string())?;
+            let whole: Vec<Regex> = exprs
+                .iter()
+                .map(|e| Regex::new(&format!("(?s:{e})")).unwrap())
+                .collect();
+            for _ in 0..20 {
+                let text: String = (0..rng.below(12)).map(|_| *rng.pick(TEXT)).collect();
+                let want = whole
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, w)| Some((i, w.captures(&text)?)));
+                let got = m.match_row(&text);
+                if got.is_some() != want.is_some() {
+                    return Err(format!("{exprs:?} on {text:?}: matched {}", got.is_some()));
+                }
+                let (Some(got), Some((candidate, want))) = (got, want) else {
+                    continue;
+                };
+                if got.pattern != candidate {
+                    return Err(format!(
+                        "{exprs:?} on {text:?}: candidate {}, not {candidate}",
+                        got.pattern
+                    ));
+                }
+                for i in 1..want.len() {
+                    let want = want.get(i).map(|m| m.as_str());
+                    if got.get(i) != want {
+                        return Err(format!(
+                            "{exprs:?} on {text:?}: capture {i} is {:?}, not {want:?}",
+                            got.get(i)
+                        ));
+                    }
+                }
+                let start = want.get(0).expect("the whole match").start();
+                let pattern = &m.regexes.compiled().patterns[candidate];
+                let way = match () {
+                    _ if pattern.read(&pattern.parts, &text, 0).is_some() => 0,
+                    _ if pattern.read(&pattern.parts, &text, start).is_some() => 1,
+                    _ => 2,
+                };
+                coverage.reach(WAYS[way]);
+            }
+            Ok(())
+        });
+        coverage.assert_complete();
     }
 }

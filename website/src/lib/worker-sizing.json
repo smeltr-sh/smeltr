@@ -34,9 +34,9 @@
     {
       "id": "regexes",
       "part": "Regexes",
-      "least": "less than 1 MiB",
+      "least": "4 MiB per transform thread",
       "each": "worker",
-      "what": "The compiled regexes in pipelines, routes and lookup tables, and a cache in which each transform thread remembers how to match them faster. Calling `parseUserAgent` needs 64 MiB, plus 32 MiB per transform thread. A large lookup table that matches by `regex` needs its compiled patterns, plus up to 32 MiB per transform thread. When the worker has too little memory for that, the lookup matches more slowly. A small regex can use more per transform thread than the worker sets aside for it: up to 5 MiB in tests."
+      "what": "The compiled regexes in pipelines, routes and lookup tables, and a cache in which each transform thread remembers how to match them faster. Calling `parseUserAgent` needs 64 MiB, plus 32 MiB per transform thread. A large lookup table that matches by `regex` needs its compiled patterns, plus up to 32 MiB per transform thread. When a worker has less memory than its regexes need, they match more slowly."
     },
     {
       "id": "kafka",

@@ -7529,6 +7529,7 @@ dependencies = [
  "rcgen",
  "rdkafka",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "reqwest 0.13.5",
  "roaring",

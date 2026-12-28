@@ -5,7 +5,7 @@
 
 use crate::core::buffer::BufferPool;
 use crate::core::column::Column;
-use crate::format::grok_scan::{Group, Matcher};
+use crate::format::grok_scan::Matcher;
 use crate::format::spread::{self, Scanner, Spread};
 use crate::plan::compile::Output;
 use crate::plan::tree;
@@ -15,7 +15,7 @@ use crate::plan::tree;
 pub(crate) struct Grok<'m> {
     matcher: &'m Matcher,
     /// Which capture group each output reads, per candidate pattern, by the output's index.
-    groups: Vec<Vec<Option<Group>>>,
+    groups: Vec<Vec<Option<usize>>>,
 }
 
 impl<'m> Grok<'m> {
@@ -28,7 +28,7 @@ impl<'m> Grok<'m> {
             .map(|p| {
                 outputs
                     .iter()
-                    .map(|o| capture(&o.name).and_then(|c| matcher.group_index(p, c)))
+                    .map(|o| capture(&o.name).and_then(|c| matcher.capture_index(p, c)))
                     .collect()
             })
             .collect();

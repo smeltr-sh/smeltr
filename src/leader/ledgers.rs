@@ -146,13 +146,14 @@ impl Ledgers {
         limit: usize,
     ) -> Result<Vec<LedgerEntry>, StoreError> {
         let conn = self.conn.lock();
-        // `?4 IS NULL` rather than two statements: the first page is the one with nothing before it.
+        // One bare comparison, which SQLite seeks by, so a page costs the same wherever it starts. Every item sorts
+        // after the empty text the first page starts from.
         let mut stmt = conn.prepare_cached(
             "SELECT l.item, l.entry FROM ledger l JOIN assignments a ON a.id = l.assignment
-              WHERE a.grp = ?1 AND a.source = ?2 AND a.place = ?3 AND (?4 IS NULL OR l.item > ?4)
+              WHERE a.grp = ?1 AND a.source = ?2 AND a.place = ?3 AND l.item > ?4
               ORDER BY l.item LIMIT ?5",
         )?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let (after, limit) = (after.unwrap_or_default(), i64::try_from(limit).unwrap_or(i64::MAX));
         let rows = stmt
             .query_map((group, &key.source, &key.place, after, limit), |row| {
                 Ok(LedgerEntry {
@@ -263,6 +264,11 @@ fn assignment_id(tx: &Transaction<'_>, group: &str, key: &SourceKey) -> rusqlite
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    use rusqlite::StatementStatus;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
     use super::*;
 
     fn key() -> SourceKey {
@@ -312,6 +318,27 @@ mod tests {
             ledgers.sizes().unwrap().is_empty(),
             "a forgotten assignment kept its row"
         );
+    }
+
+    /// A page seeks to the item it starts after, so reading a whole ledger page by page takes time in proportion to its
+    /// size.
+    #[test]
+    fn a_page_seeks_to_where_it_starts() {
+        let (ledgers, _) = Ledgers::open(Path::new(":memory:")).unwrap();
+        let items: Vec<LedgerEntry> = (0..50_000).map(|i| entry(&format!("{i:06}"), "e")).collect();
+        ledgers.write("g", &key(), &[], &items).unwrap();
+        static STEPS_TAKEN: AtomicI32 = AtomicI32::new(0);
+        fn count(event: TraceEvent) {
+            if let TraceEvent::Profile(statement, _) = event {
+                STEPS_TAKEN.store(statement.get_status(StatementStatus::VmStep), Ordering::Relaxed);
+            }
+        }
+        (ledgers.conn.lock())
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(count))
+            .unwrap();
+        assert_eq!(ledgers.page("g", &key(), Some("049989"), 100).unwrap(), items[49_990..]);
+        let taken = STEPS_TAKEN.load(Ordering::Relaxed);
+        assert!((1..1000).contains(&taken), "{taken} steps for a page of 10 entries");
     }
 
     /// A damaged file is set aside beside its path, and an empty one started in its place.

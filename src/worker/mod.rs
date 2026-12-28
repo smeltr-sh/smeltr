@@ -28,7 +28,7 @@ mod slot;
 // What the sizing guide states of how a deployment is sized (`website/src/lib/worker-sizing.json`).
 pub use memory::{
     BASELINE_BYTES, CAPTURE_RESERVE, CHECKPOINT_RESERVE, COLUMNAR_BYTES_PER_THREAD, FETCH_BYTES_PER_THREAD,
-    LEAST_BATCH_BYTES, LEAST_COLUMNAR_BYTES, MemoryWeights, SENDER_BYTES, Weight,
+    LEAST_BATCH_BYTES, LEAST_COLUMNAR_BYTES, LEAST_OTHER_CACHES_PER_THREAD, MemoryWeights, SENDER_BYTES, Weight,
 };
 pub mod deploy;
 pub mod enroll;

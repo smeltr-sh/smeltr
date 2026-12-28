@@ -2352,7 +2352,7 @@ fn the_worker_sizing_table_matches_the_engine() {
             (Some(m::LEAST_COLUMNAR_BYTES), Some(m::COLUMNAR_BYTES_PER_THREAD)),
         ),
         ("lanes", (Some(m::LEAST_BATCH_BYTES), Some(m::deploy::TICK_MAX_BYTES))),
-        ("regexes", (None, None)),
+        ("regexes", (Some(m::LEAST_OTHER_CACHES_PER_THREAD), None)),
         ("kafka", (Some(LEAST_FETCH_BYTES), Some(m::FETCH_BYTES_PER_THREAD))),
         ("receiver", (None, None)),
         ("objectRecord", (None, None)),

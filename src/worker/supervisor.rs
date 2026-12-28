@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::deploy::{Deployment, delivered, deploy, lane_depth, process_memory_budget};
+use super::deploy::{Deployment, delivered, deploy, process_memory_budget};
 use super::enroll::{
     enroll, generate_worker_id, host_name, pinned_path, repo_dir, save_credential, save_worker_id, write_git_roots,
 };
@@ -2446,18 +2446,19 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     for destination in &mut system.topology.destinations {
         destination.kind.take_zone(zone.as_deref());
     }
-    let sources = system.topology.sources.len();
     let delivered = delivered(&system, &topology);
-    let regex = memory::RegexMemory::open(&topology.regex_tables(), compiled, spec.memory, spec.thread_limit);
+    let regex_tables = topology.regex_tables();
+    let regex_needs = memory::RegexNeeds::of(&regex_tables, compiled, spec.thread_limit);
     let fitted = memory::fit(
         &mut system.topology,
         &delivered,
-        sources * lane_depth(spec.thread_limit, sources),
-        spec.memory.saturating_sub(regex.most()),
+        &regex_needs,
+        spec.memory,
         spec.thread_limit,
         crate::startup_config::stated_memory_budget_bytes(),
         spec.memory_weights,
     );
+    let regex = memory::RegexMemory::open(&regex_tables, &regex_needs, fitted.regexes);
     tracing::debug!(name: "memory_fitted", target: "processes", columnar_bytes = fitted.columnar, "the deployment was sized to this worker's memory");
     process_memory_budget().set_limit(fitted.columnar);
     deploy(
