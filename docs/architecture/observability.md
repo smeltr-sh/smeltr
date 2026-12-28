@@ -315,8 +315,6 @@ What a beat that fails costs:
   than kept, since sent again it would be refused again. Its progress goes back
   for the next window.
 - A beat the leader cannot record is refused too, and its window is re-sent.
-  Only streams that will not write are left out and the rest recorded, since
-  they would fail the same way every time the window came.
 - The last heartbeat is the notice that the worker is stopping, and nothing is
   held past it: a notice that does not land costs what it carried.
 
@@ -511,6 +509,24 @@ A sum holds only while it still describes a running pipeline:
 - A worker the leader forgets takes its window with it.
 - An undeclared field whose type changes keeps both counts; the newest
   suggestion is the one served.
+
+### Once a minute
+
+Nearly every row a heartbeat changes lies on a stored page of its own. So the
+leader keeps series and the counts of streams in memory, and writes them once a
+minute and when it stops. It writes each worker's state once a minute.
+
+- A chart shows what is in memory and what is on disk together.
+- What a group's streams show, and the warnings read from it, run up to a minute
+  behind. Only a heartbeat sets off the write, so while no worker sends one,
+  they stay in memory until the next heartbeat, or until the leader stops.
+  Streams that cannot be written are dropped, since they would fail the same way
+  every time, and the leader logs it.
+- A worker that says it is stopping has its state written at once.
+- A leader that is killed loses up to a minute of statistics. Delivered
+  records do not depend on them.
+- After any restart, the leader shows each worker's state from up to a minute
+  before, until that worker's next heartbeat.
 
 ### Series
 
