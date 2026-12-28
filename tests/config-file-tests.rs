@@ -335,7 +335,8 @@ fn a_previewed_record_names_its_source() {
 fn a_routing_field_set_before_a_parser_survives_it() {
     let pipeline = r#"{"id":"p","name":"p","steps":[
         {"id":"route","type":"eval","assignments":[{"target":"__destination.topic","expr":"\"audit\""},
-            {"target":"__destination.prefix","expr":"\"tenant/a/\""}]},
+            {"target":"__destination.prefix","expr":"\"tenant/a/\""},
+            {"target":"__destination.tableDescription","expr":"\"Audit records\""}]},
         {"id":"parse","type":"parser","input":"_raw","kind":{"type":"json"}}]}"#;
     let route = r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["d"]}]}"#;
     let json = cfg(KAFKA_OUT, pipeline, route);
@@ -358,6 +359,11 @@ fn a_routing_field_set_before_a_parser_survives_it() {
         doc.destination.get("prefix").map(String::as_str),
         Some("tenant/a/"),
         "the preview shows it"
+    );
+    assert_eq!(
+        doc.destination.get("tableDescription").map(String::as_str),
+        Some("Audit records"),
+        "and the table's comment"
     );
 }
 

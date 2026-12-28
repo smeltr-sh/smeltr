@@ -501,6 +501,10 @@
             "prs": [2057]
           },
           {
+            "text": "A pipeline can now describe the Iceberg or Delta table that it writes. Set `__destination.tableDescription` to the text. Smeltr adds it as the table's comment when it opens the table, if evolve schema is on. Smeltr never changes a comment that a table already has.",
+            "prs": [2094]
+          },
+          {
             "text": "A receiver can now admit a sender by the sender's own certificate, such as a self-signed one. Paste the certificate into trusted authorities.",
             "prs": [2103]
           },
@@ -812,6 +816,10 @@
           {
             "text": "The audit now shows when a person's agent did something. In `recorded` log lines, `actor` is the person's name followed by `(agent)`. Before, the audit named only the person.",
             "prs": [1771]
+          },
+          {
+            "text": "The SBOM now lists Smeltr by its release version. In earlier releases, it listed Smeltr as version 0.1.0.",
+            "prs": [2155]
           }
         ]
       }

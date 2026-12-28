@@ -7,6 +7,7 @@ use crate::leader::api;
 use crate::leader::api::config::BAD_NAME;
 use crate::leader::api::map::{group_bundles, visible_groups};
 use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::connections::{self, ObjectConnections};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::{AppState, blocking};
 
@@ -64,7 +65,7 @@ async fn get_connections(
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Path((area, section, id)): axum::extract::Path<(String, String, String)>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
-) -> Result<Envelope<crate::leader::connections::ObjectConnections>, Refusal> {
+) -> Result<Envelope<ObjectConnections>, Refusal> {
     let Some(kind) = kind_of_section(&section) else {
         return Err(Refusal::not_found(format!(
             "an area holds no section {section:?}; sections are sources, routes, pipelines, destinations, lookups, \
@@ -72,19 +73,27 @@ async fn get_connections(
         )));
     };
     let branch = q.name().to_string();
-    let read = move || -> Result<_, Refusal> {
-        let shared = api::config::Reading::open(&branch, config_file::SHARED_DIR)?;
-        // A group's own object runs in that group alone; one `shared/` declares, in every group the caller may see.
-        let groups = if area == config_file::SHARED_DIR {
-            visible_groups(&shared, &access)?
-        } else {
-            vec![area.clone()]
-        };
-        let groups = group_bundles(&shared, groups)?;
-        let object = config_file::Object::new(kind, &id);
-        Ok(crate::leader::connections::of(&shared.raw(), &groups, &object))
+    let read = move || {
+        let reading = api::config::Reading::open(&branch, &area)?;
+        connections_of(&reading, &access, &config_file::Object::new(kind, &id))
     };
     Ok(Envelope::ok(blocking(read).await?))
+}
+
+/// What a change to `object` reaches in the groups that `access` may see. The area that `reading` reads is the one that
+/// declares `object`.
+pub(crate) fn connections_of(
+    reading: &api::config::Reading,
+    access: &crate::leader::access::Access,
+    object: &config_file::Object,
+) -> Result<ObjectConnections, Refusal> {
+    let shared = reading.sibling(config_file::SHARED_DIR)?;
+    // A group's own object runs in that group alone; one `shared/` declares, in every group the caller may see.
+    let groups = match reading.group_id() {
+        Some(group) => vec![group.to_string()],
+        None => visible_groups(&shared, access)?,
+    };
+    Ok(connections::of(&shared.raw(), &group_bundles(&shared, groups)?, object))
 }
 
 // -- pipeline callers -------------------------------------------------------

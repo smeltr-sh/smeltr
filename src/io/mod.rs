@@ -678,6 +678,8 @@ pub struct OutgoingRecord<'a> {
     pub placement: Option<&'a str>,
     /// `__destination.id`, for a destination that can key a document on one.
     doc_id: Option<&'a str>,
+    /// `__destination.tableDescription`, for a destination that writes tables.
+    table_description: Option<&'a str>,
     /// The columns it lists for the table it goes to, for a destination that writes tables.
     listed: Option<&'a Arc<ListedColumns>>,
     /// The partition key. Nothing in the pipeline sets it yet.
@@ -740,6 +742,7 @@ impl<'a> OutgoingRecord<'a> {
             unfit: None,
             placement: None,
             doc_id: None,
+            table_description: None,
             listed: None,
             key: None,
             salvaged: false,
@@ -785,6 +788,7 @@ pub struct OwnedRecord {
     pub unfit: Option<String>,
     pub placement: Option<String>,
     pub doc_id: Option<String>,
+    pub table_description: Option<String>,
     pub listed: Option<Arc<ListedColumns>>,
     pub key: Option<Vec<u8>>,
     pub salvaged: bool,
@@ -810,6 +814,7 @@ impl OwnedRecord {
             unfit: r.unfit.as_deref().map(str::to_string),
             placement: r.placement.map(str::to_string),
             doc_id: r.doc_id.map(str::to_string),
+            table_description: r.table_description.map(str::to_string),
             listed: r.listed.cloned(),
             key: r.key.map(<[u8]>::to_vec),
             salvaged: r.salvaged,
@@ -828,6 +833,7 @@ impl OwnedRecord {
             unfit: self.unfit.as_deref().map(Cow::Borrowed),
             placement: self.placement.as_deref(),
             doc_id: self.doc_id.as_deref(),
+            table_description: self.table_description.as_deref(),
             listed: self.listed.as_ref(),
             key: self.key.as_deref(),
             salvaged: self.salvaged,
@@ -859,6 +865,8 @@ impl OwnedRecord {
             unfit,
             placement,
             doc_id,
+            // It describes the table the record was meant for, not the one `dlq` writes.
+            table_description: None,
             listed: self.listed.as_ref(),
             key: self.key.as_deref(),
             salvaged: true,
@@ -876,13 +884,13 @@ impl OwnedRecord {
     fn bytes(&self) -> usize {
         let salvage_to = self.salvage_to.as_deref().unwrap_or_default();
         let salvage_texts = salvage_to.iter().flat_map(|target| [&target.doc_id, &target.placement]);
-        let texts = [&self.placement, &self.doc_id, &self.unfit]
-            .into_iter()
-            .chain(salvage_texts);
+        let texts = [&self.placement, &self.doc_id, &self.table_description, &self.unfit];
+        let texts = texts.into_iter().chain(salvage_texts);
         std::mem::size_of::<OwnedRecord>()
             + allocated(self.value.capacity())
             + self.key.as_ref().map_or(0, |key| allocated(key.capacity()))
-            + allocated(std::mem::size_of_val(self.kept.as_slice()))
+            + allocated(self.kept.capacity() * std::mem::size_of::<(Payload, Arc<[u8]>)>())
+            + (self.riders.capacity() - self.riders.len()) * std::mem::size_of::<OwnedRecord>()
             + allocated(std::mem::size_of_val(salvage_to))
             + texts.flatten().map(|text| allocated(text.capacity())).sum::<usize>()
     }
@@ -1140,7 +1148,8 @@ impl Rejection {
 mod tests {
     use super::*;
 
-    /// `held_bytes` counts all that rows allocate, and at most a quarter more for what the allocator rounds up.
+    /// `held_bytes` counts all that rows allocate, and at most a quarter more for what the allocator rounds up. The
+    /// test's row sets every field, so that a new one has to be counted.
     #[test]
     fn rows_are_counted_at_what_they_allocate() {
         let payload = Payload::source_bytes();
@@ -1150,20 +1159,35 @@ mod tests {
             placement: Some("table".repeat(8)),
             reached: false,
         }];
+        let row = |value: &[u8]| {
+            let mut row = OwnedRecord {
+                value: value.to_vec(),
+                payload: payload.clone(),
+                unfit: Some("why".repeat(10)),
+                placement: Some("place".repeat(5)),
+                doc_id: Some("id".repeat(20)),
+                table_description: Some("described".repeat(50)),
+                listed: None,
+                key: Some(vec![b'k'; 40]),
+                salvaged: false,
+                salvage_to: Some(plan.to_vec()),
+                kept: Vec::new(),
+                record_of: None,
+                columns: None,
+                riders: Vec::new(),
+            };
+            // Pushed as `offer_salvage` does, which leaves spare room in the list.
+            row.kept.push((payload.clone(), value.into()));
+            row
+        };
         for length in [0, 1, 100, 200, 500, 2_000, 40_000] {
             let value = vec![b'x'; length];
             let before = crate::core::buffer::thread_allocated_bytes();
             let rows: Vec<OwnedRecord> = (0..100)
-                .map(|_| OwnedRecord {
-                    value: value.clone(),
-                    payload: payload.clone(),
-                    key: Some(vec![b'k'; 40]),
-                    placement: Some("place".repeat(5)),
-                    doc_id: Some("id".repeat(20)),
-                    unfit: Some("why".repeat(10)),
-                    salvage_to: Some(plan.to_vec()),
-                    kept: vec![(payload.clone(), value.as_slice().into())],
-                    ..OwnedRecord::default()
+                .map(|_| {
+                    let mut carrier = row(&value);
+                    carrier.riders.push(row(&[]));
+                    carrier
                 })
                 .collect();
             let allocated = usize::try_from(crate::core::buffer::thread_allocated_bytes() - before).unwrap();

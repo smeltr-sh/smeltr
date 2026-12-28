@@ -134,10 +134,11 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str, record: &WrittenRecord, listed: &ListedColumns| {
+        move |table: &str, record: &WrittenRecord, listed: &ListedColumns, comment: Option<String>| {
             let mut config = config.clone();
             config.table.name = table.to_string();
             config.listed = listed.clone();
+            config.comment = comment;
             target(&config, &d, &account, record, &secrets, &runtime, &signed_in)
         }
     };
@@ -1217,34 +1218,48 @@ impl IcebergCommitter {
         Ok(self.file_schema(schema)?)
     }
 
-    /// Gives each of the table's columns that has no comment the description `schemas` give its field, when `evolve
-    /// schema` lets the destination change the table.
+    /// Gives the table the comment its rows give it, and each column the description `schemas` give its field, when
+    /// `evolve schema` lets the destination change the table. A comment that is already there stays.
     fn describe(&mut self, schemas: &[Arc<crate::schema::Schema>]) {
-        let mut schema = self.fit.schema.clone();
-        if !self.config.changes.evolve_schema || !describe(&mut schema.fields, "", schemas) {
+        if !self.config.changes.evolve_schema {
             return;
         }
+        let mut schema = self.fit.schema.clone();
+        let described = describe(&mut schema.fields, "", schemas);
+        let comment = self.config.comment.clone();
         let current = schema.schema_id;
         let commented = self.change(|table| {
             // If another writer has changed the schema since, the comments wait until the table is next opened.
-            (table.current_schema_id == current).then(|| {
+            if table.current_schema_id != current {
+                return None;
+            }
+            let mut updates = Vec::new();
+            if let Some(comment) = &comment
+                && table.properties.get("comment").is_none_or(String::is_empty)
+            {
+                updates.push(Update::SetProperties(BTreeMap::from([(
+                    "comment".to_string(),
+                    comment.clone(),
+                )])));
+            }
+            if described {
                 let like =
                     |s: &&Schema| s.fields == schema.fields && s.identifier_field_ids == schema.identifier_field_ids;
                 // A comment cleared and then given again can make a schema the table already has. A catalog may refuse
                 // to add it again, so make that one current.
-                let updates = match table.schemas.iter().find(like) {
-                    Some(had) => vec![Update::SetCurrentSchema(had.schema_id)],
+                match table.schemas.iter().find(like) {
+                    Some(had) => updates.push(Update::SetCurrentSchema(had.schema_id)),
                     None => {
                         schema.schema_id = table.next_schema_id();
-                        let added = Update::AddSchema {
+                        updates.push(Update::AddSchema {
                             schema: schema.clone(),
                             last_column_id: table.last_column_id,
-                        };
-                        vec![added, Update::SetCurrentSchema(-1)]
+                        });
+                        updates.push(Update::SetCurrentSchema(-1));
                     }
-                };
-                (vec![Requirement::CurrentSchemaId(current)], updates)
-            })
+                }
+            }
+            (!updates.is_empty()).then(|| (vec![Requirement::CurrentSchemaId(current)], updates))
         });
         // So that the snapshots of the files written from now on name the schema the table now has.
         if let (Ok(true), Some(schema)) = (&commented, self.fit.metadata.schema()) {
@@ -2612,6 +2627,7 @@ mod tests {
             file_interval: Duration::from_secs(60),
             count_distinct_values: true,
             listed: ListedColumns::default(),
+            comment: None,
         }
     }
 
@@ -3130,7 +3146,7 @@ mod tests {
                 assert_eq!(fake.lock().commits, commits);
                 continue;
             }
-            assert_eq!(described(&mut table, &schemas), ["column_comments_added"]);
+            assert_eq!(described(&mut table, &schemas), ["comments_added"]);
             let expected = [
                 ("a", "two lines"),
                 ("kept", "an analyst's"),
@@ -3151,8 +3167,57 @@ mod tests {
 
             doc(0, None);
             let mut again = committer(&url, &config, &record, &store);
-            assert_eq!(described(&mut again, &schemas), ["column_comments_added"]);
+            assert_eq!(described(&mut again, &schemas), ["comments_added"]);
             assert_eq!(comments_of(&fake), expected);
+        }
+    }
+
+    /// The table's `comment` property.
+    fn comment_of(fake: &Mutex<Fake>) -> Option<String> {
+        fake.lock().table.as_ref().unwrap().properties.get("comment").cloned()
+    }
+
+    /// With `evolve schema` on, a table with no comment, or an empty one, takes its rows' comment in the commit that
+    /// gives its columns theirs. A comment that is already there stays.
+    #[test]
+    fn a_table_takes_the_comment_of_its_rows() {
+        let schemas = [crate::schema::tests::describing(&[("a", "str", "of a")])];
+        for evolve_schema in [true, false] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let store = Arc::new(InMemory::new());
+            let config = IcebergDestinationConfig {
+                changes: TableChanges {
+                    evolve_schema,
+                    ..TableChanges::ALL
+                },
+                comment: Some("Logins".into()),
+                ..config(&url, &[])
+            };
+            let mut table = committer(&url, &config, &st(&[("a", DataType::Str)]), &store);
+            let commits = fake.lock().commits;
+            if !evolve_schema {
+                assert!(described(&mut table, &schemas).is_empty());
+                assert_eq!(comment_of(&fake), None);
+                continue;
+            }
+            assert_eq!(described(&mut table, &schemas), ["comments_added"]);
+            assert_eq!(comment_of(&fake).as_deref(), Some("Logins"));
+            assert_eq!(comments_of(&fake), [("a".to_string(), "of a".to_string())]);
+            assert_eq!(fake.lock().commits, commits + 1, "one commit for both");
+            assert!(described(&mut table, &schemas).is_empty(), "nothing to add");
+
+            // Another writer empties the comment, then sets its own. The table is opened again to read each.
+            for (theirs, events, now) in [
+                ("", &["comments_added"][..], "Logins"),
+                ("an analyst's", &[], "an analyst's"),
+            ] {
+                let property = ("comment".to_string(), theirs.to_string());
+                fake.lock().table.as_mut().unwrap().properties.extend([property]);
+                let mut table = committer(&url, &config, &st(&[("a", DataType::Str)]), &store);
+                assert_eq!(described(&mut table, &[]), events);
+                assert_eq!(comment_of(&fake).as_deref(), Some(now));
+            }
         }
     }
 
@@ -3162,8 +3227,8 @@ mod tests {
     fn a_table_whose_comments_the_catalog_refuses_is_still_written() {
         let schemas = [crate::schema::tests::describing(&[("a", "str", "of a")])];
         for (fault, event) in [
-            (Fault::Denied, "column_comments_not_added"),
-            (Fault::Refused, "column_comments_added"),
+            (Fault::Denied, "comments_not_added"),
+            (Fault::Refused, "comments_added"),
         ] {
             let fake = Arc::new(Mutex::new(Fake::default()));
             let url = serve(fake.clone());

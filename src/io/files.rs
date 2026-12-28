@@ -59,6 +59,7 @@ use super::sketch::Sketch;
 use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent, compact};
 use crate::core::column::DataType;
 use crate::io::settings::{Records, WrittenRecord};
+use crate::io::table::one_line;
 use crate::plan::config::Payload;
 
 /// Files open per destination, across its encoders. An encoder that has files open and would open one more closes its
@@ -135,9 +136,10 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// The longest wait after a `Conflict`. A longer wait could leave the table free with writers still to commit.
 const CONFLICT_WAIT_MAX: Duration = Duration::from_secs(2);
 
-/// What a commit leaves free of the egress budget: five batches, each counted as the queue's account counts it: its
-/// rows and `encoded`. Egress refuses a batch past the budget, so a writer that waited for the budget to fill would
-/// never see the batch that fills it, and its sources would wait out the commit interval.
+/// What a commit leaves free of the egress budget: room for three full batches of rows of 1 KiB or more, or for fewer
+/// batches of smaller rows. A batch is counted as the queue's account counts it: its rows and `encoded`. Egress refuses
+/// a batch past the budget, so a writer that waited for the budget to fill would never see the batch that fills it, and
+/// its sources would wait out the commit interval.
 const COMMIT_ROOM: usize = 5 * 2 * crate::worker::deploy::TICK_MAX_BYTES;
 
 /// Tables are closed only once every file is committed (`Writer::next_interval`).
@@ -642,10 +644,11 @@ pub struct Tables {
     pub open: Opener,
 }
 
-/// Opens the table with this name for rows of a record type. A table it creates has the bloom filters and the sort order
-/// listed. A rejection refuses the table's rows until the next commit; any other error holds their batch, which egress
-/// hands over again.
-pub type Opener = Box<dyn Fn(&str, &WrittenRecord, &ListedColumns) -> Result<Target, IoError> + Send + Sync>;
+/// Opens the table with this name for rows of a record type, with the comment they give it. A table it creates has the
+/// bloom filters and the sort order listed. A rejection refuses the table's rows until the next commit; any other error
+/// holds their batch, which egress hands over again.
+pub type Opener =
+    Box<dyn Fn(&str, &WrittenRecord, &ListedColumns, Option<String>) -> Result<Target, IoError> + Send + Sync>;
 
 /// One table the destination writes: how its rows become files, where the files go, and how they are committed.
 pub struct Target {
@@ -971,15 +974,16 @@ impl Destination for FileDestination {
         let mut named = HashMap::new();
         for row in records {
             let record = row.record_of.and_then(|of| tables.records.get(&of));
-            let (first, lists) = named.entry(self.table(row)).or_insert((record, Vec::new()));
+            let (first, lists, comment) = named.entry(self.table(row)).or_insert((record, Vec::new(), None));
             *first = first.or(record);
+            *comment = comment.take().or_else(|| one_line(row.table_description.as_deref()?));
             if let Some(listed) = &row.listed
                 && !lists.contains(listed)
             {
                 lists.push(listed.clone());
             }
         }
-        for (table, (record, mut lists)) in named {
+        for (table, (record, mut lists, comment)) in named {
             let name = table.map(Arc::from);
             // Read apart, so the lock is free while a catalog is asked: a commit takes it with the table's own held.
             let opened = self.targets.open.read().get(&name).cloned();
@@ -998,15 +1002,16 @@ impl Destination for FileDestination {
                 }));
             }
             let listed = ListedColumns::joined(&lists);
-            let opened =
-                match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &listed)) {
-                    Ok(target) => {
-                        target.ask(&lists);
-                        Ok(Arc::new(target))
-                    }
-                    Err(e) if e.is_rejection() => Err(e.to_string()),
-                    Err(e) => return Err(e),
-                };
+            let opened = match record
+                .and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &listed, comment))
+            {
+                Ok(target) => {
+                    target.ask(&lists);
+                    Ok(Arc::new(target))
+                }
+                Err(e) if e.is_rejection() => Err(e.to_string()),
+                Err(e) => return Err(e),
+            };
             self.targets.open.write().insert(name, opened);
         }
         Ok(())

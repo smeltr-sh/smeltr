@@ -1084,6 +1084,45 @@ fn the_columns_a_pipeline_lists_reach_the_destination_with_each_row() {
     );
 }
 
+/// Each row carries the description it gives its table, which may be made from its fields. A null one counts as none.
+#[test]
+fn the_description_a_row_gives_its_table_reaches_the_destination() {
+    let body = r#"
+        if (_raw == "zeek") { __destination.tableDescription = "Records of " + _raw; }
+        else if (_raw == "null") { __destination.tableDescription = null; }"#;
+    let texts = ["zeek", "none", "null"];
+    let src = FakeSource::new((0..).zip(texts).map(|(offset, text)| record(text, offset, 0)));
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, body)])], &src);
+    let dest = FakeDestination::new();
+    w.add_destination(keyed(DestId::new(0), dest.clone()));
+
+    tick(&mut w).unwrap();
+
+    let sent = dest.sent();
+    let given: Vec<Option<&str>> = sent.iter().map(|r| r.table_description.as_deref()).collect();
+    assert_eq!(given, [Some("Records of zeek"), None, None]);
+    assert_eq!(text(&sent[0].value), r#"{"_raw":"zeek"}"#);
+}
+
+/// A description is about the table that a row was meant for, so the DLQ that takes the row when it is refused is sent
+/// none.
+#[test]
+fn a_refused_row_gives_the_dlqs_table_no_description() {
+    let body = r#"__destination.tableDescription = "One row for each login";"#;
+    let src = FakeSource::new([record("a", 0, 0)]);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, body)])], &src);
+    let (main, dlq) = (FakeDestination::new(), FakeDestination::new());
+    main.reject_next_sends(1);
+    w.add_destination(target_with(DestId::new(0), main.clone(), deliver(&[DestId::new(1)])));
+    w.add_destination(target(DestId::new(1), dlq.clone()));
+
+    tick(&mut w).unwrap();
+
+    let sent = dlq.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].table_description, None);
+}
+
 /// A row an exception answer delivers carries its placement and id like a row the delivery rules placed.
 #[test]
 fn a_row_an_exception_delivers_keeps_its_placement_and_id() {
