@@ -105,6 +105,31 @@ fn long_nums_doc(extra: &str) -> String {
     format!("{{\"nums\":[{}]{extra}}}", elems.join(","))
 }
 
+/// Fields that share one column stay apart: a write to one, a row that leaves early and a loop that ends its trip with
+/// two equal accumulators each change only their own.
+#[test]
+fn a_copied_field_keeps_its_value_when_the_other_changes() {
+    let docs = [r#"{"xs":[1,2,3],"n":1}"#, r#"{"xs":[4],"n":5}"#, r#"{"xs":[],"n":9}"#];
+    let cases = [
+        (
+            "let a = 0; let b = 0; for (let x of xs) { if (x > 1) { a = x; } else { a = 0 - x; } b = a; }
+             out = [a, b];",
+            [json!([3, 3]), json!([4, 4]), json!([0, 0])],
+        ),
+        (
+            "let big = n > 4; kept = big; other = big;
+             function f(x: i64): i64 { if (big) { return x; } return 0 - x; }
+             out = [f(n), kept ? 1 : 0, other ? 1 : 0];",
+            [json!([-1, 0, 0]), json!([5, 1, 1]), json!([9, 1, 1])],
+        ),
+    ];
+    for (body, want) in cases {
+        let plan = ok(vec![code(0, &json("xs: array<i64>; n: i64;")), code(1, body)]);
+        let got: Vec<Value> = run(&plan, &docs).into_iter().map(|row| row["out"].clone()).collect();
+        assert_eq!(got, want, "{body}");
+    }
+}
+
 /// The argmax body `recognize_fold` rejects, so it compiles to `Op::Loop`.
 const ARGMAX: &str = "let best = -1; let bestX = 0;
     for (let x of xs) { if (x > best) { best = x; bestX = x; } }

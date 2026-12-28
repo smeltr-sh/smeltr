@@ -321,12 +321,64 @@ fn a_sender_past_the_start_waits_for_room_in_the_queues_account() {
     );
     gate.store(true, Ordering::SeqCst);
     answered(&pool, 4).unwrap();
-    assert_eq!(pool.spawned(), 3);
     drop(pool);
     assert!(
         bank.open(0).try_take(6).unwrap().is_some(),
         "the pool gave back the 6 bytes its sender held"
     );
+}
+
+/// A sender past the start ends once it is idle and gives its memory back. Those it started with stay, and the next
+/// burst spawns another.
+#[test]
+fn an_idle_sender_past_the_start_ends_and_gives_its_memory_back() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let bank = MemoryBank::new(6);
+    let blocked = gate.clone();
+    let pool = Pool::made(8, move || Blocked(blocked.clone()), 2).charging(bank.open(0), 6);
+    let other = bank.open(0);
+    for burst in 0..2 {
+        gate.store(false, Ordering::SeqCst);
+        for b in 0..3u64 {
+            pool.submit(3 * burst + b, vec![()]);
+        }
+        assert_eq!(
+            (pool.spawned(), pool.senders_held()),
+            (3, 6),
+            "one more than it started with"
+        );
+        assert!(other.try_take(6).unwrap().is_none(), "its memory is not free");
+        gate.store(true, Ordering::SeqCst);
+        answered(&pool, 3).unwrap();
+        wait_until("the idle sender to end", WITHIN, || pool.senders_held() == 0);
+        assert_eq!(pool.spawned(), 2, "the two it started with");
+        assert!(other.try_take(6).unwrap().is_some(), "its memory is free");
+    }
+}
+
+/// Light, steady traffic goes to the sender the pool started with, so every extra sender of a burst ends, even while
+/// requests keep coming.
+#[test]
+fn steady_traffic_keeps_no_sender_it_does_not_need() {
+    const BETWEEN: Duration = Duration::from_millis(50);
+    let gate = Arc::new(AtomicBool::new(false));
+    let blocked = gate.clone();
+    let bank = MemoryBank::new(3);
+    let pool = Pool::made(8, move || Blocked(blocked.clone()), 1).charging(bank.open(0), 1);
+    for b in 0..4u64 {
+        pool.submit(b, vec![()]);
+    }
+    assert_eq!(pool.senders_held(), 3, "three more than it started with");
+    gate.store(true, Ordering::SeqCst);
+    answered(&pool, 4).unwrap();
+    let mut b = 4;
+    wait_until("the senders not needed to end", WITHIN, || {
+        pool.submit(b, vec![()]);
+        b += 1;
+        std::thread::sleep(BETWEEN);
+        pool.poll().unwrap();
+        pool.senders_held() == 0
+    });
 }
 
 #[test]

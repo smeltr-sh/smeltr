@@ -913,7 +913,7 @@ impl Transform {
             };
             (decoded, masks)
         });
-        let (mut decoded, masks) = match routed {
+        let (decoded, masks) = match routed {
             Ok(routed) => routed,
             Err(over) => {
                 return Ok(Some(self.abandon(lane, began, attempt.resume_from, over)));
@@ -964,11 +964,10 @@ impl Transform {
 
             // Every mask reaches `reclaim`, including the ones this attempt skips and the ones a refusal leaves behind:
             // `Column`'s `Drop` asserts against a column dropped still holding buffers.
-            let mut masks = masks.into_iter().peekable();
+            let mut masks = masks.into_iter();
             // Each record and source bytes destination it was written to, over every route of the batch: a record's bytes
             // go once.
             let mut delivered: FoldHashSet<(usize, DestId)> = FoldHashSet::default();
-            let kept = self.topology.kept_bytes(&lane.source.meta);
             let at_destinations = self.captures.as_ref().map_or_else(Vec::new, |c| c.at_destinations());
             self.capture_filters.retain(|(session, admission, _), _| {
                 at_destinations
@@ -1019,23 +1018,12 @@ impl Transform {
                     (Some(streams), Some(name)) if took_rows => streams.sender_fields(name, plan),
                     _ => Vec::new(),
                 };
-                // `place_unmatched` reads `decoded` after the last route, when there are rows it delivers.
-                let unmatched_read = bits::popcount(&taken) < rows
-                    && !self
-                        .topology
-                        .on_exception
-                        .answer(&ExceptionKind::Unmatched)
-                        .targets()
-                        .is_empty();
-                let last = masks.peek().is_none() && !unmatched_read;
                 let docs = buffer::catch_over_budget(|| {
                     run_and_encode(
                         plan,
                         Ingest {
                             meta: &lane.source.meta,
-                            decoded: &mut decoded,
-                            last,
-                            kept: &kept,
+                            decoded: &decoded,
                             now,
                             tally: tally.as_mut(),
                             senders: (!counted.is_empty()).then_some(Senders {

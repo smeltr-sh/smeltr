@@ -1471,9 +1471,14 @@ pub(crate) mod tests {
             let mut count = 0;
             for (at, key) in KEYS.iter().enumerate() {
                 if !rng.chance(5) {
+                    let mark = out.len();
                     variant::put_key(out, key);
+                    let value = out.len();
                     put(rng, (at + depth) % 7, depth, out);
-                    count += 1;
+                    match out[value] == variant::NULL {
+                        true => out.truncate(mark),
+                        false => count += 1,
+                    }
                 }
             }
             variant::end(out, open, count);

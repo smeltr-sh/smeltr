@@ -305,6 +305,10 @@ queues, so a source never stops a queue from draining.
   source. It lets them go if they would make it too large for its destination's
   account. A file destination refuses rows only upon intake, keeping only the
   source records of the refused rows.
+- A destination that sends many requests at once starts extra senders, and
+  each takes memory from the destination's account. An extra sender that
+  goes idle ends and gives its memory back. Requests use the destination's
+  initial senders before extra ones, so unneeded extra senders go idle.
 - Pacing keeps each queue to its share of its bank, so a busy destination
   takes what idle ones leave.
 - A delivery unit too large for its account goes in parts that fit. A record

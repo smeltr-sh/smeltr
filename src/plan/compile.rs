@@ -4816,8 +4816,9 @@ pub(crate) fn walk_slots(ir: &Ir, f: &mut impl FnMut(SlotId)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::batch::Batch;
+    use crate::core::batch::{Batch, SLOT_RAW};
     use crate::core::buffer::BufferPool;
+    use crate::core::column::{StrBuilder, VarType};
     use crate::core::ctx::Ctx;
     use crate::core::error::ErrorSink;
     use crate::plan::config::{FunctionConfig, PipelineConfig};
@@ -4850,6 +4851,70 @@ mod tests {
         let mut ctx = Ctx::new(pool, &mut errors);
         let out = crate::plan::output::run_to_json(plan, &mut batch, &mut ctx);
         (out.iter().map(|r| serde_json::from_slice(r).unwrap()).collect(), batch)
+    }
+
+    /// A value that does not fit the schema's type is null, and a null is no entry: the value an earlier parse gave
+    /// stays, and a later parse into the object finds no such key.
+    #[test]
+    fn a_value_that_does_not_fit_the_schema_is_no_entry() {
+        use crate::config_file::{SchemaDto, SchemaFieldDto};
+        let typed = |field: &str| SchemaFieldDto {
+            field: field.into(),
+            ty: "i64".into(),
+            ..Default::default()
+        };
+        let schema = crate::schema::read(&SchemaDto {
+            id: "s".into(),
+            fields: vec![typed("port"), typed("o.p")],
+            ..Default::default()
+        });
+        let schema = std::sync::Arc::new(schema.unwrap());
+        let run = |doc: &str, parses: &[(&str, &str)]| {
+            let text = |name: &str| DeclaredField {
+                name: name.into(),
+                ty: DataType::Str,
+                time_source: None,
+            };
+            let parse = |id: usize, input: &str, into: &str, declared| {
+                Step::Function(FunctionConfig::new(
+                    FunctionId::new(id as u32),
+                    FunctionKind::Parser {
+                        input: input.into(),
+                        into: into.into(),
+                        kind: ParserKind::Json { split_dots: false },
+                        declared,
+                    },
+                ))
+            };
+            let mut p = eval_pipeline(&[]);
+            p.body = vec![parse(0, "_raw", tree::ROOT, vec![text("m"), text("m2")])];
+            p.body
+                .extend((parses.iter().enumerate()).map(|(at, (input, into))| parse(at + 1, input, into, Vec::new())));
+            p.step_ids = (0..p.body.len()).map(|at| format!("json-{at}")).collect();
+            p.produces = vec![schema.clone()];
+            let plan = compile(&p, &SourceMeta::KAFKA).unwrap();
+            let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
+            let mut batch = Batch::new(&plan.slot_layout, 1, 0);
+            let mut raw = StrBuilder::new(&mut pool, VarType::Str, 1);
+            raw.push_grow(&mut pool, doc.as_bytes());
+            batch.put(SLOT_RAW, raw.finish(), &mut pool);
+            let out = crate::plan::output::run_to_json(&plan, &mut batch, &mut Ctx::new(&mut pool, &mut errors));
+            batch.reclaim(&mut pool);
+            serde_json::from_slice::<serde_json::Value>(&out[0]).unwrap()
+        };
+        let root = tree::ROOT;
+        let got = run(r#"{"port":443,"m":"{\"port\":\"\",\"b\":1}"}"#, &[("m", root)]);
+        assert_eq!((&got["port"], &got["b"]), (&443.into(), &1.into()), "{got}");
+        for (tail, want) in [
+            ("", serde_json::json!({"r": 2})),
+            (r#","q":7"#, serde_json::json!({"q": 7, "r": 2})),
+        ] {
+            let doc = format!(r#"{{"o":{{"p":""{tail}}},"m":"{{\"k\":1}}","m2":"{{\"r\":2}}"}}"#);
+            for parses in [&[("m2", "o")][..], &[("m", root), ("m2", "o")]] {
+                let got = run(&doc, parses);
+                assert_eq!(got["o"], want, "{parses:?} {got}");
+            }
+        }
     }
 
     /// A literal only the serializer reads stays one value for the batch. Read by anything else -- the very next

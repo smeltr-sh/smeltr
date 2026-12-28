@@ -26,6 +26,8 @@
 
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, StrBuilder, VarType};
+use crate::core::keys::Keys;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// The tag bytes.
@@ -307,6 +309,7 @@ impl<'a> Iterator for Entries<'a> {
         let after = &self.rest[4 + klen..];
         let n = len_of(after);
         let (value, rest) = after.split_at(n);
+        debug_assert!(value[0] != NULL, "a null inside an object is no entry");
         self.rest = rest;
         self.left -= 1;
         // SAFETY: as for the key.
@@ -459,6 +462,72 @@ pub(crate) fn dedupe(out: &mut Vec<u8>, open: Open) -> usize {
     count
 }
 
+/// An object being merged: its keys, each with its value's encoding. A merge moves a value's bytes and never decodes them.
+#[derive(Default)]
+pub(crate) struct Laid<'a> {
+    keys: Keys<Cow<'a, str>, Cow<'a, [u8]>>,
+}
+
+impl<'a> Laid<'a> {
+    /// Lays the keys of the object `over` on these. Where both have an object under one name, the two merge key by key.
+    /// Any other value replaces the one there.
+    pub(crate) fn spread(&mut self, over: Encoded<'a>) {
+        let Value::Object(entries) = read(over) else {
+            return;
+        };
+        let empty = self.keys.len() == 0;
+        for (key, value) in entries {
+            let at = if empty { None } else { self.keys.find(key) };
+            let Some((_, held)) = at.and_then(|at| self.keys.at_mut(at)) else {
+                self.keys.push(key.into(), value.bytes().into());
+                continue;
+            };
+            // SAFETY: each value here was an `Encoded`'s, or was written from them.
+            let beneath = unsafe { Encoded::unchecked(held) };
+            *held = match is_object(beneath) && is_object(value) {
+                true => {
+                    let mut out = Vec::new();
+                    lay(beneath, value, &mut out);
+                    out.into()
+                }
+                false => value.bytes().into(),
+            };
+        }
+    }
+
+    /// Moves `key` to the end with `value`, replacing what it had. `None` removes the key.
+    pub(crate) fn put(&mut self, key: Cow<'a, str>, value: Option<EncodedBuf>) {
+        if let Some(at) = self.keys.find(&key) {
+            self.keys.take(at);
+        }
+        if let Some(value) = value {
+            self.keys.push(key, value.0.into());
+        }
+    }
+
+    /// Writes the object to `out`, replacing its contents, empties this object, and returns how many keys it had.
+    pub(crate) fn write(&mut self, out: &mut Vec<u8>) -> usize {
+        out.clear();
+        let open = begin_object(out);
+        for (key, value) in self.keys.iter() {
+            put_key(out, key);
+            out.extend_from_slice(value);
+        }
+        let count = self.keys.len();
+        end(out, open, count);
+        self.keys.clear();
+        count
+    }
+}
+
+/// Write to `out` the object `over` laid over the object `beneath` (`Laid::spread`).
+pub(crate) fn lay(beneath: Encoded, over: Encoded, out: &mut Vec<u8>) {
+    let mut laid = Laid::default();
+    laid.spread(beneath);
+    laid.spread(over);
+    laid.write(out);
+}
+
 /// Close a container `begin_*` opened, with `count` elements or entries written since.
 pub fn end(out: &mut [u8], open: Open, count: usize) {
     let body = out.len() - open.0 - 4;
@@ -514,6 +583,39 @@ mod tests {
         assert!(matches!(read(items[0]), Value::Str("x")));
         assert!(matches!(read(items[1]), Value::Null));
         assert!(matches!(read(items[2]), Value::F64(f) if f == 1.5));
+    }
+
+    /// Above 32 keys, where a map finds them, a merge gives the same result as below that, including when keys are taken
+    /// out.
+    #[test]
+    fn a_merge_of_many_keys_keeps_their_order() {
+        let object = |keys: &[(usize, i64)]| {
+            let mut out = Vec::new();
+            let open = begin_object(&mut out);
+            for (key, value) in keys {
+                put_key(&mut out, &format!("k{key}"));
+                put_i64(&mut out, *value);
+            }
+            end(&mut out, open, keys.len());
+            out
+        };
+        for keys in [4, 31, 32, 33, 70] {
+            let beneath = object(&(0..keys).map(|k| (k, 0)).collect::<Vec<_>>());
+            let over = object(&(1..=keys).map(|k| (k, 1)).collect::<Vec<_>>());
+            let (mut laid, mut out) = (Laid::default(), Vec::new());
+            // The second time round it starts from what `write` left.
+            for _ in 0..2 {
+                laid.spread(Encoded::check(&beneath));
+                laid.put("k2".into(), None);
+                laid.put("k0".into(), Some(Encoded::check(&[TRUE]).into()));
+                laid.put("k0".into(), None);
+                laid.spread(Encoded::check(&over));
+                let mut want: Vec<(usize, i64)> = (1..keys).filter(|k| *k != 2).map(|k| (k, 1)).collect();
+                want.extend([(2, 1), (keys, 1)]);
+                assert_eq!(laid.write(&mut out), want.len());
+                assert_eq!(out, object(&want), "{keys} keys");
+            }
+        }
     }
 
     #[test]
