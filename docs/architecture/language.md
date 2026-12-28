@@ -256,10 +256,15 @@ a read inside it that no write there comes before reads null, which compiles
 with a warning. A declaration inside the construct states that type instead,
 once, and the construct's other writes keep it; a declaration there of a name
 bound outside is a compile error, and `let` binds the body's own names. Where
-the record may hold a key of the name, a record no write runs on keeps the key,
-converted: the name is declared before the construct as `name: type = name`.
-But a name whose writes there name no field, such as `o[k] = v` or
-`o = json(s)`, is not converted, so such a record keeps its value as it arrived.
+the record may hold a key of the name, a record no write runs on keeps the
+key's value as it arrived. The name is then a variant, inside the construct and
+after it, and `x: i64 = x;` after the construct types it. Where every path
+through the construct writes the name, as an `if` and its `else` or a `try` and
+its `catch` do, no record keeps an old value, and the name has the type its
+writes blend to. But a declaration inside the construct, `if (c) x: i64 = 1;`,
+converts the value on the records no write runs on too. An object written
+there, `if (c) o = {a: 1};`, is open, so a record no write runs on keeps the
+object's other keys.
 
 A parse function that cannot read its text is an exception, as a declared field
 that refuses is.
@@ -308,20 +313,20 @@ of the parse, converted to its type, and a key no field claims goes to the
 unclaimed fields. `x = f(…)` makes `x` the object the parse gives, and binds a
 name nothing binds; `x: T = f(…)` binds it afresh at `T`.
 
-A field a parse writes and nothing types takes the type the schemas the
-pipeline produces give it, where they name it, agree, and give a type a parse
-can read from text (`str`, `i64`, `f64`, `bool` or `datetime`). Otherwise a CSV
-header is `str`, and a grok capture takes its pattern's type: `INT` and
-`POSINT` give `i64`, `NUMBER` and `BASE10NUM` give `f64`, and `HTTPDATE`,
-`SYSLOGTIMESTAMP` and `TIMESTAMP_ISO8601` give a `datetime`, read as the
-pattern writes it. A pattern's `datetime` keeps its format where the schemas
-also say `datetime`. Any other capture is `str`, and so is one that two of a
-step's patterns type differently. A `json`, `kv`, `cef` or `xml` parse finds
-its keys only on the record, so it converts each key the schemas type as it
-lays it into the unclaimed fields: a value that does not convert becomes null
-and raises an exception on its record. A key no schema types keeps what it
-arrived as. Every such key stays a variant to the steps after the parse, so a
-step that reads one by name declares it.
+A field a parse writes, where nothing types it or it is a variant, takes the
+type the schemas the pipeline produces give it, where they name it, agree, and
+give a type a parse can read from text (`str`, `i64`, `f64`, `bool` or
+`datetime`). Otherwise a CSV header is `str`, and a grok capture takes its
+pattern's type: `INT` and `POSINT` give `i64`, `NUMBER` and `BASE10NUM` give
+`f64`, and `HTTPDATE`, `SYSLOGTIMESTAMP` and `TIMESTAMP_ISO8601` give a
+`datetime`, read as the pattern writes it. A pattern's `datetime` keeps its
+format where the schemas also say `datetime`. Any other capture is `str`, and
+so is one that two of a step's patterns type differently. A `json`, `kv`, `cef`
+or `xml` parse finds its keys only on the record, so it converts each key the
+schemas type as it lays it into the unclaimed fields: a value that does not
+convert becomes null and raises an exception on its record. A key no schema
+types keeps what it arrived as. Every such key stays a variant to the steps
+after the parse, so a step that reads one by name declares it.
 
 `grok`'s built-in patterns include whole lines, a syslog line or a web access
 log line, and each of those names its own fields as the Elastic Common Schema

@@ -43,6 +43,10 @@
             "prs": [2103]
           },
           {
+            "text": "In each `if`, loop or step with a filter that is the first to write a field, state the field's type: `n: i64 = 5;`. Without it, the pipeline may not compile, its destination may not open, or the field may arrive as text, because records that skip the write now keep a value of any type.",
+            "prs": [2209]
+          },
+          {
             "text": "Check that everything that reads what Smeltr writes accepts the new default compression. This changes only destinations that set no `compression`. Kafka now uses zstd, and so do Parquet files in S3, GCS, Azure Blob and SFTP. Elasticsearch, Splunk HEC and OTLP now use gzip. To go back, set `compression` after the upgrade: `gzip` for the Parquet files, `none` for the others.",
             "prs": [1672]
           },

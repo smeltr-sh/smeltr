@@ -88,16 +88,21 @@ impl<'de> serde::de::Visitor<'de> for OnceEach {
 fn run(code: &str, input: &[&str]) -> Result<Vec<(Value, String)>, String> {
     let mut p = pipeline(vec![harness::code(0, code.trim())]);
     let codes = LookupSource::Inline {
-        headers: vec!["code".into(), "message".into()],
-        rows: vec![vec!["200".into(), "ok".into()], vec!["404".into(), "not found".into()]],
+        headers: vec!["code".into(), "message".into(), "level".into()],
+        rows: vec![
+            vec!["200".into(), "ok".into(), "1".into()],
+            vec!["404".into(), "not found".into(), "4".into()],
+        ],
     };
     let codes = LookupTable {
         source: codes,
-        fields: vec![DeclaredField {
-            name: "message".into(),
-            ty: DataType::Str,
-            time_source: None,
-        }],
+        fields: [("message", DataType::Str), ("level", DataType::I64)]
+            .map(|(name, ty)| DeclaredField {
+                name: name.into(),
+                ty,
+                time_source: None,
+            })
+            .to_vec(),
     };
     p.lookup_tables.insert("codes".into(), Ok(codes));
     let plan =
@@ -494,7 +499,49 @@ cases! {
         [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"b": 2}"#, None)]);
     a_guarded_first_write_keeps_the_records_key: "f: bool; Object.assign($, json(_raw)) if (f) { a.b = 5; }",
         [r#"{"f": true, "a": {"b": "1"}}"#, r#"{"f": false, "a": {"b": "1"}}"#, r#"{"f": false, "a": {"b": "x"}}"#],
-        Rows(&[(r#"{"f": true, "a": {"b": 5}}"#, None), (r#"{"f": false, "a": {"b": 1}}"#, None), (r#"{"f": false}"#, Some(r#""x", which could not convert to i64 in a.b"#))]);
+        Rows(&[(r#"{"f": true, "a": {"b": 5}}"#, None), (r#"{"f": false, "a": {"b": "1"}}"#, None), (r#"{"f": false, "a": {"b": "x"}}"#, None)]);
+    a_field_written_in_an_if_is_a_variant_until_it_is_typed:
+        "f: bool; Object.assign($, json(_raw)); if (f) { n = 5; } n: i64 = n; m = n + 1; delete(f);",
+        [r#"{"f": true, "n": "x"}"#, r#"{"f": false, "n": "007"}"#, r#"{"f": false, "n": "x"}"#],
+        Rows(&[(r#"{"n": 5, "m": 6}"#, None), (r#"{"n": 7, "m": 8}"#, None), ("{}", Some(r#""x", which could not convert to i64 in n"#))]);
+    a_field_written_in_an_if_is_refused_where_a_type_is_needed:
+        "f: bool; Object.assign($, json(_raw)); if (f) { n = 5; } m = n + 1;",
+        [r#"{"f": true}"#], Error(&["`n` is a variant"]);
+    a_field_keeps_a_value_of_any_type_on_the_rows_no_write_runs_on:
+        "f: bool; ks: array<i64>; Object.assign($, json(_raw)); if (f) { a = 5; b = \"x\"; c = [1]; d = {n: null}; } for (let k of ks) { e = k; } delete(f, ks);",
+        [
+            r#"{"f": false, "ks": [], "a": 1.5, "b": {"q": 1}, "c": ["x"], "d": {"n": 1, "z": 2}, "e": "007"}"#,
+            r#"{"f": true, "ks": [1, 2], "a": 1.5, "b": {"q": 1}, "c": ["x"], "d": {"n": 1, "z": 2}, "e": "007"}"#
+        ],
+        Rows(&[
+            (r#"{"a": 1.5, "b": {"q": 1}, "c": ["x"], "d": {"n": 1, "z": 2}, "e": "007"}"#, None),
+            (r#"{"a": 5, "b": "x", "c": [1], "e": 2}"#, None),
+        ]);
+    a_field_every_branch_writes_has_the_type_of_the_writes:
+        "f: bool; g: bool; s: str; Object.assign($, json(_raw)); if (f) { n = 1; } else if (g) { n = 2; } else { n = 3; } try { t = parseInt(s); } catch { t = 0; } switch (n) { case 1: w = 1; break; default: w = 2; } if (f) { o = {a: 1}; } else { o = {a: 2}; } m = n + t + w + o.a; delete(f, g, s);",
+        [r#"{"f": true, "s": "5", "n": 9, "o": {"z": 1}}"#, r#"{"g": true, "s": "x"}"#, r#"{"s": "7", "w": 9}"#],
+        Rows(&[
+            (r#"{"n": 1, "t": 5, "w": 1, "o": {"a": 1}, "m": 8}"#, None),
+            (r#"{"n": 2, "t": 0, "w": 2, "o": {"a": 2}, "m": 6}"#, None),
+            (r#"{"n": 3, "t": 7, "w": 2, "o": {"a": 2}, "m": 14}"#, None),
+        ]);
+    a_field_some_path_leaves_keeps_its_value_there:
+        "f: bool; g: bool; s: str; xs: array<i64>; Object.assign($, json(_raw)); if (f) { a = 1; } else if (g) { a = 2; } for (let x of xs) { if (x > 1) { b = 1; } else { b = 2; } } try { c = parseInt(s); } catch { d = 0; } delete(f, g, s, xs);",
+        [r#"{"s": "x", "xs": [], "a": "07", "b": "07", "c": "07", "d": "07"}"#, r#"{"f": true, "s": "5", "xs": [2], "a": "07", "b": "07", "c": "07", "d": "07"}"#],
+        Rows(&[
+            (r#"{"a": "07", "b": "07", "c": "07", "d": 0}"#, None),
+            (r#"{"a": 1, "b": 1, "c": 5, "d": "07"}"#, None),
+        ]);
+    a_merge_in_every_branch_keeps_a_value_it_has_none_for:
+        "f: bool; s: str; Object.assign($, json(_raw)); if (f) { Object.assign($, {n: s as i64}); } else { Object.assign($, {n: 2}); } delete(f, s);",
+        [r#"{"f": true, "n": "07"}"#, r#"{"f": true, "s": "5", "n": "07"}"#, r#"{"f": false, "n": "07"}"#],
+        Rows(&[(r#"{"n": "07"}"#, None), (r#"{"n": 5}"#, None), (r#"{"n": 2}"#, None)]);
+    a_parse_and_a_lookup_give_a_variant_field_the_type_they_find:
+        "s: str; Object.assign($, json(_raw)); x: variant = null; y: variant = null; z: variant = null; Object.assign($, grok(s, [\"%{INT:x}\"])); Object.assign($, lookup(\"codes\", s, {column: \"code\", fields: {y: \"level\", z: \"code\"}})); delete(s);",
+        [r#"{"s": "404"}"#], Rows(&[(r#"{"x": 404, "y": 4, "z": "404"}"#, None)]);
+    a_type_stated_in_an_if_converts_the_rows_it_skips:
+        "f: bool; Object.assign($, json(_raw)); if (f) { n: i64 = 5; } m = n + 1; delete(f);",
+        [r#"{"f": false, "n": "7"}"#], Rows(&[(r#"{"n": 7, "m": 8}"#, None)]);
     a_copy_of_a_local_before_a_guarded_write_of_a_new_key_lacks_it:
         "g: bool; Object.assign($, json(_raw)); let o = {b: 1}; if (g) { y = o; o.c = 2; w = o.c; }",
         [r#"{"g": true}"#, r#"{"g": false}"#],
@@ -535,6 +582,21 @@ cases! {
             r#"{"f": true, "s": "{\"a\": 1}", "o": 7}"#
         ],
         Rows(&[(r#"{"o": 7}"#, None), (r#"{"o": "text"}"#, None), (r#"{"o": {"a": 1}}"#, None)]);
+    an_object_write_keeps_the_other_keys_on_the_rows_it_skips:
+        "f: bool; ks: array<str>; Object.assign($, json(_raw)); if (f) { o = {a: 5}; p.in = {a: 5}; e = {}; } for (let x of ks) { q = {a: x}; } delete(f, ks);",
+        [
+            r#"{"f": false, "ks": [], "o": {"z": 1}, "p": {"in": {"z": 1}, "y": 2}, "e": {"z": 1}, "q": {"z": 1}}"#,
+            r#"{"f": true, "ks": ["b"], "o": {"z": 1}, "p": {"in": {"z": 1}, "y": 2}, "e": {"z": 1}, "q": {"z": 1}}"#,
+            r#"{"f": false, "ks": [], "o": 7, "p": {"in": "text"}, "e": [1], "q": 1.5}"#
+        ],
+        Rows(&[
+            (r#"{"o": {"z": 1}, "p": {"in": {"z": 1}, "y": 2}, "e": {"z": 1}, "q": {"z": 1}}"#, None),
+            (r#"{"o": {"a": 5}, "p": {"in": {"a": 5}, "y": 2}, "q": {"a": "b"}}"#, None),
+            (r#"{"o": 7, "p": {"in": "text"}, "e": [1], "q": 1.5}"#, None),
+        ]);
+    an_object_written_in_an_if_is_open_after_it:
+        "f: bool; Object.assign($, json(_raw)); if (f) { o = {a: 5}; } r: {a: i64} = o;",
+        [r#"{"f": false, "o": {"a": 1, "z": 1}}"#], Error(&["`o` is {a: variant, ...}, not {a: i64}"]);
     a_keyed_write_to_a_deleted_name_starts_with_no_keys:
         "Object.assign($, json(_raw)) let k: str = $.k; let l = {a: 1}; delete(l); l[k] = 1; r = l; delete(o); o[k] = 9;",
         [r#"{"k": "x", "l": {"z": 1}, "o": {"z": 1}}"#],
@@ -952,7 +1014,7 @@ cases! {
         Rows(&[(r#"{"f": true, "x": "s", "o": 1}"#, None), (r#"{"f": false, "x": "s", "o": "s"}"#, None)]);
     a_guarded_parse_into_a_name_keeps_a_skipped_rows_key: r#"Object.assign($, json(_raw)) f: bool = $.f; s: str = $.s; x: {...} = $.x; if (f) { Object.assign(x, grok(s, ["%{INT:n}"])) }"#,
         [r#"{"f": false, "s": "5", "x": {"n": "4"}}"#, r#"{"f": true, "s": "5", "x": {"n": "4"}}"#],
-        Rows(&[(r#"{"f": false, "s": "5", "x": {"n": 4}}"#, None), (r#"{"f": true, "s": "5", "x": {"n": 5}}"#, None)]);
+        Rows(&[(r#"{"f": false, "s": "5", "x": {"n": "4"}}"#, None), (r#"{"f": true, "s": "5", "x": {"n": 5}}"#, None)]);
     object_assign_lays_a_variant_over_what_its_target_holds: r#"Object.assign($, json(_raw)) f: bool = $.f; o = {a: {b: 1}, n: 1}; if (f) { Object.assign(o, v) }"#,
         [r#"{"f": true, "v": {"a": {"c": 2}, "n": 7, "z": 3}}"#, r#"{"f": false, "v": {"n": 7}}"#],
         Rows(&[
@@ -1217,9 +1279,9 @@ fn a_merge_writes_a_field_as_an_assignment_does() {
     let rows = [r#"{"s": "5", "n": "7"}"#, r#"{"n": "7"}"#, r#"{"n": "old"}"#, "{}"];
     let old = r#""old", which could not convert to i64 in n"#;
     for write in [
-        "v = s as i64; if (v != null) { n = v; }",
+        "v = s as i64; if (v != null) { n = v; } n: i64 = n;",
         "Object.assign($, {n: s as i64});",
-        "if (s != null) { Object.assign($, {n: s as i64}); }",
+        "if (s != null) { Object.assign($, {n: s as i64}); } n: i64 = n;",
         "$ = {...$, ...{n: s as i64}};",
         "o: {n: i64} = {n: s as i64}; Object.assign($, o);",
     ] {
@@ -1291,7 +1353,7 @@ fn a_merge_into_the_record_reaches_its_destination() {
         "Object.assign($, {__destination: {topic: t}});",
         "Object.assign($, {__destination: {topic: t}, ...v});",
         "Object.assign($, {__destination: {topic: t}}, v);",
-        "o = {__destination: {topic: t}}; Object.assign($, o);",
+        "o: {__destination: {topic: str}} = {__destination: {topic: t}}; Object.assign($, o);",
     ];
     for (place, merge) in ["#", "if (f) { # }", "try { # } catch { }"]
         .iter()
@@ -1315,6 +1377,16 @@ fn a_merge_into_the_record_reaches_its_destination() {
     }
 }
 
+/// A destination's topic is text, so it takes no field that is a variant.
+#[test]
+fn a_topic_refuses_a_field_first_written_in_an_if() {
+    case(
+        "f: bool; t: str; Object.assign($, json(_raw)); __destination = {topic: \"z\"}; if (f) { o = {__destination: {topic: t}}; Object.assign($, o); }",
+        &[],
+        Error(&["`topic` is str, and this merges variant into it"]),
+    );
+}
+
 /// The topic `code` sends each of `input` to, as its destination reads it.
 fn topics(code: &str, input: &[&str]) -> Vec<Option<&'static str>> {
     let plan = compile(&pipeline(vec![harness::code(0, code)]), &SourceMeta::KAFKA)
@@ -1327,7 +1399,14 @@ fn topics(code: &str, input: &[&str]) -> Vec<Option<&'static str>> {
     run_to_json_marked(&plan, &Default::default(), &mut batch, &mut ctx, false, None);
     let topics = (0..input.len()).map(|row| {
         let slot = slot.filter(|slot| batch.peek(*slot).is_valid(row))?;
-        let topic = batch.peek(slot).var().expect("a topic is text").get(row);
+        let column = batch.peek(slot);
+        let topic = match column.variant() {
+            Ok(values) => match smeltr::core::variant::read(values.get(row)) {
+                smeltr::core::variant::Value::Str(text) => text.as_bytes(),
+                other => panic!("a topic is text, not {other:?}"),
+            },
+            Err(_) => column.var().expect("a topic is text").get(row),
+        };
         ["a", "z", "data"].into_iter().find(|t| t.as_bytes() == topic)
     });
     let topics = topics.collect();
