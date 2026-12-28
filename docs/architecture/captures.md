@@ -48,6 +48,14 @@ a connection unread. It takes no filter, since there is no record yet to read.
 A worker running the receiver taps it; one that is not listens on its address
 itself, answers nothing, and is refused a port a receiver there holds.
 
+A blocked receiver whose senders stream over TCP reads on while a capture of it
+as sent can still take records, and keeps what it reads until the block clears.
+What it keeps is charged to the source's memory account. The cost falls on
+senders that wait for no acknowledgement. The worker then has the only copy, so
+it is lost if, before the block clears, a deployment replaces the receiver, the
+worker stops, or the source [gives back its
+memory](runtime-stages.md#giving-memory-back).
+
 A worker fills its buffer only while the leader still wants the capture from
 it. A credential lent for a capture stays only while the capture is wanted from
 that worker or the worker's answer to it is still owed.
