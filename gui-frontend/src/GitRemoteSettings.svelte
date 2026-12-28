@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
   import { Busy } from './busy.svelte';
-  import Button, { BUSY, INCOMPLETE, SAVE_FIRST, UNCHANGED } from './Button.svelte';
+  import Button, { BUSY, INCOMPLETE, SAVE_FIRST } from './Button.svelte';
   import { ask } from './Confirm.svelte';
   import { Baseline } from './baseline.svelte';
   import InlineError from './InlineError.svelte';
@@ -19,6 +19,7 @@
   } from './api';
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';
+  import InlineSaveBar from './InlineSaveBar.svelte';
   import Field from './Field.svelte';
   import UnitInput from './UnitInput.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
@@ -202,8 +203,8 @@
       </div>
     {/if}
 
-    <div class="buttons">
-      {#if settings.url}
+    {#if settings.url}
+      <div class="buttons">
         <Button type="button" onclick={disconnect} disabled={busy.on ? BUSY : ''}>Disconnect</Button
         >
         <Button
@@ -211,13 +212,14 @@
           onclick={syncNow}
           disabled={busy.on ? BUSY : form.isDirty ? SAVE_FIRST : ''}>Sync now</Button
         >
-      {/if}
-      <Button
-        class="primary"
-        type="submit"
-        disabled={busy.on ? BUSY : !form.isDirty ? UNCHANGED : held}>Save</Button
-      >
-    </div>
+      </div>
+    {/if}
+    <InlineSaveBar
+      dirty={form.isDirty}
+      label="Save"
+      disabled={busy.on ? BUSY : held}
+      ondiscard={() => form.discard()}
+    />
   </Panel>
 {/if}
 

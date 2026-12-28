@@ -26,6 +26,7 @@
   import InlineError from './InlineError.svelte';
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';
+  import Setting from './Setting.svelte';
   import { ask } from './Confirm.svelte';
   import { errorText, getEncryptionKey, regenerateEncryptionKey } from './api';
 
@@ -77,34 +78,27 @@
     <p class="critical" role="alert">{keyProblem(key)}</p>
   {/if}
 
-  <div class="setting">
-    <div>
-      <h3>
-        Key
-        <Help label="Key"
-          >Encrypts every stored secret, the Git remote token, the single sign-on client secret and
-          the AI agents API key. Keep a backup: without it, a restored leader cannot open them.</Help
-        >
-      </h3>
-    </div>
-    <div class="fields">
-      {#if key.state === 'missing'}
-        <span class="bad">missing</span>
-      {:else if key.state === 'mismatched'}
-        <span><code>{key.keyId}</code> <span class="bad">does not match</span></span>
-      {:else if key.keyId}
-        <code>{key.keyId}</code>
-      {/if}
-      <code class="dim">{key.path}</code>
-    </div>
-  </div>
+  <Setting>
+    {#snippet name()}
+      Key
+      <Help label="Key"
+        >Encrypts every stored secret, the Git remote token, the single sign-on client secret and
+        the AI agents API key. Keep a backup: without it, a restored leader cannot open them.</Help
+      >
+    {/snippet}
+    {#if key.state === 'missing'}
+      <span class="bad">missing</span>
+    {:else if key.state === 'mismatched'}
+      <span><code>{key.keyId}</code> <span class="bad">does not match</span></span>
+    {:else if key.keyId}
+      <code>{key.keyId}</code>
+    {/if}
+    <code class="dim">{key.path}</code>
+  </Setting>
 
   {#if !broken && key.unopenable.length > 0}
-    <div class="setting">
-      <div>
-        <h3>To enter again</h3>
-      </div>
-      <ul class="fields">
+    <Setting name="To enter again">
+      <ul>
         {#each key.unopenable as item (`${item.kind}|${item.name}`)}
           {@const place =
             item.kind === 'certificate'
@@ -115,7 +109,7 @@
           <li><code>{item.label}</code> <a href={place.href}>{place.label}</a></li>
         {/each}
       </ul>
-    </div>
+    </Setting>
   {/if}
 
   <InlineError message={error} />
@@ -130,25 +124,7 @@
 </Panel>
 
 <style>
-  .setting {
-    display: grid;
-    grid-template-columns: minmax(10rem, 1fr) minmax(13rem, 1.3fr);
-    gap: 1.6rem;
-    padding-bottom: 0.9rem;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .setting:last-of-type {
-    border-bottom: 0;
-  }
-
-  h3 {
-    font-size: var(--text-body);
-    font-weight: 600;
-    margin: 0 0 0.25rem;
-  }
-
-  .fields {
+  ul {
     display: grid;
     gap: 0.5rem;
     margin: 0;
@@ -168,12 +144,5 @@
   .buttons {
     display: flex;
     justify-content: flex-end;
-  }
-
-  @media (max-width: 720px) {
-    .setting {
-      grid-template-columns: 1fr;
-      gap: 0.8rem;
-    }
   }
 </style>

@@ -1029,7 +1029,7 @@ test('an administrator lists the sites agents may read', async ({ admin, api, le
       await site.last().fill(name);
     }
     await save.click();
-    await expect(save).toBeDisabled();
+    await expect(save).toBeHidden();
     await expect(site.first()).toHaveValue('docs.example.com');
     expect((await api.get('/api/settings/agent')).settings.sites).toEqual([
       'docs.example.com',

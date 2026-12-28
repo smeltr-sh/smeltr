@@ -52,12 +52,16 @@ function tick(box: HTMLInputElement) {
   flushSync();
 }
 
-/** The Save button of the panel titled `title`. */
-function save(title: string): HTMLButtonElement {
+/** The Save button of the panel titled `title`, while it shows one. */
+function save(title: string) {
+  return button(title, 'Save');
+}
+
+function button(title: string, name: string): HTMLButtonElement | undefined {
   const panel = [...target.querySelectorAll('form, section')].find((p) =>
     p.textContent?.includes(title),
   )!;
-  return [...panel.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Save')!;
+  return [...panel.querySelectorAll('button')].find((b) => b.textContent?.trim() === name);
 }
 
 const hostField = () => input('input[placeholder="smtp.example.com"]');
@@ -103,20 +107,35 @@ describe('saving one of the alerts forms', () => {
   it('keeps what is ticked and not yet saved when the mail server is saved', async () => {
     tick(tickBox());
     type(hostField(), 'mail.example.com');
-    save('Mail server').click();
+    save('Mail server')?.click();
     await vi.waitFor(() => expect(stored.mail?.host).toBe('mail.example.com'));
-    await vi.waitFor(() => expect(save('Mail server').disabled).toBe(true));
+    await vi.waitFor(() => expect(save('Mail server')).toBeUndefined());
     expect(tickBox().checked).toBe(true);
-    expect(save('What each channel gets').disabled).toBe(false);
+    expect(save('What each channel gets')?.disabled).toBe(false);
   });
 
   it('keeps the mail server as typed and not yet saved when the ticks are saved', async () => {
     type(hostField(), 'mail.example.com');
     tick(tickBox());
-    save('What each channel gets').click();
+    save('What each channel gets')?.click();
     await vi.waitFor(() => expect(stored.channels[0]?.conditions).toEqual(['workerSilent']));
-    await vi.waitFor(() => expect(save('What each channel gets').disabled).toBe(true));
+    await vi.waitFor(() => expect(save('What each channel gets')).toBeUndefined());
     expect(hostField().value).toBe('mail.example.com');
-    expect(save('Mail server').disabled).toBe(false);
+    expect(save('Mail server')?.disabled).toBe(false);
+  });
+
+  it('puts back what is saved when a change is discarded', async () => {
+    expect(save('Mail server')).toBeUndefined();
+    type(hostField(), 'mail.example.com');
+    tick(tickBox());
+    button('Mail server', 'Discard')?.click();
+    flushSync();
+    expect(hostField().value).toBe('smtp.example.com');
+    expect(save('Mail server')).toBeUndefined();
+    expect(tickBox().checked).toBe(true);
+    button('What each channel gets', 'Discard')?.click();
+    flushSync();
+    expect(tickBox().checked).toBe(false);
+    expect(save('What each channel gets')).toBeUndefined();
   });
 });

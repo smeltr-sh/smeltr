@@ -1,6 +1,7 @@
 <!--
-  Discard and Save at the foot of a short settings panel, shown only while it holds a change. The panel is the form:
-  Save submits it. A form long enough to scroll its Save away takes `SaveBar.svelte` instead.
+  Discard and Save at the foot of a settings panel, shown only while it holds a change. The panel is the form: Save
+  submits it. A page that edits the config takes `SaveBar.svelte` instead, which shows the branch and group that its
+  Save writes to.
 -->
 <script lang="ts">
   import Button from './Button.svelte';
