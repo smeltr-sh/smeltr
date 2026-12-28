@@ -1737,7 +1737,7 @@ impl Compiler<'_> {
     /// Evaluate a `for`'s iterable into a temp slot; it must be statically `Array(_)`. `None` means an error was
     /// recorded.
     fn resolve_array_iterable(&mut self, iterable: &Expr, here: Here) -> Option<(SlotId, DataType)> {
-        let Here { guard, id } = here;
+        let Here { id, .. } = here;
         let iterable_ir = self.expr_ast(iterable, id)?;
         if let Err(mut e) = refuse_variant(&iterable_ir, iterable, &self.syms) {
             e.function = Some(id);
@@ -1757,13 +1757,7 @@ impl Compiler<'_> {
             return None;
         };
         let array_slot = self.syms.temp(iterable_ir.ty.clone(), Origin::Temp);
-        self.emit_under(
-            guard,
-            Op::Eval { ir: iterable_ir },
-            array_slot,
-            DataType::Array(element_ty.clone()),
-            id,
-        );
+        self.computed(iterable_ir, array_slot, here);
         Some((array_slot, *element_ty))
     }
 
@@ -4447,8 +4441,7 @@ impl Compiler<'_> {
         };
         // Named for the accumulator, as the general loop's write is, so what its value notes names it.
         let value = self.syms.alloc(target.to_string(), ir.ty.clone(), Origin::Function(id));
-        let value_ty = ir.ty.clone();
-        self.emit_under(guard, Op::Eval { ir }, value, value_ty, id);
+        self.computed(ir, value, here);
         // A copy: a row that leaves the region later clears its mask.
         let ran = guard.map(|g| {
             let ran = self.syms.temp(DataType::Bool, Origin::Temp);
@@ -4602,9 +4595,7 @@ impl Compiler<'_> {
             // Run once a row into one slot both branches read, so a row it fails on counts once. Under `outer`, so what
             // it notes on a row outside it is not the row's.
             let slot = self.syms.temp(DataType::Bool, Origin::Temp);
-            let span = cond.span;
-            self.emit_under(outer, Op::Eval { ir: cond }, slot, DataType::Bool, f);
-            cond = Ir::new(DataType::Bool, span, IrKind::Field(slot));
+            cond = self.computed(cond, slot, Here { guard: outer, id: f });
         }
         // Each arm starts from what the `if` declared ahead and is not written yet, as the rows it takes do. After the
         // `if`, a name some arm wrote holds a value on some rows.
