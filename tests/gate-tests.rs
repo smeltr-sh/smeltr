@@ -5975,7 +5975,6 @@ fn a_leader_that_stops_writes_the_statistics_it_holds() {
     worker.beat["threads"][0]["metrics"] = serde_json::json!([
         { "metric": "smeltr_rows_polled_total", "labels": [["source", "events"]], "value": { "kind": "counter", "value": 5 } },
     ]);
-    // The first sets off the minute's write, which leaves the open bucket in memory. The rest wait for the next write.
     for _ in 0..3 {
         assert_eq!(worker.heartbeat(&leader), 200);
     }
@@ -6115,10 +6114,16 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
         }],
         "unmatched": [{ "source": "events", "rows": 7, "keys": [{ "key": "audit", "rows": 7 }] }],
     });
-    assert_eq!(reporting_worker(&on.leader, &on.op, streams).heartbeat(&on.leader), 200);
-    // While the leader reads a new deployment, it answers with the warnings of the one before.
+    let worker = reporting_worker(&on.leader, &on.op, streams);
+    assert_eq!(worker.heartbeat(&on.leader), 200);
+    // The warning is read from what the leader writes once a minute. While the leader reads a new deployment, it answers
+    // with the warnings of the one before.
     let warnings = || on.call("GET", "/api/warnings", None).to_string();
-    eventually("the warning", || warnings().contains("streamUnrouted"));
+    crate::harness::wait_until("the warning", std::time::Duration::from_secs(90), || {
+        warnings().contains("streamUnrouted")
+    });
+    // The leader shows the worker as silent after the wait. Another heartbeat makes the examples show it running.
+    assert_eq!(worker.heartbeat(&on.leader), 200);
     for name in [
         "GET /api/areas/{area}/sources/{id}/chart",
         "GET /api/areas/{area}/sources/{id}/senders/chart",

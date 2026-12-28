@@ -15,7 +15,7 @@
 use crate::core::time::millis;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{BUCKET, DAY_MS, NEIGHBORHOOD, Rows, USUAL_DAYS, USUAL_MIN_DAYS, Warned, Width, quantile};
+use super::{BUCKET, DAY_MS, NEIGHBORHOOD, Rows, USUAL_DAYS, USUAL_MIN_DAYS, Warned, Width, median};
 
 /// How many weeks the kinds are learned from, each held out in turn, and so how many a grouping must predict.
 pub(super) const WEEKS: i64 = 4;
@@ -95,8 +95,7 @@ fn quietest_hour(rows: &Rows, warned: &Warned, midnight: i64) -> i64 {
                     (missing == 0 && !warned.span_during(to, HOUR_MS)).then_some(rows)
                 })
                 .collect();
-            sums.sort_by(f64::total_cmp);
-            (!sums.is_empty()).then(|| (hour, quantile(&sums, 0.5)))
+            Some((hour, median(&mut sums)?))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map_or(0, |(hour, _)| hour)
@@ -201,8 +200,7 @@ fn medians(days: &[&Day], mine: impl Fn(&Day) -> bool) -> Vec<Option<f64>> {
     (0..24)
         .map(|h| {
             let mut at: Vec<f64> = mine.iter().map(|d| d.hours[h]).collect();
-            at.sort_by(f64::total_cmp);
-            (!at.is_empty()).then(|| quantile(&at, 0.5))
+            median(&mut at)
         })
         .collect()
 }
@@ -266,8 +264,7 @@ impl Weekly {
                 sums.extend((at - across..=at + across).filter_map(|near| window_at(day, near)));
                 found += usize::from(sums.len() > had);
             }
-            sums.sort_by(f64::total_cmp);
-            (found >= USUAL_MIN_DAYS).then(|| quantile(&sums, 0.5))
+            median(&mut sums).filter(|_| found >= USUAL_MIN_DAYS)
         };
         let usual = (0..7)
             .map(|weekday| (week.kinds[weekday] as usize, week.kinds[(weekday + 6) % 7] as usize))

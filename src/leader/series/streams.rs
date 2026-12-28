@@ -954,7 +954,7 @@ mod tests {
         let mut newer = stream_report(&["new"], &[]);
         newer.unmatched.clear();
         store.record_streams("prod", &newer, true, None, later).unwrap();
-        store.maintain(later).unwrap();
+        store.maintain(later, |_| ()).unwrap();
         let streams = store.streams(0).unwrap();
         let fields: Vec<_> = streams.parsers[0].fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(fields, ["new"]);
@@ -1230,7 +1230,7 @@ mod tests {
         beat(7, 1, r#"{"a":1}"#, 1_000);
         beat(7, 1, r#"{"a":2}"#, 61_000);
         assert_eq!(polled(), vec![(0, 5.0)], "the repeat's points were not counted");
-        store.maintain(61_000).unwrap();
+        store.maintain(61_000, |_| ()).unwrap();
         assert_eq!(
             store.streams(0).unwrap().parsers[0].rows,
             10,
@@ -1244,7 +1244,7 @@ mod tests {
         beat(7, 2, r#"{"a":3}"#, 62_000);
         beat(8, 1, r#"{"a":4}"#, 63_000);
         assert_eq!(polled(), vec![(0, 5.0), (60_000, 10.0)]);
-        store.maintain(121_000).unwrap();
+        store.maintain(121_000, |_| ()).unwrap();
         assert_eq!(store.streams(0).unwrap().parsers[0].rows, 30);
     }
 
@@ -1266,23 +1266,23 @@ mod tests {
         };
         hold("datetime", "one", 1_000);
         hold("datetime", "one", 2_500);
-        store.maintain(3_000).unwrap();
+        store.maintain(3_000, |_| ()).unwrap();
         let parser = store.streams(0).unwrap().parsers.remove(0);
         assert_eq!((parser.rows, parser.last_seen_ms), (20, 2_500));
 
         hold("datetime", "one", 4_000);
         hold("str", "two", 5_000);
         hold("str", "two", 6_500);
-        store.maintain(7_000).unwrap();
+        store.maintain(7_000, |_| ()).unwrap();
         let parser = store.streams(0).unwrap().parsers.remove(0);
         assert_eq!((parser.rows, parser.fields[0].suggested.as_str()), (20, "str"));
-        store.maintain(8_000).unwrap();
+        store.maintain(8_000, |_| ()).unwrap();
         assert_eq!(store.streams(0).unwrap().parsers[0].rows, 20, "written once");
 
         hold("datetime", "one", 9_000);
         hold("str", "two", 10_000);
         hold("datetime", "one", 11_000);
-        store.maintain(12_000).unwrap();
+        store.maintain(12_000, |_| ()).unwrap();
         let parser = store.streams(0).unwrap().parsers.remove(0);
         assert_eq!(
             (parser.rows, parser.fields[0].suggested.as_str()),
@@ -1339,7 +1339,7 @@ mod tests {
                 now_ms: 1_000,
             })
             .expect("a beat whose streams will not write is still recorded");
-        store.maintain(60_000).expect("and so is the rest of a write");
+        store.maintain(60_000, |_| ()).expect("and so is the rest of a write");
 
         assert!(
             store.streams(0).unwrap().parsers.is_empty(),
