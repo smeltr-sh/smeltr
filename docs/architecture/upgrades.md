@@ -42,6 +42,10 @@ flowchart TD
   when the patch is needed, and is merged back to `main` so its notes and
   fixtures are kept there too. A build from the tagged commit with no edits
   carries the release name.
+- **`just cut-release` writes the release's name into `Cargo.toml` as smeltr's
+  version.** The SBOM takes smeltr's version from it. A release candidate
+  commits nothing, so its SBOM lists smeltr with the version of the release
+  before it.
 - **Releases of one major work together.** A worker takes deployments from a
   leader of its own major, in either direction. Any other pair, a pre-release
   or a build that is not a release included, must be one commit. Within a

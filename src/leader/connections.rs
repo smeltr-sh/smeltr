@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde::Serialize;
 
 use crate::config_file::{self, DestinationKindDto, FileConfig, Kind, Links, Object};
+use crate::heartbeat::CaptureColumn;
 use crate::io::iceberg::{metadata::Transform, transform::partition_term};
+use crate::worker::capture::rows;
 
 use super::map::{GroupBundle, merged_file};
 
@@ -49,6 +51,9 @@ pub struct ObjectConnections {
     partitioned_by: BTreeMap<String, BTreeSet<String>>,
     /// Whether any destination in `downstream` creates Elasticsearch data streams.
     data_streams: bool,
+    /// The columns that a capture of each source in `upstream` has. Sources that give the same columns share one entry.
+    #[serde(skip)]
+    pub(crate) source_columns: Vec<Vec<CaptureColumn>>,
 }
 
 /// `object` as `groups` run it. `groups` holds the declaring group alone for a group's own object, and every group the
@@ -58,6 +63,7 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
     let (mut running, mut drawn_in) = (Vec::new(), Vec::new());
     let (mut iceberg, mut delta, mut unsorted_table, mut data_streams) = (false, false, false, false);
     let mut partitioned_by: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    let mut source_columns = Vec::new();
     for group in groups {
         let file = merged_file(shared, &group.raw, &group.id);
         let links = Links::of(&file);
@@ -86,6 +92,12 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
                 data_streams |= matches!(&d.kind, DestinationKindDto::Elasticsearch(e) if e.auto_create);
             }
         }
+        for s in &file.sources {
+            let columns = rows::source_columns(&s.kind.meta());
+            if found.upstream.contains(&Object::new(Kind::Source, &s.id)) && !source_columns.contains(&columns) {
+                source_columns.push(columns);
+            }
+        }
         upstream.extend(found.upstream.into_iter().map(named));
         downstream.extend(found.downstream.into_iter().map(named));
         running.push(group.id.clone());
@@ -108,6 +120,7 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
         unsorted_table,
         partitioned_by,
         data_streams,
+        source_columns,
     }
 }
 

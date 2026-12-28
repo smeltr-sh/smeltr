@@ -228,8 +228,8 @@ pub(crate) fn visible_groups(
     shared: &api::config::Reading,
     access: &crate::leader::access::Access,
 ) -> Result<Vec<String>, Refusal> {
-    let repo = crate::leader::git::repo_path(&crate::startup_config::leader_data_dir());
-    let all = crate::leader::tree::groups_at(&repo, &shared.commit).map_err(|e| Refusal::internal(e.to_string()))?;
+    let all =
+        crate::leader::tree::groups_at(&shared.repo, &shared.commit).map_err(|e| Refusal::internal(e.to_string()))?;
     Ok(crate::leader::map::visible_groups(all, access))
 }
 
