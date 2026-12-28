@@ -7,7 +7,7 @@
   table's ticks -- saves the whole list as the page holds it.
 -->
 <script lang="ts">
-  import Button, { BUSY, INCOMPLETE, UNCHANGED } from './Button.svelte';
+  import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { Baseline } from './baseline.svelte';
   import { reported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
@@ -32,6 +32,7 @@
   import Help from './Help.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Panel from './Panel.svelte';
+  import InlineSaveBar from './InlineSaveBar.svelte';
   import Toggle from './Toggle.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
   import { ago, dateTime } from './time';
@@ -391,13 +392,12 @@
           />
         </Field>
       </div>
-      <div class="buttons">
-        <Button
-          class="primary"
-          type="submit"
-          disabled={busy ? BUSY : !mailForm.isDirty ? UNCHANGED : ''}>Save</Button
-        >
-      </div>
+      <InlineSaveBar
+        dirty={mailForm.isDirty}
+        label="Save"
+        disabled={busy ? BUSY : ''}
+        ondiscard={() => mailForm.discard()}
+      />
     {/if}
   </Panel>
 
@@ -550,13 +550,12 @@
           </tbody>
         </table>
       </div>
-      <div class="buttons">
-        <Button
-          class="primary"
-          type="submit"
-          disabled={busy ? BUSY : !ticksForm.isDirty ? UNCHANGED : ''}>Save</Button
-        >
-      </div>
+      <InlineSaveBar
+        dirty={ticksForm.isDirty}
+        label="Save"
+        disabled={busy ? BUSY : ''}
+        ondiscard={() => ticksForm.discard()}
+      />
     </Panel>
   {/if}
 {/if}
@@ -732,12 +731,6 @@
 
   .port {
     width: 6rem;
-  }
-
-  .buttons {
-    display: flex;
-    justify-content: flex-end;
-    gap: 0.5rem;
   }
 
   .channels {

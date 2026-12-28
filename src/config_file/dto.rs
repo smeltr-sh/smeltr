@@ -1644,16 +1644,40 @@ pub(crate) enum OtherKeysDto {
     Each,
 }
 
-/// What a table destination may change of its table: `autoCreate`, create it when missing, and `evolveSchema`, add a
-/// column for each field of the record that the table lacks, the sort order its rows name, and for Iceberg the bloom
-/// filters they name. Each is on unless the config sets it to `false`, and the config names it only then. Each
-/// destination has a `maintainTable` of its own, because their defaults differ. `sortedFileClusterBytes` is the size
-/// of a sorted file cluster.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+/// What every table destination writes, how much at once, and what it may create or change in its table. Flattened
+/// into each table format's own fields. Each table format declares its own `maintainTable`, because their defaults
+/// differ.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct TableChangesDto {
+pub(crate) struct TableSettingsDto {
+    /// Absent is zstd.
+    #[serde(default = "CompressionDto::zstd", skip_serializing_if = "CompressionDto::is_zstd")]
+    pub(crate) compression: CompressionDto,
+    /// When absent, the codec's default level is used (`CompressionDto::levels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compression_level: Option<u8>,
+    /// Parts of one file uploading at once.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub(crate) in_flight: InFlight,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub(crate) max_object_bytes: ObjectBytes,
+    /// Seconds one store or catalog call, or one commit, may take before it is a stall.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub(crate) stall_after_secs: StallAfter,
+    /// Seconds files stay open before they are committed and their batches acknowledged.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub(crate) file_interval_secs: FileInterval,
+    /// What the table holds of an object's other keys. Absent is `"column"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) other_keys: Option<OtherKeysDto>,
+    /// The column `"column"` writes the other keys in. Absent is `rest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) other_keys_column: Option<String>,
+    /// Whether the destination creates the table when it is missing. Defaults to on.
     #[serde(default = "on", skip_serializing_if = "is_on")]
     pub(crate) auto_create: bool,
+    /// Whether the destination adds what the table lacks: a column for each field of the record, the sort order its
+    /// rows name and, for Iceberg, the bloom filters they name. Defaults to on.
     #[serde(default = "on", skip_serializing_if = "is_on")]
     evolve_schema: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1677,8 +1701,8 @@ pub(super) fn is_on(b: &bool) -> bool {
     *b
 }
 
-impl TableChangesDto {
-    pub(crate) fn to_plan(self, maintain_table: bool) -> crate::io::settings::TableChanges {
+impl TableSettingsDto {
+    pub(crate) fn changes(&self, maintain_table: bool) -> crate::io::settings::TableChanges {
         crate::io::settings::TableChanges {
             auto_create: self.auto_create,
             evolve_schema: self.evolve_schema,
@@ -2557,30 +2581,52 @@ mod tests {
     /// A table destination's switches are on unless the file turns one off, and a file names one only when off.
     #[test]
     fn a_table_change_is_on_unless_turned_off_and_written_only_when_off() {
-        let read = |json: &str| serde_json::from_str::<TableChangesDto>(json).unwrap();
+        let read = |json: &str| serde_json::from_str::<TableSettingsDto>(json).unwrap();
         let on = read("{}");
-        assert_eq!(on.to_plan(true), crate::io::settings::TableChanges::ALL);
+        assert_eq!(on.changes(true), crate::io::settings::TableChanges::ALL);
         assert_eq!(
             serde_json::to_string(&read(r#"{"autoCreate":true,"evolveSchema":true}"#)).unwrap(),
             "{}"
         );
         let off = read(r#"{"evolveSchema":false}"#);
-        assert!(off.to_plan(true).auto_create && !off.to_plan(true).evolve_schema);
+        assert!(off.changes(true).auto_create && !off.changes(true).evolve_schema);
         assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"evolveSchema":false}"#);
     }
 
     #[test]
     fn a_sorted_file_cluster_size_is_read_as_any_size_and_written_only_when_set() {
-        let read = |json: &str| serde_json::from_str::<TableChangesDto>(json);
-        assert_eq!(read("{}").unwrap().to_plan(true).sorted_file_cluster_bytes, None);
+        let read = |json: &str| serde_json::from_str::<TableSettingsDto>(json);
+        assert_eq!(read("{}").unwrap().changes(true).sorted_file_cluster_bytes, None);
         let set = read(r#"{"sortedFileClusterBytes":4294967296}"#).unwrap();
-        assert_eq!(set, read(r#"{"sortedFileClusterBytes":"4 GiB"}"#).unwrap());
-        assert_eq!(set.to_plan(true).sorted_file_cluster_bytes, Some(4 << 30));
+        let named = read(r#"{"sortedFileClusterBytes":"4 GiB"}"#).unwrap();
+        assert_eq!(set.changes(true), named.changes(true));
+        assert_eq!(set.changes(true).sorted_file_cluster_bytes, Some(4 << 30));
         assert_eq!(
             serde_json::to_string(&set).unwrap(),
             r#"{"sortedFileClusterBytes":"4 GiB"}"#
         );
         assert!(read(r#"{"sortedFileClusterBytes":"4 lots"}"#).is_err());
+    }
+
+    /// The settings both table destinations share are read into one struct, and saved as they were read.
+    #[test]
+    fn every_table_destination_saves_the_shared_settings_it_read() {
+        for table in [
+            serde_json::json!({"type": "iceberg", "catalog": "https://c", "namespace": "n", "table": "t"}),
+            serde_json::json!({"type": "delta", "location": "s3://b/t"}),
+        ] {
+            let mut item = serde_json::json!({
+                "id": "lake", "compression": "gzip", "compressionLevel": 3, "inFlight": 2, "maxObjectBytes": "64 MiB",
+                "stallAfterSecs": 11, "fileIntervalSecs": 12, "otherKeys": "drop", "otherKeysColumn": "others",
+                "autoCreate": false, "evolveSchema": false, "sortedFileClusterBytes": "4 GiB"
+            });
+            item.as_object_mut().unwrap().extend(table.as_object().unwrap().clone());
+            let read: DestinationDto = serde_json::from_value(item.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&read).unwrap(), item);
+            item["inFlights"] = 3.into();
+            let refused = serde_json::from_value::<DestinationDto>(item).unwrap_err().to_string();
+            assert!(refused.contains("unknown field `inFlights`"), "{refused}");
+        }
     }
 
     /// Saving leaves out a setting that is at its default, and keeps one that is not.
