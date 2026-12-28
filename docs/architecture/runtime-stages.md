@@ -409,7 +409,8 @@ The half is an estimate. For one thread's caches, the measured regexes that need
 - A worker sets aside too little for the caches of a small regex. A Grok parser
   with an Apache and a syslog pattern is 0.26 MB compiled, but its caches use
   3.4 MB on each transform thread. The most measured for one small regex is
-  5 MB. A worker with many of these can use more memory than it counted.
+  5 MB on each transform thread. A worker with many of these can use more memory
+  than it counted.
 
 ### How a worker divides its memory
 
