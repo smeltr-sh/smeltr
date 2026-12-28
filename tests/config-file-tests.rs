@@ -39,7 +39,7 @@ fn run_pipeline(pipeline: &smeltr::plan::config::PipelineConfig, docs: &[&str]) 
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
     let mut batch = Batch::new(&plan.slot_layout, docs.len(), 0);
-    let mut b = StrBuilder::new(&mut pool, VarType::Bytes, docs.len());
+    let mut b = StrBuilder::new(&mut pool, VarType::Str, docs.len());
     b.reserve(&mut pool, docs.iter().map(|d| d.len()).sum());
     for d in docs {
         b.push(d.as_bytes());
@@ -700,7 +700,7 @@ fn grok_and_for_loop_config_json() -> &'static str {
 }
 
 #[test]
-fn a_route_regex_condition_actually_matches_real_raw_bytes() {
+fn a_route_regex_condition_actually_matches_the_raw_text() {
     let system = load_str(grok_and_for_loop_config_json()).unwrap_or_else(|e| {
         panic!("load failed: {e}");
     });
@@ -732,7 +732,7 @@ fn a_route_regex_condition_actually_matches_real_raw_bytes() {
     }
     batch.put(SlotId::at(SLOT_OFFSET), offset, &mut pool);
 
-    let mut b = StrBuilder::new(&mut pool, VarType::Bytes, docs.len());
+    let mut b = StrBuilder::new(&mut pool, VarType::Str, docs.len());
     b.reserve(&mut pool, docs.iter().map(|d| d.len()).sum());
     for d in &docs {
         b.push(d.as_bytes());

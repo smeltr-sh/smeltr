@@ -12,19 +12,19 @@ use ipnetwork::IpNetwork;
 
 use super::helpers::{Operand, Side, alloc_with_merged_validity, map_i64, short_circuit_empty, side};
 use crate::core::bits;
-use crate::core::column::{Column, DataType, StrBuilder, VarLen, VarType};
+use crate::core::column::{Column, DataType, StrBuilder, StrRows, VarType};
 use crate::core::ctx::Ctx;
 use crate::format::bytes_text::BytesForm;
 
 /// An address as grok's `IP` reads one: an IPv4 octet has no leading zero, and an IPv6 address may carry a zone
 /// (`fe80::1%eth0`). The zone names a link, not part of the address, so only `ipNormalize` writes it back.
-pub(crate) fn parse_ip(text: &[u8]) -> Option<IpAddr> {
+pub(crate) fn parse_ip(text: &str) -> Option<IpAddr> {
     split_zone(text).map(|(ip, _)| ip)
 }
 
 /// The address and its zone, with the `%`: `%eth0`, or empty for none.
-fn split_zone(text: &[u8]) -> Option<(IpAddr, &str)> {
-    let text = std::str::from_utf8(text).ok()?.trim();
+fn split_zone(text: &str) -> Option<(IpAddr, &str)> {
+    let text = text.trim();
     let (addr, zone) = text.split_at(text.find('%').unwrap_or(text.len()));
     let zone_ok = zone.is_empty()
         || zone.len() > 1
@@ -38,14 +38,14 @@ fn split_zone(text: &[u8]) -> Option<(IpAddr, &str)> {
 }
 
 /// A block, or a bare address as the block holding only itself.
-fn parse_net(text: &[u8]) -> Option<IpNetwork> {
-    std::str::from_utf8(text).ok()?.trim().parse().ok()
+fn parse_net(text: &str) -> Option<IpNetwork> {
+    text.trim().parse().ok()
 }
 
 /// `isIp(text)`: the text is an address. Text that is not one is `false`. Null stays null.
 pub fn is_ip(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let mut out = alloc_with_merged_validity(ctx, &DataType::Bool, len, &[Some(v.validity)]);
     {
         let o = out.bool_mut().unwrap();
@@ -60,7 +60,7 @@ pub fn is_ip(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 /// `ipVersion(text)`: 4 or 6.
 pub fn ip_version(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     map_i64(ctx, &DataType::I64, len, &[Some(v.validity)], |i| {
         match parse_ip(v.get(i))? {
             IpAddr::V4(_) => Some(4),
@@ -73,7 +73,7 @@ pub fn ip_version(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 /// zero groups compressed, as RFC 5952 writes it. A zone stays as written.
 pub fn ip_normalize(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
     for i in 0..len {
         match v.validity.is_valid(i).then(|| split_zone(v.get(i))).flatten() {
@@ -133,7 +133,7 @@ fn is_v6_unique_local(a: Ipv6Addr) -> bool {
 /// `ipScope(text)`: `unspecified`, `loopback`, `link-local`, `multicast`, `private` or `public`.
 pub fn ip_scope(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
     for i in 0..len {
         match v.validity.is_valid(i).then(|| parse_ip(v.get(i))).flatten() {
@@ -147,7 +147,7 @@ pub fn ip_scope(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 /// A block argument as the loop reads it: a constant parsed once, or rows parsed as they come.
 enum Block<'a> {
     One(Option<IpNetwork>),
-    Rows(&'a Side<'a, VarLen<'a>, &'a [u8]>),
+    Rows(&'a Side<'a, StrRows<'a>, &'a str>),
 }
 
 impl Block<'_> {
@@ -155,7 +155,7 @@ impl Block<'_> {
     fn at(&self, i: usize) -> Option<IpNetwork> {
         match self {
             Block::One(net) => *net,
-            Block::Rows(s) => s.is_valid(i).then(|| parse_net(s.at(i))).flatten(),
+            Block::Rows(s) => s.is_valid(i).then(|| parse_net(s.get(i))).flatten(),
         }
     }
 }
@@ -164,8 +164,8 @@ impl Block<'_> {
 /// A row whose address or any block does not parse is null.
 pub fn in_cidr(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
-    let sides: Vec<_> = ins[1..].iter().map(|c| side::var(c).unwrap()).collect();
+    let v = ins[0].str().unwrap();
+    let sides: Vec<_> = ins[1..].iter().map(|c| side::str(c).unwrap()).collect();
     let blocks: Vec<Block> = sides
         .iter()
         .map(|s| match s {
@@ -207,7 +207,7 @@ pub fn in_cidr(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 /// past the width of the address is null.
 pub fn cidr_network(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let prefix = side::i64(ins[1]).unwrap();
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
     for i in 0..len {
@@ -236,26 +236,24 @@ pub(crate) fn community_id(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     if let Some(e) = short_circuit_empty(&[ins[0], ins[2], ins[4]], &DataType::Str, len) {
         return e;
     }
+    let (srcs, dsts) = (side::str(ins[0]).unwrap(), side::str(ins[2]).unwrap());
+    let names = side::str(ins[4]);
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
     for i in 0..len {
-        let (Some(src), Some(dst)) = (ins[0].bytes_at(i), ins[2].bytes_at(i)) else {
-            b.push_null();
-            continue;
-        };
-        if !ins[4].is_valid(i) {
+        if !srcs.is_valid(i) || !dsts.is_valid(i) || !ins[4].is_valid(i) {
             b.push_null();
             continue;
         }
-        let transport = match ins[4].data_type() {
-            DataType::I64 => ins[4].int_at(i).and_then(Transport::from_number),
-            _ => ins[4].bytes_at(i).and_then(Transport::from_text),
+        let transport = match &names {
+            Some(names) => Transport::from_text(names.get(i)),
+            None => ins[4].int_at(i).and_then(Transport::from_number),
         };
         let seed = match ins.get(5) {
             Some(c) => c.int_at(i).and_then(|s| u16::try_from(s).ok()),
             None => Some(0),
         };
         let flow = (|| {
-            let (src, dst) = (parse_ip(src)?, parse_ip(dst)?);
+            let (src, dst) = (parse_ip(srcs.get(i))?, parse_ip(dsts.get(i))?);
             // Both endpoints of a flow are one family: the hash's address fields are both 4 bytes or both 16.
             if src.is_ipv4() != dst.is_ipv4() {
                 return None;
@@ -306,8 +304,8 @@ impl Transport {
         })
     }
 
-    fn from_text(text: &[u8]) -> Option<Transport> {
-        let name = std::str::from_utf8(text).ok()?.trim().to_ascii_lowercase();
+    fn from_text(text: &str) -> Option<Transport> {
+        let name = text.trim().to_ascii_lowercase();
         Some(match name.as_str() {
             "icmp" => Transport::Icmp,
             "igmp" => Transport::Other(2),
