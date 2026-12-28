@@ -402,10 +402,9 @@ and spacing".
 
 ## Bottom save bar
 
-A page whose Save can be scrolled out of view under a long enough form
-gets a persistent bar instead of relying on one at the top (`SaveBar.svelte`):
-fixed to the viewport's bottom edge, `--panel` background, a 1px
-`--border` top edge, no shadow. Shown only while there is something to
+A page that edits the config gets a persistent bar (`SaveBar.svelte`), so
+that its Save stays in view on a long page: fixed to the viewport's
+bottom edge, `--panel` background, a 1px `--border` top edge, no shadow. Shown only while there is something to
 save -- a control that is always there and usually inert teaches people
 to stop reading it, the same call "The branch" makes for the branch
 chip's own waiting-work row. It carries the same dirty flag and Save
@@ -416,6 +415,11 @@ It also names the file the Save writes, as `branch · group`. An id is
 unique only within a group and a group's bundle lives only on a branch,
 so the same page under a different pair is a different file; the chips
 that say which pair is in hand scroll away, and this does not.
+
+A settings panel takes `InlineSaveBar.svelte` instead: Discard and Save
+at the panel's foot, shown only while the panel holds a change. The
+leader's settings are on no branch and in no group, so this bar names
+neither.
 
 ## Dialogs
 

@@ -577,6 +577,10 @@ test('the git remote form takes an http or https URL, and warns about a credenti
   await url.fill('https://git.example.com/team/config.git');
   await expect(admin.getByText('unencrypted')).toHaveCount(0);
   await expect(save).toBeEnabled();
+
+  await admin.getByRole('button', { name: 'Discard' }).click();
+  await expect(url).toHaveValue('');
+  await expect(save).toBeHidden();
 });
 
 test('disconnecting the git remote asks first', async ({ admin }) => {
@@ -1052,11 +1056,12 @@ test('an administrator instructs every agent, and a person adds instructions for
     await admin.reload();
     const everyAgents = admin.getByRole('textbox', { name: /^For every agent\b/ });
     await everyAgents.fill('Map every source to ECS.');
-    await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    // Discard is off while it saves too, so the page does not tell when the leader has them.
-    await expect
-      .poll(async () => (await api.get('/api/settings/agent')).settings.instructions)
-      .toBe('Map every source to ECS.');
+    const saveEveryAgents = admin.getByRole('button', { name: 'Save', exact: true });
+    await saveEveryAgents.click();
+    await expect(saveEveryAgents).toBeHidden();
+    expect((await api.get('/api/settings/agent')).settings.instructions).toBe(
+      'Map every source to ECS.',
+    );
 
     await admin.getByRole('button', { name: /^signed in as / }).click();
     await admin.getByRole('button', { name: 'My agent' }).click();
