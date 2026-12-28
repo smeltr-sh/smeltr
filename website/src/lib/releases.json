@@ -639,6 +639,10 @@
           {
             "text": "The History page now reaches every commit on main that you can view. Each click of Show more adds the next 50. Before, the page stopped at 200.",
             "prs": [2110]
+          },
+          {
+            "text": "On the Map, a source's Overview and Backlog tabs now show Time behind, an estimate of how long the source needs to read what is waiting.",
+            "prs": [2152]
           }
         ]
       }
@@ -819,7 +823,7 @@
           },
           {
             "text": "The SBOM now lists Smeltr by its release version. In earlier releases, it listed Smeltr as version 0.1.0.",
-            "prs": [2155]
+            "prs": [2155, 2157]
           }
         ]
       }
