@@ -1095,13 +1095,15 @@ fn a_capture_of_a_source_waiting_for_a_full_destination_is_shown_the_batch_that_
         let _ = transform.step(Duration::ZERO);
         dest.outstanding().len() == 1
     });
+    // The second batch is taken and parked by now. Past the threshold, the next step finds the source blocked, so a
+    // capture opened from then on waits for the batch.
+    let _ = transform.step(Duration::ZERO);
+    std::thread::sleep(stall_after);
+    let _ = transform.step(Duration::ZERO);
     captures.admit(&[at_source()]);
-    let mut shown = Vec::new();
-    until("the batch that waits to be shown", || {
-        let _ = transform.step(Duration::ZERO);
-        shown.extend(captures.reports("w1"));
-        shown.iter().any(|r| !r.batches.is_empty())
-    });
+    assert!(captures.reports("w1").is_empty(), "nothing before what waits");
+    let _ = transform.step(Duration::ZERO);
+    let mut shown = captures.reports("w1");
     dest.complete(dest.outstanding()[0]);
     until("the batch that waited to go out", || {
         let _ = transform.step(Duration::ZERO);

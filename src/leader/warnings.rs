@@ -1109,12 +1109,10 @@ fn source_texts<'a>(
 }
 
 /// The workers of `expected`, in `group`, holding rows a capture of `source` or at `destination` is shown before any
-/// other: a reader whose block keeps records, or an egress thread that keeps rows its destination refused, by a report
+/// other: a reader whose source is blocked, or an egress thread that keeps rows its destination refused, by a report
 /// no older than `within`. A capture waits for each to report before its total ends it.
 ///
 /// The registry keeps a silent worker's last reports, so an old report says nothing about now.
-///
-/// A source blocked by a destination keeps none of the records that blocked it: the destination does.
 pub fn holding_for_capture(
     snapshot: &[ThreadHealth],
     group: &str,
@@ -1126,9 +1124,6 @@ pub fn holding_for_capture(
     let holds = |m: &MetricSampleDto| match (&m.value, source, destination) {
         (MetricValueDto::Text(_), Some(source), _) if m.metric == SOURCE_BLOCKED_REASON => {
             label(&m.labels, "source") == Some(source)
-                && label(&m.labels, "cause")
-                    .and_then(BlockCause::named)
-                    .is_none_or(|c| c == BlockCause::Held)
         }
         (MetricValueDto::Gauge(rows), _, Some(destination)) if m.metric == DESTINATION_HELD_ROWS => {
             label(&m.labels, "destination") == Some(destination) && *rows > 0.0
@@ -6237,10 +6232,9 @@ mod tests {
         );
     }
 
-    /// A capture waits for the workers holding rows it is shown: a reader whose block keeps records, for a capture of
-    /// its source, and an egress thread keeping refused rows, for one at its destination. A source blocked by a
-    /// destination keeps none of them, and a worker not expected, in another group, or heard from only by a thread long
-    /// gone, is not waited for.
+    /// A capture waits for the workers holding rows it is shown: a reader whose source is blocked, whatever the cause,
+    /// for a capture of the source, and an egress thread keeping refused rows, for one at its destination. A worker not
+    /// expected, in another group, or heard from only by a thread long gone, is not waited for.
     #[test]
     fn a_capture_waits_for_the_workers_holding_its_rows() {
         const WITHIN: Duration = Duration::from_secs(30);
@@ -6291,7 +6285,7 @@ mod tests {
             .into_iter()
             .collect();
         source.sort();
-        assert_eq!(source, ["held", "unnamed"]);
+        assert_eq!(source, ["held", "refused", "unnamed", "waiting"]);
         let destination = holding_for_capture(&snapshot, "g", &expected, WITHIN, None, Some("search"));
         assert_eq!(destination, HashSet::from(["keeps".to_string()]));
     }

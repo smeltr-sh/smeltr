@@ -60,7 +60,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                  To capture only some records, set `filter` to an expression. For a Kafka or \
                  Event Hubs source, `start` says where to start reading. Leave it out to \
                  capture only new records. To capture what a receiver gets before it is split \
-                 into records, set `raw` to true and leave out `filter`.\n\n\
+                 into records, set `raw` to true and leave out `filter`. To capture the records \
+                 that blocked a destination as they arrived at their source, set `original` to \
+                 true and leave out `filter`.\n\n\
                  The capture ends when it has `maxMatches` records, when `deadlineSecs` have \
                  passed, or when every worker has stopped. A worker stops when the records it \
                  sent reach `maxBytes`. `maxMatches` is 100 records by default and 1000 at \

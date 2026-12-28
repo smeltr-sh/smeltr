@@ -151,7 +151,7 @@ impl Transform {
             ParkedTake::Waiting(w) => {
                 if w.since.elapsed() >= w.stall_after {
                     if !w.hold_reported {
-                        self.lanes[i].note_hold_reported(w.dest, w.since);
+                        self.lanes[i].note_hold_reported(w.dest, w.since, self.captures.as_ref());
                         self.lanes[i].reports.send(Report::Block(
                             BlockCause::Waiting,
                             undeliverable(&format!(

@@ -31,14 +31,14 @@ source, the record as its pipeline finished it at a destination. A capture of
 original records, or as sent, takes none.
 
 A capture of a blocked source is shown what waits there, once, each record with
-its reason: the records that blocked, and those of the batches behind them. While the
-source waits for a destination that has no room or is down, those are the
-batches that wait for it.
+its reason: the records that blocked, and those of the batches behind them.
+While the source waits for a destination that has no room or is down, those are
+the batches that wait for it.
 
 A capture at a destination is shown the records it refused and still has, once,
-each with its reason, whatever its filter. A capture there of its **original records**
-is shown, in place of everything else, the source records the refused ones were
-made from.
+each with its reason, whatever its filter. A capture there of its **original
+records** is shown, in place of everything else, the source records the refused
+ones were made from.
 
 A capture of a stream source starts where it asks, at the latest unless it
 names another start; one that names another start reads the source itself on

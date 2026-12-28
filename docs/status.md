@@ -206,7 +206,7 @@ a bastion offers an address its workers cannot use.
 - **A capture of original records can leave out a refused record.** A delivery unit keeps no source records when they would make it too large for its destination's account. A row that a destination writing files has taken, and is given again after a failed commit, has none either.
 - **A capture of a source blocked by `Unmatched` or an exception can show too many records.** When one record of a request blocks, every record of that request is shown, each with the reason of the record that blocked.
 - **A record a destination refused and keeps names no route** in a capture at it: egress knows the record, not the route that sent it.
-- **A capture of a blocked source does not show what its reader has not passed on:** the requests in a receiver's inbox, and what a Kafka source has fetched.
+- **A capture of a blocked source does not show what its reader has not passed on:** the requests in a receiver's inbox, what a Kafka source has fetched, and, while the source waits for a destination, the batches queued behind the one that waits.
 - **A capture of a source that waits for a destination can show a record twice,** when a batch it was shown is handed over in parts and the rest waits again.
 - **A captured record shows only its start,** so for syslog the text a filter matched is not visible.
 - **A capture as sent of an OTLP receiver shows what arrives at its port for every signal,** since a read is not yet an export of any one.

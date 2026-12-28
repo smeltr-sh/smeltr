@@ -338,9 +338,9 @@ queues, so a source never stops a queue from draining.
   so it is queued only with room for its own sending.
 - A delivery unit for a destination set to block, or with a DLQ set to block,
   also keeps the source records its rows were made from, for a capture of the
-  original records there. It lets them go if they would make it too large for its destination's
-  account. A file destination refuses rows only upon intake, keeping only the
-  source records of the refused rows.
+  original records there. It lets them go if they would make it too large for
+  its destination's account. A file destination refuses rows only upon intake,
+  keeping only the source records of the refused rows.
 - A destination that sends many requests at once starts extra senders, and
   each takes memory from the destination's account. An extra sender that
   goes idle ends and gives its memory back. Requests use the destination's

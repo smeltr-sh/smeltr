@@ -815,8 +815,8 @@ pub struct OwnedRecord {
     /// have no value of their own. If the DLQ refuses it, each goes on as itself, with the value in its `kept`, one copy
     /// for all.
     pub riders: Vec<OwnedRecord>,
-    /// The source record it was made from, for a capture of the source to show if this record is refused. Kept only on a
-    /// record bound for a destination set to block, or with a DLQ set to block.
+    /// The source record it was made from, for a capture of original records at the destination to show if it refuses
+    /// this record. Kept only on a record bound for a destination set to block, or with a DLQ set to block.
     pub source: Option<SourceRow>,
 }
 

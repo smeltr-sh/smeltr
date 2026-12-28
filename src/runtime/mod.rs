@@ -256,8 +256,8 @@ struct Undelivered {
     shown: HashSet<u64>,
     /// What its pipelines already made, while it waits only for room: handed over again without running them.
     processed: Option<Processed>,
-    /// While `held`: that this worker holds records for a capture of the source, until the batch is gone. Kept for its
-    /// drop.
+    /// While its source is blocked: that this worker holds records for a capture of the source, until the batch is gone.
+    /// Never read: dropping it ends the hold.
     _hold: Option<Holding>,
 }
 
@@ -354,6 +354,11 @@ pub(crate) struct SourceFacts {
 }
 
 impl SourceFacts {
+    /// Note that something here holds records of this source for a block, for as long as what it returns is kept.
+    fn holding(&self, captures: Option<&Arc<Captures>>) -> Option<Holding> {
+        Some(captures?.holding(self.held_at()?))
+    }
+
     /// Where a capture of this source is shown the records its block keeps.
     fn held_at(&self) -> Option<HeldAt> {
         Some(HeldAt::Source(self.name.clone()?))
@@ -473,14 +478,17 @@ impl Lane {
     }
 
     /// Record that the reader has been told, if the oldest parked batch is still the one waiting on `dest` since
-    /// `since`. A batch that went through and was parked again is a new wait, told anew.
-    fn note_hold_reported(&self, dest: DestId, since: std::time::Instant) {
+    /// `since`. A capture of the source opened from then on waits for the batch. A batch that went through and was parked
+    /// again is a new wait, told anew.
+    fn note_hold_reported(&self, dest: DestId, since: std::time::Instant, captures: Option<&Arc<Captures>>) {
         let mut parked = self.parked.lock();
-        if let Some(w) = parked.retry.front_mut().and_then(|u| u.waiting.as_mut())
+        if let Some(parked) = parked.retry.front_mut()
+            && let Some(w) = &mut parked.waiting
             && w.dest == dest
             && w.since == since
         {
             w.hold_reported = true;
+            parked._hold = self.source.holding(captures);
         }
     }
 
@@ -532,11 +540,10 @@ impl Lane {
         blocking: Vec<(usize, String)>,
         captures: Option<&Arc<Captures>>,
     ) {
-        let hold = captures.and_then(|c| Some(c.holding(self.source.held_at()?)));
         self.parked.lock().retry.push_front(Undelivered {
             held: true,
             blocking,
-            _hold: hold,
+            _hold: self.source.holding(captures),
             ..Undelivered::new(batch, records)
         });
     }

@@ -58,7 +58,8 @@ pub struct CaptureRequest {
     #[serde(default)]
     pub source: Option<crate::config_file::SourceDto>,
     /// A destination the group's deployment sends to, by name. What it reads saves as a sample that names no source:
-    /// an outgoing row is what a pipeline finished, which no route takes in.
+    /// an outgoing row is what a pipeline finished, which no route takes in, and original records can come
+    /// from many sources.
     #[serde(default)]
     pub destination: Option<String>,
     #[serde(default)]
