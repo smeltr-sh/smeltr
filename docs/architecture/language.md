@@ -665,8 +665,9 @@ flowchart LR
 unclaimed fields. `v` is coerced to the field's type by the table above, and
 a record it does not fit is null there with an exception. A null `v` takes the
 key out; `omit(o, k)` is that write. On a closed object it is a compile
-error; a name nothing binds becomes an open object with nothing in it first,
-so a loop may build one: `for (let p of pairs) { o[p.key] = p.value; }`.
+error. A name nothing binds first becomes an open object with the keys the
+record has under that name, so a loop may build one:
+`for (let p of pairs) { o[p.key] = p.value; }`.
 Each trip writes the record's unclaimed fields whole, so a loop writing n keys
 costs time in n²; `fromEntries(pairs)` builds the same object in time linear
 in n.
