@@ -245,34 +245,7 @@ pub fn flatten(ir: Ir) -> Ir {
                 _ => unreachable!(),
             }
         }
-        IrKind::Unary { op, operand } => IrKind::Unary {
-            op,
-            operand: Box::new(flatten(*operand)),
-        },
-        IrKind::Ternary { cond, then, else_ } => IrKind::Ternary {
-            cond: Box::new(flatten(*cond)),
-            then: Box::new(flatten(*then)),
-            else_: Box::new(flatten(*else_)),
-        },
-        IrKind::Call { func, args } => IrKind::Call {
-            func,
-            args: args.into_iter().map(flatten).collect(),
-        },
-        IrKind::Index { base, index } => IrKind::Index {
-            base: Box::new(flatten(*base)),
-            index: Box::new(flatten(*index)),
-        },
-        IrKind::Coerce { to, value, time } => IrKind::Coerce {
-            to,
-            value: Box::new(flatten(*value)),
-            time,
-        },
-        IrKind::Array(items) => IrKind::Array(items.into_iter().map(flatten).collect()),
-        IrKind::Merge(layers) => IrKind::Merge(layers.into_iter().map(|l| l.map(&mut flatten)).collect()),
-        kind @ (IrKind::Object { .. } | IrKind::Unclaimed(_) | IrKind::ObjectOp { .. }) => {
-            map_children(kind, &mut flatten)
-        }
-        other => other,
+        kind => map_children(kind, &mut flatten),
     };
     Ir::new(ty, span, kind)
 }
@@ -405,6 +378,24 @@ mod tests {
         assert_eq!(f.ty, Str);
         match f.kind {
             IrKind::Ternary { then, .. } => assert!(matches!(then.kind, IrKind::ConcatN(_))),
+            other => panic!("got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flatten_reaches_the_value_written_at_an_array_position() {
+        let array = DataType::Array(Box::new(Str));
+        let write = Ir::new(
+            array.clone(),
+            Span::default(),
+            IrKind::SetElement {
+                array: Box::new(field(0, array)),
+                index: Box::new(field(1, I64)),
+                value: Box::new(chain(BinOp::Add, Str, 3)),
+            },
+        );
+        match write.flattened() {
+            IrKind::SetElement { value, .. } => assert!(matches!(value.kind, IrKind::ConcatN(v) if v.len() == 3)),
             other => panic!("got {other:?}"),
         }
     }

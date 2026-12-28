@@ -4143,6 +4143,29 @@ fn a_logical_accumulator_first_short_circuits_each_trip() {
     }
 }
 
+/// Where the left side of `&&`, `||` or `??` decides a row, an error in the right side adds no exception on that row.
+/// That holds in a value written to an array element too.
+#[test]
+fn a_side_a_row_never_needs_notes_nothing_in_an_array_write() {
+    for (src, want) in [
+        (
+            "let xs = [true]; xs[0] = n != 0 && 100 / n > 1; out = xs[0];",
+            json!(false),
+        ),
+        (
+            "let xs = [false]; xs[0] = n == 0 || 100 / n > 1; out = xs[0];",
+            json!(true),
+        ),
+        ("let xs = [0.5]; xs[0] = f ?? 100 / n; out = xs[0];", json!(2.5)),
+    ] {
+        let plan = ok(vec![code(0, &json("n: i64; f: f64;")), code(1, src)]);
+        let docs = [r#"{"n":0,"f":2.5}"#];
+        assert_eq!(run(&plan, &docs)[0]["out"], want, "{src}");
+        let errors = run_scoped_on(&plan, &docs, None);
+        assert!(errors.entries().is_empty(), "{src}: {:?}", errors.entries());
+    }
+}
+
 /// An overwritten variant accumulator stays a variant, which a row that runs no trip keeps: an operator on it is
 /// refused, as it is after the general loop.
 #[test]

@@ -64,7 +64,7 @@ impl ResourceBuilder {
 
 /// The name tree (`plan::tree`) at one point of the pipeline, and every slot made so far with its type and origin.
 /// The heart of resolution.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SymbolTable {
     root: Object,
     pub(crate) layout: Slots<DataType>,
@@ -166,38 +166,12 @@ impl SymbolTable {
                     origin: Origin::Ingest,
                 })
                 .collect(),
-            warnings: Vec::new(),
-            local_slots: HashSet::new(),
-            deleted_slots: HashSet::new(),
-            aliases: Vec::new(),
-            open: Vec::new(),
-            opened: 0,
-            nulls: HashSet::new(),
-            blends: HashSet::new(),
-            unwritten: None,
-            read_unwritten: Vec::new(),
+            ..SymbolTable::default()
         }
     }
 
     pub(crate) fn new(ingest: &[(Place, DataType)]) -> SymbolTable {
-        let mut t = SymbolTable {
-            root: Object::default(),
-            layout: Slots::new(),
-            origins: Slots::new(),
-            warnings: Vec::new(),
-            local_slots: HashSet::new(),
-            deleted_slots: HashSet::new(),
-            aliases: Vec::new(),
-            open: Vec::new(),
-            opened: 0,
-            nulls: HashSet::new(),
-            blends: HashSet::new(),
-            unwritten: None,
-            read_unwritten: Vec::new(),
-            laid: Vec::new(),
-            under: Object::default(),
-            reads_only: false,
-        };
+        let mut t = SymbolTable::default();
         for (i, (place, ty)) in ingest.iter().enumerate() {
             let slot = t.layout.push(ty.clone());
             match place {
@@ -1529,15 +1503,8 @@ pub(crate) fn source_ir(
         Source::Over(top, beneath) => blend(None, source_ir(top, syms, res)?, source_ir(beneath, syms, res)?)?,
         Source::Member(value, member) => {
             let base = source_ir(value, syms, res)?;
-            let index = Ir::new(DataType::Str, base.span, IrKind::Literal(Value::Str(member.clone())));
-            Ir::new(
-                DataType::Variant,
-                base.span,
-                IrKind::Index {
-                    base: Box::new(base),
-                    index: Box::new(index),
-                },
-            )
+            let (span, index) = (base.span, str_ir(member, base.span));
+            read_at(DataType::Variant, base, index, span)
         }
         Source::Layers(layers) => {
             let mut spreads = Vec::with_capacity(layers.len());
@@ -1644,6 +1611,12 @@ fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<I
     path_under(ir, &tree::child(at, &key), keys, span).map(Some)
 }
 
+/// The value at `index` in `base`, of type `ty`.
+fn read_at(ty: DataType, base: Ir, index: Ir, span: Span) -> Ir {
+    let (base, index) = (Box::new(base), Box::new(index));
+    Ir::new(ty, span, IrKind::Index { base, index })
+}
+
 /// An object's value as its fields, each with what reads it, and its unclaimed fields if it is open.
 fn object_parts(ir: Ir) -> (Vec<(String, Ir)>, Option<Ir>) {
     if let IrKind::Object { fields, unclaimed } = ir.kind {
@@ -1655,13 +1628,7 @@ fn object_parts(ir: Ir) -> (Vec<(String, Ir)>, Option<Ir>) {
     let (span, open) = (ir.span, *open);
     let fields = types
         .iter()
-        .map(|(n, t)| {
-            let read = IrKind::Index {
-                base: Box::new(ir.clone()),
-                index: Box::new(str_ir(n, span)),
-            };
-            (n.clone(), Ir::new(t.clone(), span, read))
-        })
+        .map(|(n, t)| (n.clone(), read_at(t.clone(), ir.clone(), str_ir(n, span), span)))
         .collect();
     let unclaimed = open.then(|| Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(ir))));
     (fields, unclaimed)
@@ -1806,23 +1773,9 @@ pub(crate) fn path_under<'k>(
         let key = key.as_ref();
         let index = str_ir(key, span);
         ir = match &ir.ty {
-            DataType::Variant => Ir::new(
-                DataType::Variant,
-                span,
-                IrKind::Index {
-                    base: Box::new(ir),
-                    index: Box::new(index),
-                },
-            ),
+            DataType::Variant => read_at(DataType::Variant, ir, index, span),
             DataType::Struct(fields, open) => match (fields.iter().find(|(n, _)| n == key), open) {
-                (Some((_, ty)), _) => Ir::new(
-                    ty.clone(),
-                    span,
-                    IrKind::Index {
-                        base: Box::new(ir),
-                        index: Box::new(index),
-                    },
-                ),
+                (Some((_, ty)), _) => read_at(ty.clone(), ir, index, span),
                 (None, true) => {
                     let unclaimed = Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(ir)));
                     get_ir(unclaimed, index, span)
@@ -1854,32 +1807,15 @@ pub(crate) fn split_struct(name: &str, value: &Ir) -> Vec<(Place, Ir)> {
 }
 
 fn split_into(name: &str, value: &Ir, out: &mut Vec<(Place, Ir)>) {
-    let DataType::Struct(fields, open) = &value.ty else {
-        unreachable!("only a struct splits into leaves")
-    };
-    let span = value.span;
-    for (key, ty) in fields {
-        let index = Ir::new(DataType::Str, span, IrKind::Literal(Value::Str(key.clone())));
-        let read = Ir::new(
-            ty.clone(),
-            span,
-            IrKind::Index {
-                base: Box::new(value.clone()),
-                index: Box::new(index),
-            },
-        );
-        let path = tree::child(name, key);
-        match ty {
-            DataType::Struct(..) => split_into(&path, &read, out),
-            _ => out.push((Place::Leaf(path), read)),
+    let (fields, unclaimed) = object_parts(value.clone());
+    for (key, field) in fields {
+        let path = tree::child(name, &key);
+        match field.ty {
+            DataType::Struct(..) => split_into(&path, &field, out),
+            _ => out.push((Place::Leaf(path), field)),
         }
     }
-    if *open {
-        out.push((
-            Place::Unclaimed(name.to_string()),
-            Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(value.clone()))),
-        ));
-    }
+    out.extend(unclaimed.map(|u| (Place::Unclaimed(name.to_string()), u)));
 }
 
 /// Bind `name` to an array's element, the slot `element`: the slot itself, or, for an element that is an object, the
@@ -1943,27 +1879,17 @@ fn resolve_element_access(
     let base_ty = base_ir.ty.clone();
     match base_ty {
         // A key under a value whose shape only the row knows: the member where the row's value has it.
-        DataType::Variant if let ExprKind::Literal(Value::Str(key)) = &index.kind => Ok(Ir::new(
-            DataType::Variant,
-            span,
-            IrKind::Index {
-                base: Box::new(base_ir),
-                index: Box::new(str_ir(key, span)),
-            },
-        )),
+        DataType::Variant if let ExprKind::Literal(Value::Str(key)) = &index.kind => {
+            Ok(read_at(DataType::Variant, base_ir, str_ir(key, span), span))
+        }
         // A key only the row knows: a member's name or an element's position.
         DataType::Variant => {
             let index_ir = resolve(index, syms, res)?;
             refuse_variant(&index_ir, index, syms)?;
             match &index_ir.ty {
-                DataType::Null | DataType::I64 | DataType::Str => Ok(Ir::new(
-                    DataType::Variant,
-                    span,
-                    IrKind::Index {
-                        base: Box::new(base_ir),
-                        index: Box::new(index_ir),
-                    },
-                )),
+                DataType::Null | DataType::I64 | DataType::Str => {
+                    Ok(read_at(DataType::Variant, base_ir, index_ir, span))
+                }
                 other => Err(CompileError::new(
                     None,
                     format!("a key under a variant is a str or an i64, found {}", other.spell()),
@@ -2003,14 +1929,7 @@ fn resolve_element_access(
                     let DataType::Array(elem_ty) = base_ty else {
                         return Err(CompileError::new(None, "cannot index this value".to_string()));
                     };
-                    Ok(Ir::new(
-                        *elem_ty,
-                        span,
-                        IrKind::Index {
-                            base: Box::new(base_ir),
-                            index: Box::new(index_ir),
-                        },
-                    ))
+                    Ok(read_at(*elem_ty, base_ir, index_ir, span))
                 }
             }
         }
@@ -2053,8 +1972,6 @@ fn resolve_element_access(
 // and nothing else: an operator, a call or a condition given one is a compile error that names the type to give it.
 // Each rule's `Err` is the message.
 
-/// What a use of a variant says, after the value's name, with `hint`, the conversion the caller knows, or the one
-/// that fits any name.
 /// The exception for a use of the variant `name` where it reads from the record's fields the source does not declare
 /// (`SourceMeta::opened`), and nothing in the pipeline gives it a value. `hint` is the declaration that types `name`.
 pub(crate) fn undeclared_use(name: &str, hint: &str, syms: &SymbolTable) -> Option<String> {
@@ -2070,6 +1987,8 @@ pub(crate) fn undeclared_use(name: &str, hint: &str, syms: &SymbolTable) -> Opti
     })
 }
 
+/// The message for a use of a variant, to put after the value's name. It ends with `hint`, the conversion the caller
+/// knows, or else with one that fits any name.
 pub(crate) fn variant_use(hint: Option<&str>) -> String {
     let hint = hint.unwrap_or("`name: type = name;`");
     format!("is a variant: give it a type first -- {hint}")
@@ -2514,6 +2433,26 @@ mod tests {
         // Indexing only makes sense on Array/Struct; a scalar is a clear compile error, not a panic.
         let mut t = with_fields(&[("a", DataType::I64)]);
         assert!(lower("a[0]", &mut t).unwrap_err().message.contains("cannot index"));
+    }
+
+    #[test]
+    fn an_object_splits_into_its_leaves_and_the_unclaimed_fields_of_each_open_object() {
+        let inner = DataType::Struct(vec![("b.c".to_string(), DataType::I64)], true);
+        let outer = DataType::Struct(vec![("a".to_string(), inner), ("d".to_string(), DataType::Str)], false);
+        let value = Ir::new(outer, Span::default(), IrKind::Field(SlotId::at(1)));
+        let pieces: Vec<(String, DataType)> = (split_struct("o", &value).into_iter())
+            .map(|(place, ir)| (place.to_string(), ir.ty))
+            .collect();
+        let leaf = tree::child("o.a", "b.c");
+        let unclaimed = Place::Unclaimed("o.a".to_string()).to_string();
+        assert_eq!(
+            pieces,
+            [
+                (leaf, DataType::I64),
+                (unclaimed, DataType::Variant),
+                ("o.d".to_string(), DataType::Str)
+            ]
+        );
     }
 
     /// An array literal nests, and its items meet at every depth.
