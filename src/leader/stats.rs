@@ -1091,7 +1091,7 @@ mod tests {
         let recent = Tier::OneMinute.align(now) - 5 * minute;
         store.record_delta(ROWS_IN_METRIC, key, recent, 60.0).unwrap();
         store.record_delta(ROWS_IN_METRIC, key, recent + 10_000, 60.0).unwrap();
-        store.maintain(now).unwrap();
+        store.maintain(now, |_| ()).unwrap();
         let source = build(
             "g",
             &with_dlq(),

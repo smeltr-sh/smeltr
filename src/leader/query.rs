@@ -393,7 +393,7 @@ mod tests {
         let key = source("east", "a", "e1");
         store.record_delta(ROWS, &key, NOON - week - 6 * 60_000, 5.0).unwrap();
         store.record_delta(ROWS, &key, NOON - week + 60_000, 7.0).unwrap();
-        store.maintain(NOON).unwrap();
+        store.maintain(NOON, |_| ()).unwrap();
         let week_before = ask(
             &store,
             &SeriesQuery {
@@ -418,7 +418,7 @@ mod tests {
         let earlier = point - 2 * DAY_MS;
         store.record_delta(ROWS, &key, earlier, 4.0).unwrap();
         store.record_delta(ROWS, &key, earlier + six_hours / 2, 1.0).unwrap();
-        store.maintain(NOON).unwrap();
+        store.maintain(NOON, |_| ()).unwrap();
         store.record_delta(ROWS, &key, point, 2.0).unwrap();
         store.record_delta(ROWS, &key, point + 1, 3.0).unwrap();
         let month = ask(
