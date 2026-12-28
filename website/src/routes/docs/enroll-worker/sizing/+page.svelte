@@ -139,8 +139,8 @@
   </p>
   <p>
     Set a memory limit on every worker container, so the worker sizes itself to what it may really
-    use. Except for the regex tables above, lookup tables are read from disk as they are needed and
-    are not counted here.
+    use. Except for those that match by <code>regex</code>, lookup tables are read from disk as they
+    are needed and are not counted here.
   </p>
   <p>
     <code>smeltr_memory_peak_bytes</code> shows how much of the columnar budget batches have needed. A

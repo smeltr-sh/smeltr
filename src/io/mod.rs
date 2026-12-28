@@ -981,6 +981,27 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
         + kept.values().sum::<usize>()
 }
 
+/// Gives `rows` chunks of their own, so that keeping them keeps none of the rows they shared a chunk with in memory.
+/// Returns whether they shared one.
+pub(crate) fn unshare_chunks(rows: &mut [OwnedRecord]) -> bool {
+    let mut shared = false;
+    let chunk = |r: &OwnedRecord| r.columns.as_ref().map(|c| Arc::as_ptr(&c.chunk));
+    for of_one in rows.chunk_by_mut(|a, b| chunk(a) == chunk(b)) {
+        let at: Vec<u32> = of_one.iter().filter_map(|r| Some(r.columns.as_ref()?.row)).collect();
+        if let Some(Columns { chunk, .. }) = &of_one[0].columns
+            && at.len() < chunk.batch().num_rows()
+        {
+            shared = true;
+            let chunk = Arc::new(chunk.take(&at));
+            for (row, r) in (0..).zip(of_one) {
+                let chunk = chunk.clone();
+                r.columns = Some(Columns { chunk, row });
+            }
+        }
+    }
+    shared
+}
+
 /// Names one batch: what a source read in one poll, and every delivery unit made of it, so each report and
 /// acknowledgment is recognized when it arrives. A source keeps what the batch read under it.
 pub type BatchId = u64;

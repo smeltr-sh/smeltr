@@ -2428,7 +2428,11 @@ fn committer_time(repo_dir: &Path, commit: &str) -> Result<i64, String> {
 /// anything is consumed, and the supervisor tries the latest target again.
 pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime) -> Result<Deployment, String> {
     let mut system = load_target(&spec.repo_dir, &spec.commit, &spec.group_id)?;
+    // After the load: the configuration it reads can have large tables, and its only compiled regexes are the sources'
+    // line breakers.
+    let before = crate::core::buffer::thread_allocated_bytes();
     let topology = system.compile_runnable();
+    let compiled = usize::try_from(crate::core::buffer::thread_allocated_bytes() - before).unwrap_or(0);
     // What differs between the workers of a group, which the bundle they all run cannot say.
     let zone = crate::startup_config::worker_zone();
     for source in &mut system.topology.sources {
@@ -2444,7 +2448,7 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     }
     let sources = system.topology.sources.len();
     let delivered = delivered(&system, &topology);
-    let regex = memory::RegexMemory::open(&topology.regex_tables(), spec.memory, spec.thread_limit);
+    let regex = memory::RegexMemory::open(&topology.regex_tables(), compiled, spec.memory, spec.thread_limit);
     let fitted = memory::fit(
         &mut system.topology,
         &delivered,
@@ -4591,6 +4595,7 @@ mod tests {
             label(&[("part", "senders"), ("destination", destination)]),
             label(&[("part", "destination shared memory")]),
             label(&[("part", "source shared memory")]),
+            label(&[("part", "regexes")]),
             label(&[("part", "columnar")]),
         ];
         expected.sort();
