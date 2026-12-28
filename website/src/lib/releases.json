@@ -7,188 +7,108 @@
         "title": "Before you upgrade",
         "items": [
           {
-            "text": "Before you upgrade, check that everything that reads your Kafka topics accepts zstd. Check the same for everything that reads your Parquet files in S3, GCS, Azure Blob and SFTP. Check also that your Elasticsearch, Splunk HEC and OTLP services accept gzip. Saved destinations that set no `compression` use a new default after the upgrade. Kafka uses zstd. S3, GCS, Azure Blob and SFTP use zstd for Parquet files, and still use gzip for every other format. Elasticsearch, Splunk HEC and OTLP use gzip. If a destination that writes Parquet files to S3, GCS, Azure Blob or SFTP sets only `compressionLevel`, that level now applies to zstd. To go back to the old default, wait until after the upgrade, because 1.5.0 does not save a value that equals its default. Then set `compression` to `gzip` for Parquet files in S3, GCS, Azure Blob and SFTP, or to `none` for Kafka, Elasticsearch, Splunk HEC and OTLP, and deploy.",
-            "prs": [1672]
+            "text": "Stop the leader and back up its whole data directory. Once 1.5.1 has opened its databases, 1.5.0 refuses to start on them. To roll back, stop the leader and replace the data directory with the backup, instead of copying the backup over it. You lose what changed since the backup.",
+            "prs": [1640, 1648, 2089]
           },
           {
-            "text": "Destinations that compress with zstd and set no `compressionLevel`: after the upgrade, they use level 1 instead of 3. This includes Delta and Iceberg destinations that set no `compression`, because zstd is their default. To keep level 3, set `compressionLevel` to `3` after the upgrade.",
-            "prs": [1672]
-          },
-          {
-            "text": "Clients of a certificate the leader makes: before you upgrade, check that every client that uses or trusts one accepts ECDSA P-384, the new default key type. The leader's own certificate, its ACME certificate and each certificate it issued take an ECDSA P-384 key when each one next renews. The authority takes an ECDSA P-384 key at its next rotation, unless you choose another key type.",
-            "prs": [1670]
-          },
-          {
-            "text": "Scripts that send `PUT /api/areas/{area}/sources`, `PUT /api/areas/{area}/routes` or `PUT /api/areas/{area}/manifest`: these API paths are gone. Send `PUT /api/areas/{area}/sources-and-routes` instead, with any of `sources`, `routes` and `exceptions`, which holds what `manifest` held. It saves them in one commit, and leaves omitted parts unchanged.",
-            "prs": [1580]
-          },
-          {
-            "text": "Scripts that send `after_dot` or `capture_filter` to `POST /api/areas/{area}/preview/pipeline`: after the upgrade, the leader refuses those requests. Send `POST /api/areas/{area}/preview/completions` instead of `after_dot`, and `POST /api/areas/{area}/preview/capture-filter` instead of `capture_filter`. Send what was inside `after_dot` or `capture_filter` next to `config` in the request body. The answer's fields are also at the top level now.",
-            "prs": [1949]
-          },
-          {
-            "text": "Iceberg tables with more than 100 columns and no metrics settings: columns past the 100th no longer get statistics. Readers then have no statistics on those columns to skip files by. To keep statistics on every column, set `write.metadata.metrics.default` to `truncate(16)`. To keep them on one column, set that column's own mode.",
-            "prs": [1586]
-          },
-          {
-            "text": "Iceberg and Delta destinations whose `partitionBy` names `rest` (the column holding an open object's other keys) will fail to open after the upgrade. A Destination unreachable issue on the Issues page gives the reason, and the sources that send to it wait. A new table now holds `rest` as a map of strings, with one entry for each key. Only a column that holds one value can be a partition column. Before, `rest` was one string of JSON. Tables that exist keep their string column. Before you upgrade, take `rest` out of `partitionBy`. Update queries that read `rest` from a new table.",
-            "prs": [1592, 1799]
-          },
-          {
-            "text": "If you query older Iceberg snapshots, review your retention settings before upgrading. Smeltr now checks every hour for old snapshots to expire. By default, each branch keeps five days of snapshots, up to its newest 10,000. Once a snapshot expires, you can no longer query the table as it was at that snapshot. Smeltr can also delete data files that only expired snapshots used. To choose how long to keep them, whatever their number, set `history.expire.max-snapshot-age-ms` on the table, in milliseconds. To keep every snapshot, set `gc.enabled` to `false` on the table.",
+            "text": "If you query old Iceberg snapshots, set `history.expire.max-snapshot-age-ms` on the table to how long you need them. Smeltr now expires old snapshots every hour, and you can't query an expired one. By default it keeps five days of snapshots, and no more than 10,000 on each branch. To keep every snapshot, set `gc.enabled` to `false`.",
             "prs": [1618, 1894]
           },
           {
-            "text": "Iceberg and Delta tables that keep other files under their locations: after the upgrade, the destination deletes any file there that the table does not use. An Iceberg table's file must be older than 3 days first. A Delta table's must be older than `delta.deletedFileRetentionDuration`, 7 days by default. Before you upgrade, move such files elsewhere, or turn maintain table off.",
+            "text": "If you query old versions of a Delta table, set `delta.deletedFileRetentionDuration` on the table to how long you need them, such as `interval 30 days`. Smeltr now deletes the files that only old versions use, by default 7 days after the table stops using them. You can't query a version whose files are gone.",
+            "prs": [1633]
+          },
+          {
+            "text": "Move any files that aren't part of the table out of your Iceberg and Delta tables' locations. Smeltr now deletes files there that the table does not use, once they are 3 days old in Iceberg or, by default, 7 days old in Delta.",
             "prs": [1627, 1633]
           },
           {
-            "text": "If Smeltr maintains your Iceberg tables, grant the destination read access to their data files before upgrading, or turn off maintain table. Skip this step for an Amazon S3 Tables destination that leaves maintain table off, which is the default. With maintain table on, the destination now compacts small files, which reads the data files. Without read access, compaction fails and the destination logs a warning.",
-            "prs": [1640]
+            "text": "Turn on `answerAfterDelivery` on receivers whose records must survive a long outage. For S2S, set `useACK` on the forwarder. When a destination stops taking records, Smeltr can now drop the ones waiting for it, so that other destinations keep delivering. Sources that can read or receive the records again lose nothing. Syslog and socket receivers cannot, so records waiting there can be lost.",
+            "prs": [1898, 2088]
           },
           {
-            "text": "If an Iceberg table has a sort order, check before you upgrade that your workers have CPU to spare. If they don't, add CPU or remove the sort order. Check that you have storage to spare too, because compaction can rewrite these tables' rows more than once. The replaced files stay in storage until the snapshots that use them expire and orphan removal deletes them. Smeltr now sorts each file it writes to these tables in memory, which uses more CPU and produces smaller files. Keep maintain table on, or check that another tool compacts them. The first daily compaction after the upgrade also sorts the table's existing small files.",
-            "prs": [1737, 1762, 1922]
-          },
-          {
-            "text": "If a Delta table uses liquid clustering, check before you upgrade that your workers have CPU to spare. Check that you have storage to spare too, because compaction can rewrite these tables' rows more than once. The replaced files stay in storage until orphan removal or a `VACUUM` deletes them. Smeltr now sorts each file it writes to these tables in memory, by the table's clustering columns. This uses more CPU and produces smaller files. Keep maintain table on, or check that another tool compacts them. Before, the files were unsorted.",
-            "prs": [1916]
-          },
-          {
-            "text": "If an Iceberg table sets `write.parquet.shred-variants` to `true`, check before upgrading that every tool that reads the table supports shredded variants. If one does not, set the property to `false`. Also check whether any tool reads the table with iceberg-rust 0.11, which cannot open a table with the values that the destination now records for shredded keys (apache/iceberg-rust issue 3705). If one does, set the property to `false`, or set `write.metadata.metrics.column.<name>` to `counts` for each variant column. After the upgrade, the destination shreds variant columns in new data files. A tool that does not support shredded variants may fail to read those columns.",
-            "prs": [1706, 1968]
-          },
-          {
-            "text": "If you have a Delta destination, check before you upgrade that every tool that reads its table can read checkpoints compressed with zstd. If one cannot, set `delta.parquet.compression.codec` to `snappy` on the table. New data files then use snappy too. New checkpoints now have the same codec as the table's new data files, which is zstd by default. Before, every checkpoint used snappy.",
-            "prs": [1978]
-          },
-          {
-            "text": "If a Delta table sets `delta.parquet.format.version`, check the value before you upgrade. If it is neither `1.0.0` nor a version 2, such as `2.12.0`, correct or remove it. The destination now refuses a table with any other value. If it is a version 2, check that every tool that reads the table supports version 2 data pages, because new files now use them. Before, the destination ignored the property.",
-            "prs": [1978]
-          },
-          {
-            "text": "If a Delta table sets `delta.parquet.compression.codec` or `delta.writePartitionColumnsToParquet`, check before you upgrade that every tool that reads the table can read files written that way. The destination now follows both properties. Before, it ignored them.",
-            "prs": [1978]
-          },
-          {
-            "text": "Upgrade the leader and its workers together if you run S3 listing, GCS listing, Azure Blob listing, SFTP, HTTP API, Okta System Log, PostgreSQL or MySQL sources. A source of these types is not read while it is assigned to a worker whose release differs from the leader's. It is read again once that worker and the leader both run 1.5.1.",
+            "text": "Upgrade the leader and its workers together if you use S3, GCS or Azure Blob listing, SFTP, HTTP API, Okta System Log, PostgreSQL or MySQL sources. Such a source is not read until both the leader and its assigned worker run 1.5.1.",
             "prs": [1648]
           },
           {
-            "text": "Scripts that read `restartRequired` from `/api/settings/tls` or a route under it: remove that check, because the field is gone. The leader now presents a new certificate as soon as it saves it, so a new certificate never needs a restart.",
-            "prs": [1957]
+            "text": "Take `rest`, the column that holds an open object's other keys, out of `partitionBy` on Iceberg and Delta destinations. A destination that names it there no longer opens, because `rest` is a map in new tables. Queries that read `rest` from a new table need to change too.",
+            "prs": [1592, 1799]
           },
           {
-            "text": "Scripts that send JSON to the leader's API: before you upgrade, check that nothing but whitespace follows the JSON in a request body. The leader now refuses a request with anything else there. Before, it ignored the extra text.",
-            "prs": [1714]
-          },
-          {
-            "text": "Scripts that save to a new worker group: before you upgrade, make them create the group first, with `POST /api/worker-groups`. If the branch does not have the worker group, the leader now refuses the save with 404. Before, the save created the group.",
-            "prs": [1928]
-          },
-          {
-            "text": "Editors and scripts that change a source's warning settings: deploy the source before picking its warning preset, choosing its sender fields, or resetting its history. The leader now refuses these changes with 404 if the source is not deployed. Before, it saved them, even for a source that did not exist.",
-            "prs": [1849]
-          },
-          {
-            "text": "Scripts that send `POST /api/branches/{name}/close` or `POST /api/branches/{name}/deploy`: before you upgrade, check what they send as the body. Send either the JSON that the route takes, with the header `Content-Type: application/json`, or no body and no `Content-Type` header. With curl, `curl -X POST` without `-d` sends no body. The leader now refuses any other body. Before, it ignored a body it could not read.",
-            "prs": [1714]
-          },
-          {
-            "text": "Scripts that set a worker group's map color: before you upgrade, check that they send `hue` as a number from 0 to 359, and an ID that is a worker group or `shared`. The leader now refuses a higher number, and an ID that is neither `shared` nor a worker group on any branch. Before, it saved both.",
-            "prs": [1858]
-          },
-          {
-            "text": "Scripts that read `GET /api/health`: before you upgrade, change them to read `GET /api/workers`. Each worker there lists its own `threads`, and the response has `silentAfterMs` too. After the upgrade, `GET /api/health` still answers 200, but it no longer lists worker threads.",
-            "prs": [1773]
-          },
-          {
-            "text": "Scripts that check a secret with `POST /api/secrets/{name}/verify`: handle a 404. The leader now sends it for a secret or version that does not exist. Before, it answered with `matches` false.",
-            "prs": [2022]
-          },
-          {
-            "text": "Scripts that restart or shut down a worker through the API: handle a 404. The leader now sends it for a worker ID that does not exist. Before, it sent 409, the same as for a worker that is not online.",
-            "prs": [2072]
-          },
-          {
-            "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
-            "prs": [1648]
-          },
-          {
-            "text": "Back up `leader.db` and `ledgers.db` before upgrading if you may need to roll back to 1.5.0. The first time a 1.5.1 leader opens them, the leader upgrades them to a format that 1.5.0 cannot open. Before upgrading, stop the leader and copy `leader.db` and `ledgers.db` from its data directory to a safe place. To roll back, stop the leader. Restore your backups of both. Delete `leader.db-wal`, `leader.db-shm`, `ledgers.db-wal` and `ledgers.db-shm` from the same directory if they exist. Only then start the 1.5.0 leader. Otherwise, SQLite can corrupt the restored copies. Rolling back loses every change the leader recorded after the backup, including newly enrolled workers and account changes. Restoring the backups also rolls back source progress. Sources may deliver records again if they processed them after the backup.",
-            "prs": [1640, 1648]
-          },
-          {
-            "text": "PostgreSQL and MySQL sources that read by an integer ID: check before you upgrade how long your transactions that write these rows can stay open. After the upgrade, each row waits 30 seconds by default before it is read, so new rows arrive later. If a transaction can stay open longer than that, set `wait for late commits (seconds)` higher after the upgrade. To remove the wait, set it to `0`. A row can then be skipped if its transaction commits after a row with a higher ID does. Before, the source never waited. It does not go back for rows that it skipped before the upgrade.",
-            "prs": [2150]
-          },
-          {
-            "text": "PostgreSQL and MySQL sources that set no `batch`: after the upgrade, a poll reads up to 100,000 rows instead of 5,000. Queries take longer, and keep their transactions open longer. To keep reading 5,000 rows a poll, set `batch` to `5000` and deploy after the upgrade. Set it then, because 1.5.0 does not save a value that equals its default.",
-            "prs": [1708]
-          },
-          {
-            "text": "Scripts that send `POST /api/accounts/{id}/keys` without `expiresInDays`: the keys they create after the upgrade expire after 90 days. If a script needs keys that never expire, change it before you upgrade to send `expiresInDays` as `null`.",
-            "prs": [1723]
-          },
-          {
-            "text": "A local account with no role can no longer sign in. Give each person who needs to sign in a role under Admin → Accounts. The sign-in page tells anyone without a role to ask an administrator for one. To find the people who tried and were turned away for this, open Admin → Accounts and choose Refused sign-ins. The `reason` field of each of their log lines says `no role gives access to any area`. Taking away a person's last role now signs them out. Before, they could sign in, but every page showed only errors.",
-            "prs": [1976, 2001]
-          },
-          {
-            "text": "Log filters and routes that read `source` from `sign_in_refused` lines: the address that a refused sign-in came from is now in the `address` field. Update them to read `address`. Lines logged before the upgrade keep `source`, so a filter that spans the upgrade needs both.",
-            "prs": [1734]
-          },
-          {
-            "text": "Log filters and routes that match the message of a refused sign-in through single sign-on, or read `provider_error` or `error` from its `sign_in_refused` line: use the `reason` field instead. Every refused sign-in through single sign-on now logs `an OIDC sign-in was refused`, and `reason` says why, for example `no role gives access to any area`. A sign-in through single sign-on to a disabled account now logs this line too, so it shows in Refused sign-ins. Before, it did not show there.",
-            "prs": [2005]
-          },
-          {
-            "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An invalid setting, an error in a pipeline, a missing secret, or an unusable certificate now logs a warning. The worker still logs `commit_refused` for a configuration that does not load.",
-            "prs": [1799, 1919]
-          },
-          {
-            "text": "Alerts and log filters on `restoring`, `restore_refused` or `restart_refused`, or on the `restored` field of `deployed`: remove them. Workers no longer log these. A commit that a worker cannot read is now logged as `commit_refused`. Before, it was logged as `commit_unreadable`. Update alerts and log filters that match it. A worker now logs a certificate's new version as `arrived` in the class `secrets`. Before, the worker logged it as `renewed` in the class `certificates`. The leader still logs `renewed` when it renews a certificate. Update worker alerts and log filters that match the old type.",
-            "prs": [1799]
-          },
-          {
-            "text": "Scripts that read `doesNotLoad` or `startClashes` in the response to a deploy: read `problems` instead. Each entry includes the worker group in `group`, the reason in `why`, and the effect on its workers in `effect`.",
-            "prs": [1799]
-          },
-          {
-            "text": "Log filters on the `source_poll_failed` or `source_poll_recovered` type: a source's failed read is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
-            "prs": [1728]
-          },
-          {
-            "text": "Log filters on the `write` type: the warning that an Iceberg table asks for a codec that Smeltr does not write is now logged as `codec_not_written`. Update filters and searches that match the old type. Lines logged before the upgrade keep the old type, so a filter that spans the upgrade needs both.",
-            "prs": [1981]
-          },
-          {
-            "text": "Log filters and alerts on the `down_for_secs` field: use `failed_secs` instead. The worker logs `failed_secs` on the `recovered` line of the class `heartbeats`, when the leader answers its heartbeats again.",
-            "prs": [2097]
-          },
-          {
-            "text": "Azure Event Hubs sources and destinations: before you upgrade, check that no `namespace` contains `@`.",
-            "prs": [1913]
-          },
-          {
-            "text": "Workers can share their memory differently after the upgrade. If destinations or sources fall behind, raise `worker.runtime.destinations_weight` or `worker.runtime.sources_weight` in the worker's startup settings, or give the worker more memory. The number of sources and destinations no longer changes how much weight each part has.",
-            "prs": [1878]
-          },
-          {
-            "text": "If a pipeline produces several schemas, check its Produces bar before you upgrade. Remove each schema whose records the pipeline does not write. After the upgrade, Smeltr reports a field that any one of the schemas requires and the pipeline never writes. It also reports a field whose type does not match one of the schemas, even if it matches another. These findings show in the pipeline editor, in review, and on the Issues page as Rows do not fit a schema. They never block a deploy. Before, a missing field was reported only when every schema required it, and a wrong type only when it matched none of the schemas that name the field.",
-            "prs": [2056]
-          },
-          {
-            "text": "Kafka and Azure Event Hubs sources and destinations that connect over TLS: before you upgrade, check that each broker accepts TLS 1.2 or 1.3 with an AES-GCM cipher suite. With TLS 1.2, the suite must use ECDHE. The broker must also accept the P-256, P-384 or X25519MLKEM768 group, and sign its handshake with SHA-256 or stronger, or with Ed25519. After the upgrade, Smeltr offers a broker nothing else. To keep connecting to a broker that needs something else, name what it accepts in the Kafka connector's `ssl.cipher.suites`, `ssl.curves.list` and `ssl.sigalgs.list` properties. Azure Event Hubs connectors do not have these properties.",
+            "text": "Check that your Kafka and Azure Event Hubs brokers accept what Smeltr now offers over TLS: TLS 1.2 or 1.3, AES-GCM cipher suites (with ECDHE in TLS 1.2), the P-256, P-384 or X25519MLKEM768 group, and SHA-256 or stronger or Ed25519 signatures. For a Kafka broker that needs something else, set `ssl.cipher.suites`, `ssl.curves.list` or `ssl.sigalgs.list` on the connector.",
             "prs": [2070]
           },
           {
-            "text": "Sources that read files, such as Amazon S3 and Azure Blob sources: in the first week after the upgrade, check for directories that stop sending files. Smeltr learns these sources' directories again under their new names. Until it has, no issue says that one directory is below normal. Issues about a whole source, and about senders named by other fields, are still raised.",
-            "prs": [2089]
+            "text": "Check the certificates of senders that a receiver admits by fingerprint. The receiver now refuses a certificate that has expired. If you set `senderNames`, it also refuses one issued to none of those names.",
+            "prs": [2103]
           },
           {
-            "text": "Receivers that admit senders by fingerprint: the receiver now refuses a sender whose certificate has expired. With `senderNames` set, it also refuses a sender whose certificate is issued to none of those names. Before you upgrade, check those senders' certificates. Renew the expired ones, and replace their fingerprints.",
-            "prs": [2103]
+            "text": "Check that everything that reads what Smeltr writes accepts the new default compression. This changes only destinations that set no `compression`. Kafka now uses zstd, and so do Parquet files in S3, GCS, Azure Blob and SFTP. Elasticsearch, Splunk HEC and OTLP now use gzip. To go back, set `compression` after the upgrade: `gzip` for the Parquet files, `none` for the others.",
+            "prs": [1672]
+          },
+          {
+            "text": "If an Iceberg table sets `write.parquet.shred-variants` to `true`, check that every tool that reads the table supports shredded variants, or set it to `false`. Smeltr ignored this property before, and now follows it. iceberg-rust 0.11 cannot open a table shredded this way (apache/iceberg-rust issue 3705).",
+            "prs": [1706, 1968]
+          },
+          {
+            "text": "If a Delta table sets `delta.parquet.compression.codec`, `delta.parquet.format.version` or `delta.writePartitionColumnsToParquet`, check that every tool that reads the table can read files written that way. Smeltr ignored these properties before, and now follows them. It refuses a table whose format version is neither `1.0.0` nor a version 2, such as `2.12.0`.",
+            "prs": [1978]
+          },
+          {
+            "text": "Check that every client that trusts a certificate the leader makes accepts ECDSA P-384 keys. The leader's certificates take one when they next renew.",
+            "prs": [1670]
+          },
+          {
+            "text": "Check your pipelines that convert to a closed object type with `as`, such as `hosts as array<{ip: str}>`. The conversion now always drops the fields the type does not name. Before, objects in an array kept them. To keep them, end the type with `...`, as in `{ip: str, ...}`.",
+            "prs": [1674]
+          },
+          {
+            "text": "Scripts that save a worker group's sources or routes: send `PUT /api/areas/{area}/sources-and-routes`, with any of `sources`, `routes` and `exceptions`. It replaces `/sources`, `/routes` and `/manifest`.",
+            "prs": [1580]
+          },
+          {
+            "text": "Scripts that send `after_dot` or `capture_filter` to `POST /api/areas/{area}/preview/pipeline`: use `/preview/completions` and `/preview/capture-filter` instead, with the same fields next to `config`. The answer's fields are at the top level now.",
+            "prs": [1949]
+          },
+          {
+            "text": "Scripts that read worker threads from `GET /api/health`: read them from `GET /api/workers`.",
+            "prs": [1773]
+          },
+          {
+            "text": "Scripts that read these API fields need their new names. In `GET /api/map/measurements`, `holder` is now `assignedWorker` and `holderHeardMillis` is now `assignedWorkerHeardMillis`. In a deploy's response, `doesNotLoad` and `startClashes` are now `problems`. `restartRequired` is gone from `/api/settings/tls`, because a new certificate never needs a restart.",
+            "prs": [1957, 1648, 1799]
+          },
+          {
+            "text": "Scripts that create API keys with `POST /api/accounts/{id}/keys`: a key now expires after 90 days unless you send `expiresInDays`. For a key that never expires, send `null`.",
+            "prs": [1723]
+          },
+          {
+            "text": "Scripts that save to a new worker group: create the group first, with `POST /api/worker-groups`. The save no longer creates it.",
+            "prs": [1928]
+          },
+          {
+            "text": "Scripts that act on something that may not exist: expect 404. The leader now sends it when a script verifies a missing secret, restarts or shuts down a missing worker, or changes the warning settings of a source that is not deployed.",
+            "prs": [1849, 2022, 2072]
+          },
+          {
+            "text": "Scripts that send a body to the leader's API: the leader now refuses text after the JSON, and a body it cannot read on a branch's `close` or `deploy`. Before, it ignored both.",
+            "prs": [1714]
+          },
+          {
+            "text": "Alerts and log filters on `commit_refused`: add `source_error` and `stalled`. An error in a setting, pipeline, secret or certificate now logs one of those instead.",
+            "prs": [1799, 1919]
+          },
+          {
+            "text": "Alerts and log filters on these names need the new ones: `source_poll_failed` is now `source_error`, `source_poll_recovered` is now `source_error_cleared`, `commit_unreadable` is now `commit_refused`, and the field `down_for_secs` is now `failed_secs`. When a worker gets a certificate's new version, it logs `arrived` in the class `secrets`, not `renewed` in `certificates`. Workers no longer log `restoring`, `restore_refused` or `restart_refused`, or the field `restored` on `deployed`.",
+            "prs": [1799, 1728, 2097]
+          },
+          {
+            "text": "Log filters on `sign_in_refused`: read the sender's address from `address`, not `source`. For single sign-on, read why from `reason`, not `error` or `provider_error`.",
+            "prs": [1734, 2005]
+          },
+          {
+            "text": "Alerts and log filters on `committed` at info: object storage, Iceberg and Delta destinations now log it at debug.",
+            "prs": [1576]
           }
         ]
       },
@@ -196,87 +116,63 @@
         "title": "Build pipelines",
         "items": [
           {
-            "text": "Choose XML in a Parser step or use `xml()` in a Code step. Smeltr turns XML elements into fields. Declare types when you need consistent output, such as a numeric event ID or an array even for a single item.",
-            "prs": [1652]
+            "text": "The Sources page is now part of the Routes page. Each row is a source, with its pipelines and destinations, and opens on its routes and settings. You can search and sort the list.",
+            "prs": [1568, 1580]
           },
           {
-            "text": "The Routes page now lists its routes as the Sources and Destinations pages list theirs, with a search, columns that sort and a chip for each type of source. Each row is a source, and names each of its pipelines with the destinations that pipeline sends to. A row opens on that source's routes. A route's Exceptions show there only when the route sets an answer of its own. Otherwise, open them from its pipeline's ⋯ menu. Before, each source's routes were a card of their own with no search, and every route showed its Exceptions.",
-            "prs": [1568]
+            "text": "You can now file sources, pipelines and destinations in folders. Choose Folder… in a row's ⋯ menu, or hold a row and drag it onto a folder.",
+            "prs": [1596, 1598]
           },
           {
-            "text": "A closed row on the Destinations page now says how many save errors it holds, as a row on the Routes page does. Before, only the Routes page said it.",
-            "prs": [1568]
+            "text": "You can now change a route's destination from its pill, and type to narrow the longer dropdowns, such as those for pipelines and secrets.",
+            "prs": [1570, 1572]
           },
           {
-            "text": "You can now change a route's destination from a dropdown on its pill, as you can its source and pipeline. The new destination takes the old one's place. Before, you took the destination off and added another.",
-            "prs": [1570]
-          },
-          {
-            "text": "You can now type to narrow the list in the dropdowns that choose a route's source, pipeline or destination, a sample's source, a schema to add, or a secret. Their + New… choice stays at the bottom while you scroll. Before, these were plain dropdowns.",
-            "prs": [1572]
-          },
-          {
-            "text": "The Sources page is now part of the Routes page. Every source has a row there, whether it is routed or not. A row opens on the source's routes, with its settings folded above them. Removing a source removes its routes, and renaming a source renames it in its routes. A source added from a route now waits for Save, as every other edit on the page does. Before, sources had a page of their own, and a source with no route was not on the Routes page.",
-            "prs": [1580]
-          },
-          {
-            "text": "The Pipelines page now lists pipelines as the Routes and Destinations pages do, with a search. A `shared/` pipeline's name opens it in `shared/`. Before, the list had no search.",
+            "text": "The Pipelines page now has a search.",
             "prs": [1595, 1596]
           },
           {
-            "text": "You can now file sources, pipelines and destinations under folders, from Folder… in a row's ⋯ menu. A list shows a band for each folder, in order of name. Fold a band to hide its rows. In a worker group, `shared/`'s rows are in bands of their own, named `shared/` and `shared/` followed by the folder. A folder change on the Routes or Destinations page waits for Save, as every other edit there does. On the Pipelines page it is saved at once.",
-            "prs": [1596]
+            "text": "A closed row on the Destinations page now shows how many save errors it holds.",
+            "prs": [1568]
           },
           {
-            "text": "You can also file a row by holding it until it lifts, then dragging it onto a folder's band. Drop it on no folder to take it out of its folder.",
-            "prs": [1598]
+            "text": "You can now parse XML with a Parser step, or with `xml()` in a Code step.",
+            "prs": [1652]
           },
           {
-            "text": "To parse Common Event Format (CEF) logs, choose CEF in a Parser step. Declare fields manually or select Suggest fields. When you start a pipeline from a CEF capture, Smeltr now adds a Parser step instead of a Code step.",
+            "text": "You can now parse Common Event Format (CEF) logs with a Parser step.",
             "prs": [1651]
           },
           {
-            "text": "Use `htmlDecode()` to decode HTML character references without removing tags. It decodes plain text too: `A &amp; B` becomes `A & B`.",
-            "prs": [1653]
+            "text": "Pipelines have two new functions. `typeOf()` gives the name of a value's type. `htmlDecode()` decodes HTML character references and leaves tags alone.",
+            "prs": [1653, 2051]
           },
           {
-            "text": "A single value that matches an array's item type now becomes a one-item array. Previously, Smeltr set the field to null and recorded an exception.",
-            "prs": [1663]
-          },
-          {
-            "text": "A field declared as an object can now accept plain text and store it under `#text`. If the object keeps only declared fields, add `#text` to the declaration. Otherwise, text input still produces a null field and an exception.",
-            "prs": [1663]
-          },
-          {
-            "text": "The `while` loops of a Code step now have a default 500 ms time budget before they are stopped, so more loops can finish. All the records of a batch share that time. To change it, set the environment variable `SMELTR_LOOP_BUDGET_MS`. Before, the default was 100 ms.",
-            "prs": [2040]
-          },
-          {
-            "text": "In a Code step, `as` can now make one value a one-item array, and put text in an object's `#text`. `7 as array<i64>` gives `[7]`, and `\"42\" as {\"#text\": i64}` gives `{\"#text\": 42}`. Before, neither compiled.",
-            "prs": [1671]
-          },
-          {
-            "text": "In a Code step, you can now use `typeOf()` to get the name of a value's type, such as `\"object\"`, `\"array\"` or `\"str\"`. When a field has different types in different records, `typeOf()` gives the field's type in each record, so you can handle each type differently.",
-            "prs": [2051]
-          },
-          {
-            "text": "In a Code step, you can now put a variant, such as `$.user`, in an array: write `[$.user]`, or use `push`, `insert` or `a[0] = $.user` on an `array<variant>`. An array can also mix types: `[1, \"a\"]`, `[1] + [\"a\"]` and `push([1], \"a\")` are each an `array<variant>`. `+`, `concat`, `slice`, `remove` and `resize` now also take arrays whose items are variants, objects or arrays. In a function you write, a parameter or return declared as `variant` now accepts a variant.",
-            "prs": [2020]
-          },
-          {
-            "text": "In a Code step, use `o.entries(true)` to list every value inside the object `o`, however deeply nested. Each value comes with its path, such as `peers[0].addr`. Use it to find values, such as IP addresses, in fields whose names you do not know.",
+            "text": "In a Code step, `o.entries(true)` now lists every value inside an object, however deeply nested, with its path. Use it to find values, such as IP addresses, in fields whose names you do not know.",
             "prs": [2087]
           },
           {
-            "text": "The pipeline editor now warns when the result of a statement in a Code step is not used. For example, `found.push(x);` does not change `found`. Write `found = found.push(x);` instead.",
+            "text": "In a Code step, arrays can now hold variants and mix types, such as `[1, \"a\"]`.",
+            "prs": [2020]
+          },
+          {
+            "text": "A single value now becomes a one-item array when its field is declared as an array of that type. Text in a field declared as an object is now kept under `#text`, if the object declares `#text` or keeps undeclared fields. Before, both became null with an exception. `as` in a Code step converts the same way.",
+            "prs": [1663, 1671]
+          },
+          {
+            "text": "The `while` loops of a Code step can now run for 500 ms per batch before they are stopped. Before, it was 100 ms.",
+            "prs": [2040]
+          },
+          {
+            "text": "The pipeline editor now warns when a Code step does not use a statement's result, as in `found.push(x);`.",
             "prs": [2095]
           },
           {
-            "text": "In the pipeline editor's Fields menu, Export Elasticsearch mapping now uses a field's mapping even when another of the pipeline's schemas lists the field without one. Before, the field got the default mapping for its type.",
+            "text": "A pipeline that produces several schemas is now checked against each of them. Before, a field was reported only when it broke every schema.",
             "prs": [2056]
           },
           {
-            "text": "Lookup steps now match large `regex` tables faster. In our tests with 1,000 patterns that contain `.*`, a pipeline with such a table ran 3 to 10 times faster. Each large table can use more memory for this. In our tests, a table of 3,000 patterns used up to 27 MB for each of a worker's transform threads, where it used 2 MB before.",
+            "text": "Lookup steps now match large `regex` tables faster, and use more memory for them.",
             "prs": [2162]
           }
         ]
@@ -285,239 +181,99 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "Turn on auto-create on an Elasticsearch destination to create data streams from your pipelines. Smeltr creates an index template for each one, with the field types from your pipelines and schemas. To set an ILM policy, name your own component templates on the destination. Auto-create is off by default. The pipeline editor warns when a text value is too long to search.",
-            "prs": [1871, 1883]
+            "text": "Smeltr can now read Delta tables and Iceberg tables. Add a Delta or an Iceberg source, and it sends the rows in the table, then the rows each new commit adds.",
+            "prs": [1698, 1710]
           },
           {
-            "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Choose another certificate before you deploy: a Kafka source or destination does not open with one.",
-            "prs": [1670]
-          },
-          {
-            "text": "You can now use certificates with ECDSA P-384 or P-521 keys to sign in to IAM Roles Anywhere.",
-            "prs": [1661]
-          },
-          {
-            "text": "Smeltr can now read a Delta table. Add a Delta source, and it sends the rows in the table, then the rows each new commit adds. By default, it starts with every row already in the table. Start it at `latest` to skip them, or at an ingest timestamp to read only rows committed since then. If the table no longer keeps its history back to that time, it reads every row already in the table. The table can be in Amazon S3, Google Cloud Storage or Azure Blob Storage, or be a Unity Catalog external table.",
-            "prs": [1698]
-          },
-          {
-            "text": "Smeltr can now read an Iceberg table through its REST catalog. Add an Iceberg source, and it sends the rows in the table, then the rows each new commit adds. By default, it starts with every row already in the table. Start it at `latest` to skip them, or at an ingest timestamp to read only rows committed since then. If the table no longer keeps its history back to that time, it reads every row already in the table. The table must use Iceberg format version 2 or 3.",
-            "prs": [1710]
-          },
-          {
-            "text": "Smeltr can now write to an existing PostgreSQL table. It matches fields to columns by name. If a row violates a constraint, Smeltr refuses that record and writes the other valid rows in the batch.",
+            "text": "Smeltr can now write to an existing PostgreSQL table.",
             "prs": [1649]
           },
           {
-            "text": "An Iceberg destination now writes each column's statistics as the table's metrics settings ask: `write.metadata.metrics.default`, `write.metadata.metrics.column.<name>` and `write.metadata.metrics.max-inferred-column-defaults`. A table that sets none gets statistics for its first 100 columns and none for the rest. This keeps the manifests of a table with many columns small. Before, every column got statistics, with a string's bounds cut to 16 characters, whatever the table set.",
-            "prs": [1586]
+            "text": "Iceberg and Delta destinations now maintain their tables. They compact small files, remove files the table no longer uses, and expire old Iceberg snapshots. If another tool maintains the table, turn off maintain table under Advanced. It is already off for Amazon S3 Tables. Compaction needs read access to the table's data files, and removing unused files needs permission to list its location.",
+            "prs": [1640, 1618, 1894, 1621, 1868, 1625, 1627, 1633, 1693, 1798, 1916, 2081]
           },
           {
-            "text": "An Iceberg destination now writes to a table's `uuid` and `fixed` columns. A `uuid` column takes a string that spells a UUID with hyphens, such as `f79c3e09-677c-4bbd-a479-3f349cb785e7`. A `fixed` column takes bytes of its length. A row whose value does not fit is refused. The table may be partitioned by such a column, by identity or by `bucket`. Before, the destination refused to start when the record wrote such a column or the table was partitioned by one.",
-            "prs": [1587]
+            "text": "Iceberg and Delta destinations can now sort the files they write, so that queries can skip files. Set `__destination.sortOrder` in a pipeline, or a default on the destination. The pipeline editor helps you choose the fields. An Iceberg table's own sort order and a Delta table's clustering columns are now followed too. Sorting takes more CPU and makes smaller files, which compaction merges.",
+            "prs": [1737, 1762, 1922, 1916, 1970, 1798, 1749, 1881, 1901, 1869, 2000, 2119]
           },
           {
-            "text": "Iceberg and Delta destinations now write to a table's map columns that have string keys. Such a column takes a struct or a variant, with one entry for each of its fields that holds a value. A map of strings holds each value as its JSON text, with a string's own quotes left off. A map of any other type reads each value as a field of that type does. A row whose value is not an object, or holds a value the map can't hold, is refused. Before, the destination refused to start when the record wrote such a column.",
-            "prs": [1592]
+            "text": "A pipeline can now add bloom filters to its Iceberg tables, so that a search for one exact value reads less. Set `__destination.bloomFilters`, or use the fields the pipeline editor suggests.",
+            "prs": [1744, 1752, 1769]
           },
           {
-            "text": "When an Iceberg destination adds a column to a table that has a name mapping (`schema.name-mapping.default`), it now adds the column to the mapping too. Files added to the table later without field ids then read that column by its name. Before, the mapping did not name the new column.",
-            "prs": [1599]
+            "text": "Iceberg and Delta tables can now carry descriptions. Smeltr adds your schemas' field descriptions as column comments. You can also describe a field in the pipeline editor, or the whole table with `__destination.tableDescription`.",
+            "prs": [2057, 2094, 2144]
           },
           {
-            "text": "An Iceberg destination now sizes a column's bloom filter for the number of distinct values that the table's `write.parquet.bloom-filter-ndv.column.<name>` names. It keeps each filter within `write.parquet.bloom-filter-max-bytes`, or 1 MiB when the table sets none. Before, it sized each filter for 1,048,576 distinct values, and a filter could take up to 2 MiB.",
-            "prs": [1606]
+            "text": "Elasticsearch destinations can now create data streams, with field types from your pipelines and schemas. Turn on auto-create.",
+            "prs": [1871, 1883]
           },
           {
-            "text": "The memory that an Iceberg table's bloom filters use now counts toward the destination's share of the worker's memory. After the upgrade, Smeltr may close files early to free memory when a table has several filters and many partitions. The files are then smaller. With maintain table on, compaction merges them. Before, this memory was not counted.",
-            "prs": [1744, 1752]
-          },
-          {
-            "text": "A pipeline can now add bloom filters to the Iceberg tables it writes. Set `__destination.bloomFilters` to the columns that people search for one exact value, such as `[\"src_ip\", \"dst_ip\"]`. A query engine can then skip the parts of a file that do not hold the value. An existing table gets the filters only if evolve schema is on. Before, you had to set the table's properties with another tool.",
-            "prs": [1744]
-          },
-          {
-            "text": "The pipeline editor now suggests bloom filters for a pipeline that writes to an Iceberg table. It looks in the sample for fields that hold IP addresses, or single-word or whole-number values that differ from record to record. Choose Add to put them in the pipeline. Check that people search for those fields before you add them.",
-            "prs": [1752, 1769]
-          },
-          {
-            "text": "The pipeline editor now helps you choose a sort order for a pipeline that writes to an Iceberg or Delta table. Choose the field that most of your queries filter on, and a second one if many queries filter on it too. Then select Add to put them in the pipeline. The editor lists the fields whose values vary enough in the sample. It does not offer a sort order when the pipeline sets one, or when each table destination it sends to has a default sort order.",
-            "prs": [1970]
-          },
-          {
-            "text": "An Iceberg destination now follows six more of the table's properties: `write.parquet.page-size-bytes`, `write.parquet.page-row-limit`, `write.parquet.page-version`, `write.parquet.dict-size-bytes`, `write.parquet.dict-encoding-enabled.column.<name>` and `write.parquet.stats-enabled.column.<name>`. Before, it ignored them. A table that does not set `write.parquet.dict-size-bytes` now gets dictionaries of up to 2 MiB. Before, they were up to 1 MiB.",
-            "prs": [1697]
-          },
-          {
-            "text": "An Iceberg destination now follows the table's `write.object-storage.enabled` property. When it is `true`, each new data file goes into folders named by a hash, under the table's data location. The partition's folders come after the hash folders. To leave out the partition's folders, set `write.object-storage.partitioned-paths` to `false`. Compaction does not add a hash. Its new file goes into the folder of the first file it replaces. Before, the destination ignored both properties.",
-            "prs": [1701]
-          },
-          {
-            "text": "An Iceberg destination can now create tables in format version 3. Check first that every tool that reads the table supports it. Then set `format version` to `3` under Advanced. The default is still 2. Existing tables keep their own version. In a version 3 table, a new column for a variant has Iceberg's `variant` type. Smeltr now also records value and null counts for variant columns in the metadata of a version 3 table.",
+            "text": "Iceberg destinations can now create tables in format version 3. Check first that every tool that reads the table supports it, then set `format version` to `3` under Advanced.",
             "prs": [1709]
           },
           {
-            "text": "An Iceberg destination now follows the table's `write.parquet.shred-variants` property. Before you set it to `true`, check that every tool that reads the table supports shredded variants. A tool that does not support them may fail to read the column. When the property is `true`, each new data file has typed columns for common keys of a variant column. A tool that supports shredded variants can read one key without reading the whole variant. The destination chooses the keys from the first rows of each file. `write.parquet.variant-inference-buffer-size` sets how many rows. The default is 100. Compaction follows the same properties. Unless `write.parquet.shred-variants` is `true`, compaction writes every variant whole, including those another engine shredded. Before, the destination ignored both properties.",
-            "prs": [1706]
+            "text": "Iceberg and Delta destinations can now shred variant columns, so that a query on one key reads less. Check first that every tool that reads the table supports shredded variants. Then set `write.parquet.shred-variants` on an Iceberg table, or `delta.enableVariantShredding` on a Delta table. iceberg-rust 0.11 cannot open an Iceberg table shredded this way (apache/iceberg-rust issue 3705).",
+            "prs": [1706, 1961, 1968]
           },
           {
-            "text": "A Delta destination can now write to a table that has the `variantShredding` feature. Before you set `delta.enableVariantShredding` to `true` on the table, check that every tool that reads the table supports shredded variants. A tool that does not support them may fail to read the column. When the property is `true`, each new data file has typed columns for common keys of a variant column. A tool that supports shredded variants can read one key without reading the whole variant. The destination chooses the keys from the first 100 rows of each file. Compaction follows the same property. Unless it is `true`, compaction writes every variant whole, including those another engine shredded. Before, the destination refused the table.",
-            "prs": [1961]
+            "text": "Iceberg destinations now follow the table's metrics settings. A table that sets none gets statistics for its first 100 columns only. To keep them for every column, set `write.metadata.metrics.default` to `truncate(16)`.",
+            "prs": [1586]
           },
           {
-            "text": "Before you turn on shredding for an Iceberg table, check whether any tool reads the table with iceberg-rust 0.11. That version cannot open a table that has the bounds for shredded keys described below (apache/iceberg-rust issue 3705). If a tool does, set `write.metadata.metrics.column.<name>` to `counts` for each shredded column, which leaves the values out. Iceberg and Delta destinations now record the lowest and the highest value of each shredded key of a variant column. A key gets them in a file only if its values there are all integers, all floats, all times or all strings. A query engine that supports these values can skip files when a query filters on one key.",
-            "prs": [1968]
+            "text": "Iceberg destinations now follow more table properties, for object storage paths, Parquet pages, dictionaries, row groups, bloom filter sizes and snapshot summaries.",
+            "prs": [1606, 1697, 1701, 1717, 1724]
           },
           {
-            "text": "A Delta destination now follows three table properties that set how new data files are written. `delta.parquet.compression.codec` sets the codec, and wins over the destination's `compression`. `delta.parquet.format.version` sets the version of the Parquet data pages. Both also apply to checkpoints. Set `delta.writePartitionColumnsToParquet` to `false` to leave the partition columns out of data files. Before, the destination ignored all three.",
-            "prs": [1978]
-          },
-          {
-            "text": "An Iceberg destination now follows the table's `write.parquet.row-group-size-track-uncompressed` property. To limit the size of each row group before compression, set it to `true`. The destination then ends a row group when its rows reach `write.parquet.row-group-size-bytes` before compression. Otherwise, it counts them after compression. Before, the destination ignored `write.parquet.row-group-size-track-uncompressed`.",
-            "prs": [1717]
-          },
-          {
-            "text": "An Iceberg destination now follows the table's `write.summary.partition-limit` property. To see what a commit changed in each partition, set it to the largest number of partitions that a commit may change and still list them. The commit's snapshot summary then lists the files, records and bytes added to or removed from each partition. A commit that changes more partitions lists none of them. The default is 0, which lists none. Before, the destination ignored the property.",
-            "prs": [1724]
-          },
-          {
-            "text": "An Iceberg destination now logs a `format_not_written` warning when it opens a table whose `write.format.default` is not `parquet`. The destination writes Parquet files whatever the property says. Before, the destination wrote Parquet files without a warning.",
-            "prs": [1724]
-          },
-          {
-            "text": "Smeltr now checks every hour for old Iceberg snapshots to expire. It follows the table's `history.expire.*` settings. By default, each branch keeps five days of snapshots, up to its newest 10,000, and always its newest one. Before, snapshots stayed until another engine expired them.",
-            "prs": [1618, 1894]
-          },
-          {
-            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default, except for Amazon S3 Tables, which manages its own maintenance. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
-            "prs": [1621, 1640, 1868]
-          },
-          {
-            "text": "An Iceberg destination now expires all the snapshots that are due together, in one commit. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not set it.",
-            "prs": [1625]
-          },
-          {
-            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire.",
-            "prs": [1627]
-          },
-          {
-            "text": "A Delta destination with maintain table on now removes a table's orphan files once a day. Those are the files under the table's location that the table no longer uses and that are older than `delta.deletedFileRetentionDuration`, 7 days when the table does not set it. A file stays when its name, or the name of a folder it is in, starts with `_` or `.`, as the files in `_delta_log/` do. Storage now needs permission to list the whole location. Without it, the destination logs a warning and keeps writing.",
-            "prs": [1633]
-          },
-          {
-            "text": "Iceberg and Delta destinations with maintain table on now compact small files. Compaction combines small files in the same partition into fewer, larger files. A file is small when it is under three quarters of the table's target file size. Each worker compacts the small files that it wrote. Files that are at least a day old are compacted together, whichever worker or tool wrote them. Every hour, a worker checks for partitions whose small files total at least the target. Once a day, it also checks for partitions with at least two small files. The daily check also rewrites any file with more than 5% of its rows deleted, whatever its size. In Iceberg, rows deleted by equality delete files, or by position delete files that cover several data files, don't count. In Delta, compaction leaves files that another tool clustered. Run that tool's own compaction for them. The new files leave out deleted rows. When Iceberg row lineage or Delta row tracking is enabled, each row keeps its row ID. The destination logs a warning when a table's maintenance takes more than an hour. Before, small files stayed until another engine compacted them.",
-            "prs": [1640, 1693, 1798, 1916, 2081]
-          },
-          {
-            "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. Or lower `worker.runtime.maintenance_weight` on those workers. These workers now allocate part of the shared memory to table maintenance, such as compacting small files.",
-            "prs": [1868, 1878]
-          },
-          {
-            "text": "You can now change how a worker shares its memory between sources, destinations and table maintenance. Set `worker.runtime.sources_weight`, `worker.runtime.destinations_weight` or `worker.runtime.maintenance_weight` in the worker's startup settings. Raise a weight to give that part more memory, and the others less. By default, sources have a weight of 1, destinations 2 and table maintenance 3.",
-            "prs": [1878]
-          },
-          {
-            "text": "An Iceberg destination now counts distinct values in up to 100 of the table's top-level columns, in table order. It skips structs, lists, maps, variants, geometries and geographies. Every commit adds its rows to the counts in the table's statistics, where a query engine can read them to plan queries. If a table already holds rows, recompute its statistics once with your query engine. In Trino, run `ANALYZE`. Smeltr logs a warning when a table needs this. To stop counting, turn off count distinct values.",
+            "text": "Iceberg destinations now count distinct values, which query engines can use to plan queries. For a table that already holds rows, recompute its statistics once with your query engine.",
             "prs": [1693]
           },
           {
-            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read fewer files when it filters on the sort columns. Compaction merges sorted files into larger sorted files. Compaction also sorts small files that are not in the table's current sort order. With one sort column, it leaves full-size files that are not in that order as they are until more than 5% of their rows are deleted. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
-            "prs": [1737, 1762, 1798]
+            "text": "Iceberg and Delta destinations now write to columns they refused before: maps with string keys, required columns, and Iceberg `uuid` and `fixed` columns.",
+            "prs": [1587, 1592, 1644]
           },
           {
-            "text": "A pipeline can now set the sort order of the Iceberg tables it writes. Set `__destination.sortOrder` to the columns that most of your queries filter on, with a time first, such as `[\"time\", \"host\"]`. To set a default for every table that an Iceberg destination writes, set the sort order in the destination's Advanced section. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table never had one. Before, you had to set the order with another tool.",
-            "prs": [1749, 1881]
+            "text": "Delta destinations now write checkpoints less often, every 100 commits, and deliveries no longer wait for them. Smeltr now also writes compacted commits, which let a reader that supports them open the table from fewer files. It writes version checksums too, and V2 checkpoints to tables that ask for them.",
+            "prs": [1896, 2081, 1904, 1985, 1867]
           },
           {
-            "text": "A Delta destination can now sort each file it writes. Set `__destination.sortOrder` in the pipeline that writes the table to the columns that most of your queries filter on, with a time first. To set a default for every table that a Delta destination writes, set the sort order in the destination's Advanced section. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table has none. Compaction merges sorted files into larger sorted files, and sorts small files that are not in the table's sort order. Before you name a sort order for a Delta table that Smeltr will create without partition columns, check that every other tool that writes to the table supports Delta's `clustering` and `domainMetadata` writer features. Smeltr creates a clustered table. The sort order's columns are its clustering columns.",
-            "prs": [1901, 1881, 1916]
+            "text": "Commits to an Iceberg or Delta table that many workers write to now collide less often.",
+            "prs": [1707, 1955]
           },
           {
-            "text": "Compaction now keeps a sorted table's rows in order across files, for Iceberg and Delta. The files that one merge writes are a sorted file cluster. Their rows are in order from one file to the next, which can let a query engine skip whole files. As more data arrives, compaction merges clusters again until each reaches 75% of the destination's sorted file cluster size, which is 100 GiB by default. To let a query engine skip more files, raise that size. If a worker has too little memory for this, it logs a warning.",
-            "prs": [1869, 1922]
-          },
-          {
-            "text": "When an Iceberg or Delta table has two or more sort columns, a query that filters on any one of them can now skip files. Keep maintain table on for this, name as few columns as you can, and put a time first.",
-            "prs": [2000, 2119]
-          },
-          {
-            "text": "A query engine can now skip more files of a Delta table when it filters on a long text column. For text longer than 32 characters, a Delta destination now records the highest value in each file's statistics. Before, it recorded only the lowest value.",
+            "text": "Query engines can now skip more files of a Delta table when a query filters on a long text column.",
             "prs": [1909]
           },
           {
-            "text": "A Delta destination now writes a checkpoint every 100 commits by default. To keep the old default, set `delta.checkpointInterval` to `10` on the table. Deliveries no longer wait for a checkpoint to be written. Before, the default was every 10 commits, and the deliveries of the worker that wrote the checkpoint waited.",
-            "prs": [1896, 2081]
+            "text": "You can now choose how a worker shares its memory between sources, destinations and table maintenance, with `worker.runtime.sources_weight`, `worker.runtime.destinations_weight` and `worker.runtime.maintenance_weight` in its startup settings.",
+            "prs": [1878, 1868]
           },
           {
-            "text": "Each worker with a Delta destination now reserves 160 MiB of memory to write checkpoints. If a worker then logs that its parts add up to more than its memory limit, raise the limit. Before, a busy Delta destination could leave no memory for a checkpoint. The worker then logged a warning and tried again after its next commit.",
-            "prs": [2073, 2137]
+            "text": "PostgreSQL and MySQL sources that read by an integer ID now wait 30 seconds before they read a new row, so that they no longer skip a row that commits late. If your transactions can stay open longer, raise `wait for late commits (seconds)`.",
+            "prs": [2150]
           },
           {
-            "text": "Smeltr now tracks all memory used by a destination's open files, including column dictionaries and pending uploads. When a worker is short of memory, a destination may write more, smaller files, most of all for tables with many columns of numbers. To get larger files, give the worker more memory. Before, the open files could use more than the destination's share of the memory, and the worker could be killed.",
-            "prs": [2137]
+            "text": "PostgreSQL and MySQL sources now read up to 100,000 rows a poll by default. Before, it was 5,000.",
+            "prs": [1708]
           },
           {
-            "text": "A Delta destination now also writes a compacted commit for every 10 commits since the last checkpoint. These are `.compacted.json` files in `_delta_log/`. A reader that supports them can open the table from fewer files.",
-            "prs": [1904, 2081]
-          },
-          {
-            "text": "A Delta destination now also writes a version checksum file for the last checkpoint's version and each version after it. These are `.crc` files in `_delta_log/`. Each one records the number of data files in its version and their total size. A reader that supports them can use them to check that it read the log correctly.",
-            "prs": [1985, 2081]
-          },
-          {
-            "text": "Delta destinations now write V2 checkpoints to a table that has the `v2Checkpoint` feature and sets `delta.checkpointPolicy` to `v2`. Before, they wrote classic checkpoints to every table. With maintain table on, they also delete the sidecar files that no checkpoint uses, after each checkpoint.",
-            "prs": [1867, 2081]
-          },
-          {
-            "text": "Smeltr can now write to required Iceberg columns and non-nullable Delta columns. Previously, these columns could prevent the destination from starting. If an individual record supplies a null value for one of these columns, Smeltr refuses that record. Other valid records can still be written. Delta also treats empty partition values as null, so Smeltr refuses empty values in non-nullable Delta partition columns.",
-            "prs": [1644]
-          },
-          {
-            "text": "You can now use `__destination.index` to set the Splunk HEC index for each record on both the raw and event endpoints. Previously, Smeltr rejected records that overrode the destination’s index on the raw endpoint.",
-            "prs": [1645]
-          },
-          {
-            "text": "When many workers write to one Iceberg or Delta table, their commits now collide less often. Each worker makes its first timed commit at a random time within `fileIntervalSecs`. When another writer commits first, the worker waits a random time and tries again, for up to `stallAfterSecs`. Before, it tried again immediately, up to 8 times, then wrote its records again. S3, GCS, Azure Blob and SFTP destinations also close their first files at a random time within `fileIntervalSecs`.",
-            "prs": [1707]
-          },
-          {
-            "text": "An Iceberg destination now commits faster, so commits to a table that many workers write to collide less often. The biggest gain is in a commit that merges the table's small manifests. By default, that happens once there are 100. The destination now reads those manifests at the same time, not one at a time.",
-            "prs": [1955]
-          },
-          {
-            "text": "You can now upgrade an Iceberg table to format version 3 while a destination is writing to it. Before, its commits could keep failing until the worker restarted.",
-            "prs": [1705, 1707]
-          },
-          {
-            "text": "SFTP source and destination forms can now get the server's host key for you. Choose Get key. Before you save, check that the fingerprint it shows is one the server's administrator gave you. When a server offers a key other than the one configured, the error now gives that key's fingerprint. Before, you had to copy the key from the server yourself, and the error did not give a fingerprint.",
-            "prs": [1746]
-          },
-          {
-            "text": "An Iceberg destination now sets `write.parquet.compression-level` on each table it creates, if the codec takes a level. Other tools can then write the table at the same level. To change the level later, set the property on the table, because it overrides the destination's `compressionLevel`. Existing tables do not change. Before, the destination set only the codec.",
-            "prs": [1914]
-          },
-          {
-            "text": "If a receiver must not lose records in a long outage, enable `answerAfterDelivery`. When a destination on a worker needs memory, Smeltr can now free the memory of records waiting for another destination that has stopped taking records or keeps refusing them. The destination that needs it keeps delivering. Before, it could wait until the outage ended. Smeltr reads the freed records again, or their sender sends them again, so some can arrive twice. Records that cannot be resent are lost, such as those from a syslog receiver or a receiver with `answerAfterDelivery` disabled. Smeltr logs an error and counts them in `smeltr_source_dropped_total`.",
-            "prs": [1898, 2088]
-          },
-          {
-            "text": "Iceberg and Delta tables can now show what each column means. If the pipeline that writes a table produces a schema, Smeltr adds the schema's field descriptions to the table as column comments. It does this when it opens the table, if evolve schema is on, which is the default. So tables that you already have get comments after the upgrade too. Smeltr never changes a comment that a column already has.",
-            "prs": [2057]
-          },
-          {
-            "text": "A pipeline can now describe the Iceberg or Delta table that it writes. Set `__destination.tableDescription` to the text. Smeltr adds it as the table's comment when it opens the table, if evolve schema is on. Smeltr never changes a comment that a table already has.",
-            "prs": [2094]
-          },
-          {
-            "text": "You can now describe a pipeline's fields without a schema. If the pipeline writes to an Iceberg or Delta table, open a record in the pipeline editor and click the description beside a field, or + describe if it has none. Smeltr uses this text as the column comment in the table. It takes the place of the description in the pipeline's schemas.",
-            "prs": [2144]
-          },
-          {
-            "text": "A receiver can now admit a sender by the sender's own certificate, such as a self-signed one. Paste the certificate into trusted authorities.",
+            "text": "A receiver can now admit a sender by the sender's own certificate, such as a self-signed one. Paste it into trusted authorities.",
             "prs": [2103]
           },
           {
-            "text": "Date and time pickers now show your browser's time zone, and its equivalent in UTC. Pick the time in your own time zone. Before, some pickers did not say which time zone they used.",
+            "text": "The SFTP forms can now get the server's host key for you. Choose Get key, and check the fingerprint with the server's administrator.",
+            "prs": [1746]
+          },
+          {
+            "text": "You can now set the Splunk HEC index for each record on the raw endpoint too, with `__destination.index`.",
+            "prs": [1645]
+          },
+          {
+            "text": "You can now sign in to IAM Roles Anywhere with ECDSA P-384 and P-521 certificates.",
+            "prs": [1661]
+          },
+          {
+            "text": "Date and time pickers now show your browser's time zone.",
             "prs": [2148]
           }
         ]
@@ -526,36 +282,20 @@
         "title": "Docs",
         "items": [
           {
-            "text": "You can now read these docs in the GUI, without internet access. Choose Docs in the top bar to open the page about what is on your screen. Choose Docs beside a source's, destination's or step's type to open the page about that type. The panel stays open as you work, and you can search the docs in it.",
-            "prs": [1689]
+            "text": "You can now read these docs in the GUI, without internet access. Choose Docs in the top bar, or Read more in a ? popup.",
+            "prs": [1689, 1692]
           },
           {
-            "text": "Choose Read more in a ? popup to open the docs beside your form or page. A setting's popup opens them at that setting.",
-            "prs": [1692]
+            "text": "The docs now cover the leader's API, with every request it supports. You can download the API reference as an OpenAPI 3.1 file.",
+            "prs": [1703, 1760, 2058, 2142]
           },
           {
-            "text": "The docs now have pages about the Map and the AI agent.",
-            "prs": [1702]
-          },
-          {
-            "text": "The Size a worker page in the docs now estimates how many workers you need, and how many cores and how much memory to give each one. Enter how much uncompressed data you get per day, and choose your average record size. The estimate has no extra room, so add some for busy times and for compaction of Iceberg and Delta tables.",
-            "prs": [2055]
-          },
-          {
-            "text": "To write a script that calls the leader's API, start with the new API pages in the docs. In the API reference, choose your release to see every request it supports. For each request, the reference shows an example, the access it needs and the status codes it can be refused with.",
-            "prs": [1703, 1760, 2058]
-          },
-          {
-            "text": "You can now download the API reference as an OpenAPI 3.1 file, for tools such as client generators. On the API reference, choose the release that your leader runs, and then choose Download as OpenAPI.",
-            "prs": [2142]
-          },
-          {
-            "text": "Anyone who can reach your leader can now read its docs without signing in. To read them from a script or an AI tool, call `GET /api/docs` and `GET /api/docs/page` on your leader. Before, both needed a signed-in account or an API key.",
+            "text": "Anyone who can reach your leader can now read its docs without signing in, and tools can read them with `GET /api/docs`.",
             "prs": [1772]
           },
           {
-            "text": "Scripts can now read main's whole history with `GET /api/main/history`. For older commits, send `nextBefore` from the answer as `before`. Before, a script could read only the newest 500 commits.",
-            "prs": [2096]
+            "text": "The docs now have a calculator for how many workers you need and how big to make them, and pages about the Map and the AI agent.",
+            "prs": [1702, 2055]
           }
         ]
       },
@@ -563,33 +303,16 @@
         "title": "Agent",
         "items": [
           {
-            "text": "Administrators can now let agents read web pages. List the sites under Admin → System → AI agents. Then anyone can give their agent a link to a page there, such as a product's description of its log fields.",
+            "text": "Agents can now read web pages on the sites an administrator lists under Admin → System → AI agents.",
             "prs": [1754]
           },
           {
-            "text": "Administrators can now write instructions that every person's agent follows, under Admin → System → AI agents. Each person can add their own under My agent in the account menu. Use them for what you would otherwise repeat, such as the steps to onboard a dataset.",
+            "text": "You can now give agents standing instructions. Administrators write everyone's under Admin → System → AI agents, and each person adds their own under My agent in the account menu. Agent permissions are now under My agent too.",
             "prs": [1748]
           },
           {
-            "text": "Agent permissions are now on the My agent page. Open My agent in the account menu and go to Permissions. Before, the account menu had an Agent permissions item.",
-            "prs": [1748]
-          },
-          {
-            "text": "The agent now knows which page you ask from. A question about \"this\" means what you have open. On the Agent page, each of your messages shows the page you sent it from.",
+            "text": "The agent now knows which page you ask from.",
             "prs": [1607]
-          }
-        ]
-      },
-      {
-        "title": "Logs",
-        "items": [
-          {
-            "text": "Object storage, Iceberg and Delta destinations now log `committed`, the line written when their files are committed, at debug. Before, they logged it at info. A commit that lands after a `commit_failed` warning also logs `recovered` at info. Update filters and alerts that match `committed` at info.",
-            "prs": [1576]
-          },
-          {
-            "text": "Smeltr's own logs now include names as well as IDs.",
-            "prs": [1686]
           }
         ]
       },
@@ -597,64 +320,40 @@
         "title": "Run a fleet",
         "items": [
           {
-            "text": "You can now choose the type of key the leader makes, under Key type: ECDSA P-384, ECDSA P-256, RSA 3072 or ML-DSA-87. Key type is there when you pick Issued by this leader, under Rotate authority and in the ACME settings. ACME offers only the first three. Before, every key was ECDSA P-256.",
+            "text": "You can now choose the type of key the leader makes for its certificates: ECDSA P-384, ECDSA P-256, RSA 3072 or ML-DSA-87.",
             "prs": [1670]
           },
           {
-            "text": "Each worker now records metrics of its CPU and memory, `smeltr_worker_cpu_*` and `smeltr_worker_memory_*`. They include what it uses, its limit, and the fraction of that limit in use. The fractions put workers with different limits on one scale. Chart them by worker on Status → Metrics, over up to 30 days, to see which workers run near their limit and which sit idle. Before, only the Status page showed each worker's CPU and memory, and only as it was at that moment.",
+            "text": "Status → Metrics now charts each worker's CPU and memory use over up to 30 days. Issues warns when a worker's CPU use averages 90% or more of its limit.",
             "prs": [1582, 1585]
           },
           {
-            "text": "Status → Metrics now shows a metric whose name has `_ratio` in it as a percent, on its axis and in its table. `smeltr_destination_pace_headroom_ratio` is one. Before, it showed the fraction as a number from 0 to 1.",
-            "prs": [1582]
+            "text": "New API keys now expire after 90 days, unless you choose otherwise. Keys you already have don't change. Issues warns administrators before one expires, and Status → Logs warns when an expired or revoked key is used.",
+            "prs": [1723, 1730, 1734]
           },
           {
-            "text": "Issues now warns when a worker's CPU use averages 90% or more of its limit over 5 minutes. The warning says to add workers to its group or give it more CPU.",
-            "prs": [1585]
-          },
-          {
-            "text": "A new API key now expires after 90 days by default. When you create a key, you can enter another number of days, or clear the field for a key that never expires. Before, a new key never expired unless you entered a number. Keys you already have are not changed.",
-            "prs": [1723]
-          },
-          {
-            "text": "A new API key now starts with `smeltr_`. To find leaked keys, set your secret scanner to look for `smeltr_[0-9a-f]{64}`. Keys you already have keep working, but the pattern does not match them. Replace a key with a new one if you want the scanner to find it.",
+            "text": "New API keys now start with `smeltr_`, so a secret scanner can find leaked ones.",
             "prs": [1743]
           },
           {
-            "text": "Issues now warns administrators before an API key expires, in the last tenth of its life. For a 90-day key, that is its last 9 days. A key that has expired shows as a failure until you revoke it. After the upgrade, this includes keys that expired earlier. To send these issues to an alert channel, tick API key expiring for that channel.",
-            "prs": [1730]
-          },
-          {
-            "text": "Status → Logs now warns when a revoked or expired API key is used. The warning names the key, its account and the address the request came from. For each key and address, it appears at most once a minute. Its `repeats` field says how many more requests were refused since the last warning. Before, a refused key was logged only at the debug level, without its name or address.",
-            "prs": [1734]
-          },
-          {
-            "text": "The Map and the Routes page's worker column now say `assigned to w-1` for a source that one worker reads. Before, they said `held by w-1`.",
-            "prs": [1648]
-          },
-          {
-            "text": "A load balancer's health check or a Kubernetes readiness probe can now use `GET /api/health` on the leader. It answers 200 with the leader's version, or 503 when the leader cannot read its database. It needs no API key.",
+            "text": "Load balancers and Kubernetes probes can now check the leader with `GET /api/health`, without an API key.",
             "prs": [1773]
           },
           {
-            "text": "The list of enrollment codes no longer grows forever. A code that can no longer be used leaves the list once every worker it brought in is removed or forgotten.",
-            "prs": [2099]
-          },
-          {
-            "text": "After you rotate the leader's certificate authority, withdraw the enrollment codes that name the old one, in Admin → Workers → Enrollment codes. They enroll no worker, but a rotation no longer withdraws them.",
-            "prs": [2117]
-          },
-          {
-            "text": "The History page now reaches every commit on main that you can view. Each click of Show more adds the next 50. Before, the page stopped at 200.",
-            "prs": [2110]
-          },
-          {
-            "text": "When a source is below normal but still receives records, open its Senders tab to see which senders stopped or slowed. The tab now shows each sender's rows per second and expected range at that time, and marks senders below normal. Before, it showed no numbers until the source was back to normal.",
+            "text": "When a source is below normal, its Senders tab now shows which senders stopped or slowed.",
             "prs": [2154]
           },
           {
-            "text": "On the Map, a source's Overview and Backlog tabs now show Time behind, an estimate of how long the source needs to read what is waiting.",
+            "text": "The Map now estimates how long a source needs to catch up, as Time behind.",
             "prs": [2152]
+          },
+          {
+            "text": "The History page and `GET /api/main/history` now reach every commit on main.",
+            "prs": [2096, 2110]
+          },
+          {
+            "text": "Enrollment codes that can no longer be used now leave the list, once every worker they brought in is removed or forgotten. If you rotate the leader's certificate authority, withdraw the codes that name the old one yourself.",
+            "prs": [2099, 2117]
           }
         ]
       }
@@ -664,43 +363,35 @@
         "title": "Build pipelines",
         "items": [
           {
-            "text": "Converting with `as` to a closed object type, such as `hosts as array<{ip: str}>`, now always drops the fields the type does not name. Before, objects in an array kept them. So did an object converted inside a larger expression, such as `keys(host as {ip: str})`. To keep those fields, end the type with `...`, as in `{ip: str, ...}`.",
-            "prs": [1674]
+            "text": "Saving no longer overwrites the wrong pipeline when you switch quickly between pipelines, and edits made during a save are kept.",
+            "prs": [1888, 1892, 1906]
+          },
+          {
+            "text": "Saving a list, such as an area's destinations, is now refused if Smeltr cannot read the file that holds it. Before, the save replaced the file, and everything in it was lost.",
+            "prs": [1918]
+          },
+          {
+            "text": "`isNull`, `== null`, `!= null` and `??` now always treat an object as null if it has no fields or all its fields are null. Before, some of these objects counted as values.",
+            "prs": [2052]
+          },
+          {
+            "text": "Values added to an `array<variant>` with `push` or `insert` are now kept. Before, numbers and objects became null, and text made the whole batch fail.",
+            "prs": [2020]
+          },
+          {
+            "text": "`parseUserAgent` now uses less memory on workers, finds browsers named late in a long header, and no longer stops a `while` loop early.",
+            "prs": [1681]
           },
           {
             "text": "The \"Field no longer arriving\" issue no longer appears briefly when records resume after a quiet spell.",
             "prs": [1676]
           },
           {
-            "text": "Saving no longer overwrites the wrong pipeline when switching quickly between pipelines. Previously, a save could overwrite data if you had unsaved edits or pending operations.",
-            "prs": [1888, 1892]
+            "text": "Export Elasticsearch mapping now keeps a field's mapping when another schema lists the field without one.",
+            "prs": [2056]
           },
           {
-            "text": "Edits you make while a pipeline is saving are now kept if you open another pipeline before the save finishes. Before, they were lost.",
-            "prs": [1906]
-          },
-          {
-            "text": "A `while` loop that calls `parseUserAgent` no longer stops early with `LoopBudgetExceeded` on the first records after a worker starts.",
-            "prs": [1681]
-          },
-          {
-            "text": "`parseUserAgent` now uses less memory on workers. It also finds a browser or crawler named late in a long header. For some long headers, `device.name` is now `Spider`, the name for a crawler. Before, it was `Other`. Once a pipeline calls `parseUserAgent`, the leader uses 70 MB more memory.",
-            "prs": [1681]
-          },
-          {
-            "text": "Saving a list, such as an area's destinations, is now refused if Smeltr cannot read the file that holds it. The error names the file. Repair or delete the file, then save again. Before, the save replaced the file, and everything in it was lost from the branch without a warning.",
-            "prs": [1918]
-          },
-          {
-            "text": "In your code and conditions, `isNull`, `== null`, `!= null` and `??` now always treat an object as null if it has no fields or all its fields are null. `keys` and `entries` now always leave out a field that holds such an object. Before, some of these objects counted as values, such as `{}` in an array or in a field declared as a `variant`.",
-            "prs": [2052]
-          },
-          {
-            "text": "In a Code step, a number, text or an object that you add to an `array<variant>` with `push` or `insert` now keeps its value. Before, a number or an object became null, and text made the whole batch fail.",
-            "prs": [2020]
-          },
-          {
-            "text": "Fixed: pressing Tab or Enter inside quoted text in an expression could replace the text with a function.",
+            "text": "Pressing Tab or Enter inside quoted text in an expression no longer replaces the text with a function.",
             "prs": [2168]
           }
         ]
@@ -709,68 +400,76 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "Destinations that write Parquet, Iceberg or Delta no longer crash. The crash happened when `other keys` was set to `a column each` (`otherKeys: each`) and the pipeline declared a field named `__other_keys` of a type other than `str`.",
-            "prs": [1664]
-          },
-          {
-            "text": "Sources that read files, such as Amazon S3 and Azure Blob sources, no longer lose records when a worker runs short of memory partway through a file. The worker waits for memory, then reads the file again and sends the records it had not sent. Before, it could skip some of those records.",
+            "text": "Sources that read files no longer lose records when a worker runs short of memory partway through a file.",
             "prs": [1687]
           },
           {
-            "text": "On the Map, the lag of an S3 via SQS or Azure Blob via Storage queue source is now shown in messages. Before, the Map called it Kafka lag and counted it in records. These sources and Azure Event Hubs sources now also have a Backlog tab, which charts their lag.",
-            "prs": [1698]
-          },
-          {
-            "text": "A live capture of a source that reads files now shows the records of every file. Before, it could leave out a record when another file had a record at the same position.",
-            "prs": [1698]
-          },
-          {
-            "text": "An SFTP source that moves files after commit can now replace a file of the same name under `movePrefix` in one step. It does so on any server that supports `posix-rename@openssh.com`. Other servers work as before. If such a server refuses to rename over an existing file, the source deletes the old file and then moves the new one. For a moment, there is no file of that name under `movePrefix`.",
-            "prs": [1727]
-          },
-          {
-            "text": "A Delta destination can now open a table whose checkpoint has a footer larger than 64 KiB. A table with hundreds of columns can have one. Before, the destination failed with the error `Parquet file too small`.",
-            "prs": [1737]
-          },
-          {
-            "text": "A Delta destination can now open a table whose checkpoint is compressed with Brotli. Before, the destination failed with an error that ended in `Disabled feature at compile time: brotli`.",
-            "prs": [1910]
-          },
-          {
-            "text": "Delta and Iceberg destinations now leave a table unchanged when they cannot write a partition column's type. An Iceberg destination also leaves a table unchanged when it cannot use the table's data or metadata location. Before, these destinations could add columns for new record fields before refusing the table.",
-            "prs": [1852, 1862, 1876]
-          },
-          {
-            "text": "A Delta destination now adds a new variant column as a JSON `string` if the table has `delta.enableIcebergCompatV2` set to `true`. IcebergCompatV2 does not allow `variant` columns. Before, the destination added a `variant` column if the table also had the `variantType` feature.",
-            "prs": [1961]
-          },
-          {
-            "text": "A query on a `float` or `double` column of a Delta table no longer misses rows because of a NaN. If the column has a NaN in a data file, the destination now records no lowest or highest value for it in that file. Before, it recorded values that left the NaN out. A query engine that orders NaN above every number could then skip a file that has rows the query should return. Data files written before the upgrade keep the values they have.",
-            "prs": [1968]
-          },
-          {
-            "text": "A Delta destination no longer gives a new column an ID that another column in the table already has. This could happen after the destination widened a column in a table that uses column mapping but does not set `delta.columnMapping.maxColumnId`. If a table already records too low a value there, the destination now gives each new column an ID that no other column in the table has. A table that already has two columns with the same ID is not repaired.",
-            "prs": [1905]
-          },
-          {
-            "text": "A Delta destination no longer deletes data files that its table still lists. This could happen when the object store saved a commit but answered with a server error, and `stallAfterSecs` then passed. Queries that read those files failed.",
+            "text": "A Delta destination no longer deletes data files that its table still lists. This could happen after the object store saved a commit but answered with a server error.",
             "prs": [1966]
           },
           {
-            "text": "You can now choose Stop while Run waits for a slow query in a PostgreSQL or MySQL source's form. The worker then asks the database to cancel the query. The form keeps the columns the worker found, and you can change the query and run it again. If you do not choose Stop, Run waits up to 5 minutes for a row. Before, the form could keep waiting until you closed it.",
-            "prs": [1750, 1770]
+            "text": "Queries on a `float` or `double` column of a Delta table no longer miss rows because of a NaN. Data files written before the upgrade are not corrected.",
+            "prs": [1968]
           },
           {
-            "text": "When you remove or change a PostgreSQL or MySQL source while its query runs, the worker now asks the database to cancel the query. Before, the database could keep running it for up to 5 minutes.",
-            "prs": [1770]
+            "text": "A Delta destination no longer gives a new column an ID that another column in the table already has.",
+            "prs": [1905]
           },
           {
-            "text": "Check the routes that Add route made for sources that read files, such as Amazon S3 and Azure Blob sources. CloudTrail and VPC flow logs in one bucket were both listed as `AWSLogs/`, so such a route took both. The Map now names a stream by all of its directories, with `*` for each one that has a digit in its name, such as `AWSLogs/*/CloudTrail/`. For up to an hour after the upgrade, the Map can still list the old name too. Do not add a route from it.",
+            "text": "Check the routes that Add route made for sources that read files. It listed directories such as CloudTrail and VPC flow logs under one name, `AWSLogs/`, so a route could take both. The Map now tells them apart. Smeltr learns each directory's normal rate again after the upgrade, so it does not warn about a single directory until then.",
             "prs": [2089]
           },
           {
-            "text": "To see what still arrives over TCP at a blocked syslog, socket or S2S receiver, capture it as sent. Before, such a capture showed little or nothing.",
+            "text": "Workers are no longer killed because a destination's open files outgrow their memory. A worker short of memory writes smaller files instead, and always keeps room for Delta checkpoints.",
+            "prs": [1744, 1752, 2073, 2137]
+          },
+          {
+            "text": "Destinations that write Parquet, Iceberg or Delta no longer crash when `other keys` is `a column each` and a pipeline declares `__other_keys` as anything but `str`.",
+            "prs": [1664]
+          },
+          {
+            "text": "Delta destinations can now open tables whose checkpoint has a footer larger than 64 KiB or is compressed with Brotli.",
+            "prs": [1737, 1910]
+          },
+          {
+            "text": "Iceberg and Delta destinations no longer add columns to a table that they then refuse.",
+            "prs": [1852, 1862, 1876]
+          },
+          {
+            "text": "Delta destinations now add variant columns as JSON strings to a table that sets `delta.enableIcebergCompatV2`, which does not allow `variant` columns.",
+            "prs": [1961]
+          },
+          {
+            "text": "Iceberg destinations now keep a table's name mapping up to date, record the compression level on tables they create, and warn when a table asks for a format other than Parquet.",
+            "prs": [1599, 1724, 1914]
+          },
+          {
+            "text": "You can now upgrade an Iceberg table to format version 3 while a destination writes to it.",
+            "prs": [1705, 1707]
+          },
+          {
+            "text": "You can now stop a slow query in a PostgreSQL or MySQL source's form. The worker asks the database to cancel it, and does the same when you remove or change the source.",
+            "prs": [1750, 1770]
+          },
+          {
+            "text": "An SFTP source that moves files after commit now replaces a file of the same name in one step, on servers that support it.",
+            "prs": [1727]
+          },
+          {
+            "text": "A live capture of a source that reads files now shows the records of every file.",
+            "prs": [1698]
+          },
+          {
+            "text": "To see what still arrives over TCP at a blocked syslog, socket or S2S receiver, capture it as sent.",
             "prs": [2173]
+          },
+          {
+            "text": "On the Map, S3 via SQS and Azure Blob via Storage queue sources now show their lag in messages, and have a Backlog tab. Azure Event Hubs sources have one too.",
+            "prs": [1698]
+          },
+          {
+            "text": "A Kafka connector's certificate field now says when a certificate has an ML-DSA key, which Kafka connectors cannot use.",
+            "prs": [1670]
           },
           {
             "text": "On workers with little memory, a large batch no longer becomes hundreds of tiny Parquet, Iceberg or Delta files, and is no longer refused as too large.",
@@ -782,76 +481,60 @@
         "title": "Run a fleet",
         "items": [
           {
-            "text": "On Status → Metrics, a counter's Average now covers only the part of the window its series has points in. Before, it covered the whole window, so a worker that started or stopped partway through read low.",
-            "prs": [1589]
+            "text": "One source, pipeline or destination that has an error or can't start no longer stops a whole deployment. Only that one waits, along with the sources that send to it, and the Issues page says why. Before, the worker or the whole worker group kept its old configuration.",
+            "prs": [1728, 1755, 1919, 1799]
           },
           {
-            "text": "URL fields now say what's wrong with a URL as soon as you leave the field, and Save waits until it's fixed. Before, most were checked only on Save. They now say a URL needs `http://` or `https://` when it has neither, such as `localhost:8000`. Before, the message said it named no host.",
-            "prs": [1605, 1610]
+            "text": "A worker whose new configuration fails to start now keeps trying it. Before, it went back to its old configuration.",
+            "prs": [1799]
           },
           {
-            "text": "A worker no longer sends a heartbeat of over 64 MiB. It drops most of what that heartbeat reported, including its metrics and logs. Before, the leader could refuse the same heartbeat again and again, and the \"Worker silent\" warning appeared until the worker restarted.",
+            "text": "Before you deploy a configuration with errors, the confirmation now names what will not run.",
+            "prs": [1799]
+          },
+          {
+            "text": "The leader now closes connections that send no request, or stop partway through one, for 30 seconds. Before, many of them could keep workers and people from reaching the leader.",
+            "prs": [1721, 1729]
+          },
+          {
+            "text": "A worker with too much to report no longer shows as silent until it restarts.",
             "prs": [1700]
           },
           {
-            "text": "The leader, and every source that receives over HTTP, now close a connection if the client sends no request within 30 seconds of connecting. Before, a client that sent nothing could hold its connection open indefinitely. Many such connections could keep workers and people from reaching the leader.",
-            "prs": [1721]
+            "text": "A local account with no role can no longer sign in, and the sign-in page says why. Before, it could sign in, but every page showed only errors.",
+            "prs": [1976, 2001]
           },
           {
-            "text": "The leader now refuses a request when its data stops arriving for 30 seconds. A slow upload still finishes, as long as data keeps arriving. Before, a request that stalled partway could hold its connection open indefinitely.",
-            "prs": [1729]
-          },
-          {
-            "text": "When a receiver, a Kafka source or a source that reads a queue can't start, the worker now runs the rest of the deployment. For example, a receiver can't start while its port is taken. The worker keeps trying to start the source. Until the source starts, a Source error on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
-            "prs": [1728]
-          },
-          {
-            "text": "When a destination can't be set up (for example, while its Kerberos server isn't responding), the worker now runs the rest of the deployment. The worker keeps trying to set up the destination. Until then, the sources that send to it wait, and a Destination unreachable issue on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
-            "prs": [1755]
-          },
-          {
-            "text": "An invalid setting now stops only the source or destination it belongs to. Sources that send to a stopped destination wait. The rest of the worker group runs the new configuration. An issue on the Issues page gives the reason. Before, the whole group kept its old configuration.",
-            "prs": [1919]
-          },
-          {
-            "text": "An error in a pipeline's code, or in a route's condition, now stops only the sources that feed it, with all their pipelines. A Source error on the Issues page gives the reason. Everything else runs the new configuration. Before, the whole worker group kept its old configuration.",
-            "prs": [1799]
-          },
-          {
-            "text": "A missing secret or an unusable certificate now stops only the source or destination that names it. An issue on the Issues page gives the reason. Before, each worker that could not use it kept its old configuration.",
-            "prs": [1799]
-          },
-          {
-            "text": "A worker whose new configuration fails to start now tries that configuration again until it starts. Before, the worker went back to the configuration it ran before.",
-            "prs": [1799]
-          },
-          {
-            "text": "If you chose a certificate other than the leader's own, and the leader started without the encryption key, Admin → System → Leader certificate now shows what to do after you regenerate the key. It says which certificate the leader cannot serve, and tells you to choose another. Before, the page said that the key was missing until you restarted the leader.",
-            "prs": [1971]
-          },
-          {
-            "text": "When you deploy a configuration with errors, the confirmation now names each source and destination that will not run, and each worker group that will keep its old configuration.",
-            "prs": [1799]
-          },
-          {
-            "text": "If the leader cannot run a change's tests, the bar at the bottom of the change's page now says \"Tests could not be run\" and links to the error. Before, it said \"No tests\".",
-            "prs": [2093]
-          },
-          {
-            "text": "A script that configures single sign-on with `PUT /api/settings/oidc` can now omit `groupsClaim` to keep the stored value. To go back to `groups`, send an empty `groupsClaim`. Before, omitting it reset the groups claim to `groups`.",
-            "prs": [1753]
-          },
-          {
-            "text": "The audit now shows when a person's agent did something. In `recorded` log lines, `actor` is the person's name followed by `(agent)`. Before, the audit named only the person.",
+            "text": "The audit now shows when a person's agent did something, as the person's name followed by `(agent)`.",
             "prs": [1771]
           },
           {
-            "text": "The SBOM now lists Smeltr by its release version. In earlier releases, it listed Smeltr as version 0.1.0.",
-            "prs": [2155, 2157]
+            "text": "Smeltr's own logs now include names as well as IDs.",
+            "prs": [1686]
           },
           {
-            "text": "On the Map, the side panel for a source or destination now shows the same type name as its card. Before, the panel for a syslog receiver said `http`.",
-            "prs": [2169]
+            "text": "On Status → Metrics, a counter's Average no longer reads low for a worker that started or stopped partway through, and ratios show as percents.",
+            "prs": [1582, 1589]
+          },
+          {
+            "text": "If the leader cannot run a change's tests, the change's page now says so and links to the error. Before, it said \"No tests\".",
+            "prs": [2093]
+          },
+          {
+            "text": "URL fields now say what's wrong as soon as you leave them.",
+            "prs": [1605, 1610]
+          },
+          {
+            "text": "A script can now leave `groupsClaim` out of `PUT /api/settings/oidc` without resetting it.",
+            "prs": [1753]
+          },
+          {
+            "text": "Admin → System → Leader certificate now says what to do when the leader cannot serve the certificate you chose because the encryption key was missing.",
+            "prs": [1971]
+          },
+          {
+            "text": "The SBOM now lists Smeltr by its release version.",
+            "prs": [2155, 2157]
           }
         ]
       }
