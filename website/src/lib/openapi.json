@@ -5865,7 +5865,7 @@
           "application/json": {
             "schema": {
               "properties": {
-                "document": true,
+                "document": {},
                 "errors": {
                   "items": {
                     "$ref": "#/components/schemas/AnswerApiError"
@@ -9015,7 +9015,7 @@
           "type": {
             "type": "string"
           },
-          "value": true
+          "value": {}
         },
         "required": [
           "name",
@@ -9572,7 +9572,7 @@
                   "id": {
                     "type": "string"
                   },
-                  "input": true,
+                  "input": {},
                   "kind": {
                     "const": "call",
                     "type": "string"
@@ -10325,7 +10325,7 @@
       },
       "AnswerDictionary": {
         "properties": {
-          "elasticsearch": true,
+          "elasticsearch": {},
           "fields": {
             "items": {
               "maxItems": 2,
@@ -12732,7 +12732,7 @@
               "null"
             ]
           },
-          "fields": true,
+          "fields": {},
           "group": {
             "type": [
               "string",
@@ -15032,7 +15032,7 @@
             ]
           },
           "values": {
-            "additionalProperties": true,
+            "additionalProperties": {},
             "type": [
               "object",
               "null"
@@ -17082,7 +17082,7 @@
             "type": "array"
           },
           "values": {
-            "items": true,
+            "items": {},
             "type": "array"
           },
           "worker": {
@@ -17264,7 +17264,7 @@
             "type": "string"
           },
           "elasticsearch": {
-            "additionalProperties": true,
+            "additionalProperties": {},
             "type": [
               "object",
               "null"
@@ -21246,7 +21246,7 @@
           "type": {
             "type": "string"
           },
-          "value": true
+          "value": {}
         },
         "required": [
           "name",
@@ -26355,7 +26355,7 @@
             "type": "array"
           },
           "values": {
-            "items": true,
+            "items": {},
             "type": "array"
           },
           "worker": {
@@ -26402,7 +26402,7 @@
             "type": "string"
           },
           "elasticsearch": {
-            "additionalProperties": true,
+            "additionalProperties": {},
             "type": [
               "object",
               "null"
@@ -32696,7 +32696,7 @@
             "content": {
               "application/zip": {}
             },
-            "description": "Done. `errors` holds any warnings."
+            "description": "Done."
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export",
@@ -40567,7 +40567,7 @@
                   },
                   "records": {
                     "items": {
-                      "additionalProperties": true,
+                      "additionalProperties": {},
                       "type": "object"
                     },
                     "type": "array"
@@ -43202,7 +43202,7 @@
             "content": {
               "text/plain; version=0.0.4; charset=utf-8": {}
             },
-            "description": "Done. `errors` holds any warnings."
+            "description": "Done."
           },
           "400": {
             "$ref": "#/components/responses/GET_api_metrics",
@@ -43540,7 +43540,7 @@
                 "properties": {
                   "filed": {
                     "default": null,
-                    "items": true,
+                    "items": {},
                     "type": [
                       "array",
                       "null"
@@ -43548,7 +43548,7 @@
                   },
                   "records": {
                     "items": {
-                      "additionalProperties": true,
+                      "additionalProperties": {},
                       "type": "object"
                     },
                     "type": "array"
@@ -43699,7 +43699,7 @@
               "application/json": {
                 "schema": {
                   "properties": {
-                    "document": true,
+                    "document": {},
                     "errors": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerApiError"
@@ -50286,6 +50286,12 @@
       }
     }
   },
+  "servers": [
+    {
+      "description": "Replace this address with your leader's.",
+      "url": "https://leader.example.com"
+    }
+  ],
   "x-smeltr-types": {
     "Anchor": "{\n  \"kind\": \"object\",\n  \"area\": string,\n  \"objectId\": string,\n  \"section\": string,\n  \"step\"?: string\n}\nor\n{\n  \"kind\": \"line\",\n  \"line\": integer,\n  \"path\": string\n}",
     "Answers": "{\n  \"certificates\"?: { [name]: string } = {},\n  \"leftOut\"?: PartId[] = [],\n  \"secrets\"?: { [name]: string } = {},\n  \"taken\"?: TakenAnswer[]\n}",

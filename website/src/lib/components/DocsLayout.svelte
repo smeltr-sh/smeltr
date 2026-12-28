@@ -141,6 +141,7 @@
             <a href={`${page.url.pathname.replace(/\/$/, '')}.md`} rel="external"
               >View as Markdown</a
             >
+            {#if page.data.openapi}<a href={page.data.openapi} download>Download as OpenAPI</a>{/if}
           </nav>
         {/if}
         {#if entries.length}

@@ -20,6 +20,7 @@
   on.
 -->
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import Button from './Button.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
@@ -75,8 +76,7 @@
   let services: string[] = $state([]);
   let nextBefore: number | null = $state(null);
   let nextAfter: number | null = $state(null);
-  let loading = $state(true);
-  let loadError = $state('');
+  const reading = new Latest();
   /** Which rows have their fields open. Keyed by row id, which is the
    * leader's own arrival order and unique for the life of the table. */
   let opened: Record<number, boolean> = $state({});
@@ -101,30 +101,17 @@
   // rather than assigning.
   $effect(() => {
     const query = toQuery(filters, PAGE);
-    let live = true;
-    loading = true;
-    loadError = '';
-    getLogs(query)
-      .then((answer) => {
-        if (!live) return;
+    void reading.ask(
+      () => getLogs(query),
+      (answer) => {
         rows = answer.rows;
         classes = answer.classes;
         services = answer.services;
         messageLimit = answer.messageLimit;
         nextBefore = answer.nextBefore;
         nextAfter = answer.nextAfter;
-      })
-      .catch((e) => {
-        if (live) loadError = e instanceof Error ? e.message : String(e);
-      })
-      .finally(() => {
-        if (live) loading = false;
-      });
-    // A filter changed while a slower read was in flight: its answer is
-    // for a question nobody is asking any more.
-    return () => {
-      live = false;
-    };
+      },
+    );
   });
 
   function go(next: Filters) {
@@ -255,9 +242,9 @@
     </form>
   </div>
 
-  {#if loadError}
-    <p class="notice">the logs could not be read &mdash; {loadError}</p>
-  {:else if loading && rows.length === 0}
+  {#if reading.error}
+    <p class="notice">the logs could not be read &mdash; {reading.error}</p>
+  {:else if reading.running && rows.length === 0}
     <p class="dim">Reading…</p>
   {:else if rows.length === 0}
     <p class="dim">

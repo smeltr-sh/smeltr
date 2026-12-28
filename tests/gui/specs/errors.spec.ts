@@ -41,6 +41,10 @@ test('a save that broke a step links from the error bar to it', async ({ admin, 
     name: 'orders',
     steps: [{ type: 'code', id: 'code-1', filter: 'true', disabled: false, body: 'x = 1;' }],
   });
+  await api.put('/api/areas/shared/sources-and-routes?branch=work', {
+    sources: [{ id: 'in', type: 'logs' }],
+    routes: [{ id: 'r', source: 'in', pipeline: 'orders', deliver: [] }],
+  });
 
   await goto(admin, leader, '#/build/pipelines/orders');
   await admin.getByRole('button', { name: /line\(s\) of code/ }).click();
