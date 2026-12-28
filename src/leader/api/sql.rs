@@ -26,7 +26,8 @@ pub(crate) fn routes() -> Routes<AppState> {
              every poll. `run` is what Run in the source's editor runs, which reads \
              at most 20 rows. `binds` says what fills each placeholder of the \
              statement, in order. An entry is `start` for the value the source \
-             starts from. An entry with `last` names a column, and the column's \
+             starts from, or `noted` for the highest value the poll found before it \
+             waited for late commits. An entry with `last` names a column, and the column's \
              value in the last row sent is used. If the answer has a `warning`, \
              change the query as it says before you save the source.",
             sql_statement,
@@ -72,12 +73,14 @@ pub struct StatementDto {
     binds: Vec<BindDto>,
 }
 
-/// What fills one placeholder: a column's value in the last row sent, or the value the source starts from.
+/// What fills one placeholder: a column's value in the last row sent, the value the source starts from, or the highest
+/// value the poll found before it waited for late commits.
 #[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum BindDto {
     Last(String),
     Start,
+    Noted,
 }
 
 /// The statements `source` runs, as `io::sql::statement` writes them. A source that declares no fields yet reads
@@ -140,20 +143,10 @@ fn statements(source: SourceDto) -> Result<Shown, String> {
     let later = (!config.position().is_empty()).then(|| shown(&config, config.statement(ReadFrom::LastRow)));
     // A mode that reads past the last row is run from the beginning; one that reads the whole result, only its first
     // rows (`worker::capture::cold::run_sql_capture`).
-    let run = match &config.mode {
-        Mode::Incrementing(_) | Mode::UpdatedAt(_) => SqlSourceConfig {
-            batch: RUN_ROWS,
-            ..config.clone()
-        },
-        Mode::Comparing { .. } | Mode::EveryPoll => SqlSourceConfig {
-            mode: Mode::Incrementing(crate::io::sql_source::Position {
-                columns: Vec::new(),
-                settle_secs: None,
-                start: Start::Beginning,
-            }),
-            batch: RUN_ROWS,
-            ..config.clone()
-        },
+    let run = SqlSourceConfig {
+        mode: config.mode.for_run(),
+        batch: RUN_ROWS,
+        ..config.clone()
     };
     let run = shown(&run, run.statement(ReadFrom::Beginning));
     Ok(Shown {
@@ -173,6 +166,7 @@ fn shown(config: &SqlSourceConfig, statement: Statement) -> StatementDto {
             Bind::Position(at) => BindDto::Last(config.position()[at].clone()),
             Bind::Last(column) => BindDto::Last(column),
             Bind::Start => BindDto::Start,
+            Bind::Noted => BindDto::Noted,
         })
         .collect();
     StatementDto {
@@ -215,9 +209,14 @@ mod tests {
             "fields": [{"name": "id", "type": "i64"}, {"name": "at", "type": "str"}]
         })))
         .expect("a statement");
-        assert_eq!(first.binds, [BindDto::Start], "{}", first.sql);
+        assert_eq!(first.binds, [BindDto::Start, BindDto::Noted], "{}", first.sql);
         let later = later.expect("a later poll");
-        assert_eq!(later.binds, [BindDto::Last("id".to_string())], "{}", later.sql);
+        assert_eq!(
+            later.binds,
+            [BindDto::Last("id".to_string()), BindDto::Noted],
+            "{}",
+            later.sql
+        );
         assert!(later.sql.contains("ORDER BY q.\"id\""), "{}", later.sql);
         assert!(run.binds.is_empty(), "Run reads from the beginning: {}", run.sql);
         assert!(run.sql.ends_with("LIMIT 20"), "{}", run.sql);

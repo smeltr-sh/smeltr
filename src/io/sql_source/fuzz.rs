@@ -65,7 +65,9 @@ const FAULTS: [Fault; 8] = [
 struct Db {
     rows: Vec<Row>,
     now: i64,
-    settle: Option<u32>,
+    settle: Option<Settle>,
+    /// Rows inserted by transactions that have not committed: no statement sees them.
+    uncommitted: Vec<Row>,
     position: Vec<String>,
     fault: Option<Fault>,
     /// A statement ended because its source kept it waiting.
@@ -75,12 +77,20 @@ struct Db {
 impl Db {
     /// Whether a poll that waits for late commits sees `row` yet.
     fn settled(&self, row: &Row) -> bool {
-        self.settle.is_none_or(|s| row.t <= self.now - i64::from(s))
+        match self.settle {
+            Some(Settle::Clock(s)) => row.t <= self.now - i64::from(s),
+            Some(Settle::Noted(_)) | None => true,
+        }
+    }
+
+    /// Commits every transaction, in any order: a wait for late commits outlasts each.
+    fn commit(&mut self) {
+        self.rows.append(&mut self.uncommitted);
     }
 }
 
 /// A database answering smeltr's statements over [`Db`]: it reads what each statement binds, not its text, but for
-/// the limit and whether it asks for the largest value.
+/// the limit and whether it asks for the newest value.
 #[derive(Clone)]
 struct Fake {
     db: Arc<Mutex<Db>>,
@@ -116,18 +126,6 @@ impl Fake {
             let last = int(last);
             rows.retain(|r| r.t >= last);
         }
-        if statement.sql.starts_with("SELECT max(") {
-            let first = &db.position[0];
-            let max = rows.iter().map(|r| r.get(first)).max();
-            return Ok(Rows {
-                columns: vec!["max".into()],
-                rows: vec![vec![max.map_or(Value::Null, Value::Int)]],
-                as_text: match fault {
-                    Some(Fault::AsText) => vec!["max".into()],
-                    _ => Vec::new(),
-                },
-            });
-        }
         let limit: usize = (statement.sql.rsplit_once("LIMIT ").expect("a poll has a limit").1)
             .trim()
             .parse()
@@ -142,6 +140,22 @@ impl Fake {
             } else if let Some(start) = bound(&Bind::Start) {
                 let (first, start) = (&db.position[0], int(start));
                 rows.retain(|r| r.get(first) >= start);
+            }
+            if statement.sql.contains(" DESC\n") {
+                let first = &db.position[0];
+                let newest = rows.iter().map(|r| r.get(first)).max();
+                return Ok(Rows {
+                    columns: vec![first.clone()],
+                    rows: newest.map(|value| vec![Value::Int(value)]).into_iter().collect(),
+                    as_text: match fault {
+                        Some(Fault::AsText) => vec![first.clone()],
+                        _ => Vec::new(),
+                    },
+                });
+            }
+            if let Some(noted) = bound(&Bind::Noted) {
+                let (first, noted) = (&db.position[0], int(noted));
+                rows.retain(|r| r.get(first) <= noted);
             }
             rows.sort_by_key(|r| key(r));
         }
@@ -263,8 +277,15 @@ struct Case {
     x_type: DataType,
 }
 
+/// Longer than a seed runs, so only a poll that says so has waited.
+const NOTED: Settle = Settle::Noted(Duration::from_secs(3600));
+
 fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
-    let settle = |rng: &mut Rng, first: &str| (first == "t" && rng.chance(2)).then(|| 1 + rng.below(4) as u32);
+    let settle = |rng: &mut Rng, first: &str| match rng.below(3) {
+        0 if first == "t" => Some(Settle::Clock(1 + rng.below(4) as u32)),
+        0 | 1 => Some(NOTED),
+        _ => None,
+    };
     let start = |rng: &mut Rng, coverage: &mut Coverage| match rng.below(3) {
         0 => {
             coverage.reach("start beginning");
@@ -292,12 +313,14 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
                 _ => coverage.reach("position with a tie-break"),
             }
             let position = Position {
-                settle_secs: settle(rng, &columns[0]),
+                settle: settle(rng, &columns[0]),
                 start: start(rng, coverage),
                 columns,
             };
-            if position.settle_secs.is_some() {
-                coverage.reach("settle");
+            match position.settle {
+                Some(Settle::Clock(_)) => coverage.reach("settle by the clock"),
+                Some(Settle::Noted(_)) => coverage.reach("settle by a noted value"),
+                None => {}
             }
             match n {
                 0 => {
@@ -392,8 +415,8 @@ impl Run<'_> {
     fn fresh_t(&mut self, db: &Db, floor: &mut Option<i64>) -> i64 {
         let t = match db.settle {
             // Within the wait, so no poll has passed it.
-            Some(s) => db.now - self.rng.below(s as usize) as i64,
-            None => {
+            Some(Settle::Clock(s)) => db.now - self.rng.below(s as usize) as i64,
+            Some(Settle::Noted(_)) | None => {
                 let base = *floor.get_or_insert(self.latest + 1);
                 base + self.rng.below(2) as i64
             }
@@ -427,10 +450,15 @@ impl Run<'_> {
                 row.name = format!("v{}", row.ver);
             }
             _ => {
+                let late = matches!(db.settle, Some(Settle::Noted(_))) && self.rng.chance(3);
                 for _ in 0..1 + self.rng.below(5) {
                     let t = self.fresh_t(&db, &mut floor);
                     let x = any_value(&mut self.rng, 0);
-                    db.rows.push(Row {
+                    let rows = match late {
+                        true => &mut db.uncommitted,
+                        false => &mut db.rows,
+                    };
+                    rows.push(Row {
                         id: self.next_id,
                         t,
                         name: "v0".into(),
@@ -467,10 +495,20 @@ impl Run<'_> {
             false => Duration::from_secs(5),
         };
         if !faults || !self.rng.chance(4) {
+            if self.source.noted.is_some() && self.source.next_poll > Instant::now() {
+                let mut db = self.db.lock();
+                if !db.uncommitted.is_empty() {
+                    self.coverage.reach("a late commit");
+                }
+                db.commit();
+            }
             self.source.next_poll = Instant::now();
             self.source.pacer.retry_now();
         } else if self.source.pacer.retrying() {
             self.coverage.reach("a poll waits out its backoff");
+            timeout = Duration::ZERO;
+        } else if self.source.next_poll > Instant::now() {
+            self.coverage.reach("a poll waits for late commits");
             timeout = Duration::ZERO;
         }
         if self.source.blocked {
@@ -575,13 +613,15 @@ impl Run<'_> {
         self.restarted = true;
     }
 
-    /// Polls with nothing going wrong and every record committed, until a poll finds nothing new.
+    /// Polls with nothing going wrong and every record committed, until five polls in a row send nothing. One
+    /// that notes a value sends nothing, nor does one that asks for a wider read.
     fn drain(&mut self) {
         self.source.release().unwrap();
         {
             let mut db = self.db.lock();
             db.fault = None;
-            db.now += i64::from(db.settle.unwrap_or(0)) + 1;
+            db.now += 5;
+            db.commit();
         }
         let mut quiet = 0;
         for _ in 0..100_000 {
@@ -591,7 +631,7 @@ impl Run<'_> {
                 true => quiet + 1,
                 false => 0,
             };
-            if quiet == 3 {
+            if quiet == 5 {
                 return;
             }
         }
@@ -603,13 +643,14 @@ fn engine_seed(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
     let case = case(&mut rng, coverage);
     let (position, settle) = match &case.mode {
-        Mode::Incrementing(p) | Mode::UpdatedAt(p) => (p.columns.clone(), p.settle_secs),
+        Mode::Incrementing(p) | Mode::UpdatedAt(p) => (p.columns.clone(), p.settle),
         Mode::Comparing { .. } | Mode::EveryPoll => (Vec::new(), None),
     };
     let db = Arc::new(Mutex::new(Db {
         rows: Vec::new(),
         now: 100,
         settle,
+        uncommitted: Vec::new(),
         position,
         fault: None,
         stopped: false,
@@ -801,7 +842,10 @@ fn every_mode_reads_every_row_it_promises_whatever_the_database_does() {
             "start beginning",
             "start now",
             "start from",
-            "settle",
+            "settle by the clock",
+            "settle by a noted value",
+            "a late commit",
+            "a poll waits for late commits",
             ":last filter",
             "a row deleted",
             "a row updated",

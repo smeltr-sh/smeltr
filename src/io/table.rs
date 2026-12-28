@@ -432,8 +432,12 @@ impl<'a> Batches<'a> {
         let metadata = self.metadata.metadata().memory_size();
         let rows = self.most_of_group(|rows, column| {
             let uncompressed = column.uncompressed_size();
-            // Nulls and repeated values take little space in the file, but their full size in a batch.
-            let in_arrow = uncompressed.max(8 * rows + column.unencoded_byte_array_data_bytes().unwrap_or(0));
+            // Nulls and repeated values take little space in the file, but their full size in a batch: 16 bytes for a
+            // decimal, and at most 8 for any other number.
+            let of_type = column.column_descr();
+            let number = if of_type.type_precision() > 0 { 16 } else { 8 };
+            let values = column.num_values() * i64::from(of_type.type_length().max(number));
+            let in_arrow = uncompressed.max(values + column.unencoded_byte_array_data_bytes().unwrap_or(0));
             let batch = in_arrow * rows.min(self.rows_per_batch as i64) / rows.max(1);
             column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
         });
@@ -654,6 +658,32 @@ pub(crate) fn left_null(path: &str, term: &str) -> String {
 pub(crate) fn takes_leaf(t: &DataType, own: impl FnOnce(&DataType) -> bool, narrow: Option<Arrow>) -> bool {
     !matches!(t, DataType::Array(_) | DataType::Struct(..))
         && (own(t) || narrow.is_some_and(|to| crate::io::parquet::narrows(t, &to)))
+}
+
+/// The comment for the column at `path`: the description `schemas` give its field, on one line. None when they give
+/// none.
+pub(crate) fn comment(schemas: &[Arc<crate::schema::Schema>], path: &str) -> Option<String> {
+    one_line(crate::schema::description(schemas, path)?)
+}
+
+/// `description` as a comment, on one line. None when it is blank.
+pub(crate) fn one_line(description: &str) -> Option<String> {
+    let words: Vec<&str> = description.split_whitespace().collect();
+    let text = words.join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
+/// Logs whether `destination` gave `table` or its columns comments. Records are written with or without them.
+pub(crate) fn log_commented(destination: &str, table: &str, commented: Result<bool, String>) {
+    match commented {
+        Ok(true) => {
+            tracing::info!(name: "comments_added", target: "destinations", destination, table, "descriptions from the pipeline were added as comments to a table or its columns")
+        }
+        Ok(false) => {}
+        Err(why) => {
+            tracing::warn!(name: "comments_not_added", target: "destinations", destination, table, error = %why, "comments could not be added to a table or its columns; the destination tries again when it next opens the table")
+        }
+    }
 }
 
 /// Why compile refuses a table destination whose routes writing its default table write different records.
@@ -1117,6 +1147,7 @@ pub(crate) mod tests {
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+    use crate::fuzz::Rng;
 
     #[test]
     fn a_column_takes_its_own_type_or_one_it_holds_narrower_and_never_a_nested_type() {
@@ -1152,6 +1183,95 @@ pub(crate) mod tests {
         (object.iter())
             .map(|(path, bound)| (path.to_string(), text(bound)))
             .collect()
+    }
+
+    /// A comment is one line, however long. A blank description makes none.
+    #[test]
+    fn a_description_is_put_on_one_line() {
+        assert_eq!(one_line("two\n  lines ").as_deref(), Some("two lines"));
+        assert_eq!(one_line(&"é".repeat(300)), Some("é".repeat(300)));
+        assert_eq!(one_line(" \n "), None);
+    }
+
+    /// One or two schemas that each describe some of `record`'s fields, at any depth, in the kinds of text a person
+    /// writes: blank, on several lines, or long.
+    pub(crate) fn describing_some(rng: &mut Rng, record: &DataType) -> Vec<Arc<crate::schema::Schema>> {
+        fn walk(t: &DataType, path: &str, out: &mut Vec<String>) {
+            match t {
+                DataType::Struct(fields, _) => {
+                    for (name, t) in fields {
+                        let path = crate::io::parquet::at(path, name);
+                        walk(t, &path, out);
+                        out.push(path);
+                    }
+                }
+                DataType::Array(element) => walk(element, path, out),
+                _ => {}
+            }
+        }
+        let mut paths = Vec::new();
+        walk(record, "", &mut paths);
+        (0..1 + rng.below(2))
+            .map(|_| {
+                let mut rows: Vec<(&str, &str, String)> = Vec::new();
+                for path in &paths {
+                    let text = match rng.below(6) {
+                        0 => continue,
+                        1 => " \n ".to_string(),
+                        2 => format!("the {path}\n\tof  a <b>record</b>"),
+                        3 => "é".repeat(120 + rng.below(20)),
+                        4 => "word ".repeat(45 + rng.below(20)),
+                        _ => format!("{} {}", rng.next_u64(), path),
+                    };
+                    rows.push((path, "{...}", text));
+                }
+                let rows: Vec<_> = rows
+                    .iter()
+                    .map(|(path, ty, text)| (*path, *ty, text.as_str()))
+                    .collect();
+                crate::schema::tests::describing(&rows)
+            })
+            .collect()
+    }
+
+    /// Whether `after` is the comment a table should have, when its comment was `before` and its rows gave `comment`.
+    /// An empty string stands for no comment.
+    pub(crate) fn table_as_described(comment: Option<&str>, before: &str, after: &str) -> Result<(), String> {
+        let expected = if before.is_empty() {
+            comment.unwrap_or_default()
+        } else {
+            before
+        };
+        match after == expected {
+            true => Ok(()),
+            false => Err(format!("the table's comment is {after:?}, not {expected:?}")),
+        }
+    }
+
+    /// Whether `after`, each column's comment by its path, is `before` once `schemas` gave the columns without a
+    /// comment theirs. A column without one has an empty one here.
+    pub(crate) fn as_described(
+        schemas: &[Arc<crate::schema::Schema>],
+        before: &BTreeMap<String, String>,
+        after: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if !before.keys().eq(after.keys()) {
+            return Err(format!("the columns {before:?} became {after:?}"));
+        }
+        for (path, now) in after {
+            let had = &before[path];
+            let words: Vec<&str> = (crate::schema::description(schemas, path).into_iter())
+                .flat_map(str::split_whitespace)
+                .collect();
+            let description = words.join(" ");
+            let expected = if had.is_empty() { &description } else { had };
+            if now != expected {
+                return Err(format!(
+                    "{path} had the comment {had:?}, its description is {description:?}, and it has {now:?}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The footer of a file whose one column, `field`, has the variants `rows`, each in smeltr's own encoding. It is

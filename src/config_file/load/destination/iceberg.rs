@@ -359,6 +359,7 @@ impl DestinationSpec for IcebergDestinationDto {
             changes: changes.to_plan(maintain_table.unwrap_or(!table.in_s3_tables())),
             count_distinct_values: *count_distinct_values,
             listed: Default::default(),
+            comment: None,
         })
     }
 

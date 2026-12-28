@@ -248,7 +248,7 @@ fn the_record_fields_table_matches_the_engine() {
     for field in Placement::ALL
         .map(Placement::field)
         .into_iter()
-        .chain(["__destination.id"])
+        .chain(["__destination.id", "__destination.tableDescription"])
     {
         assert_eq!(row(field).set_by, "pipeline", "{field}");
     }
@@ -266,7 +266,7 @@ fn the_record_fields_table_matches_the_engine() {
                 && plan
                     .placement_slots
                     .into_iter()
-                    .chain([plan.id_out_slot])
+                    .chain([plan.id_out_slot, plan.table_description_slot])
                     .chain(plan.column_list_slots)
                     .any(|s| s == slot),
             "no destination reads `{}`",

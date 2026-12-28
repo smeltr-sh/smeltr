@@ -59,6 +59,7 @@ use crate::io::parquet::{Chunk, Columns};
 use crate::io::sort::curve::{self, tests::property_for};
 use crate::io::sort::{SortKey, SortOrder, Sorter};
 use crate::io::table::TableKey;
+use crate::io::table::tests::{as_described, describing_some, table_as_described};
 use crate::io::writers::{WriterId, file_id_at, started};
 use crate::plan::config::OtherKeys;
 
@@ -92,6 +93,14 @@ const COVERED: &[&str] = &[
     "auto-create refused",
     "evolve schema off",
     "evolve schema refused",
+    "comments given",
+    "table comment given",
+    "table comment kept",
+    "other table comment",
+    "comments given again",
+    "comments with evolve schema off",
+    "other comment",
+    "other comment cleared",
     "new key added",
     "new key refused",
     "narrowed byte",
@@ -1854,6 +1863,12 @@ struct Run {
     apart: Rng,
     /// What sort orders are drawn from, apart for the same reason.
     sorts: Rng,
+    /// What column comments are drawn from, apart for the same reason.
+    comments: Rng,
+    /// The pipeline's schemas, whose descriptions the columns take as comments; none for some seeds.
+    schemas: Vec<Arc<crate::schema::Schema>>,
+    /// Whether another writer cleared a column's comment that no opening has given again.
+    cleared: bool,
     /// What the worker that opens the table and the names of old files are drawn from, apart for the same reason.
     workers: Rng,
     /// A second worker that writes the table.
@@ -1925,6 +1940,14 @@ fn run(seed: u64) -> Result<(), String> {
         true => Some(sort_order(&mut sorts, &record)),
         false => None,
     };
+    let mut comments = Rng::seeded(seed.rotate_left(11));
+    let schemas = match comments.chance(2) {
+        true => describing_some(&mut comments, &record),
+        false => Vec::new(),
+    };
+    let comment = Rng::seeded(comments.0.rotate_left(11))
+        .chance(2)
+        .then(|| "Rows of one kind".to_string());
     let table = Table::new();
     let log = table.log();
     let mut workers = Rng::seeded(seed.rotate_left(29));
@@ -1932,6 +1955,9 @@ fn run(seed: u64) -> Result<(), String> {
         rng,
         apart,
         sorts,
+        comments,
+        schemas,
+        cleared: false,
         second: worker(&mut workers),
         workers,
         log,
@@ -1945,6 +1971,7 @@ fn run(seed: u64) -> Result<(), String> {
                 sort_order,
                 ..ListedColumns::default()
             },
+            comment,
             ..config(&[])
         },
         committer: None,
@@ -2182,7 +2209,10 @@ impl Run {
             Ok(_) => return Err("a new key added its column with evolve schema off".into()),
             Err(why) if no_max && why.contains("lacks `delta.columnMapping.maxColumnId`") => {}
             // Another writer's change refuses any row first.
-            Err(why) if why.starts_with("another ") => {}
+            Err(why)
+                if why.starts_with("another ")
+                    || (self.dropped.as_ref())
+                        .is_some_and(|f| why.contains(&format!("partitioned by {}, which is no column", f.name))) => {}
             Err(why) => return Err(format!("a new key was refused: {why}")),
         }
         self.harvest()
@@ -2555,6 +2585,7 @@ impl Run {
                 self.opened_default = self.default_value();
                 self.date_kept(&committer)?;
                 self.committer = Some(committer);
+                self.describe()?;
                 self.ask(missing)?;
                 Ok(true)
             }
@@ -2591,6 +2622,53 @@ impl Run {
         let iceberg = snapshot.metadata.flag("delta.enableIcebergCompatV2") == Some(true);
         if kept && widens && !iceberg && self.config.changes.evolve_schema && !snapshot.protocol.reads("timestampNtz") {
             reach("date kept without timestampNtz");
+        }
+        Ok(())
+    }
+
+    /// The comment of each of the table's columns, at any depth, by its path; empty for a column without one.
+    fn column_comments(&self) -> Result<BTreeMap<String, String>, String> {
+        let text = self.load()?.metadata.schema_string;
+        let mut fields = BTreeMap::new();
+        fields_by_path(&mut serde_json::from_str(&text).unwrap(), "", &mut fields);
+        let comment = |f: &Value| f["metadata"]["comment"].as_str().unwrap_or_default().to_string();
+        Ok((fields.iter())
+            .map(|(path, field)| (path.replace("[]", ""), comment(field)))
+            .collect())
+    }
+
+    /// Gives the open table its rows' comment and its columns the descriptions of the pipeline's schemas, as the
+    /// destination does after each opening.
+    fn describe(&mut self) -> Result<(), String> {
+        let (before, had) = (self.latest(), self.column_comments()?);
+        let table_had = self.load()?.metadata.description.unwrap_or_default();
+        let committer = self.committer.as_mut().expect("the table is open");
+        committer.describe(&self.schemas);
+        self.harvest()?;
+        let has = self.column_comments()?;
+        if !self.config.changes.evolve_schema {
+            if self.latest() != before {
+                return Err("the writer gave comments with evolve schema off".into());
+            }
+            if !self.schemas.is_empty() {
+                reach("comments with evolve schema off");
+            }
+            return Ok(());
+        }
+        // The destination commits again after a fault, so every comment is there.
+        as_described(&self.schemas, &had, &has)?;
+        let table_has = self.load()?.metadata.description.unwrap_or_default();
+        table_as_described(self.config.comment.as_deref(), &table_had, &table_has)?;
+        if table_has != table_had {
+            reach("table comment given");
+        } else if table_has == "another writer's" && self.config.comment.is_some() {
+            reach("table comment kept");
+        }
+        if has != had {
+            reach("comments given");
+            if std::mem::take(&mut self.cleared) {
+                reach("comments given again");
+            }
         }
         Ok(())
     }
@@ -3025,6 +3103,29 @@ impl Run {
         let sorts = self.config.listed.sort_order.is_some();
         let order = sort::order(&snapshot, &schema, "t");
         match rng.below(12) {
+            _ if !self.schemas.is_empty() && self.comments.chance(8) => {
+                let field = self.comments.index(schema.fields.len()).expect("a table has columns");
+                let comments = &mut schema.fields[field].metadata;
+                match self.comments.chance(2) {
+                    true => {
+                        reach("other comment");
+                        comments.insert("comment".into(), json!("another writer's"));
+                    }
+                    false => {
+                        reach("other comment cleared");
+                        self.cleared |= comments.remove("comment").is_some();
+                    }
+                }
+                // The table's comment changes in this same commit, drawn from a copy of the random stream, so each seed
+                // still makes the same commits by other writers.
+                let mut table = Rng::seeded(self.comments.0.rotate_left(11));
+                if self.config.comment.is_some() && table.chance(2) {
+                    reach("other table comment");
+                    metadata.description = table.chance(2).then(|| "another writer's".into());
+                }
+                metadata.schema_string = schema.to_json();
+                lines.push(json!({"metaData": metadata}));
+            }
             _ if order.keys.len() > 1 && self.sorts.chance(3) => {
                 reach("other sort ranges");
                 let fields = (schema.fields.iter())

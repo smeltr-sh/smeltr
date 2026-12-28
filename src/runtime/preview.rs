@@ -299,6 +299,7 @@ pub(crate) fn preview_routes_at(
                                 .into_iter()
                                 .zip(doc.placements)
                                 .chain([("id", doc.doc_id_by_dest.into_iter().find_map(|(_, v)| v).or(doc.doc_id))])
+                                .chain([("tableDescription", doc.table_description)])
                                 .chain(ColumnList::ALL.map(|list| {
                                     let names = doc.listed.as_ref().and_then(|listed| match list {
                                         ColumnList::BloomFilters => Some(&listed.bloom_filters),

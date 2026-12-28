@@ -111,7 +111,7 @@ fn sql_start_value(value: &serde_json::Value, ty: &DataType) -> Result<crate::io
     }
 }
 
-/// How long a position whose first column is a time waits for late commits when its source names no wait.
+/// How long a position waits for late commits when its source names no wait.
 const SQL_SETTLE_SECS: u32 = 30;
 
 impl SqlRead<'_> {
@@ -162,15 +162,15 @@ impl SqlRead<'_> {
         match self.mode {
             SqlModeDto::Incrementing {
                 position,
-                settle_secs,
                 start,
                 start_from,
+                ..
             }
             | SqlModeDto::UpdatedAt {
                 position,
-                settle_secs,
                 start,
                 start_from,
+                ..
             } => {
                 let updated_at = matches!(self.mode, SqlModeDto::UpdatedAt { .. });
                 let Some(first) = position.first() else {
@@ -212,12 +212,6 @@ impl SqlRead<'_> {
                         ));
                     }
                 }
-                if settle_secs.is_some() && first_type.as_ref().is_some_and(|t| *t != DataType::DateTime) {
-                    errors.at("mode").push(format!(
-                        "{what} waits for late commits by `{first}`, which is not a time; only a time can wait. \
-                         Take `wait for late commits (seconds)` off"
-                    ));
-                }
                 match (start, start_from) {
                     (SqlStartDto::From, None) => errors
                         .at("mode")
@@ -230,7 +224,7 @@ impl SqlRead<'_> {
                         }
                     }
                     (SqlStartDto::Now | SqlStartDto::Beginning, Some(_)) => errors.at("mode").push(format!(
-                        "{what} gives a `start from` value but does not start from it; take the value off, or set `start from` to \"a value\""
+                        "{what} gives a `start from` value but does not start from it; remove the value, or set `start from` to \"a value\""
                     )),
                     (SqlStartDto::Now | SqlStartDto::Beginning, None) => {}
                 }
@@ -278,6 +272,7 @@ impl SqlRead<'_> {
         topic: String,
         connection: crate::io::settings::SqlDatabase,
     ) -> crate::io::settings::SqlConfig {
+        use crate::io::sql::Settle;
         use crate::io::sql_source::{Mode, Position, Start};
         let query = crate::io::sql::Query::parse(self.query, dialect)
             .unwrap_or_else(|why| unreachable!("validation refuses a query that does not parse: {why}"));
@@ -296,7 +291,7 @@ impl SqlRead<'_> {
                     .iter()
                     .find(|(name, _)| Some(name) == columns.first())
                     .map(|(_, ty)| ty);
-                let time = first == Some(&DataType::DateTime);
+                let secs = settle_secs.unwrap_or(SQL_SETTLE_SECS);
                 let start = match (start, from, first) {
                     (SqlStartDto::Now, ..) => Start::Now,
                     (SqlStartDto::Beginning, ..) => Start::Beginning,
@@ -310,11 +305,10 @@ impl SqlRead<'_> {
                 Position {
                     start,
                     columns: columns.to_vec(),
-                    settle_secs: if time {
-                        Some(settle_secs.unwrap_or(SQL_SETTLE_SECS))
-                    } else {
-                        None
-                    },
+                    settle: Some(match first {
+                        Some(DataType::DateTime) => Settle::Clock(secs),
+                        _ => Settle::Noted(Duration::from_secs(secs.into())),
+                    }),
                 }
             };
         let (mode, by) = match self.mode {

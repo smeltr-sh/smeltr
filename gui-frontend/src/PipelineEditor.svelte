@@ -573,6 +573,24 @@
     moved = null;
   }
 
+  /** `draft` as the leader stores it under `id`. */
+  function dtoOf(id: string, { pipelineName, steps, produces = [] }: Draft) {
+    return {
+      id,
+      name: pipelineName,
+      steps: steps.map(stepToDto),
+      ...(produces.length > 0 ? { produces } : {}),
+    };
+  }
+
+  /** Moves on once `saved` is saved: back to the route being made, or to the pipeline's own address. */
+  function leaveSaved(saved: string) {
+    if (back) location.hash = withPipeline(back, saved);
+    else if (id !== saved) {
+      location.hash = `#/build/pipelines/${encodeURIComponent(saved)}${showJson ? '/json' : ''}`;
+    }
+  }
+
   /** Save under the pipeline's stable ID, preserving callers through a rename. */
   async function save(): Promise<boolean> {
     // A slow save can outlive this editor. `id` and `pipelineId` follow the
@@ -599,12 +617,7 @@
       // `steps` on success would instead mark it saved and clear the draft
       // protecting it.
       const submitted = { pipelineName, steps: $state.snapshot(steps), produces: [...produces] };
-      const res = await putPipeline(targetId, {
-        id: targetId,
-        name: submitted.pipelineName,
-        steps: submitted.steps.map(stepToDto),
-        ...(submitted.produces.length > 0 ? { produces: submitted.produces } : {}),
-      });
+      const res = await putPipeline(targetId, dtoOf(targetId, submitted));
       // What a save refused, or broke although it was saved, is placed on the steps it concerns.
       if (!res.conflict && res.errors.length > 0) {
         saveErrors = res.errors;
@@ -642,10 +655,7 @@
         loadedId = targetId;
         saveMessage = 'Saved.';
         void runOwnTests();
-        if (back) location.hash = withPipeline(back, targetId);
-        else if (id !== targetId) {
-          location.hash = `#/build/pipelines/${encodeURIComponent(targetId)}${showJson ? '/json' : ''}`;
-        }
+        leaveSaved(targetId);
         return true;
       }
       if (res.conflict) {
@@ -673,12 +683,7 @@
     }
     const savingId = id;
     const targetId = pipelineId;
-    const res = await putPipeline(targetId, {
-      id: targetId,
-      name: parsed.pipelineName,
-      steps: parsed.steps.map(stepToDto),
-      ...(parsed.produces.length > 0 ? { produces: parsed.produces } : {}),
-    });
+    const res = await putPipeline(targetId, dtoOf(targetId, parsed));
     if (res.ok) {
       if (gone && id === savingId) return { ok: true, errors: '' };
       drop(`pipelines/${savingId}`);
@@ -687,10 +692,7 @@
       loadedId = targetId;
       markSaved(parsed, res.commit);
       void runOwnTests();
-      if (back) location.hash = withPipeline(back, targetId);
-      else if (id !== targetId) {
-        location.hash = `#/build/pipelines/${encodeURIComponent(targetId)}/json`;
-      }
+      leaveSaved(targetId);
       return { ok: true, errors: '' };
     }
     // The leader's refusal is the error bar's to say.
@@ -698,16 +700,7 @@
   }
 
   function jsonDraft(): string {
-    return JSON.stringify(
-      {
-        id: pipelineId,
-        name: pipelineName,
-        steps: steps.map(stepToDto),
-        ...(produces.length > 0 ? { produces } : {}),
-      },
-      null,
-      2,
-    );
+    return JSON.stringify(dtoOf(pipelineId, { pipelineName, steps, produces }), null, 2);
   }
 
   // The library to choose from, the choice, and that sample's records --
@@ -938,6 +931,21 @@
     return result.errors.filter((e) => !placed.has(e));
   });
 
+  /** The bundle with this pipeline running `steps`, as the leader reads it. */
+  function configOf(steps: Step[]): string {
+    return JSON.stringify(
+      buildFileConfig(
+        pipelineId,
+        pipelineName,
+        steps,
+        ownPipelines,
+        ownLookupTables,
+        ownGrokPatterns,
+        produces,
+      ),
+    );
+  }
+
   /** One `/api/areas/{area}/preview/pipeline` call over `stepsSubset`: the whole tree for a
    * Run, a truncated one for each side of a per-step diff. Goes through
    * `previewPipeline`, like every other config call, so it carries the
@@ -962,19 +970,8 @@
     } = {},
   ): Promise<PreviewResult> {
     const held = unfinished.hold(stepsSubset);
-    const config = JSON.stringify(
-      buildFileConfig(
-        pipelineId,
-        pipelineName,
-        held.steps,
-        ownPipelines,
-        ownLookupTables,
-        ownGrokPatterns,
-        produces,
-      ),
-    );
     const res = await previewPipeline({
-      config,
+      config: configOf(held.steps),
       pipeline: pipelineId,
       sample: sample || undefined,
       // Always: whether an internal field is shown is the Columns choice.
@@ -1041,17 +1038,7 @@
    * sample's columns. */
   const askAt: AskAt = (at) => (text, dot) =>
     completions({
-      config: JSON.stringify(
-        buildFileConfig(
-          pipelineId,
-          pipelineName,
-          unfinished.hold(steps).steps,
-          ownPipelines,
-          ownLookupTables,
-          ownGrokPatterns,
-          produces,
-        ),
-      ),
+      config: configOf(unfinished.hold(steps).steps),
       pipeline: pipelineId,
       sample: lastSample || undefined,
       at,
@@ -1106,9 +1093,8 @@
         : INCOMPLETE,
   );
 
-  /** The output rows `rows` names, as a sample holds them. It re-runs the steps the grid ran, so the rows are the
-   * ones on screen. */
-  /** The output's `rows` as a sample holds them, cut to `fields`, else with every field. */
+  /** The output's `rows` as a sample has them, cut to `fields`, else with every field. It re-runs the steps the
+   * grid ran, so the rows are the ones on screen. */
   async function outputOf(rows: number[], fields?: string[]): Promise<CaptureBatchDto> {
     const ran = pause && pauseRun ? pauseRan : lastGoodRun;
     const res = await fetchPreview(ran, lastSample, { asSample: { rows, fields } });

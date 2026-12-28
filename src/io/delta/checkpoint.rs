@@ -518,8 +518,7 @@ impl Out {
             typed = with_add_field(typed, "stats_parsed", |field, _| typed_stats(adds, field))?;
         }
         let ended = self.file.write(typed, 0, usize::MAX)?;
-        self.held
-            .resize(self.file.encoder.writer.memory_bytes() + self.file.upload.pending())?;
+        self.held.resize(self.file.holds_at_take())?;
         Ok(ended)
     }
 }
@@ -1540,6 +1539,34 @@ pub(crate) mod tests {
 
         assert!(refused.contains("this worker"), "{refused}");
         assert!(last_checkpoint(&log).is_none());
+    }
+
+    #[test]
+    fn a_large_checkpoint_fits_in_the_reserve() {
+        const WIDTH: usize = 90;
+        const ADDED: usize = 9_000;
+        let (store, log) = table();
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let mut added = |file: usize| {
+            let mut values = || {
+                let of = |c| format!(r#""column_{c}":"host-{:016x}""#, rng.next_u64());
+                (0..WIDTH).map(of).collect::<Vec<_>>().join(",")
+            };
+            let (least, most) = (values(), values());
+            let mut added = add(&format!("part-{file}"));
+            added["add"]["stats"] = json!(format!(
+                r#"{{"numRecords":1,"minValues":{{{least}}},"maxValues":{{{most}}}}}"#
+            ));
+            added
+        };
+        let mut lines = vec![protocol(), json!({"metaData": metadata_json(&[])}), txn(ME, 0)];
+        lines.extend((0..ADDED).map(&mut added));
+        commit(&log, 0, &lines);
+        write(&log, &load(&log)).unwrap();
+        commit(&log, 1, &[added(ADDED)]);
+        let memory = crate::memory_bank::MemoryBank::new(crate::worker::memory::CHECKPOINT_RESERVE).open(0);
+
+        write(&on(&store, memory), &load(&log)).unwrap();
     }
 
     #[test]
