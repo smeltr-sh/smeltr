@@ -37,7 +37,7 @@ export type SectionOptions<T> = {
   pick: (config: FileConfigDto) => T;
   /** Writes the file, against the commit it was read at. */
   put: (value: T, readAtCommit: string | null) => Promise<MutationResult>;
-  /** The file as the "Edit JSON" page's refusal names it, where it differs from `file`: "lookup tables". */
+  /** The name a person reads for the file, where it differs from `file`: "lookup tables". */
   what?: string;
   /** Places the errors a save refuses on the fields they name. */
   validation?: Validation;
@@ -59,6 +59,10 @@ export type SectionOptions<T> = {
 
 export class SectionEditor<T> extends Baseline<T> {
   readonly file: string;
+  /** The name a person reads for the file. */
+  readonly what: string;
+  /** The files the page writes: only this one. */
+  readonly all: Section[] = [this];
   readonly #opts: SectionOptions<T>;
   readonly #text: (value: T) => string;
   readonly #parse: (text: string) => T;
@@ -81,6 +85,7 @@ export class SectionEditor<T> extends Baseline<T> {
     const text = opts.text ?? ((value: T) => JSON.stringify(value));
     super(opts.set, () => text(opts.get()));
     this.file = file;
+    this.what = opts.what ?? file;
     this.#opts = opts;
     this.#text = text;
     this.#parse = opts.parse ?? ((text) => JSON.parse(text) as T);
@@ -232,7 +237,7 @@ export class SectionEditor<T> extends Baseline<T> {
 
   /** Backs the "Edit JSON" page of a file that is a list. */
   saveFromJson<U>(this: SectionEditor<U[]>, text: string): Promise<JsonSaveResult> {
-    return saveArrayFromJson<U>(text, this.#opts.what ?? this.file, async (items) => {
+    return saveArrayFromJson<U>(text, this.what, async (items) => {
       const res = await this.#opts.put(items, this.readAtCommit);
       if (res.ok) {
         this.put(items);
@@ -246,6 +251,11 @@ export class SectionEditor<T> extends Baseline<T> {
 /** What `SectionEditors` asks of each file, whatever its value. */
 type Section = Pick<
   SectionEditor<unknown>,
+  | 'what'
+  | 'bundleProblems'
+  | 'moved'
+  | 'restoreHeld'
+  | 'dropHeld'
   | 'loading'
   | 'loadFailed'
   | 'isDirty'
