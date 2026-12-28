@@ -603,159 +603,84 @@
   <!-- A scoped page holds what it read under the scope it opened in. A new scope mounts it afresh. -->
   {#key showsScope(route) ? scopeNow : ''}
     {#if route.page === 'status'}
-      {#if pages.status}
-        {@const ClusterPage = pages.status}
-        <ClusterPage deploying={route.deploying} />
-      {/if}
+      <pages.status deploying={route.deploying} />
     {:else if route.page === 'issues'}
-      {#if pages.issues}
-        {@const IssuesPage = pages.issues}
-        <IssuesPage />
-      {/if}
+      <pages.issues />
     {:else if route.page === 'metrics'}
-      {#if pages.metrics}
-        {@const MetricsPage = pages.metrics}
-        <MetricsPage view={route.view} />
-      {/if}
+      <pages.metrics view={route.view} />
     {:else if route.page === 'logs'}
-      {#if pages.logs}
-        {@const LogsPage = pages.logs}
-        <LogsPage filters={route} />
-      {/if}
+      <pages.logs filters={route} />
     {:else if route.page === 'graph'}
-      {#if pages.graph}
-        {@const MapPage = pages.graph}
-        <MapPage stats={route.stats} q={route.q} />
-      {/if}
+      <pages.graph stats={route.stats} q={route.q} />
     {:else if route.page === 'destinations'}
-      {#if pages.destinations}
-        {@const DestinationsPage = pages.destinations}
-        <DestinationsPage showJson={route.json} focus={route.focus} only={route.only} />
-      {/if}
+      <pages.destinations showJson={route.json} focus={route.focus} only={route.only} />
     {:else if route.page === 'samples'}
-      {#if pages.samples}
-        {@const SamplesPage = pages.samples}
-        <SamplesPage />
-      {/if}
+      <pages.samples />
     {:else if route.page === 'tests'}
-      {#if pages.tests}
-        {@const TestsPage = pages.tests}
-        <TestsPage only={route.only} />
-      {/if}
+      <pages.tests only={route.only} />
     {:else if route.page === 'pipelines'}
-      {#if pages.pipelines}
-        {@const PipelinesListPage = pages.pipelines}
-        <PipelinesListPage sample={route.sample} only={route.only} />
-      {/if}
+      <pages.pipelines sample={route.sample} only={route.only} />
     {:else if route.page === 'grok'}
-      {#if pages.grok}
-        {@const GrokPatternsPage = pages.grok}
-        <GrokPatternsPage showJson={route.json} only={route.only} />
-      {/if}
+      <pages.grok showJson={route.json} only={route.only} />
     {:else if route.page === 'schemas'}
-      {#if pages.schemas}
-        {@const SchemasPage = pages.schemas}
-        <SchemasPage showJson={route.json} open={route.open} />
-      {/if}
+      <pages.schemas showJson={route.json} open={route.open} />
     {:else if route.page === 'lookups'}
-      {#if pages.lookups}
-        {@const LookupTablesPage = pages.lookups}
-        <LookupTablesPage showJson={route.json} />
-      {/if}
+      <pages.lookups showJson={route.json} />
     {:else if route.page === 'routes'}
-      {#if pages.routes}
-        {@const RoutesPage = pages.routes}
-        <RoutesPage
-          showJson={route.json}
-          sampling={route.sampling}
-          focus={route.focus}
-          only={route.only}
-          make={route.make}
-          chose={route.chose}
-          group={route.group}
-          back={route.back}
-          test={route.test}
-        />
-      {/if}
+      <pages.routes
+        showJson={route.json}
+        sampling={route.sampling}
+        focus={route.focus}
+        only={route.only}
+        make={route.make}
+        chose={route.chose}
+        group={route.group}
+        back={route.back}
+        test={route.test}
+      />
     {:else if route.page === 'pipeline'}
       {@const opened = route.id}
       <!-- A new pipeline has its id before its first save, so that save does not start the editor over. -->
       {@const pipelineId = opened === 'new' ? mintPipelineId() : opened}
-      {#if pages.pipeline}
-        {@const PipelineEditor = pages.pipeline}
-        {#key pipelineId}
-          <PipelineEditor
-            {pipelineId}
-            id={route.id}
-            showJson={route.json}
-            sample={route.sample}
-            for={route.for}
-            back={route.back}
-            test={route.test}
-          />
-        {/key}
-      {/if}
+      {#key pipelineId}
+        <pages.pipeline
+          {pipelineId}
+          id={route.id}
+          showJson={route.json}
+          sample={route.sample}
+          for={route.for}
+          back={route.back}
+          test={route.test}
+        />
+      {/key}
     {:else if route.page === 'file'}
-      {#if pages.file}
-        {@const FilePage = pages.file}
-        <FilePage path={route.path} back={route.back} />
-      {/if}
+      <pages.file path={route.path} back={route.back} />
     {:else if route.page === 'changes'}
-      {#if pages.changes}
-        {@const BranchesPage = pages.changes}
-        <BranchesPage />
-      {/if}
+      <pages.changes />
     {:else if route.page === 'review'}
-      {#if pages.review}
-        {@const ChangeDetailPage = pages.review}
-        <!-- It reads its change once, so another change's review is another page. -->
-        {#key route.branch}<ChangeDetailPage branch={route.branch} />{/key}
-      {/if}
+      <!-- It reads its change once, so another change's review is another page. -->
+      {#key route.branch}<pages.review branch={route.branch} />{/key}
     {:else if route.page === 'history'}
-      {#if pages.history}
-        {@const HistoryPage = pages.history}
-        <HistoryPage />
-      {/if}
+      <pages.history />
     {:else if route.page === 'workers'}
-      {#if pages.workers}
-        {@const AdminPage = pages.workers}
-        <Locked refusedInDemo><AdminPage page="workers" section={route.section} /></Locked>
-      {/if}
+      <Locked refusedInDemo><pages.workers page="workers" section={route.section} /></Locked>
     {:else if route.page === 'groups'}
-      {#if pages.groups}
-        {@const AdminPage = pages.groups}
-        <Locked refusedInDemo><AdminPage page="groups" /></Locked>
-      {/if}
+      <Locked refusedInDemo><pages.groups page="groups" /></Locked>
     {:else if route.page === 'certificates'}
-      {#if pages.certificates}
-        {@const CertificatesPage = pages.certificates}
-        <Locked refusedInDemo><CertificatesPage adding={route.adding ?? false} /></Locked>
-      {/if}
+      <Locked refusedInDemo><pages.certificates adding={route.adding ?? false} /></Locked>
     {:else if route.page === 'secrets'}
-      {#if pages.secrets}
-        {@const SecretsPage = pages.secrets}
-        <Locked refusedInDemo><SecretsPage section={route.section} /></Locked>
-      {/if}
+      <Locked refusedInDemo><pages.secrets section={route.section} /></Locked>
     {:else if route.page === 'accounts'}
-      {#if pages.accounts}
-        {@const AccountsPage = pages.accounts}
-        <Locked refusedInDemo><AccountsPage section={route.section} /></Locked>
-      {/if}
+      <Locked refusedInDemo><pages.accounts section={route.section} /></Locked>
     {:else if route.page === 'agent'}
-      {#if pages['agent']}
-        {@const AgentPage = pages['agent']}
-        <AgentPage conversation={route.conversation} />
-      {/if}
+      <pages.agent conversation={route.conversation} />
     {:else if route.page === 'agent-permissions'}
       {#if pages['agent-permissions']}
         {@const AgentPermissionsPage = pages['agent-permissions']}
         <AgentPermissionsPage />
       {/if}
     {:else if route.page === 'system'}
-      {#if pages.system}
-        {@const SystemPage = pages.system}
-        <Locked refusedInDemo><SystemPage section={route.section} /></Locked>
-      {/if}
+      <Locked refusedInDemo><pages.system section={route.section} /></Locked>
     {/if}
   {/key}
   {#if who.agents && agentPanel && route.page !== 'agent'}
