@@ -1790,8 +1790,8 @@ pub(super) struct Drain {
 
 impl Drain {
     /// How long the source takes to read `lag` of one of its `partitions` at this pace: how far behind it is. `None`
-    /// when it read nothing: with no pace, there is no time to give. What was read is counted per source and lag per partition, so
-    /// a partition's share of the reading is taken as even.
+    /// when it read nothing: with no pace, there is no time to give. What was read is counted per source and lag per
+    /// partition, so a partition's share of the reading is taken as even.
     pub(super) fn behind(&self, lag: f64, partitions: usize) -> Option<Duration> {
         if lag == 0.0 {
             return Some(Duration::ZERO);
