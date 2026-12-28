@@ -22,7 +22,7 @@ use super::{
     AppState, SOURCE_LAG_METRIC, acme, blocking, deployed_configs, enrollment_codes, git, marks, run_store, tls, tree,
 };
 use crate::core::time::now_millis;
-use crate::heartbeat::{MetricSampleDto, MetricValueDto, ThreadKind};
+use crate::heartbeat::{MetricSampleDto, MetricValueDto, Supervising, ThreadKind};
 use crate::leader::access::{Access, Level};
 use crate::leader::alerts::{self, Channel};
 use crate::leader::deploy_checks::{FailingTest, Findings, PipelineNames};
@@ -466,11 +466,13 @@ pub(crate) fn issue_facts(issues: &[Warning], clocked: &HashSet<FactKey>) -> Has
     issues.iter().filter(|w| !is_timed(w)).map(issue_key).collect()
 }
 
-/// The fact of `w`'s condition about its subject, in its group. A group-not-deployed fact is keyed by the worker
-/// alone, the key the clock stores its start under.
+/// The fact of `w`'s condition about its subject, in its worker group. `GroupNotDeployed` and `DeployDoesNotLoad` are
+/// keyed by the subject alone, because the clock already stores their starts under those keys.
 fn issue_key(w: &Warning) -> FactKey {
     let subject = match &w.group {
-        Some(group) if w.condition != Condition::GroupNotDeployed => scoped_subject(group, &w.subject_id),
+        Some(group) if !matches!(w.condition, Condition::GroupNotDeployed | Condition::DeployDoesNotLoad) => {
+            scoped_subject(group, &w.subject_id)
+        }
         _ => w.subject_id.clone(),
     };
     FactKey::new(w.condition, subject)
@@ -485,6 +487,10 @@ const DATED_BY_CLOCK: &[Condition] = &[
     Condition::DestinationRefusing,
     Condition::DestinationUnreachable,
     Condition::GroupNotDeployed,
+    Condition::DeployDoesNotLoad,
+    Condition::DeployBreaksSchemas,
+    Condition::SecretsKeyUnusable,
+    Condition::SecretNeedsValue,
 ];
 
 /// Dates each issue the clock dates by its fact's start in `starts` (`Registry::observe_facts`).
@@ -579,6 +585,15 @@ pub(super) fn label<'a>(labels: &'a [(String, String)], key: &str) -> Option<&'a
     labels.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
+/// The ids of the workers whose credential is revoked.
+fn revoked(credentials: &[WorkerCredentialRecord]) -> HashSet<&str> {
+    credentials
+        .iter()
+        .filter(|c| c.revoked)
+        .map(|c| c.worker_id.as_str())
+        .collect()
+}
+
 /// Workers whose copy of the leader's authority runs out soon, or already has.
 ///
 /// About the copy each worker holds rather than the file on the leader, because that is what its verification
@@ -593,11 +608,7 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
     // A revoked worker keeps its last snapshot in the registry and can never heartbeat again, so nothing it could
     // be told to do would clear this. Telling an operator to go and update a worker they decommissioned is a
     // warning that stays on the page forever.
-    let revoked: HashSet<&str> = credentials
-        .iter()
-        .filter(|c| c.revoked)
-        .map(|c| c.worker_id.as_str())
-        .collect();
+    let revoked = revoked(credentials);
 
     let notice = millis(AUTHORITY_NOTICE);
     let soonest: BTreeMap<&str, (i64, Option<String>)> = row_per_worker(snapshot)
@@ -1281,11 +1292,7 @@ pub(crate) fn running_deployments(
     credentials: &[WorkerCredentialRecord],
     heartbeat_interval: Duration,
 ) -> HashSet<(String, String)> {
-    let revoked: HashSet<&str> = credentials
-        .iter()
-        .filter(|c| c.revoked)
-        .map(|c| c.worker_id.as_str())
-        .collect();
+    let revoked = revoked(credentials);
     let stale_after = stale_after_ms(heartbeat_interval);
     snapshot
         .iter()
@@ -1294,32 +1301,19 @@ pub(crate) fn running_deployments(
         .collect()
 }
 
-/// The facts [`deploy_checked`] times. While the deployed commit's tests are still running, every failing-test fact
-/// the clock holds is kept as it is: whether it still holds is not known yet, and forgetting it would restart its
-/// clock once the run lands -- after every deploy and every restart.
-pub(crate) fn deploy_facts(checks: &Findings, registry: &crate::leader::registry::Registry) -> Vec<FactKey> {
-    let mut out: Vec<FactKey> = checks.not_loading.iter().map(|n| does_not_load_key(&n.group)).collect();
-    out.extend(checks.failing.iter().map(|t| fails_tests_key(&t.scope, &t.id)));
-    out.extend(
-        checks
-            .schemas
-            .iter()
-            .map(|(group, f)| breaks_schemas_key(group, &f.pipeline)),
-    );
+/// The facts whose start times date the issues [`deploy_fails_tests`] raises. While the deployed commit's tests are
+/// still running, every failing-test fact the clock holds is kept as it is: whether it still holds is not known yet,
+/// and forgetting it would restart its clock once the run lands -- after every deploy and every restart.
+pub(crate) fn failing_test_facts(checks: &Findings, registry: &crate::leader::registry::Registry) -> Vec<FactKey> {
+    let mut out: Vec<FactKey> = checks
+        .failing
+        .iter()
+        .map(|t| fails_tests_key(&t.scope, &t.id))
+        .collect();
     if checks.tests_pending() {
         out.extend(registry.facts_of(Fact::TestFailing));
     }
     out
-}
-
-/// Keyed by group alone, so a fix that does not fix it carries on the same clock.
-fn does_not_load_key(group: &str) -> FactKey {
-    FactKey::new(Condition::DeployDoesNotLoad, group)
-}
-
-/// Keyed by pipeline alone, so a deploy that leaves it breaking a schema carries on the same clock.
-fn breaks_schemas_key(group: &str, pipeline: &str) -> FactKey {
-    FactKey::new(Condition::DeployBreaksSchemas, scoped_subject(group, pipeline))
 }
 
 /// Keyed by test alone, so a deploy that leaves it failing carries on the same clock. A pipeline's warning is dated
@@ -1331,14 +1325,19 @@ fn fails_tests_key(scope: &str, test: &str) -> FactKey {
 /// The fact of each worker not running the commit its supervisor named. It holds from the first beat that names the
 /// commit, so its warning is dated from when the deployment started, and is raised only once the deployment started
 /// [`NOT_DEPLOYING_AFTER_MS`] ago.
-pub(crate) fn not_deploying_facts(snapshot: &[ThreadHealth]) -> impl Iterator<Item = FactKey> + '_ {
+pub(crate) fn not_deploying_facts(snapshot: &[ThreadHealth]) -> impl Iterator<Item = FactKey> {
+    behind_target(snapshot).map(|(worker_id, _, _, desired)| not_deploying_key(worker_id, desired))
+}
+
+/// Each worker that has not stopped and is not running the commit its supervisor named, with that commit.
+fn behind_target(snapshot: &[ThreadHealth]) -> impl Iterator<Item = (&str, &ThreadHealth, &Supervising, &str)> {
     row_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
         .filter_map(|(worker_id, t)| {
             let supervising = t.supervising.as_ref()?;
             let desired = supervising.desired_commit.as_deref()?;
-            (t.commit.as_deref() != Some(desired)).then(|| not_deploying_key(worker_id, desired))
+            (t.commit.as_deref() != Some(desired)).then_some((worker_id, t, supervising, desired))
         })
 }
 
@@ -1470,11 +1469,7 @@ fn worker_silent(
     now_ms: i64,
     heartbeat_interval: Duration,
 ) -> Vec<Warning> {
-    let revoked: HashSet<&str> = credentials
-        .iter()
-        .filter(|c| c.revoked)
-        .map(|c| c.worker_id.as_str())
-        .collect();
+    let revoked = revoked(credentials);
 
     row_per_worker(snapshot)
         .into_iter()
@@ -2214,12 +2209,6 @@ fn lag_climbing(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
     };
 
     let mut out: Vec<Warning> = Vec::new();
-    // Counted over the pass rather than reported per subject: an unparseable key is a shape this reader does not
-    // know, and the store holds every other key of that shape too.
-    let (mut unreadable, mut incomplete) = (0usize, 0usize);
-    // A count says how much; one key says what shape, which is the difference between a format this reader has
-    // not learned and a row that is corrupt.
-    let (mut unreadable_key, mut incomplete_key) = (None, None);
     // Lag is drained at the rate of what it counts: a queue's messages, which it counts as finished, else records,
     // which are rows read.
     let read = per_source(store, super::ROWS_IN_METRIC, since);
@@ -2245,20 +2234,14 @@ fn lag_climbing(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
             continue; // rose, but not for long enough in a row
         }
         let Some(labels) = subject_labels(&subject_key) else {
-            unreadable += 1;
-            unreadable_key.get_or_insert_with(|| subject_key.clone());
             continue;
         };
-        // `registry::subject_key` folds the reporting group into every key it builds, and no release has stored a
-        // row without it, so it is required rather than merely preferred.
         let (Some(group), Some(source_id), Some(topic), Some(partition)) = (
             label(&labels, "group"),
             label(&labels, "source"),
             label(&labels, "topic"),
             label(&labels, "partition"),
         ) else {
-            incomplete += 1;
-            incomplete_key.get_or_insert_with(|| subject_key.clone());
             continue;
         };
         let first_lag = points[points.len() - run_len].1 as i64;
@@ -2300,22 +2283,6 @@ fn lag_climbing(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
                     format!("with nothing {} meanwhile", if queue { "finished" } else { "read" })
                 }
             )));
-    }
-    if unreadable > 0 {
-        tracing::warn!(
-            name: "lag_subjects_unreadable", target: "status",
-            subjects = unreadable,
-            exemplar = unreadable_key.as_deref(),
-            "lag series subjects were dropped because their keys could not be parsed"
-        );
-    }
-    if incomplete > 0 {
-        tracing::warn!(
-            name: "lag_subjects_incomplete", target: "status",
-            subjects = incomplete,
-            exemplar = incomplete_key.as_deref(),
-            "lag series subjects were dropped for naming no group, source, topic or partition"
-        );
     }
     out
 }
@@ -2385,11 +2352,7 @@ impl Logged {
 /// exclusion `worker_silent` and `enrolled_never_heartbeating` apply.
 fn recent_logs(store: Option<&RegistryStore>, credentials: &[WorkerCredentialRecord], now_ms: i64) -> Vec<Logged> {
     let Some(store) = store else { return Vec::new() };
-    let revoked: HashSet<&str> = credentials
-        .iter()
-        .filter(|c| c.revoked)
-        .map(|c| c.worker_id.as_str())
-        .collect();
+    let revoked = revoked(credentials);
 
     let levels = ["warn".to_string(), "error".to_string()];
     // One query, not a page walk: no cap to pick means no cap to pick wrong -- whatever the table holds, past
@@ -2515,47 +2478,13 @@ fn fold_logged_details(out: &mut [Warning], logged: &[Logged]) {
 ///
 /// This is what tells a worker that refused a commit from one that is simply up to date. Before a worker said what
 /// it was looking for, the two read identically.
-/// One worker's side of the mismatch, read from its latest heartbeat.
-struct BehindTarget<'a> {
-    desired: &'a str,
-    /// What it is running instead, which is nothing at all for a worker whose first deployment never ran.
-    running: Option<&'a str>,
-    failure: Option<&'a str>,
-    group: &'a str,
-}
-
 fn worker_not_deploying_its_target(
     snapshot: &[ThreadHealth],
     starts: &HashMap<FactKey, i64>,
     now_ms: i64,
 ) -> Vec<Warning> {
-    let behind: BTreeMap<&str, BehindTarget<'_>> = row_per_worker(snapshot)
-        .into_iter()
-        .filter(|(_, t)| t.stopped_at_millis.is_none())
-        .filter_map(|(worker_id, t)| {
-            let supervising = t.supervising.as_ref()?;
-            let desired = supervising.desired_commit.as_deref()?;
-            (t.commit.as_deref() != Some(desired)).then_some((
-                worker_id,
-                BehindTarget {
-                    desired,
-                    running: t.commit.as_deref(),
-                    failure: supervising.failure.as_deref(),
-                    group: t.report.group_id.as_str(),
-                },
-            ))
-        })
-        .collect();
-
-    behind
-        .into_iter()
-        .filter_map(|(worker_id, behind)| {
-            let BehindTarget {
-                desired,
-                running,
-                failure,
-                group,
-            } = behind;
+    behind_target(snapshot)
+        .filter_map(|(worker_id, t, supervising, desired)| {
             // A deployment takes as long as its connectors do, and a worker gives a runtime three minutes to say
             // it has started. Judged against a few heartbeats, most slow-but-fine deployments would read as failed
             // for the whole of their startup; this is that budget with room to spare.
@@ -2567,13 +2496,13 @@ fn worker_not_deploying_its_target(
                 Condition::WorkerNotDeployingItsTarget,
                 SubjectKind::Worker,
                 worker_id.to_string(),
-                Some(group.to_string()),
+                Some(t.report.group_id.clone()),
                 Severity::Failed,
                 since,
                 // A worker whose first deployment never ran has nothing to fall back to, so what reassures an
                 // operator about every other failure here -- that the old bundle is still processing -- is the
                 // opposite of true for this one.
-                match (failure, running) {
+                match (supervising.failure.as_deref(), t.commit.as_deref()) {
                     (Some(why), Some(_)) => {
                         format!("worker {worker_id} has not deployed {desired}: {why}. It is still running what it had")
                     }
@@ -2818,18 +2747,6 @@ fn api_key_expiring(account: &str, key: &ApiKeyRecord, now_ms: i64) -> Option<Wa
 /// What the key's failure is about, as the Issues page names it.
 const KEY_SUBJECT: &str = "secrets encryption key";
 
-/// The facts the secrets encryption key's warnings start from, so each says how long it has held.
-pub(crate) fn encryption_key_facts(standing: &KeyStanding, channels: &[Channel]) -> HashSet<FactKey> {
-    if standing.broken() {
-        return HashSet::from([FactKey::new(Condition::SecretsKeyUnusable, KEY_SUBJECT)]);
-    }
-    standing
-        .unopenable
-        .iter()
-        .map(|u| FactKey::new(Condition::SecretNeedsValue, unopenable_id(u, channels)))
-        .collect()
-}
-
 /// A key that is missing or wrong, as one failure: nothing sealed can be stored or changed until it is fixed. Once
 /// it holds again, each value it cannot open is a warning of its own, which clears when that value is entered again.
 /// A warning rather than a failure, because a running worker still holds what it was given.
@@ -2838,17 +2755,15 @@ pub(crate) fn encryption_key_warnings(
     standing: &KeyStanding,
     channels: &[Channel],
     kept: &std::collections::BTreeMap<String, crate::leader::store::Kept>,
-    starts: &HashMap<FactKey, i64>,
 ) -> Vec<Warning> {
     let leader = |condition: Condition, subject_id: String, severity, message| {
-        let since = starts.get(&FactKey::new(condition, subject_id.clone())).copied();
         Warning::new(
             condition,
             SubjectKind::Leader,
             subject_id,
             None,
             severity,
-            since,
+            None,
             message,
         )
     };
@@ -2936,15 +2851,15 @@ pub(crate) fn sealed_setting_place<'a>(key: &'a str, channels: &[Channel]) -> (C
 
 /// What is wrong with the deployed commit, as warnings: [`derive`]'s catalog takes these beside its own.
 pub(crate) fn deploy_checked(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Vec<Warning> {
-    let mut out = deploy_does_not_load(checks, starts);
+    let mut out = deploy_does_not_load(checks);
     out.extend(deploy_fails_tests(checks, starts));
-    out.extend(deploy_breaks_schemas(checks, starts));
+    out.extend(deploy_breaks_schemas(checks));
     out
 }
 
 /// The schema findings at the deployed commit, one warning per pipeline of a group. A finding refuses nothing: the
 /// rows flow as they are, and whoever reads them by the schema meets what does not fit.
-fn deploy_breaks_schemas(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Vec<Warning> {
+fn deploy_breaks_schemas(checks: &Findings) -> Vec<Warning> {
     let short = super::git::short(&checks.commit);
     let mut by_pipeline: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
     for (group, f) in &checks.schemas {
@@ -2959,7 +2874,7 @@ fn deploy_breaks_schemas(checks: &Findings, starts: &HashMap<FactKey, i64>) -> V
                 pipeline.to_string(),
                 Some(group.to_string()),
                 Severity::Warning,
-                starts.get(&breaks_schemas_key(group, pipeline)).copied(),
+                None,
                 format!(
                     "{} at the deployed commit {short}: {}",
                     if each.len() == 1 {
@@ -2976,12 +2891,12 @@ fn deploy_breaks_schemas(checks: &Findings, starts: &HashMap<FactKey, i64>) -> V
 
 /// A group the deployed commit holds that does not load. Its workers refuse it and keep running what they had, and a
 /// worker that starts now runs nothing, so it is a failure however many workers are up to say so.
-fn deploy_does_not_load(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Vec<Warning> {
+fn deploy_does_not_load(checks: &Findings) -> Vec<Warning> {
     let short = super::git::short(&checks.commit);
     checks
         .not_loading
         .iter()
-        .map(|n| Warning::new(Condition::DeployDoesNotLoad, SubjectKind::Group, n.group.clone(), Some(n.group.clone()), Severity::Failed, starts.get(&does_not_load_key(&n.group)).copied(), format!(
+        .map(|n| Warning::new(Condition::DeployDoesNotLoad, SubjectKind::Group, n.group.clone(), Some(n.group.clone()), Severity::Failed, None, format!(
                 "worker group {:?} does not load at the deployed commit {short}: {}. Running workers keep their old config, \
                  but a restarted worker stops processing. Deploy a fix, or roll back on the History page",
                 n.group, n.why
@@ -3183,7 +3098,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     })
     .await?;
     let mut active_facts: HashSet<FactKey> = not_deploying_facts(&snapshot).collect();
-    active_facts.extend(deploy_facts(&findings, &state.registry));
+    active_facts.extend(failing_test_facts(&findings, &state.registry));
     let readings = throughput::readings(state, now_ms, heartbeat_interval, true).await;
     active_facts.extend(outside_normal_facts(&readings, &snapshot, heartbeat_interval));
     let (key, kept, channels, marks) = run_store(state.store.clone(), |s| {
@@ -3197,7 +3112,6 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     .await?;
     // Only to name a channel's secret: unreadable channels are the alerts loop's to report, not every warning's.
     let channels = channels.unwrap_or_default();
-    active_facts.extend(encryption_key_facts(&key, &channels));
     // Read, not yet observed: what else is active is known only once the whole catalog is.
     let starts = state.registry.starts_of(&active_facts, now_ms);
     if let Some(series) = state.registry.series()
@@ -3209,7 +3123,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
             "could not keep why a warning began, so it shows no reason"
         );
     }
-    let key_warnings = encryption_key_warnings(&key, &channels, &kept, &starts);
+    let key_warnings = encryption_key_warnings(&key, &channels, &kept);
     let mut normal_warnings = outside_normal_warnings(&readings, &snapshot, &starts, &marks, heartbeat_interval);
     if let Some(series) = state.registry.series() {
         // A crossing the clock has not stamped yet reads as this look's now. A look beside this one reads it as its
@@ -3608,7 +3522,7 @@ mod tests {
             ..Findings::default()
         };
         let registry = crate::leader::registry::Registry::default();
-        let starts: HashMap<FactKey, i64> = deploy_facts(&checks, &registry).into_iter().zip(1..).collect();
+        let starts: HashMap<FactKey, i64> = failing_test_facts(&checks, &registry).into_iter().zip(1..).collect();
         let warnings = deploy_checked(&checks, &starts);
         let seen: Vec<(Condition, SubjectKind, &str, Option<&str>, Severity)> = warnings
             .iter()
@@ -3672,7 +3586,19 @@ mod tests {
             "{}",
             warnings[2].message
         );
-        assert_eq!(warnings[2].since_millis, Some(2), "the earliest of the two");
+        assert_eq!(warnings[2].since_millis, Some(1), "the earliest of the two");
+        assert!(warnings[0].since_millis.is_none() && warnings[4].since_millis.is_none());
+        let mut dated = warnings;
+        // An older leader stored the starts under these keys, so they must not change.
+        let starts = HashMap::from([
+            (FactKey::new(Condition::DeployDoesNotLoad, "west"), 7),
+            (
+                FactKey::new(Condition::DeployBreaksSchemas, scoped_subject("east", "orders")),
+                8,
+            ),
+        ]);
+        date_by_clock(&mut dated, &starts);
+        assert_eq!((dated[0].since_millis, dated[4].since_millis), (Some(7), Some(8)));
     }
 
     /// While a deploy's tests run, a failing test's start time is kept rather than forgotten.
@@ -3687,7 +3613,7 @@ mod tests {
             tests_at: "a".to_string(),
             ..Default::default()
         };
-        let active: HashSet<FactKey> = deploy_facts(&pending, &registry).into_iter().collect();
+        let active: HashSet<FactKey> = failing_test_facts(&pending, &registry).into_iter().collect();
         assert_eq!(
             registry
                 .observe_facts(&active, &PipelineNames::default(), 9_000)
@@ -3699,7 +3625,7 @@ mod tests {
             ..pending
         };
         assert!(
-            deploy_facts(&settled, &registry).is_empty(),
+            failing_test_facts(&settled, &registry).is_empty(),
             "once they land, it holds only if it still fails"
         );
     }
@@ -7427,9 +7353,9 @@ mod tests {
                 Unopenable::Setting(crate::leader::remote::TOKEN_KEY.to_string()),
             ],
         );
-        let facts = encryption_key_facts(&broken, &[]);
-        let starts: HashMap<FactKey, i64> = facts.iter().map(|f| (f.clone(), NOW)).collect();
-        let said = encryption_key_warnings(&broken, &[], &Default::default(), &starts);
+        let mut said = encryption_key_warnings(&broken, &[], &Default::default());
+        let facts = issue_facts(&said, &HashSet::new());
+        date_by_clock(&mut said, &facts.iter().map(|f| (f.clone(), NOW)).collect());
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].condition, Condition::SecretsKeyUnusable);
         assert_eq!(said[0].severity, Severity::Failed);
@@ -7475,8 +7401,13 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let said = encryption_key_warnings(&held, &[], &kept, &HashMap::new());
+        let mut said = encryption_key_warnings(&held, &[], &kept);
         assert_eq!(said.len(), 5);
+        date_by_clock(
+            &mut said,
+            &HashMap::from([(FactKey::new(Condition::SecretNeedsValue, "es-auth"), NOW)]),
+        );
+        assert_eq!(said[0].since_millis, Some(NOW));
         assert!(
             said.iter()
                 .all(|w| w.condition == Condition::SecretNeedsValue && w.severity == Severity::Warning)
@@ -7526,8 +7457,7 @@ mod tests {
             encryption_key_warnings(
                 &standing(crate::leader::store::KeyState::Absent, vec![]),
                 &[],
-                &Default::default(),
-                &HashMap::new()
+                &Default::default()
             )
             .is_empty()
         );
@@ -7559,7 +7489,7 @@ mod tests {
                 Unopenable::Setting(secret_key("c1")),
             ],
         );
-        let said = encryption_key_warnings(&held, &[channel], &Default::default(), &HashMap::new());
+        let said = encryption_key_warnings(&held, &[channel], &Default::default());
         let named: Vec<&str> = said.iter().map(|w| w.subject_id.as_str()).collect();
         assert_eq!(named, ["Mail server password", "On call: routing key"]);
         assert!(
@@ -7655,7 +7585,7 @@ mod tests {
         };
         let clocked = HashSet::from([
             FactKey::new(Condition::GroupNotDeployed, "w1"),
-            does_not_load_key("edge"),
+            FactKey::new(Condition::DeployDoesNotLoad, "edge"),
             not_deploying_key("w2", "abc123"),
         ]);
         let issues = [

@@ -15,6 +15,8 @@ let pipelines: Map<string, PipelineDto>;
 let writes: PipelineDto[];
 /** Set to refuse every save, with the errors it is given the saved id for. */
 let refuse: ((id: string) => ApiError[]) | null;
+/** Set to fail every preview's compile, with these errors. */
+let previewErrors: ApiError[] | null;
 /** What `shared` holds, answered when the editor's scope is a group and it reads `shared` beside its own. */
 let sharedConfig: { pipelines: PipelineDto[]; lookupTables: unknown[] } | null;
 
@@ -26,6 +28,7 @@ beforeEach(async () => {
   pipelines = new Map();
   writes = [];
   refuse = null;
+  previewErrors = null;
   sharedConfig = null;
   target = document.createElement('div');
   document.body.append(target);
@@ -55,6 +58,8 @@ beforeEach(async () => {
         } else {
           answer = { ok: true, pipeline: pipelines.get(id), errors: [] };
         }
+      } else if (url.pathname.endsWith('/preview/pipeline') && previewErrors) {
+        answer = { ok: false, stage: 'compile', errors: previewErrors, pipeline_names: [] };
       } else {
         // The editor offers saving only to who may save here (`access.ts`).
         answer = editorAnswer(url.pathname, { administrator: true, areas: {} });
@@ -155,6 +160,16 @@ describe('save errors on a new pipeline', () => {
     await refusedSave();
     expect(barShows()).toEqual({ loose: ['step is broken'], onSteps: [] });
     expect(target.querySelector('.step-error-msg')).toBeNull();
+  });
+
+  it("keeps the preview's error on its step when the save's errors are on no step here", async () => {
+    previewErrors = [{ ...bareError('fails in the preview'), step: 'c1' }];
+    refuse = () => [stepError('caller')];
+    await openNewWithAStep();
+    const onStep = () => target.querySelector('.step-error-msg')?.textContent;
+    await vi.waitFor(() => expect(onStep()).toContain('fails in the preview'));
+    await refusedSave();
+    expect(onStep()).toContain('fails in the preview');
   });
 });
 

@@ -81,8 +81,12 @@ const shipped = readFileSync(at('../tests/fixtures/releases/releases.txt'), 'utf
 const expected = shipped.slice(0, shipped.indexOf('1.5.0'));
 if (recorded.join() !== expected.join())
   throw Error(`API references are kept for [${recorded}], and [${expected}] were released`);
-for (const release of recorded)
+for (const release of recorded) {
+  const file = at(`static/docs/api/${release}/openapi.json`);
+  if (JSON.parse(readFileSync(file, 'utf8')).info.version !== release)
+    throw Error(`${release} keeps another release's OpenAPI file`);
   for (const op of JSON.parse(readFileSync(new URL(release + '.json', kept), 'utf8')).operations)
     if (!op.method || !op.path || !op.group || !op.summary || !op.access)
       throw Error(`${release} keeps an incomplete operation: ${op.method} ${op.path}`);
+}
 console.log(`Checked ${catalog.length} API operations against the leader's route list.`);

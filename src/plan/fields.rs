@@ -102,6 +102,9 @@ pub const SOURCE_BYTES: &str = "__source.bytes";
 /// The `__destination` field a pipeline sets to give a row its document ID.
 pub(crate) const DOC_ID: &str = "__destination.id";
 
+/// The `__destination` field a pipeline sets to give a row's table its comment.
+pub(crate) const TABLE_DESCRIPTION: &str = "__destination.tableDescription";
+
 /// The `__source` fields that read a record's topic, each under the name its kind gives it.
 pub(crate) const TOPIC_FIELDS: [&str; 4] = ["__source.topic", "__source.url", "__source.remote", "__source.database"];
 
@@ -435,8 +438,7 @@ impl SourceMeta {
         }
     }
 
-    /// What a Kafka record carries. Also what a pipeline no route reaches is checked against, so an unrouted pipeline
-    /// is never rejected for a field the source a future route names would have supplied.
+    /// What a Kafka record carries.
     pub const KAFKA: SourceMeta = SourceMeta::new("kafka", PAYLOAD_RECORD, KAFKA_FIELDS);
 
     /// What an Event Hubs record carries: a Kafka record's fields, with the event hub as its topic.

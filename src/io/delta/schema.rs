@@ -24,13 +24,14 @@ use super::log::{Metadata, Protocol, Snapshot, uuid};
 use crate::core::column::DataType;
 use crate::io::compact;
 use crate::io::parquet::{at, columns, other_keys_columns, variant_group, written_type};
-use crate::io::table::{Kind, fills_map, left_null, mismatch, takes_leaf};
+use crate::io::table::{Kind, comment, fills_map, left_null, mismatch, takes_leaf};
 use crate::plan::config::OtherKeys;
 
 const PHYSICAL_NAME: &str = "delta.columnMapping.physicalName";
 const COLUMN_ID: &str = "delta.columnMapping.id";
 const TYPE_CHANGES: &str = "delta.typeChanges";
 const NESTED_IDS: &str = "delta.columnMapping.nested.ids";
+const COMMENT: &str = "comment";
 /// The type of a column that holds a variant in Parquet's variant encoding, under the `variantType` feature.
 pub(super) const VARIANT: &str = "variant";
 
@@ -159,6 +160,15 @@ impl StructField {
 }
 
 impl Type {
+    /// The fields of a struct, or of an array's structs.
+    fn fields_mut(&mut self) -> &mut [StructField] {
+        match self {
+            Type::Struct(s) => &mut s.fields,
+            Type::Array { element, .. } => element.fields_mut(),
+            Type::Primitive(_) | Type::Map { .. } => &mut [],
+        }
+    }
+
     fn value(&self) -> Value {
         match self {
             Type::Primitive(name) => Value::String(name.clone()),
@@ -700,6 +710,24 @@ fn nested_keys(t: &Type, key: &str, out: &mut Vec<String>) {
         }
         Type::Primitive(_) | Type::Struct(_) => {}
     }
+}
+
+/// Gives each field in `fields`, at any depth, that has no comment the one `schemas` give its path under `path`. An
+/// array's element has the array's path. Returns whether any field got one.
+pub(crate) fn describe(fields: &mut [StructField], path: &str, schemas: &[Arc<crate::schema::Schema>]) -> bool {
+    let mut given = false;
+    for field in fields {
+        let path = at(path, &field.name);
+        let had = field.metadata.get(COMMENT).and_then(Value::as_str);
+        if had.is_none_or(str::is_empty)
+            && let Some(text) = comment(schemas, &path)
+        {
+            field.metadata.insert(COMMENT.to_string(), json!(text));
+            given = true;
+        }
+        given |= describe(field.data_type.fields_mut(), &path, schemas);
+    }
+    given
 }
 
 /// Every struct field in `fields`, at any depth.

@@ -1084,6 +1084,45 @@ fn the_columns_a_pipeline_lists_reach_the_destination_with_each_row() {
     );
 }
 
+/// Each row carries the description it gives its table, which may be made from its fields. A null one counts as none.
+#[test]
+fn the_description_a_row_gives_its_table_reaches_the_destination() {
+    let body = r#"
+        if (_raw == "zeek") { __destination.tableDescription = "Records of " + _raw; }
+        else if (_raw == "null") { __destination.tableDescription = null; }"#;
+    let texts = ["zeek", "none", "null"];
+    let src = FakeSource::new((0..).zip(texts).map(|(offset, text)| record(text, offset, 0)));
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, body)])], &src);
+    let dest = FakeDestination::new();
+    w.add_destination(keyed(DestId::new(0), dest.clone()));
+
+    tick(&mut w).unwrap();
+
+    let sent = dest.sent();
+    let given: Vec<Option<&str>> = sent.iter().map(|r| r.table_description.as_deref()).collect();
+    assert_eq!(given, [Some("Records of zeek"), None, None]);
+    assert_eq!(text(&sent[0].value), r#"{"_raw":"zeek"}"#);
+}
+
+/// A description is about the table that a row was meant for, so the DLQ that takes the row when it is refused is sent
+/// none.
+#[test]
+fn a_refused_row_gives_the_dlqs_table_no_description() {
+    let body = r#"__destination.tableDescription = "One row for each login";"#;
+    let src = FakeSource::new([record("a", 0, 0)]);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, body)])], &src);
+    let (main, dlq) = (FakeDestination::new(), FakeDestination::new());
+    main.reject_next_sends(1);
+    w.add_destination(target_with(DestId::new(0), main.clone(), deliver(&[DestId::new(1)])));
+    w.add_destination(target(DestId::new(1), dlq.clone()));
+
+    tick(&mut w).unwrap();
+
+    let sent = dlq.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].table_description, None);
+}
+
 /// A row an exception answer delivers carries its placement and id like a row the delivery rules placed.
 #[test]
 fn a_row_an_exception_delivers_keeps_its_placement_and_id() {
@@ -4458,9 +4497,10 @@ fn a_parquet_destination_is_handed_columns_and_no_json() {
     let written =
         smeltr::plan::dictionary::record_type(topology.plan_for(SourceId::new(0), 0).unwrap(), DEFAULT_TAG_FIELD);
     let schema = smeltr::io::parquet::Schema::new(&written).unwrap();
-    topology
-        .records
-        .insert(DestId::new(0), [(smeltr::io::RecordOf::Route(0), written)].into());
+    topology.records.insert(
+        DestId::new(0),
+        [(smeltr::io::RecordOf::Route(0), written.into())].into(),
+    );
     let src = FakeSource::new([record("1", 10, 0), record("x", 11, 0)]);
     let mut w = TickDriver::new(
         SourceId::new(0),
@@ -4522,7 +4562,7 @@ fn an_unmatched_row_reaches_a_parquet_destination_as_its_raw_text() {
     let raw = DataType::Struct(vec![("_raw".into(), DataType::Str)], false);
     topology.records.insert(
         DestId::new(0),
-        [(smeltr::io::RecordOf::Source(SourceId::new(0)), raw)].into(),
+        [(smeltr::io::RecordOf::Source(SourceId::new(0)), raw.into())].into(),
     );
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
     let mut w = TickDriver::new(
@@ -4568,7 +4608,7 @@ fn an_unmatched_record_of_declared_fields_is_written_with_its_source_s_record_ty
     let schema = smeltr::io::parquet::Schema::new(&record).unwrap();
     let of = smeltr::io::RecordOf::Source(SourceId::new(0));
     for dest in [DestId::new(0), DestId::new(1)] {
-        topology.records.insert(dest, [(of, record.clone())].into());
+        topology.records.insert(dest, [(of, record.clone().into())].into());
     }
     topology.payloads.insert(
         DestId::new(1),

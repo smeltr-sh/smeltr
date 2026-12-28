@@ -6,6 +6,7 @@
   Run has answered. The statement smeltr runs is the leader's, built as a poll builds it.
 -->
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import Button, { BUSY } from './Button.svelte';
   import { unreported } from './errors.svelte';
   import Field from './Field.svelte';
@@ -62,14 +63,15 @@
   // The statement follows every edit. Asked again once typing pauses, and an answer that arrives after a later
   // question is dropped.
   let statements: SqlStatementsResult | null = $state(null);
-  let asked = 0;
+  const composing = new Latest();
   $effect(() => {
     const body = JSON.stringify(source);
-    const at = ++asked;
     const timer = setTimeout(() => {
-      sqlStatement(JSON.parse(body) as SourceDto)
-        .then((res) => at === asked && (statements = res))
-        .catch(() => at === asked && (statements = null));
+      void composing.ask(
+        () => sqlStatement(JSON.parse(body) as SourceDto),
+        (res) => (statements = res),
+        () => (statements = null),
+      );
     }, 300);
     return () => clearTimeout(timer);
   });
@@ -233,13 +235,9 @@
       <pre class="statement">{@html highlightSql(poll.sql, source.type)}</pre>
       {#if poll.binds.length > 0}
         <p class="bound">
-          Bound {statements.later
-            ? 'on each poll, from the last row sent'
-            : 'from where the source starts'}:
-          {bindNotes(poll, lastRow, startText, source.type).join(
+          Bound on each poll: {bindNotes(poll, source.mode, lastRow, startText, source.type).join(
             ', ',
-          )}.{#if statements.later && statements.first.binds.length > 0}{' '}Before the first row,
-            the start from value.{/if}
+          )}.
         </p>
       {/if}
       {#if statements.later}
@@ -248,7 +246,13 @@
           <pre class="statement">{@html highlightSql(statements.first.sql, source.type)}</pre>
           {#if statements.first.binds.length > 0}
             <p class="bound">
-              Bound: {bindNotes(statements.first, undefined, startText, source.type).join(', ')}.
+              Bound: {bindNotes(
+                statements.first,
+                source.mode,
+                undefined,
+                startText,
+                source.type,
+              ).join(', ')}.
             </p>
           {/if}
         </details>
@@ -391,19 +395,18 @@
                     </span>
                   </Field>
                 {/if}
-                {#if positionIsTime}
-                  <Field optional field="mode.settleSecs" label="wait for late commits (seconds)">
-                    {#snippet help()}
-                      A poll reads only rows at least this far behind the database's clock, so a
-                      transaction that commits late is still read.
-                    {/snippet}
-                    <LimitedInput
-                      value={mode.settleSecs}
-                      limit={{ min: 0, max: 2 ** 32 - 1, default: DEFAULT_SETTLE_SECS }}
-                      onchange={(n) => (mode.settleSecs = n)}
-                    />
-                  </Field>
-                {/if}
+                <Field optional field="mode.settleSecs" label="wait for late commits (seconds)">
+                  {#snippet help()}
+                    Set this longer than your longest transaction that writes these rows. Each row
+                    waits at least this long before it is read. A row whose transaction commits
+                    after the wait can be skipped.
+                  {/snippet}
+                  <LimitedInput
+                    value={mode.settleSecs}
+                    limit={{ min: 0, max: 2 ** 32 - 1, default: DEFAULT_SETTLE_SECS }}
+                    onchange={(n) => (mode.settleSecs = n)}
+                  />
+                </Field>
                 <Field field="mode.start" label="start from">
                   {#snippet help()}
                     Where a source with no progress begins: now, the beginning, or a value you give.

@@ -45,11 +45,10 @@ mod upgrade;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
 use crate::io::elastic_mapping::Mapped;
-use crate::io::settings::{DestinationConfig, DestinationKind, Mappings, RecordOf, Records};
+use crate::io::settings::{DestinationConfig, DestinationKind, Mappings, RecordOf, Records, WrittenRecord};
 use crate::plan::compile::column_misfit;
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
 use crate::plan::fields::{ColumnList, Placement};
@@ -177,7 +176,8 @@ impl LoadedSystem {
         }
     }
 
-    /// Compile every pipeline and route. Expression errors surface here, as a `CompileError` naming the function.
+    /// Compile every route and the pipelines they name. Expression errors surface here, as a `CompileError` naming
+    /// the function.
     pub fn compile_topology(&self) -> Result<CompiledTopology, Vec<CompileError>> {
         let (compiled, refused) = self.compile_routes()?;
         if refused.is_empty() { Ok(compiled) } else { Err(refused) }
@@ -188,8 +188,6 @@ impl LoadedSystem {
     /// records is refused alone. A pipeline no route names is left out, so what is wrong with it breaks nothing.
     pub(crate) fn compile_runnable(&mut self) -> CompiledTopology {
         loop {
-            let routes = &self.topology.routes;
-            self.pipelines.retain(|p| routes.iter().any(|r| r.pipeline == p.id));
             let (compiled, errors) = match self.compile_routes() {
                 Ok((compiled, errors)) => (Some(compiled), errors),
                 Err(errors) => (None, errors),
@@ -232,7 +230,7 @@ impl LoadedSystem {
         routes.retain(|r| (sources.iter()).any(|s| s.id == r.source && s.refused.is_empty()));
     }
 
-    /// Every pipeline and route compiled, with what the destinations cannot write of their records.
+    /// Every route and the pipelines they name compiled, with what the destinations cannot write of their records.
     fn compile_routes(&self) -> Result<(CompiledTopology, Vec<CompileError>), Vec<CompileError>> {
         let metas = self.topology.sources.iter().map(|s| (s.id, s.meta())).collect();
         let mut compiled = crate::topology::compile_topology_with(
@@ -483,9 +481,9 @@ impl LoadedSystem {
             .filter(|d| d.kind.other_keys().is_some() || d.kind.creates_data_streams())
             .map(|d| d.id)
             .collect();
-        let mut write = |dests: Vec<DestId>, of: RecordOf, record: &DataType| {
+        let mut write = |dests: Vec<DestId>, of: RecordOf, written: WrittenRecord| {
             for dest in dests.into_iter().filter(|d| typed.contains(d)) {
-                records.entry(dest).or_default().insert(of, record.clone());
+                records.entry(dest).or_default().insert(of, written.clone());
             }
         };
         for (r, route) in compiled.routes.iter().enumerate() {
@@ -493,7 +491,11 @@ impl LoadedSystem {
                 continue; // `compile_topology` already reported this
             };
             let record = crate::plan::dictionary::record_type(plan, &route.on_exception.tag_field);
-            write(compiled.written_by(route), RecordOf::Route(r as u32), &record);
+            let written = WrittenRecord {
+                record,
+                schemas: self.produced_by(route.pipeline).into(),
+            };
+            write(compiled.written_by(route), RecordOf::Route(r as u32), written);
         }
         // The group's answers deliver a record no pipeline ran on with its source's record type
         // (`runtime::encode::Arrived::form`).
@@ -507,7 +509,7 @@ impl LoadedSystem {
             write(
                 compiled.with_dlqs(unrouted.clone()),
                 RecordOf::Source(source.id),
-                &record,
+                record.into(),
             );
         }
         records
@@ -539,7 +541,7 @@ impl LoadedSystem {
                     .get(&d.id)
                     .into_iter()
                     .flat_map(|r| r.values())
-                    .map(move |r| (d, r))
+                    .map(move |written| (d, &written.record))
             })
             .filter_map(|(d, record)| {
                 let format = match &d.kind {
@@ -593,7 +595,7 @@ impl LoadedSystem {
             .filter(|d| d.kind.creates_data_streams())
         {
             let mut of = Mappings::default();
-            for (&from, record) in records.get(&d.id).into_iter().flatten() {
+            for (&from, written) in records.get(&d.id).into_iter().flatten() {
                 let (mapped, writer) = match from {
                     RecordOf::Route(r) => {
                         let pipeline = compiled.routes[r as usize].pipeline;
@@ -610,7 +612,7 @@ impl LoadedSystem {
                         )
                     }
                 };
-                match crate::io::elastic_mapping::data_stream(record, &mapped) {
+                match crate::io::elastic_mapping::data_stream(&written.record, &mapped) {
                     Ok(properties) => {
                         of.insert(from, properties);
                     }
@@ -799,6 +801,8 @@ mod tests {
         format!(
             r#"{{
               "version": 1,
+              "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+              "routes": [{{ "id": "r1", "source": "k", "pipeline": "main" }}, {{ "id": "r2", "source": "k", "pipeline": "second" }}],
               "pipelines": [
                 {{
                   "id": "main", "name": "main",
@@ -1350,6 +1354,8 @@ mod tests {
     fn call_expansion_json() -> &'static str {
         r#"{
           "version": 1,
+          "sources": [{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }],
+          "routes": [{ "id": "r", "source": "k", "pipeline": "main" }],
           "pipelines": [
             {
               "id": "main", "name": "main",
@@ -1394,6 +1400,8 @@ mod tests {
         format!(
             r#"{{
               "version": 1,
+              "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+              "routes": [{{ "id": "r", "source": "k", "pipeline": "main" }}],
               "pipelines": [
                 {{
                   "id": "main", "name": "main",
@@ -1656,6 +1664,28 @@ mod tests {
                 {{ "id": "t", "source": "k", "pipeline": "q", "deliver": [{{ "to": ["es"] }}] }}]
             }}"#
         )
+    }
+
+    /// A table's columns take the descriptions in the schemas its route's pipeline produces, in the order it lists them.
+    #[test]
+    fn a_table_destinations_records_carry_the_schemas_of_their_pipeline() {
+        let field = |description: &str| serde_json::json!({ "field": "a", "type": "str", "description": description });
+        let json = serde_json::json!({
+            "version": CURRENT_VERSION,
+            "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
+            "schemas": [{"id": "x", "title": "X", "fields": [field("of x")]},
+                        {"id": "y", "title": "Y", "fields": [field("of y")]}],
+            "destinations": [{"id": "lake", "type": "iceberg", "catalog": "http://c:8181", "namespace": "db", "table": "t"}],
+            "pipelines": [
+                {"id": "p", "name": "p", "produces": ["y", "x"], "steps": [{"id": "e", "type": "code", "body": "$.a = \"1\";"}]},
+                {"id": "q", "name": "q", "steps": [{"id": "e", "type": "code", "body": "$.a = \"1\";"}]}],
+            "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["lake"]}]},
+                       {"id": "t", "source": "s", "pipeline": "q", "deliver": [{"to": ["lake"]}]}],
+        });
+        let compiled = load_str(&json.to_string()).unwrap().compile_topology().unwrap();
+        let records = compiled.records.values().next().expect("the one destination's");
+        let of = |route| crate::io::table::comment(&records[&RecordOf::Route(route)].schemas, "a");
+        assert_eq!([of(0), of(1)], [Some("of y".into()), None]);
     }
 
     const TIMED: &str = r#"$["@timestamp"] = now();"#;

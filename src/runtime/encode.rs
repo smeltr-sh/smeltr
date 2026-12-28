@@ -91,6 +91,8 @@ pub(crate) struct EncodedRecord {
     pub(crate) placements: [Option<String>; Placement::ALL.len()],
     /// The pipeline's `__destination.id`, if set.
     pub(crate) doc_id: Option<String>,
+    /// The pipeline's `__destination.tableDescription`, if set.
+    pub(crate) table_description: Option<String>,
     /// The columns it lists for its table, if any: one copy for all the batch's rows that list the same.
     pub(crate) listed: Option<Arc<ListedColumns>>,
     /// Each interested destination that names its own `id_field`, and that field's value on this row. Per destination
@@ -268,8 +270,8 @@ impl Columnar {
         let mut row_formats: HashMap<RecordOf, (&DataType, Vec<Payload>)> = HashMap::new();
         for (dest, routes) in topology.records.iter().filter(|(dest, _)| writes_rows(dest)) {
             let payload = topology.payload(*dest);
-            for (&of, record) in routes {
-                let (_, payloads) = row_formats.entry(of).or_insert((record, Vec::new()));
+            for (&of, written) in routes {
+                let (_, payloads) = row_formats.entry(of).or_insert((&written.record, Vec::new()));
                 if !payloads.contains(&payload) {
                     payloads.push(payload.clone());
                 }
@@ -279,10 +281,11 @@ impl Columnar {
         let rows = (row_formats.into_iter())
             .map(|(of, (record, payloads))| (of, Arc::new(RowSchemas::of(record, &payloads))))
             .collect();
-        for (&of, record) in (topology.records.iter())
+        for (&of, written) in (topology.records.iter())
             .filter(|(dest, _)| !writes_rows(dest))
             .flat_map(|(_, routes)| routes)
         {
+            let record = &written.record;
             // A route has one record type, the pipeline's, and a source one, its own: every destination takes the chunk
             // cut to it. A table destination checks each row against a schema built from its own record (`io::files`),
             // which holds only if that record and the chunk's are the same.
@@ -545,6 +548,7 @@ pub(crate) fn run_and_encode(
                 .placement_slots
                 .map(|slot| slot.and_then(|slot| read_text(&batch, slot, row))),
             doc_id: plan.id_out_slot.and_then(|slot| read_text(&batch, slot, row)),
+            table_description: (plan.table_description_slot).and_then(|slot| read_text(&batch, slot, row)),
             listed,
             doc_id_by_dest: (id_fields.iter())
                 .map(|(dest, name)| (*dest, encoder.text(name, row)))

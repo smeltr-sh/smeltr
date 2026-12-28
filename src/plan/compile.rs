@@ -370,6 +370,8 @@ pub struct Plan {
     pub placement_slots: [Option<SlotId>; Placement::ALL.len()],
     /// `__destination.id`'s final slot, if the pipeline binds it.
     pub id_out_slot: Option<SlotId>,
+    /// `__destination.tableDescription`'s final slot, if the pipeline binds it.
+    pub table_description_slot: Option<SlotId>,
     /// Each `ColumnList`'s final slot, in `ColumnList::ALL` order, if the pipeline binds it.
     pub column_list_slots: [Option<SlotId>; ColumnList::ALL.len()],
     /// Whether any instruction reads the source's metadata field `i`; the runtime skips building that column otherwise.
@@ -432,7 +434,7 @@ impl Plan {
 
 /// The name of the object that a parse gives, until it is written where it goes. It is a local's name
 /// (`inline::lexical`), so the record leaves it out. Code cannot spell it.
-const OBJECT_TEMP: &str = "__loc0_#object";
+const OBJECT_TEMP: &str = "__loc0___inl_object";
 
 /// Where the object that a parse or a lookup makes at `OBJECT_TEMP` goes. `path` is the name the author writes it to,
 /// `""` for the record: the pipeline's schemas type its fields by that name, and an exception cites them by it. `ty` is
@@ -723,6 +725,7 @@ pub(crate) fn compile_steps(
         id_label: p.id.to_string(),
         placement_slots: Placement::ALL.map(|p| c.syms.lookup(p.field())),
         id_out_slot: c.syms.lookup(crate::plan::fields::DOC_ID),
+        table_description_slot: c.syms.lookup(crate::plan::fields::TABLE_DESCRIPTION),
         column_list_slots: ColumnList::ALL.map(|list| c.syms.lookup(list.field())),
         slot_layout: c.syms.layout,
         instrs: c.instrs,
@@ -1634,7 +1637,7 @@ impl Compiler<'_> {
     /// Evaluate a `for`'s iterable into a temp slot; it must be statically `Array(_)`. `None` means an error was
     /// recorded.
     fn resolve_array_iterable(&mut self, iterable: &Expr, here: Here) -> Option<(SlotId, DataType)> {
-        let Here { guard, id } = here;
+        let Here { id, .. } = here;
         let iterable_ir = self.expr_ast(iterable, id)?;
         if let Err(mut e) = refuse_variant(&iterable_ir, iterable, &self.syms) {
             e.function = Some(id);
@@ -1654,13 +1657,7 @@ impl Compiler<'_> {
             return None;
         };
         let array_slot = self.syms.temp(iterable_ir.ty.clone(), Origin::Temp);
-        self.emit_under(
-            guard,
-            Op::Eval { ir: iterable_ir },
-            array_slot,
-            DataType::Array(element_ty.clone()),
-            id,
-        );
+        self.computed(iterable_ir, array_slot, here);
         Some((array_slot, *element_ty))
     }
 
@@ -1889,8 +1886,7 @@ impl Compiler<'_> {
                 },
             );
             let slot = self.syms.alloc(tree::join(name, path), ty.clone(), Origin::Temp);
-            self.emit_under(guard, Op::Eval { ir: named }, slot, ty.clone(), id);
-            Ok(Ir::new(ty.clone(), span, IrKind::Field(slot)))
+            Ok(self.computed(named, slot, here))
         };
         let laid = match lay_key(object, &key, &value, span, &mut fit) {
             Ok(laid) => laid,
@@ -1923,13 +1919,17 @@ impl Compiler<'_> {
     /// `ir`, computed once into a slot of its own where it computes anything, for a caller that reads it more than
     /// once.
     fn once(&mut self, ir: Ir, here: Here) -> Ir {
-        let Here { guard, id } = here;
         if matches!(ir.kind, IrKind::Field(_) | IrKind::Literal(_)) {
             return ir;
         }
+        let slot = self.syms.temp(ir.ty.clone(), Origin::Temp);
+        self.computed(ir, slot, here)
+    }
+
+    /// Computes `ir` under `here`'s guard into `slot`, a slot made for it, and returns a read of that slot.
+    fn computed(&mut self, ir: Ir, slot: SlotId, here: Here) -> Ir {
         let (ty, span) = (ir.ty.clone(), ir.span);
-        let slot = self.syms.temp(ty.clone(), Origin::Temp);
-        self.emit_under(guard, Op::Eval { ir }, slot, ty.clone(), id);
+        self.emit_under(here.guard, Op::Eval { ir }, slot, ty.clone(), here.id);
         Ir::new(ty, span, IrKind::Field(slot))
     }
 
@@ -1988,7 +1988,7 @@ impl Compiler<'_> {
                 path: &path,
                 ty: Some(&ty),
             };
-            return self.parsed(written, &call, dest, here, |c, object| {
+            return self.parsed(written, dest, here, |c, object| {
                 let mut value = value.clone();
                 match &mut value.kind {
                     ExprKind::Check { value, .. } if typed => **value = object.clone(),
@@ -2144,8 +2144,8 @@ impl Compiler<'_> {
         self.bind_writes(target, writes, declares, here);
     }
 
-    /// `Object.assign(p, a, …)`, `p` a name or `$`: each source is merged into `p` in turn. A parse is first made into
-    /// an object of its own, which reads each field that `p` has at that field's type in `p`.
+    /// `Object.assign(p, a, …)`, `p` a name or `$`: each source is merged into `p` in turn. A parse or a name is
+    /// first made into an object of its own, for `p` to take as it takes any object.
     fn object_assign(&mut self, target: &str, sources: &[Expr], here: Here) {
         for source in sources {
             let (path, held) = match self.syms.named(target) {
@@ -2155,28 +2155,31 @@ impl Compiler<'_> {
             if !matches!(held, DataType::Struct(..) | DataType::Variant) {
                 return self.err(Some(here.id), format!("a spread takes an object, not {}", held.spell()));
             }
-            match ParseCall::of(source) {
-                Some(call) => {
-                    let dest = Dest { path, ty: None };
-                    self.parsed(source, &call, dest, here, |c, object| c.merge(target, object, here));
-                }
-                None => self.merge(target, source, here),
+            let named = matches!((&source.kind, &held), (ExprKind::Field(_), DataType::Struct(..)));
+            if named || ParseCall::of(source).is_some() {
+                let dest = Dest { path, ty: None };
+                self.parsed(source, dest, here, |c, object| c.merge(target, object, here));
+            } else {
+                self.merge(target, source, here);
             }
         }
     }
 
-    /// Binds the object that `source`, which is `call`, gives to a name of its own, for `write` to put where it goes. An
-    /// error names `source`, not that name.
-    fn parsed(
-        &mut self,
-        source: &Expr,
-        call: &ParseCall,
-        dest: Dest,
-        here: Here,
-        write: impl FnOnce(&mut Self, &Expr),
-    ) {
+    /// Binds the object that `source`, a parse or a name, gives to a temporary of its own, for `write` to put
+    /// where it goes. An error names `source`, not the temporary.
+    fn parsed(&mut self, source: &Expr, dest: Dest, here: Here, write: impl FnOnce(&mut Self, &Expr)) {
         let scope = self.syms.open_scope(OBJECT_TEMP);
-        self.parse_call(call, dest, here);
+        match ParseCall::of(source) {
+            Some(call) => self.parse_call(&call, dest, here),
+            None => {
+                if let Some(writes) = self.resolve_writes(OBJECT_TEMP, source, here.id) {
+                    self.bind_writes(OBJECT_TEMP, writes, true, here);
+                }
+                for held in self.parse_fields(dest.path, None, None) {
+                    self.read_objects(OBJECT_TEMP, &held.name, &held.ty, here);
+                }
+            }
+        }
         if self.syms.node(OBJECT_TEMP).is_some() {
             let before = self.recorded();
             write(self, &Expr::new(source.span, ExprKind::Field(OBJECT_TEMP.to_string())));
@@ -2186,6 +2189,46 @@ impl Compiler<'_> {
             }
         }
         self.syms.close_scope(&scope);
+    }
+
+    /// Makes an object of the variant at `at`, and of each variant in it that `ty` has an object for. `name` is what an
+    /// exception calls it. A value that cannot be one of these objects raises one exception, and that object is null.
+    fn read_objects(&mut self, at: &str, name: &str, ty: &DataType, here: Here) {
+        let DataType::Struct(fields, open) = ty else {
+            return;
+        };
+        let span = Span::default();
+        let held = Expr::new(span, ExprKind::Field(at.to_string()));
+        if let Ok(value) = resolve(&held, &mut self.syms, &mut self.res)
+            && value.ty == DataType::Variant
+        {
+            let object = |value: Ir, fields: Vec<(String, DataType)>, open: bool| {
+                coerce_ir(value, &DataType::Struct(fields, open), span).expect("a variant may hold any object")
+            };
+            // A closed object takes text only where it has a `#text` field. Its type names its fields so that it
+            // refuses text otherwise.
+            let value = match open {
+                true => value,
+                false => {
+                    let named = fields.iter().map(|(key, _)| (key.clone(), DataType::Variant));
+                    object(value, named.collect(), false)
+                }
+            };
+            let keys = IrKind::Unclaimed(Box::new(object(value, Vec::new(), true)));
+            let keys = Ir::new(DataType::Variant, span, keys);
+            // The slot is named `name`, which an exception then cites.
+            let slot = self.syms.alloc(name.to_string(), DataType::Variant, Origin::Temp);
+            self.computed(keys, slot, here);
+            self.bind_writes(
+                at,
+                vec![(Place::Unclaimed(at.to_string()), Resolved::Slot(slot))],
+                true,
+                here,
+            );
+        }
+        for (key, ty) in fields {
+            self.read_objects(&tree::child(at, key), &tree::child(name, key), ty, here);
+        }
     }
 
     /// `target = {...target, ...source}`, `target` a name or `$`.
@@ -2568,7 +2611,6 @@ impl Compiler<'_> {
     /// leaf holds an object (Language). A value its pieces would each compute is computed once, into a slot of
     /// its own.
     fn split_objects(&mut self, writes: Vec<(Place, Resolved)>, here: Here) -> Vec<(Place, Resolved)> {
-        let Here { guard, id } = here;
         let mut out = Vec::with_capacity(writes.len());
         for (place, r) in writes {
             let ty = self.resolved_ty(&r);
@@ -2598,10 +2640,8 @@ impl Compiler<'_> {
                     // The pieces the value itself makes: what it is built from says whether it carries unclaimed
                     // fields.
                     let shape: HashSet<Place> = split_struct(name, &ir).into_iter().map(|(p, _)| p).collect();
-                    let span = ir.span;
-                    let slot = self.syms.alloc(name.clone(), ty.clone(), Origin::Temp);
-                    self.emit_under(guard, Op::Eval { ir }, slot, ty.clone(), id);
-                    split_struct(name, &Ir::new(ty, span, IrKind::Field(slot)))
+                    let slot = self.syms.alloc(name.clone(), ty, Origin::Temp);
+                    split_struct(name, &self.computed(ir, slot, here))
                         .into_iter()
                         .filter(|(p, _)| shape.contains(p))
                         .collect()
@@ -2615,13 +2655,11 @@ impl Compiler<'_> {
     /// Returns `writes` with each value that may fail computed into a slot of its own first. Where a `try` is open, a
     /// row whose value fails then leaves the `try`'s body before anything is written there.
     fn staged(&mut self, writes: Vec<(Place, Resolved)>, here: Here) -> Vec<(Place, Resolved)> {
-        let Here { guard, id } = here;
         (writes.into_iter())
             .map(|(place, r)| match r {
                 Resolved::Ir(ir) if !matches!(ir.kind, IrKind::Field(_) | IrKind::Literal(_)) => {
-                    let ty = ir.ty.clone();
-                    let slot = self.syms.alloc(place.name().to_string(), ty.clone(), Origin::Temp);
-                    self.emit_under(guard, Op::Eval { ir }, slot, ty, id);
+                    let slot = self.syms.alloc(place.name().to_string(), ir.ty.clone(), Origin::Temp);
+                    self.computed(ir, slot, here);
                     (place, Resolved::Slot(slot))
                 }
                 r => (place, r),
@@ -2695,9 +2733,7 @@ impl Compiler<'_> {
                 self.syms.put_unclaimed(place.name(), s, &removed);
                 return;
             }
-            Resolved::Slot(s) => Ir::new(self.syms.type_of(s).clone(), Span::default(), IrKind::Field(s)),
-            Resolved::Unclaimed(s, removed) => unclaimed_ir(s, &removed, Span::default()),
-            Resolved::Ir(ir) => ir,
+            r => self.resolved_ir(r),
         };
         // A write of null, or of a copy of what is null on every row, leaves its target null on every row, under any
         // guard, if nothing or only null was there before.
@@ -2801,7 +2837,7 @@ impl Compiler<'_> {
             Ok(f) => f,
             Err(message) => return self.err(Some(id), message),
         };
-        let declared = self.parse_fields(path, &kind, keys, ty);
+        let declared = self.parse_fields(path, keys, ty);
         // A name is a value or an object, so a parser declares one or the other.
         for d in &declared {
             if let Some(e) = declared.iter().find(|e| binding::is_under(&e.name, &d.name)) {
@@ -3162,17 +3198,13 @@ impl Compiler<'_> {
 
     /// The slot holding `e`'s value: a field's own, or one `e` is computed into under `here`'s guard.
     fn input_slot(&mut self, e: &Expr, here: Here) -> Option<SlotId> {
-        let Here { guard, id } = here;
-        let input = self.expr_ast(e, id)?;
-        Some(match input.kind {
-            IrKind::Field(slot) => slot,
-            _ => {
-                let ty = input.ty.clone();
-                let slot = self.syms.temp(ty.clone(), Origin::Temp);
-                self.emit_under(guard, Op::Eval { ir: input }, slot, ty, id);
-                slot
-            }
-        })
+        let input = self.expr_ast(e, here.id)?;
+        if let IrKind::Field(slot) = input.kind {
+            return Some(slot);
+        }
+        let slot = self.syms.temp(input.ty.clone(), Origin::Temp);
+        self.computed(input, slot, here);
+        Some(slot)
     }
 
     /// `lookup(table, key, {…})` into `dest`, as `parse_call` writes a parse: each output a field of the target, at its
@@ -3276,7 +3308,6 @@ impl Compiler<'_> {
     fn parse_fields(
         &self,
         target: &str,
-        kind: &ParserKind,
         keys: Option<Vec<(String, Holds)>>,
         ty: Option<&DataType>,
     ) -> Vec<DeclaredField> {
@@ -3307,7 +3338,6 @@ impl Compiler<'_> {
             }
             return declared;
         }
-        debug_assert!(kind.is_dynamic());
         if let Some(ty) = ty {
             return vec![field(target.to_string(), ty.clone())];
         }
@@ -3363,28 +3393,17 @@ impl Compiler<'_> {
             return;
         }
 
-        let table = match spec.source {
-            LookupSource::Csv { file, delimiter } => {
-                let loaded = file.map_stored().and_then(|(map, stored)| {
+        let loaded = match spec.source {
+            LookupSource::Csv { file, delimiter } => file
+                .map_stored()
+                .and_then(|(map, stored)| {
                     let (shown, key) = (file.shown(), spec.key_column);
                     crate::lookup::RowTable::from_csv(&shown, map, stored.as_deref(), *delimiter, key, spec.match_kind)
-                });
-                match loaded {
-                    Ok(t) => crate::lookup::Table::Row(t),
-                    Err(e) => {
-                        self.err(Some(id), format!("lookup: {e}"));
-                        return;
-                    }
-                }
-            }
+                })
+                .map(crate::lookup::Table::Row),
             LookupSource::Inline { headers, rows } => {
-                match crate::lookup::RowTable::build(headers.clone(), rows.clone(), spec.key_column, spec.match_kind) {
-                    Ok(t) => crate::lookup::Table::Row(t),
-                    Err(e) => {
-                        self.err(Some(id), format!("lookup: {e}"));
-                        return;
-                    }
-                }
+                crate::lookup::RowTable::build(headers.clone(), rows.clone(), spec.key_column, spec.match_kind)
+                    .map(crate::lookup::Table::Row)
             }
             LookupSource::Mmdb { file } => {
                 if spec.match_kind != crate::plan::config::MatchKind::Cidr {
@@ -3406,17 +3425,14 @@ impl Compiler<'_> {
                     );
                     return;
                 }
-                match file
-                    .map()
+                file.map()
                     .and_then(|map| crate::lookup::mmdb::MmdbTable::from_map(&file.shown(), map))
-                {
-                    Ok(m) => crate::lookup::Table::Mmdb(m),
-                    Err(e) => {
-                        self.err(Some(id), format!("lookup: {e}"));
-                        return;
-                    }
-                }
+                    .map(crate::lookup::Table::Mmdb)
             }
+        };
+        let table = match loaded {
+            Ok(table) => table,
+            Err(e) => return self.err(Some(id), format!("lookup: {e}")),
         };
 
         // The loader admits only these, but a `PipelineConfig` is built by hand too, and the executor's
@@ -3872,7 +3888,7 @@ impl Compiler<'_> {
 
     /// A `while`'s loop, on the rows its condition held on before it.
     fn while_loop(&mut self, cond: &Expr, body: &[Stmt], next: &[Stmt], here: Here) {
-        let Here { guard, id } = here;
+        let Here { id, .. } = here;
         self.unshare_assigned(body, None, id);
         self.unshare_assigned(next, None, id);
         let before = self.syms.bindings();
@@ -3892,27 +3908,28 @@ impl Compiler<'_> {
             return;
         }
 
-        if !self.check_accumulator_types(&acc_names, &accumulators, "while", id) {
+        let compiled = Loop {
+            array: None,
+            accumulators,
+            body: body_instrs,
+            stay,
+            budget: Some(crate::startup_config::loop_budget()),
+        };
+        self.emit_loop(compiled, &acc_names, "while", here);
+    }
+
+    /// Emits `compiled`, a loop of `kind` whose accumulators are `names`. If an accumulator changes type, reports an error
+    /// and emits nothing.
+    fn emit_loop(&mut self, compiled: Loop, names: &[String], kind: &str, here: Here) {
+        let Here { guard, id } = here;
+        if !self.check_accumulator_types(names, &compiled.accumulators, kind, id) {
             return;
         }
-
-        let (out, out_ty) = match accumulators.first() {
+        let (out, out_ty) = match compiled.accumulators.first() {
             Some(&(_, w)) => (w, self.syms.type_of(w).clone()),
             None => (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool),
         };
-        self.instrs.push(Instr::new(
-            Op::Loop(Loop {
-                array: None,
-                accumulators,
-                body: body_instrs,
-                stay,
-                budget: Some(crate::startup_config::loop_budget()),
-            }),
-            out,
-            out_ty,
-            guard,
-            id,
-        ));
+        self.emit_under(guard, Op::Loop(compiled), out, out_ty, id);
     }
 
     /// Compile an `if` or a loop statement under `here`'s guard.
@@ -3982,34 +3999,20 @@ impl Compiler<'_> {
 
                 self.syms.close_scope(&scope);
 
-                if !self.check_accumulator_types(&acc_names, &accumulators, "for", id) {
-                    return;
-                }
-
-                let (out, out_ty) = match accumulators.first() {
-                    Some(&(_, w)) => (w, self.syms.type_of(w).clone()),
-                    None => (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool),
+                let compiled = Loop {
+                    array: Some((array_slot, element_slot)),
+                    accumulators,
+                    body: body_instrs,
+                    stay,
+                    budget: None,
                 };
-                self.instrs.push(Instr::new(
-                    Op::Loop(Loop {
-                        array: Some((array_slot, element_slot)),
-                        accumulators,
-                        body: body_instrs,
-                        stay,
-                        budget: None,
-                    }),
-                    out,
-                    out_ty,
-                    guard,
-                    id,
-                ));
+                self.emit_loop(compiled, &acc_names, "for", here);
             }
             Stmt::Try { body, catches, finally } => self.try_catch(body, catches, finally, here),
             _ => unreachable!("only an `if`, a `try` or a loop is a construct"),
         }
     }
 
-    /// Run `f` with emission redirected into a fresh instruction list: a loop body is a template the executor re-runs.
     /// Compile `body`, whose trips do not depend on one another (`independent`), to one `Op::ArrayFold` over every
     /// element of `array`: each of `accs` folds the values its write gave on the elements where it ran. False, with
     /// nothing compiled, where a value has no fold kernel: the caller compiles the general loop.
@@ -4135,8 +4138,7 @@ impl Compiler<'_> {
         };
         // Named for the accumulator, as the general loop's write is, so what its value notes names it.
         let value = self.syms.alloc(target.to_string(), ir.ty.clone(), Origin::Function(id));
-        let value_ty = ir.ty.clone();
-        self.emit_under(guard, Op::Eval { ir }, value, value_ty, id);
+        self.computed(ir, value, here);
         // A copy: a row that leaves the region later clears its mask.
         let ran = guard.map(|g| {
             let ran = self.syms.temp(DataType::Bool, Origin::Temp);
@@ -4190,6 +4192,7 @@ impl Compiler<'_> {
             (current.instrs, current.outer, current.syms.layout, current.syms.origins);
     }
 
+    /// Run `f` with emission redirected into a fresh instruction list: a loop body is a template the executor re-runs.
     fn compile_isolated(&mut self, f: impl FnOnce(&mut Self)) -> Vec<Instr> {
         self.outer.push(std::mem::take(&mut self.instrs));
         self.loop_firsts.push(self.syms.next_slot());
@@ -4286,9 +4289,7 @@ impl Compiler<'_> {
             // Run once a row into one slot both branches read, so a row it fails on counts once. Under `outer`, so what
             // it notes on a row outside it is not the row's.
             let slot = self.syms.temp(DataType::Bool, Origin::Temp);
-            let span = cond.span;
-            self.emit_under(outer, Op::Eval { ir: cond }, slot, DataType::Bool, f);
-            cond = Ir::new(DataType::Bool, span, IrKind::Field(slot));
+            cond = self.computed(cond, slot, Here { guard: outer, id: f });
         }
         // Each arm starts from what the `if` declared ahead and is not written yet, as the rows it takes do. After the
         // `if`, a name some arm wrote holds a value on some rows.

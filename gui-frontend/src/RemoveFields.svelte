@@ -5,6 +5,7 @@
   removed, from a link under the search box.
 -->
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import { untrack } from 'svelte';
   import type { DictionaryOut } from './api';
   import { declaredRecord, type Declared } from './recordDiff';
@@ -39,15 +40,17 @@
   /** Rows past which a record opens with its objects closed. */
   const LONG = 40;
 
+  const reading = new Latest();
   // Asked again each time the steps ahead of it settle; the answer before stays until the next comes.
   $effect(() => {
     const ask = record;
-    let current = true;
-    untrack(() => ask?.())?.then(
+    // With no answer the list is the step's own fields; the search box still removes by name.
+    void reading.ask(
+      async () => untrack(() => ask?.()),
       (d) => {
         // The sample's side also holds the keys only its rows know, which a parser read without declaring.
         const listed = d?.sampled ?? d?.compiled;
-        if (!current || !listed) return;
+        if (!listed) return;
         roots = nodes(declaredRecord(listed.fields), '', 0);
         // A long record opens with its objects closed, but for those holding a removed name, so the list starts short.
         if (!opened && flat(roots).length > LONG) {
@@ -60,12 +63,7 @@
         }
         opened = true;
       },
-      // With no answer the list is the step's own fields; the search box still removes by name.
-      () => {},
     );
-    return () => {
-      current = false;
-    };
   });
 
   let tree = $derived(flat(roots));

@@ -34,7 +34,8 @@
   import Panel from './Panel.svelte';
   import Toggle from './Toggle.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
-  import { ago, dateTime, fromLocalInput } from './time';
+  import { ago, dateTime } from './time';
+  import TimePicker from './TimePicker.svelte';
 
   const mailForm = new Baseline<AlertSettingsDto>(show, () =>
     enabled ? JSON.stringify(mailSent()) : 'off',
@@ -304,7 +305,7 @@
 
   let muting = $state<AlertChannelDto | null>(null);
   let muteFor = $state<'1h' | '4h' | 'morning' | 'at'>('4h');
-  let muteAt = $state('');
+  let muteAt = $state<number | undefined>(undefined);
 
   function until(): number | undefined {
     const now = new Date();
@@ -320,7 +321,7 @@
         return next.getTime();
       }
       case 'at':
-        return fromLocalInput(muteAt);
+        return muteAt;
     }
   }
 
@@ -682,7 +683,7 @@
     <legend
       >Until<Help label="Until"
         >Warnings that start or clear while muted are not sent. Ones still standing when the mute
-        ends are sent then. Times are in your browser's time zone.</Help
+        ends are sent then.</Help
       ></legend
     >
     <label><input type="radio" bind:group={muteFor} value="1h" /> 1 hour</label>
@@ -690,7 +691,12 @@
     <label><input type="radio" bind:group={muteFor} value="morning" /> Tomorrow 09:00</label>
     <label class="inline"
       ><input type="radio" bind:group={muteFor} value="at" /> At
-      <input type="datetime-local" bind:value={muteAt} onfocus={() => (muteFor = 'at')} /></label
+      <TimePicker
+        ariaLabel="Mute until"
+        value={muteAt}
+        onchange={(millis) => (muteAt = millis)}
+        onfocus={() => (muteFor = 'at')}
+      /></label
     >
   </fieldset>
   {#snippet actions()}

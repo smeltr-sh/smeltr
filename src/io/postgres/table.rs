@@ -118,7 +118,9 @@ pub(crate) fn destination(
     };
     Ok(PostgresTable {
         table: config.table.clone(),
-        record: records.and_then(|r| r.values().next()).cloned(),
+        record: records
+            .and_then(|r| r.values().next())
+            .map(|written| written.record.clone()),
         other_keys: config.other_keys.clone(),
         catalog: Mutex::new(Shell::new(opening)),
         shape,

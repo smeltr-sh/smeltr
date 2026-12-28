@@ -86,9 +86,11 @@
     <li>
       <code>evolveSchema</code> adds an optional column for each new field. It also adds the
       <a href="#bloom-filters">bloom filters</a> that your pipelines name, and sets the
-      <a href="#sort-order">sort order</a> of a table that never had one. Turn it off if you approve schema
-      changes separately. With this option off, you must add any missing columns before deploying the
-      route.
+      <a href="#sort-order">sort order</a> of a table that never had one. A table or column without
+      a comment gets one from the
+      <a href="/docs/schemas#comments">descriptions in your pipelines and schemas</a>. Turn this
+      option off if you approve schema changes separately. With this option off, you must add any
+      missing columns before deploying the route.
     </li>
     <li>
       <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
@@ -656,8 +658,8 @@
       Raise the memory limit of every worker in the worker group, or raise
       <code>worker.runtime.maintenance_weight</code> to give table maintenance
       <a href="/docs/enroll-worker/sizing#share-memory">a larger share</a>. A table with more
-      columns needs more memory. For example, with 128 MiB row groups, Smeltr calculates about 1.8
-      GiB for a table with 25 columns and 2.5 GiB for one with 100.
+      columns needs more memory. For example, with 128 MiB row groups, Smeltr calculates about 3.3
+      GiB for a table with 100 columns.
     </dd>
     <dt>
       <strong
