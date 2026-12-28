@@ -20,9 +20,10 @@ use crate::io::settings::{
     SourceConfig, SourceKind, StartPosition,
 };
 use crate::io::settings::{LEAST_FETCH_BYTES, MOST_FETCH_BYTES};
-use crate::lookup::RegexTable;
+use crate::lookup::{RegexTable, most_cache_bytes};
 use crate::memory_bank::{MemoryAccount, MemoryBank};
 use crate::topology::TopologyConfig;
+use crate::worker::deploy::lane_depth;
 
 /// One thing a deployment holds memory for, and the most it may hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +272,8 @@ pub(crate) struct Fit {
     pub(crate) batch_bytes: usize,
     /// What the sources may borrow from their bank above their reserves, together. 0 when no source holds an account.
     pub(crate) sources: usize,
+    /// What the regexes' caches may borrow from their bank above their reserves, together.
+    pub(crate) regexes: usize,
 }
 
 /// What table maintenance keeps to write a Delta table's checkpoint, whatever the destinations hold. It maintains one
@@ -285,9 +288,9 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// after its first key. A small table's caches fit in it, so only a large one borrows.
 const REGEX_RESERVE_PER_THREAD: usize = 4 * 1024 * 1024;
 
-/// What the regex bank has for regex tables is at most one part in this many of the worker's memory, or the tables'
-/// reserves where those are more.
-const REGEX_BANK_PART: usize = 8;
+/// What regexes may borrow weighs as much as the sources do by default. More room than the caches use gains
+/// nothing, so no admin sets this weight.
+const REGEX_WEIGHT: Weight = Weight(100);
 
 /// The account of the other regexes' caches reserves, for each transform thread, one part in this many of what the
 /// deployment uses compiled. Regexes that need 1 MB or more compiled were measured to use 0.2 to 0.55 of that size.
@@ -296,6 +299,45 @@ const COMPILED_PER_CACHE: usize = 2;
 /// The least the account of the other regexes' caches reserves for each transform thread. A small regex's cache can be
 /// many times its compiled size: the most measured is 5 MB.
 const LEAST_OTHER_CACHES_PER_THREAD: usize = 4 * 1024 * 1024;
+
+/// What a deployment's regexes need of its worker's memory, on all its transform threads together.
+pub(super) struct RegexNeeds {
+    /// The compiled deployment.
+    compiled: usize,
+    /// The reserve of each regex table's account, in the order given.
+    table_reserves: Vec<usize>,
+    /// The reserve of the account for every other regex's caches.
+    others_reserve: usize,
+    /// The most the caches are expected to use above their accounts' reserves, together.
+    most_borrowed: usize,
+}
+
+impl RegexNeeds {
+    /// The needs of `tables` and all other regexes on `threads` transform threads. The compiled deployment uses
+    /// `compiled` bytes, the tables included.
+    pub(super) fn of(tables: &[&RegexTable], compiled: usize, threads: usize) -> RegexNeeds {
+        let others_compiled = compiled.saturating_sub(tables.iter().map(|t| t.compiled).sum());
+        let others_reserve = (others_compiled / COMPILED_PER_CACHE).max(LEAST_OTHER_CACHES_PER_THREAD);
+        let mut most_borrowed = most_cache_bytes(others_compiled).saturating_sub(others_reserve);
+        let mut table_reserves = Vec::with_capacity(tables.len());
+        for table in tables {
+            let most = most_cache_bytes(table.compiled);
+            let reserve = most.min(REGEX_RESERVE_PER_THREAD).max(table.cache_least());
+            table_reserves.push(reserve * threads);
+            most_borrowed += most.saturating_sub(reserve);
+        }
+        RegexNeeds {
+            compiled,
+            table_reserves,
+            others_reserve: others_reserve * threads,
+            most_borrowed: most_borrowed * threads,
+        }
+    }
+
+    fn reserves(&self) -> usize {
+        self.table_reserves.iter().sum::<usize>() + self.others_reserve
+    }
+}
 
 /// What a deployment's regexes use, in lookup tables and in the rest of its pipelines and routes.
 pub(crate) struct RegexMemory {
@@ -310,33 +352,27 @@ pub(crate) struct RegexMemory {
 }
 
 impl RegexMemory {
-    /// Opens a bank sized to the caches that `tables` and all other regexes may fill on `threads` transform threads of
-    /// a worker with `memory`, and charges each table's caches to an account on it. The compiled deployment uses
-    /// `compiled` bytes, the tables included.
-    pub(super) fn open(tables: &[&RegexTable], compiled: usize, memory: usize, threads: usize) -> RegexMemory {
-        let reserve = |t: &RegexTable| t.cache_most().min(REGEX_RESERVE_PER_THREAD).max(t.cache_least()) * threads;
-        let caches: usize = tables.iter().map(|t| t.cache_most() * threads).sum();
-        let reserves: Vec<usize> = tables.iter().map(|t| reserve(t)).collect();
-        let others_compiled = compiled.saturating_sub(tables.iter().map(|t| t.compiled).sum());
-        let others = (others_compiled / COMPILED_PER_CACHE).max(LEAST_OTHER_CACHES_PER_THREAD) * threads;
-        let capacity = caches.min(memory / REGEX_BANK_PART).max(reserves.iter().sum()) + others;
+    /// Opens a bank with the reserves of `needs` and `borrowable` bytes more, and charges the caches of each of
+    /// `tables` to an account on it. `needs` are those of the same tables.
+    pub(super) fn open(tables: &[&RegexTable], needs: &RegexNeeds, borrowable: usize) -> RegexMemory {
+        let capacity = needs.reserves() + borrowable;
         let bank = MemoryBank::new(capacity);
-        let accounts = (tables.iter().zip(reserves))
-            .map(|(table, reserve)| {
+        let accounts = (tables.iter().zip(&needs.table_reserves))
+            .map(|(table, &reserve)| {
                 let account = bank.open(reserve);
                 table.charge_to(&account);
                 account
             })
             .collect();
         RegexMemory {
-            compiled,
+            compiled: needs.compiled,
             bank: capacity,
             tables: accounts,
-            others: bank.open(others),
+            others: bank.open(needs.others_reserve),
         }
     }
 
-    /// The most the regexes may use: what a worker sets aside for them before [`fit`] divides the rest.
+    /// The most the regexes may use: compiled, and in their caches.
     pub(super) fn most(&self) -> usize {
         self.compiled + self.bank
     }
@@ -351,7 +387,8 @@ impl RegexMemory {
 /// Sizes `topology` to `memory`, the bytes its worker may use, and gives what to run it under.
 ///
 /// The parts held whatever the traffic are set aside first:
-/// - the worker's two processes, the reserve of the captures it serves, and the lanes (`lane_batches` batches);
+/// - the compiled regexes, and the reserves of their caches' memory accounts (`regexes`);
+/// - the worker's two processes, the reserve of the captures it serves, and the lanes;
 /// - each destination's reserve, one batch, and the senders each starts with;
 /// - the reserve of each source's memory account (`source_reserve`), which holds the largest payload every worker
 ///   takes ([`crate::io::PAYLOAD_RESERVE`]);
@@ -364,9 +401,11 @@ impl RegexMemory {
 /// borrows from above its reserve, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
 /// half, unless `stated_columnar` fixes it, and at most 128 MiB for each of its `threads` transform threads. `weights`
 /// divides the other half between the sources, the egress bank and table maintenance, however many sources and
-/// destinations there are. The Kafka sources' fetches and the sources' memory bank share the sources' part: what the
-/// fetches leave at their limit goes to the bank, and when memory is short, the fetches together and the bank each take
-/// half.
+/// destinations there are. The regex bank takes part with [`REGEX_WEIGHT`], up to the most its caches may borrow
+/// (`regexes`): when its weight would give it more, the others divide what is left by their own weights.
+///
+/// The Kafka sources' fetches and the sources' memory bank share the sources' part: what the fetches leave at their
+/// limit goes to the bank, and when memory is short, the fetches together and the bank each take half.
 ///
 /// A destination's queue holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
 /// egress bank as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A source's
@@ -376,17 +415,19 @@ impl RegexMemory {
 /// queues nor table maintenance waits on memory the other holds. Otherwise its reserve is on the egress bank, and a
 /// checkpoint that needs more borrows there.
 ///
-/// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure. What
-/// regexes use is taken out of `memory` first ([`RegexMemory`]).
+/// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure.
 pub(super) fn fit(
     topology: &mut TopologyConfig,
     delivered: &[DestId],
-    lane_batches: usize,
+    regexes: &RegexNeeds,
     memory: usize,
     threads: usize,
     stated_columnar: Option<usize>,
     weights: MemoryWeights,
 ) -> Fit {
+    let memory = memory.saturating_sub(regexes.compiled + regexes.reserves());
+    let lanes = topology.sources.len();
+    let lane_batches = lanes * lane_depth(threads, lanes);
     let delivered_destinations = || (topology.destinations.iter()).filter(|d| delivered.contains(&d.id));
     let batches = lane_batches + delivered_destinations().count();
     let batch_bytes = (memory.saturating_sub(2 * BASELINE_BYTES) / 2 / batches.max(1))
@@ -444,6 +485,10 @@ pub(super) fn fit(
         sources,
         part(delivers, weights.destinations),
         part(maintained, weights.maintenance),
+        Claim {
+            most: regexes.most_borrowed,
+            ..Claim::unbounded(REGEX_WEIGHT.0)
+        },
     ];
     let parts = share(&parts, left.saturating_sub(columnar));
     // The fetches together weigh as much as the sources' bank, so when memory is short, more Kafka sources take no more
@@ -463,6 +508,7 @@ pub(super) fn fit(
         maintenance_reserve,
         batch_bytes,
         sources: sizes.next().unwrap_or(0),
+        regexes: parts[3],
     }
 }
 
@@ -680,46 +726,54 @@ mod tests {
         topology.destinations.iter().map(|d| d.id).collect()
     }
 
+    /// The needs of a deployment without a regex, whose caches have no reserve here so that the tests count only the rest.
+    fn no_regexes() -> RegexNeeds {
+        RegexNeeds::of(&[], 0, 0)
+    }
+
     /// The worker's two processes, and the reserve of the captures it serves.
     const FIXED: usize = 2 * BASELINE_BYTES + CAPTURE_RESERVE;
 
     #[test]
     fn regex_tables_have_a_bank_scaled_to_them() {
         const THREADS: usize = 8;
-        // Opens tables that use `compiled` bytes each, in a deployment with no other regex.
-        let open = |compiled: &[usize], memory| {
+        // What the other regexes have, however small they are.
+        const OTHERS: usize = THREADS * LEAST_OTHER_CACHES_PER_THREAD;
+        // Opens tables that use `compiled` bytes each, in a deployment that uses `all` compiled, with all they may
+        // borrow.
+        let open = |compiled: &[usize], all: usize| {
             let tables: Vec<RegexTable> = compiled
                 .iter()
                 .map(|&bytes| RegexTable::new(regex::RegexSet::empty(), bytes))
                 .collect();
-            RegexMemory::open(
-                &tables.iter().collect::<Vec<_>>(),
-                compiled.iter().sum(),
-                memory,
-                THREADS,
-            )
+            let tables: Vec<&RegexTable> = tables.iter().collect();
+            let needs = RegexNeeds::of(&tables, all, THREADS);
+            RegexMemory::open(&tables, &needs, needs.most_borrowed)
         };
-        // What the other regexes have, however small they are.
-        const OTHERS: usize = THREADS * LEAST_OTHER_CACHES_PER_THREAD;
+        let none = open(&[], 0);
         assert_eq!(
-            open(&[], 4096 * MIB).others.reserve(),
+            none.others.reserve(),
             OTHERS,
             "a capture's filter can have a regex where nothing else has one"
         );
+        assert_eq!(none.bank, OTHERS, "small regexes borrow nothing");
 
         // A deployment that uses 10 MiB compiled, of which a regex table's patterns are 2 MiB.
-        let table = RegexTable::new(regex::RegexSet::empty(), 2 * MIB);
-        let regex = RegexMemory::open(&[&table], 10 * MIB, 4096 * MIB, THREADS);
+        let regex = open(&[2 * MIB], 10 * MIB);
         assert_eq!(
             regex.others.reserve(),
             THREADS * 4 * MIB,
             "half of what is not the table's"
         );
-        assert_eq!(regex.bank, THREADS * (16 * MIB + 4 * MIB));
+        assert_eq!(
+            regex.bank,
+            THREADS * (16 * MIB + 32 * MIB),
+            "8 times the table's size, and the most for the others"
+        );
         assert_eq!(regex.most(), 10 * MIB + regex.bank);
         assert_eq!(regex.held(), 10 * MIB, "no thread has matched yet");
 
-        let small = open(&[MIB / 8], 4096 * MIB);
+        let small = open(&[MIB / 8], MIB / 8);
         assert_eq!(small.most(), MIB / 8 + THREADS * MIB + OTHERS);
         assert_eq!(
             small.tables[0].reserve(),
@@ -728,23 +782,19 @@ mod tests {
         );
 
         // A small table stays in its reserve, so the large one may borrow all the rest.
-        let both = open(&[MIB / 8, 2 * MIB], 4096 * MIB);
+        let both = open(&[MIB / 8, 2 * MIB], MIB / 8 + 2 * MIB);
         assert_eq!(both.bank, THREADS * (MIB + 16 * MIB) + OTHERS);
         let _small = both.tables[0].try_take(THREADS * MIB).unwrap().expect("its reserve");
         assert_eq!(both.tables[1].most(), THREADS * 16 * MIB);
 
-        let largest = open(&[100 * MIB], 4096 * MIB);
+        let largest = open(&[100 * MIB], 100 * MIB);
         assert_eq!(largest.bank, THREADS * 32 * MIB + OTHERS, "at most 32 MiB a thread");
-        assert_eq!(
-            open(&[100 * MIB], 1024 * MIB).bank,
-            128 * MIB + OTHERS,
-            "an eighth of the memory"
-        );
-        assert_eq!(
-            open(&[100 * MIB; 5], 1024 * MIB).bank,
-            5 * THREADS * REGEX_RESERVE_PER_THREAD + OTHERS,
-            "the reserves, where they are more than an eighth"
-        );
+
+        // The other regexes may use up to 32 MiB a thread, their reserve included, and borrow nothing once they reserve
+        // more.
+        assert_eq!(open(&[], MIB).others.most(), THREADS * 8 * MIB);
+        assert_eq!(open(&[], 20 * MIB).others.most(), THREADS * 32 * MIB);
+        assert_eq!(open(&[], 100 * MIB).others.most(), THREADS * 50 * MIB);
 
         let patterns = (0..200).map(|i| format!(r"\w+ user{i} \S+ .*from"));
         let patterns = regex::RegexSetBuilder::new(patterns)
@@ -754,12 +804,40 @@ mod tests {
         let table = RegexTable::new(patterns.unwrap(), 100 * MIB);
         let first_key = table.cache_least();
         assert!(first_key > REGEX_RESERVE_PER_THREAD, "{first_key} bytes");
-        let regex = RegexMemory::open(&[&table], 100 * MIB, 256 * MIB, THREADS);
+        let regex = RegexMemory::open(&[&table], &RegexNeeds::of(&[&table], 100 * MIB, THREADS), 0);
         assert_eq!(
             regex.tables[0].reserve(),
             THREADS * first_key,
             "every thread has room for its first key"
         );
+    }
+
+    /// The regex bank takes what its caches need first. The other parts divide the rest by their own weights, as if
+    /// regexes had no weight. Only when memory is short do the regexes take less, by their weight.
+    #[test]
+    fn regexes_take_no_more_than_their_caches_use() {
+        const THREADS: usize = 16;
+        let shared = |table: usize, memory: usize| {
+            let mut topology = receiver_into_maintained_table();
+            let delivered = every(&topology);
+            let table = RegexTable::new(regex::RegexSet::empty(), table);
+            let needs = RegexNeeds::of(&[&table], table.compiled, THREADS);
+            let weights = MemoryWeights::default();
+            let fitted = fit(&mut topology, &delivered, &needs, memory, THREADS, None, weights);
+            (fitted, needs)
+        };
+
+        let (roomy, needs) = shared(4 * MIB, 16 * 1024 * MIB);
+        assert_eq!(roomy.regexes, needs.most_borrowed);
+        assert_eq!(roomy.regexes, THREADS * (32 - 4) * MIB);
+        assert!(roomy.egress.abs_diff(2 * roomy.sources) <= 2, "{roomy:?}");
+        assert!(roomy.maintenance.abs_diff(3 * roomy.sources) <= 3, "{roomy:?}");
+        let (small, _) = shared(MIB / 8, 16 * 1024 * MIB);
+        assert_eq!(small.regexes, 0, "a small table borrows nothing");
+
+        let (short, needs) = shared(4 * MIB, 3 * 1024 * MIB);
+        assert!(short.regexes < needs.most_borrowed, "{short:?}");
+        assert_eq!(short.regexes, short.sources, "both weigh 1");
     }
 
     #[test]
@@ -798,7 +876,7 @@ mod tests {
         let fitted = fit(
             &mut topology,
             &delivered,
-            0,
+            &no_regexes(),
             4096 * MIB,
             32,
             None,
@@ -816,7 +894,7 @@ mod tests {
         let fitted = fit(
             &mut topology,
             &delivered,
-            0,
+            &no_regexes(),
             4096 * MIB,
             2,
             None,
@@ -837,7 +915,7 @@ mod tests {
         let fitted = fit(
             &mut topology,
             &delivered,
-            0,
+            &no_regexes(),
             1024 * MIB,
             8,
             Some(256 * MIB),
@@ -849,6 +927,7 @@ mod tests {
 
     #[test]
     fn a_fetch_queue_takes_a_share_held_in_its_client() {
+        const THREADS: usize = 64;
         let mut topology = crate::config_file::load_str(
             r#"{
               "version": 1,
@@ -863,27 +942,22 @@ mod tests {
         .expect("the bundle loads")
         .topology;
         let delivered = every(&topology);
-        let SourceKind::Kafka(k) = &topology.sources[0].kind else {
-            panic!("a Kafka source")
-        };
-        let left = 1024 * MIB
-            - 2 * BASELINE_BYTES
-            - CAPTURE_RESERVE
-            - 4 * MIB
-            - SENDERS
-            - crate::io::kafka::ClientSizing::of(k).floor();
         let fitted = fit(
             &mut topology,
             &delivered,
-            0,
+            &no_regexes(),
             1024 * MIB,
-            64,
+            THREADS,
             None,
             MemoryWeights::default(),
         );
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
         };
+        // The destination reserves a batch, and the source's lane holds one for each thread and one more.
+        let batches = (2 + THREADS) * fitted.batch_bytes;
+        let floor = crate::io::kafka::ClientSizing::of(k).floor();
+        let left = 1024 * MIB - FIXED - SENDERS - batches - floor;
         // `fetch_bytes` is held once, in its client's queue and fetches in flight, beyond the least request the client
         // asks of each broker; the egress bank once; the columnar budget as much as both together.
         assert_eq!(fitted.columnar, left / 2);
@@ -912,7 +986,7 @@ mod tests {
         let fitted = fit(
             &mut topology,
             &delivered,
-            0,
+            &no_regexes(),
             32 * 1024 * MIB,
             32,
             None,
@@ -964,7 +1038,7 @@ mod tests {
         fit(
             &mut topology,
             &delivered,
-            0,
+            &no_regexes(),
             1024 * MIB,
             8,
             None,
@@ -984,18 +1058,23 @@ mod tests {
 
     #[test]
     fn the_lanes_are_set_aside() {
-        let mut topology = bundle();
-        let delivered = every(&topology);
-        let fitted = fit(
-            &mut topology,
-            &delivered,
-            16,
-            4096 * MIB,
-            32,
-            None,
-            MemoryWeights::default(),
-        );
-        assert_eq!(fitted.columnar, (4096 * MIB - FIXED - RESERVES - 64 * MIB) / 2);
+        let columnar = |threads| {
+            let mut topology = receiver_into_maintained_table();
+            let delivered = every(&topology);
+            let weights = MemoryWeights::default();
+            fit(
+                &mut topology,
+                &delivered,
+                &no_regexes(),
+                4096 * MIB,
+                threads,
+                None,
+                weights,
+            )
+            .columnar
+        };
+        // Each thread more is one more batch of 4 MiB in the source's lane.
+        assert_eq!(columnar(16) - columnar(32), 16 * 4 * MIB / 2);
     }
 
     /// Only a delivered destination reserves its batch and shares the egress bank.
@@ -1011,7 +1090,7 @@ mod tests {
         let fitted = fit(
             &mut topology,
             &delivered,
-            0,
+            &no_regexes(),
             4096 * MIB,
             8,
             None,
@@ -1025,20 +1104,25 @@ mod tests {
         );
     }
 
-    /// What sources, the egress queues and table maintenance may borrow on a worker of 16 GiB and 16 threads running
-    /// one HTTP receiver into one maintained table. Its columnar budget is at its most, so weights move memory between
-    /// these three alone.
-    fn receiver_and_table(lane_batches: usize, weights: MemoryWeights) -> [usize; 3] {
-        let mut topology = crate::config_file::load_str(
+    /// One HTTP receiver into one maintained table.
+    fn receiver_into_maintained_table() -> TopologyConfig {
+        crate::config_file::load_str(
             r#"{ "version": 1,
                  "sources": [{ "id": "in", "type": "httpReceiver", "port": 8080, "tokens": { "t": "T" } }],
                  "destinations": [{ "id": "t", "type": "delta", "location": "s3://lake/t" }] }"#,
         )
         .expect("the bundle loads")
-        .topology;
+        .topology
+    }
+
+    /// What sources, the egress queues and table maintenance may borrow on a worker of 16 GiB and 16 threads running
+    /// one HTTP receiver into one maintained table, with no large regex. Its columnar budget is at its most, so weights
+    /// move memory between these three alone.
+    fn receiver_and_table(weights: MemoryWeights) -> [usize; 3] {
+        let mut topology = receiver_into_maintained_table();
         let delivered = every(&topology);
-        let memory = 16 * 1024 * MIB;
-        let fitted = fit(&mut topology, &delivered, lane_batches, memory, 16, None, weights);
+        let needs = RegexNeeds::of(&[], 0, 16);
+        let fitted = fit(&mut topology, &delivered, &needs, 16 * 1024 * MIB, 16, None, weights);
         assert_eq!(fitted.columnar, 16 * COLUMNAR_BYTES_PER_THREAD);
         [fitted.sources, fitted.egress, fitted.maintenance]
     }
@@ -1052,7 +1136,7 @@ mod tests {
             let mut topology = crate::config_file::load_str(&file).expect("the bundle loads").topology;
             let delivered = every(&topology);
             let weights = MemoryWeights::default();
-            fit(&mut topology, &delivered, 0, 4096 * MIB, 1, None, weights)
+            fit(&mut topology, &delivered, &no_regexes(), 4096 * MIB, 1, None, weights)
         };
         let delta = |id: &str| {
             format!(r#"{{ "id": "{id}", "type": "delta", "location": "s3://lake/{id}", "maintainTable": false }}"#)
@@ -1071,7 +1155,7 @@ mod tests {
 
     #[test]
     fn a_weight_moves_memory_between_the_banks() {
-        let sized = |weights| receiver_and_table(0, weights);
+        let sized = receiver_and_table;
         let near = |a: usize, b: usize| assert!(a.abs_diff(b) <= 16, "{a} and {b}");
         let weight = |written: &str| written.parse::<Weight>().unwrap();
         let default = sized(MemoryWeights::default());
@@ -1127,8 +1211,8 @@ mod tests {
             ("`sources_weight` 2", raised),
         ];
         let sized = weighed.map(|(weights, w)| {
-            let [sources, destinations, maintenance] = receiver_and_table(super::super::deploy::lane_depth(16, 1), w)
-                .map(|bytes| format!("{:.1} GiB", bytes as f64 / (1024 * MIB) as f64));
+            let [sources, destinations, maintenance] =
+                receiver_and_table(w).map(|bytes| format!("{:.1} GiB", bytes as f64 / (1024 * MIB) as f64));
             serde_json::json!({
                 "weights": weights, "sources": sources, "destinations": destinations, "maintenance": maintenance
             })
@@ -1190,7 +1274,15 @@ mod tests {
             let mut topology = mix(sources, destinations, true);
             let delivered = every(&topology);
             let memory = 16 * 1024 * MIB;
-            let fitted = fit(&mut topology, &delivered, 0, memory, 8, None, MemoryWeights::default());
+            let fitted = fit(
+                &mut topology,
+                &delivered,
+                &no_regexes(),
+                memory,
+                8,
+                None,
+                MemoryWeights::default(),
+            );
             let apart = (fitted.sources * 2).abs_diff(fitted.egress);
             assert!(
                 apart <= 16,
@@ -1207,7 +1299,15 @@ mod tests {
             topology.sources.extend(mix(kafka, 1, false).sources);
             let delivered = every(&topology);
             let weights = MemoryWeights::default();
-            let fitted = fit(&mut topology, &delivered, 0, 16 * 1024 * MIB, 8, None, weights);
+            let fitted = fit(
+                &mut topology,
+                &delivered,
+                &no_regexes(),
+                16 * 1024 * MIB,
+                8,
+                None,
+                weights,
+            );
             let fetches: u64 = (source_parts(&topology.sources).iter()).map(|p| p.bytes).sum();
             (fitted, fetches)
         };
@@ -1229,7 +1329,7 @@ mod tests {
             topology.sources.extend(mix(1, 1, true).sources);
             let delivered = every(&topology);
             let weights = MemoryWeights::default();
-            fit(&mut topology, &delivered, 0, 1024 * MIB, 64, None, weights).sources
+            fit(&mut topology, &delivered, &no_regexes(), 2048 * MIB, 64, None, weights).sources
         };
         let (one, ten) = (bank(1), bank(10));
         assert!(ten > one * 9 / 10, "{one} beside one, {ten} beside ten");
@@ -1245,7 +1345,7 @@ mod tests {
                 sources: sources.parse().unwrap(),
                 ..Default::default()
             };
-            let fitted = fit(&mut topology, &delivered, 0, 3584 * MIB, 32, None, weights);
+            let fitted = fit(&mut topology, &delivered, &no_regexes(), 3584 * MIB, 32, None, weights);
             let SourceKind::Kafka(k) = &topology.sources[0].kind else {
                 panic!("a Kafka source")
             };
@@ -1271,7 +1371,7 @@ mod tests {
         let fitted = fit(
             &mut topology,
             &delivered,
-            0,
+            &no_regexes(),
             1024 * MIB,
             64,
             None,
@@ -1295,7 +1395,7 @@ mod tests {
                 sources: sources.parse().unwrap(),
                 ..Default::default()
             };
-            let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 64, None, weights);
+            let fitted = fit(&mut topology, &delivered, &no_regexes(), 1024 * MIB, 64, None, weights);
             match &topology.sources[0].kind {
                 SourceKind::Kafka(k) => (k.fetch_bytes, fitted.columnar),
                 _ => panic!("a Kafka source"),
@@ -1336,7 +1436,7 @@ mod tests {
             let fitted = fit(
                 &mut topology,
                 &delivered,
-                0,
+                &no_regexes(),
                 4096 * MIB,
                 8,
                 None,
@@ -1392,7 +1492,7 @@ mod tests {
         let fitted = fit(
             &mut topology,
             &delivered,
-            0,
+            &no_regexes(),
             256 * MIB,
             8,
             None,
@@ -1539,8 +1639,8 @@ mod tests {
                     let memory = gib * 1024 * MIB;
                     let mut topology = mix(sources, destinations, receiving);
                     let delivered = every(&topology);
-                    let lane_batches = sources * super::super::deploy::lane_depth(threads, sources);
-                    let fitted = fit(&mut topology, &delivered, lane_batches, memory, threads, None, weights);
+                    let lane_batches = sources * lane_depth(threads, sources);
+                    let fitted = fit(&mut topology, &delivered, &no_regexes(), memory, threads, None, weights);
                     let fixed =
                         (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64 + (lane_batches * fitted.batch_bytes) as u64;
                     let reserves: u64 = topology

@@ -744,6 +744,11 @@ const MOST_REGEX_CACHE_BYTES: usize = 2 * REGEX_CACHE_BYTES;
 /// at up to 7 on six kinds of pattern, in tables of 1 to 1,000 patterns.
 const CACHE_PER_COMPILED_BYTE: usize = 8;
 
+/// The most one thread's caches are counted at, for regexes that use `compiled` bytes.
+pub(crate) fn most_cache_bytes(compiled: usize) -> usize {
+    (compiled.saturating_mul(CACHE_PER_COMPILED_BYTE)).min(MOST_REGEX_CACHE_BYTES)
+}
+
 /// A line of text like those a pipeline looks up.
 const USUAL_KEY: &str = "2026-01-01T00:00:00Z web-1 GET /index.html from 10.0.0.1 took 25 ms";
 
@@ -782,11 +787,6 @@ impl RegexTable {
             account: OnceLock::new(),
             threads: Mutex::default(),
         }
-    }
-
-    /// The most one thread's cache is counted at.
-    pub(crate) fn cache_most(&self) -> usize {
-        (self.compiled.saturating_mul(CACHE_PER_COMPILED_BYTE)).min(MOST_REGEX_CACHE_BYTES)
     }
 
     /// Measures what a thread's copy of the patterns uses after its first key. With less room, a thread would build its
