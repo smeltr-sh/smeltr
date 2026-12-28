@@ -11,6 +11,7 @@
     { id: 'settings', title: 'Settings' },
     { id: 'create', title: 'Add a step' },
     { id: 'verify', title: 'Verify' },
+    { id: 'performance', title: 'Performance tips' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'see-also', title: 'See also' },
   ];
@@ -91,6 +92,23 @@
     alt="Tests page with two passing firewall pipeline tests, each listing the fields it checks on 10 rows."
     caption="Each test lists what it covers and the fields it checks."
   />
+
+  <h2 id="performance">Performance tips</h2>
+  <p>
+    Start with the step that takes the most time. On the <a href="/docs/map#panel">Map</a>, select
+    the pipeline and open <strong>Steps</strong> to see each step's share of the time. Then follow the
+    tips for that step:
+  </p>
+  <ul>
+    <li><a href="/docs/steps/parser#performance">Parser</a></li>
+    <li><a href="/docs/steps/lookup#performance">Lookup</a></li>
+    <li><a href="/docs/steps/unroll#performance">Unroll</a></li>
+    <li><a href="/docs/steps/code#performance">Code</a></li>
+    <li><a href="/docs/steps/eval#performance">Eval</a></li>
+    <li><a href="/docs/steps/if#performance">If</a></li>
+    <li><a href="/docs/steps/drop#performance">Drop</a></li>
+    <li><a href="/docs/steps/remove#performance">Remove</a></li>
+  </ul>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
