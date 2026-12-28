@@ -21,6 +21,7 @@
 
 <script lang="ts">
   import Button, { INCOMPLETE } from './Button.svelte';
+  import type { Describing } from './columnDescriptions';
   import { untrack, type Snippet } from 'svelte';
   import type { NumberedStep, Step } from './pipeline';
   import RecordsGrid, { type GridRow, type TestOnScreen } from './RecordsGrid.svelte';
@@ -63,6 +64,7 @@
     outputOf,
     onjump,
     onassign,
+    describing,
     preview,
     head,
     sampleMenu,
@@ -107,6 +109,8 @@
     onjump: (step: Step) => void;
     /** Writes a field in an eval step; absent where the pipeline is read only. */
     onassign?: (path: string) => void;
+    /** What describes the pipeline's fields; absent where no descriptions show. */
+    describing?: Describing;
     /** The rows `filter` keeps of `sample` run through `steps`. */
     preview: (steps: Step[], sample: string, filter: string) => Promise<PreviewResult>;
     head?: Snippet;
@@ -282,6 +286,7 @@
     touched={touchedOn}
     {onjump}
     {onassign}
+    {describing}
   >
     {#snippet bar()}{@render sampleMenu()}{/snippet}
     {#snippet above()}{#if selectedSample}{@render stage()}{/if}{/snippet}

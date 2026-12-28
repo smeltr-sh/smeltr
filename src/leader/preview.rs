@@ -185,6 +185,10 @@ pub struct Preview {
     /// destinations, so the caller decides which columns to warn of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sort_columns: Vec<(String, String, Option<String>)>,
+    /// Each description the pipeline gives a field in `__destination.columnDescriptions`: the id of the step that gives
+    /// it, the field's path and the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_descriptions: Vec<(String, String, String)>,
     /// How many of `warnings` are where the rows break the schemas the pipeline produces.
     #[serde(skip_serializing_if = "is_zero")]
     pub schema_findings: u32,
@@ -858,6 +862,7 @@ pub fn run_preview(
             }),
             warnings,
             sort_columns: sort_columns(&plan),
+            column_descriptions: column_descriptions(&plan),
             schema_findings: found.len() as u32,
             fixes,
             missing,
@@ -1027,6 +1032,7 @@ pub fn run_preview(
         parsed_fields: parsed_fields(&plan),
         warnings,
         sort_columns: sort_columns(&plan),
+        column_descriptions: column_descriptions(&plan),
         schema_findings: found.len() as u32,
         fixes,
         missing,
@@ -1164,6 +1170,13 @@ fn schema_warnings(
         })
         .collect();
     (warned, fixes, crate::schema::missing(produces, &findings))
+}
+
+/// Each description `plan` gives a field: the step's id, the field's path and the text.
+fn column_descriptions(plan: &Plan) -> Vec<(String, String, String)> {
+    (plan.column_descriptions.iter())
+        .filter_map(|(path, (step, text))| Some((plan.step_ids.get(*step)?.clone(), path.clone(), text.clone())))
+        .collect()
 }
 
 /// Each column that a step of `plan` names in `__destination.sortOrder`: the step's id, the column, and its type where
@@ -1854,6 +1867,22 @@ mod tests {
     fn bloom_filters_are_suggested_by_the_records_that_hold_a_field_once_there_are_enough() {
         let code = r#"source.ip = `10.0.0.${n}`; if (n < 20) { user = `u${n}`; } if (n < 19) { rare = `r${n}`; }"#;
         assert_eq!(filters_suggested(40, code), ["n", "source.ip", "user"]);
+    }
+
+    #[test]
+    fn each_column_description_comes_back_with_the_step_that_gives_it() {
+        let config = serde_json::json!({"version": 1, "pipelines": [{"id": "p", "name": "P", "steps": [
+            {"id": "first", "type": "code",
+             "body": r#"n = 1; user.name = "u"; __destination.columnDescriptions = { n: "old", user: { name: "Who" } };"#},
+            {"id": "last", "type": "eval",
+             "assignments": [{"target": "__destination.columnDescriptions.n", "expr": "\"new\""}]},
+        ]}]});
+        let preview = previewed_over(config.to_string(), &crate::heartbeat::CaptureBatch::pasted(vec![]));
+        assert_eq!(preview.stage, None);
+        assert_eq!(
+            serde_json::json!(preview.column_descriptions),
+            serde_json::json!([["last", "n", "new"], ["first", "user.name", "Who"]])
+        );
     }
 
     /// The columns come back whether or not there are records, and bloom filter columns are left out. Only a `bool` or

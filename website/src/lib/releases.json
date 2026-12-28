@@ -505,6 +505,10 @@
             "prs": [2094]
           },
           {
+            "text": "You can now describe a pipeline's fields without a schema. If the pipeline writes to an Iceberg or Delta table, open a record in the pipeline editor and click the description beside a field, or + describe if it has none. Smeltr uses this text as the column comment in the table. It takes the place of the description in the pipeline's schemas.",
+            "prs": [2144]
+          },
+          {
             "text": "A receiver can now admit a sender by the sender's own certificate, such as a self-signed one. Paste the certificate into trusted authorities.",
             "prs": [2103]
           },

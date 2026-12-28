@@ -20,9 +20,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** `expr`, whose `true` the compiler warns of at bytes 19 to 23. */
-const ALWAYS = '[1].map(v => { if (true) { return v; } return 2; })';
-const alwaysTrue = { message: '`true` is always true', span: { start: 19, end: 23 } };
+/** The compiler warns of the `true` in this expression. It has no spaces, or it would be broken into lines, since a box
+ * here has no width. */
+const ALWAYS = '(true?1:2)';
+const alwaysTrue = { message: '`true` is always true', span: { start: 1, end: 5 } };
 /** Each underlined text, with the whole text of its box. */
 const marked = () =>
   [...target.querySelectorAll('.squiggle')].map((m) => [
@@ -30,15 +31,15 @@ const marked = () =>
     m.parentElement!.textContent!.trim(),
   ]);
 
-it('keeps a warning on its own eval row when a row above it is removed', () => {
+it('marks a warning in its own eval row and no other box, and keeps it there when a row above is removed', () => {
   const steps = $state<Step[]>([
     {
       type: 'eval',
       id: 'e-1',
-      filter: '',
+      filter: ALWAYS,
       disabled: false,
       assignments: [
-        { target: 'a', expr: '1' },
+        { target: 'a', expr: ALWAYS },
         { target: 'b', expr: ALWAYS },
         { target: 'c', expr: ALWAYS + '.length' },
       ],

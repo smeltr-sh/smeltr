@@ -381,31 +381,10 @@ describe('an eval assignment’s save error', () => {
   /** Whether each of the row's two boxes is marked, in the order they sit. */
   function boxMarks(body: string): boolean[] {
     const row = body.slice(body.indexOf('row-pair'));
-    return [...row.matchAll(/<input[^>]*>/g)].slice(0, 2).map((m) => m[0].includes('field-error'));
+    return [...row.matchAll(/<(input|textarea)[^>]*>/g)]
+      .slice(0, 2)
+      .map((m) => m[0].includes('field-error'));
   }
-
-  it('marks a warning at its place in its own row and in no other box', () => {
-    const expr = '[1].map(v => { if (true) { return v; } return 2; })';
-    const step = {
-      ...evalStep(),
-      filter: expr,
-      assignments: [
-        { target: 'a', expr },
-        { target: 'b', expr },
-      ],
-    } as Step;
-    const warning = {
-      ...blank('expr', '`true` is always true'),
-      assignmentIndex: 1,
-      span: { start: 19, end: 23 },
-    };
-    const { body } = render(StepEditor, {
-      props: { steps: [step], index: 0, warningsByStep: new Map([[step, [warning]]]) },
-    });
-    const marks = [...body.matchAll(/class="squiggle[^>]*>([^<]*)</g)];
-    expect(marks.map((m) => m[1])).toEqual(['true']);
-    expect(marks[0].index).toBeGreaterThan(body.lastIndexOf('row-pair'));
-  });
 
   it('marks the box it names and writes its message under the step', () => {
     const step = evalStep();
