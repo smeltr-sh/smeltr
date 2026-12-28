@@ -343,7 +343,7 @@ check-package package: need-nextest stable
 # only, a patch fixes and adds no step. `just cut-release <release> force` does not check the semver rule above.
 [doc("Record a release, commit it and tag it.")]
 cut-release release force="": (has-notes release) (record-release if release =~ '^[0-9]+\.[0-9]+\.[0-9]+$' { release } else { error('a release is named major.minor.patch, like 1.0.0') } if force =~ '^(force)?$' { force } else { error('the only word allowed after the release is force') })
-    git add tests/fixtures/releases website/src/lib/api-releases
+    git add tests/fixtures/releases website/src/lib/api-releases website/static/docs/api
     git commit -S -m "Release {{release}}"
     git tag -s "v{{release}}" -m "Release {{release}}"
     @echo Nothing is pushed yet. Start the release workflow with: git push --atomic origin {{ `git branch --show-current` }} v{{release}}
