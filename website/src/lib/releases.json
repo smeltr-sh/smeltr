@@ -298,7 +298,7 @@
           },
           {
             "text": "To see the records that block a destination as they arrived at their source, capture it and turn on Original records under Advanced.",
-            "prs": [2180]
+            "prs": [2180, 2213]
           }
         ]
       },
