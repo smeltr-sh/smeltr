@@ -174,6 +174,10 @@
           {
             "text": "Lookup steps now match large `regex` tables faster, and use more memory for them.",
             "prs": [2162]
+          },
+          {
+            "text": "Parser steps that use Grok now run up to twice as fast in our tests.",
+            "prs": [2184]
           }
         ]
       },
