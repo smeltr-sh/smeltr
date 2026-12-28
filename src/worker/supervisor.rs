@@ -2451,7 +2451,7 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
         &mut system.topology,
         &delivered,
         sources * lane_depth(spec.thread_limit, sources),
-        spec.memory.saturating_sub(regex.most() + regex.pipelines),
+        spec.memory.saturating_sub(regex.most()),
         spec.thread_limit,
         crate::startup_config::stated_memory_budget_bytes(),
         spec.memory_weights,
@@ -4593,6 +4593,7 @@ mod tests {
             label(&[("part", "senders"), ("destination", destination)]),
             label(&[("part", "destination shared memory")]),
             label(&[("part", "source shared memory")]),
+            label(&[("part", "regexes")]),
             label(&[("part", "columnar")]),
         ];
         expected.sort();

@@ -449,10 +449,10 @@
   },
   {
     "group": "Memory",
-    "name": "smeltr_regex_table_memory_bytes",
+    "name": "smeltr_regex_memory_bytes",
     "kind": "gauge",
     "labels": [],
-    "what": "Bytes the lookup tables that match by regex use now. The `regex tables` part of smeltr_memory_part_bytes is what the worker sets aside for them."
+    "what": "Bytes the regexes in pipelines, routes and lookup tables use now. The caches of lookup tables are counted as they fill. The other caches are an estimate. The `regexes` part of smeltr_memory_part_bytes is what the worker sets aside for all of them."
   },
   {
     "group": "Memory",

@@ -290,21 +290,19 @@ const REGEX_RESERVE_PER_THREAD: usize = 4 * 1024 * 1024;
 const REGEX_BANK_PART: usize = 8;
 
 /// A transform thread's caches for a deployment's regexes, other than its lookup tables', are counted at one part in this
-/// many of what the deployment uses compiled. The `regex` crate limits each cache, so they need no bank. Measured on
-/// regexes that need 1 MB or more: 0.2 to 0.55 of their compiled size.
+/// many of what the deployment uses compiled. Measured on regexes that need 1 MB or more: 0.2 to 0.55 of their compiled
+/// size. A smaller regex can use up to about 5 MB on each thread, so its caches are counted too low.
 const COMPILED_PER_CACHE: usize = 2;
 
 /// What a deployment's regexes use, in lookup tables and in the rest of its pipelines and routes.
 pub(crate) struct RegexMemory {
-    /// Their compiled patterns, whatever is matched.
-    compiled: usize,
-    /// The capacity of the bank their caches are charged to.
+    /// The compiled deployment, and the estimate for the transform threads' caches of the regexes outside its lookup
+    /// tables. Nothing measures those caches.
+    fixed: usize,
+    /// The capacity of the bank the regex tables' caches are charged to.
     bank: usize,
-    /// Each table's account on that bank.
+    /// Each regex table's account on that bank.
     accounts: Vec<Arc<MemoryAccount>>,
-    /// The compiled pipelines and routes without those tables, and what the transform threads' caches for their regexes
-    /// may use.
-    pub(super) pipelines: usize,
 }
 
 impl RegexMemory {
@@ -323,24 +321,22 @@ impl RegexMemory {
                 account
             })
             .collect();
-        let in_tables = tables.iter().map(|t| t.compiled).sum();
-        let others = compiled.saturating_sub(in_tables);
+        let others = compiled.saturating_sub(tables.iter().map(|t| t.compiled).sum());
         RegexMemory {
-            pipelines: others + others / COMPILED_PER_CACHE * threads,
-            compiled: in_tables,
+            fixed: compiled + others / COMPILED_PER_CACHE * threads,
             bank: capacity,
             accounts,
         }
     }
 
-    /// The most the tables may hold: what a worker sets aside for them before [`fit`] divides the rest.
+    /// The most the regexes may use: what a worker sets aside for them before [`fit`] divides the rest.
     pub(super) fn most(&self) -> usize {
-        self.compiled + self.bank
+        self.fixed + self.bank
     }
 
-    /// What the tables hold now.
+    /// What the regexes use now.
     pub(super) fn held(&self) -> usize {
-        self.compiled + self.accounts.iter().map(|a| a.held()).sum::<usize>()
+        self.fixed + self.accounts.iter().map(|a| a.held()).sum::<usize>()
     }
 }
 
@@ -372,8 +368,8 @@ impl RegexMemory {
 /// queues nor table maintenance waits on memory the other holds. Otherwise its reserve is on the egress bank, and a
 /// checkpoint that needs more borrows there.
 ///
-/// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure. What regex
-/// tables hold besides is taken out of `memory` first ([`RegexMemory`]).
+/// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure. What
+/// regexes use is taken out of `memory` first ([`RegexMemory`]).
 pub(super) fn fit(
     topology: &mut TopologyConfig,
     delivered: &[DestId],
@@ -682,23 +678,30 @@ mod tests {
     #[test]
     fn regex_tables_have_a_bank_scaled_to_them() {
         const THREADS: usize = 8;
+        // Opens tables that use `compiled` bytes each, in a deployment with no other regex.
         let open = |compiled: &[usize], memory| {
             let tables: Vec<RegexTable> = compiled
                 .iter()
                 .map(|&bytes| RegexTable::new(regex::RegexSet::empty(), bytes))
                 .collect();
-            RegexMemory::open(&tables.iter().collect::<Vec<_>>(), 0, memory, THREADS)
+            RegexMemory::open(
+                &tables.iter().collect::<Vec<_>>(),
+                compiled.iter().sum(),
+                memory,
+                THREADS,
+            )
         };
-        assert_eq!(open(&[], 4096 * MIB).most(), 0, "no regex table sets nothing aside");
+        assert_eq!(open(&[], 4096 * MIB).most(), 0, "no regex sets nothing aside");
 
         // A deployment that uses 10 MiB compiled, of which a regex table's patterns are 2 MiB.
         let table = RegexTable::new(regex::RegexSet::empty(), 2 * MIB);
         let regex = RegexMemory::open(&[&table], 10 * MIB, 4096 * MIB, THREADS);
         assert_eq!(
-            regex.pipelines,
-            8 * MIB + THREADS * 4 * MIB,
-            "a regex table is counted once"
+            regex.most() - regex.bank,
+            10 * MIB + THREADS * 4 * MIB,
+            "a regex table's caches are counted once, in the bank"
         );
+        assert_eq!(regex.held(), regex.most() - regex.bank, "no thread has matched yet");
 
         let small = open(&[MIB / 8], 4096 * MIB);
         assert_eq!(small.most(), MIB / 8 + THREADS * MIB);
@@ -735,7 +738,7 @@ mod tests {
         let table = RegexTable::new(patterns.unwrap(), 100 * MIB);
         let first_key = table.cache_least();
         assert!(first_key > REGEX_RESERVE_PER_THREAD, "{first_key} bytes");
-        let regex = RegexMemory::open(&[&table], 0, 256 * MIB, THREADS);
+        let regex = RegexMemory::open(&[&table], 100 * MIB, 256 * MIB, THREADS);
         assert_eq!(
             regex.accounts[0].reserve(),
             THREADS * first_key,

@@ -122,7 +122,7 @@ pub(crate) struct Deployment {
     /// Table maintenance's account: on a bank of its own when a destination maintains its table, otherwise on the
     /// destinations'.
     pub(crate) maintenance: Arc<MemoryAccount>,
-    /// What the regex tables hold.
+    /// What the regexes use.
     regex: memory::RegexMemory,
     registry: Arc<Metrics>,
 }
@@ -167,7 +167,7 @@ impl Deployment {
             "smeltr_table_maintenance_memory_bytes",
             self.maintenance.held() as f64,
         );
-        registry_gauge(registry, "smeltr_regex_table_memory_bytes", self.regex.held() as f64);
+        registry_gauge(registry, "smeltr_regex_memory_bytes", self.regex.held() as f64);
         let allocated = crate::core::buffer::allocated_bytes();
         registry_gauge(registry, "smeltr_memory_allocated_bytes", allocated as f64);
     }
@@ -743,8 +743,7 @@ pub(crate) fn deploy(
         ("destination shared memory", fit.egress),
         ("table maintenance", maintenance_bytes),
         ("source shared memory", fit.sources),
-        ("regex tables", deployment.regex.most()),
-        ("pipelines", deployment.regex.pipelines),
+        ("regexes", deployment.regex.most()),
     ] {
         if bytes > 0 {
             ceilings.push(memory::Part::worker(part, part, bytes));
@@ -1220,8 +1219,7 @@ mod tests {
         }
     }
 
-    /// What a deployment's regex tables may hold is a memory part of its own, and a
-    /// deployment with none has no such part.
+    /// What a deployment's regex tables may use, and what they use now, are counted with its other regexes.
     #[test]
     fn a_deployment_reports_the_memory_its_regex_tables_have_and_hold() {
         let route = r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#;
@@ -1229,11 +1227,12 @@ mod tests {
         let deploy = |spec: &child::StartSpec| {
             let gauge = deployed_gauges(spec);
             (
-                gauge("smeltr_memory_part_bytes", Some("regex tables")),
-                gauge("smeltr_regex_table_memory_bytes", None).unwrap(),
+                gauge("smeltr_memory_part_bytes", Some("regexes")).unwrap(),
+                gauge("smeltr_regex_memory_bytes", None).unwrap(),
             )
         };
-        assert_eq!(deploy(&spec), (None, 0.0));
+        let (most, none) = deploy(&spec);
+        assert_eq!(most, none, "without a regex table there are no caches to fill");
 
         write(
             &spec.repo_dir,
@@ -1248,10 +1247,10 @@ mod tests {
         spec.commit = commit(&spec.repo_dir, "a regex table");
         let (most, compiled) = deploy(&spec);
         assert!(
-            compiled > 0.0,
+            compiled > none,
             "the compiled patterns are held before anything is matched"
         );
-        assert!(most.unwrap() > compiled, "{most:?} leaves its caches room");
+        assert!(most > compiled, "{most} leaves its caches room");
 
         write(
             &spec.repo_dir,
@@ -1259,7 +1258,8 @@ mod tests {
             r#"{"id":"p","name":"p","steps":[{"id":"c","type":"code","body":"Object.assign($, json(_raw)) names: array<str> = $.names; t: str = \"\"; for (let n of names) { let r = {}; Object.assign(r, lookup(\"owners\", n, {match: \"regex\", column: \"pattern\", fields: {owner: \"owner\"}})); t = t + (r.owner ?? \"-\"); }"}]}"#,
         );
         spec.commit = commit(&spec.repo_dir, "a regex table looked up in a loop");
-        assert_eq!(deploy(&spec), (most, compiled), "a lookup in a loop has a table too");
+        let (most, compiled) = deploy(&spec);
+        assert!(most > compiled, "a lookup in a loop has a table too");
     }
 
     /// Memory is set aside for every regex a pipeline runs, whatever runs it, and for each thread's caches.
@@ -1272,7 +1272,7 @@ mod tests {
             let pipeline = serde_json::json!({"id": "p", "name": "p", "steps": [step]});
             write(&spec.repo_dir, "groups/west/pipelines/p.json", &pipeline.to_string());
             spec.commit = commit(&spec.repo_dir, body);
-            deployed_gauges(&spec)("smeltr_memory_part_bytes", Some("pipelines")).unwrap()
+            deployed_gauges(&spec)("smeltr_memory_part_bytes", Some("regexes")).unwrap()
         };
         const MIB: f64 = 1024.0 * 1024.0;
         let none = deploy("x = 1;");
