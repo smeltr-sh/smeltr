@@ -79,8 +79,6 @@ pub struct SymbolTable {
     pub(crate) aliases: Vec<(SlotId, String, usize, FunctionId)>,
     /// Each open local, innermost last.
     open: Vec<Scope>,
-    /// How many locals have been opened: the next one's serial.
-    opened: usize,
     /// Slots null on every row: each was bound to null, or to a copy of another such slot, where nothing or only null
     /// was before.
     pub(crate) nulls: HashSet<SlotId>,
@@ -111,9 +109,7 @@ pub(crate) type Versions = std::collections::BTreeMap<Place, Option<DataType>>;
 /// (`inline::lexical`), so nothing outside the block is bound at it.
 #[derive(Clone, Debug)]
 pub struct Scope {
-    name: String,
-    /// Which local this is: two of one name, nested or one after the other, have two serials.
-    serial: usize,
+    pub(crate) name: String,
 }
 
 impl SymbolTable {
@@ -327,9 +323,7 @@ impl SymbolTable {
     pub(crate) fn open_scope(&mut self, name: &str) -> Scope {
         let scope = Scope {
             name: name.to_string(),
-            serial: self.opened,
         };
-        self.opened += 1;
         self.open.push(scope.clone());
         scope
     }
@@ -362,11 +356,6 @@ impl SymbolTable {
     pub(crate) fn local_index(&self, name: &str) -> Option<usize> {
         let head = tree::head(name);
         self.open.iter().rposition(|s| s.name == head)
-    }
-
-    /// Which binding `name`, or a path under it, means here: the open local's serial, or `None` for the record's field.
-    pub(crate) fn binding(&self, name: &str) -> Option<usize> {
-        self.local_index(name).map(|i| self.open[i].serial)
     }
 
     /// Note that `slot` is null on every row.
@@ -1621,10 +1610,13 @@ fn may_be_object(ir: &Ir) -> bool {
 }
 
 /// `top` merged over `beneath`: their keys on the rows where both are objects, else `top ?? beneath`, which is `top`
-/// where that is a value written out in the code.
+/// where that is a value written out in the code over a variant.
 pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
     let span = top.span;
-    if matches!(&top.kind, IrKind::Literal(v) if *v != Value::Null) && !may_be_object(&top) {
+    if beneath.ty == DataType::Variant
+        && !may_be_object(&top)
+        && matches!(&top.kind, IrKind::Literal(v) if *v != Value::Null)
+    {
         return Ok(top);
     }
     if may_be_object(&top) && may_be_object(&beneath) {

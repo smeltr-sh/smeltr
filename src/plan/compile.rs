@@ -14,7 +14,7 @@ use crate::core::batch::SLOT_LIVE;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
-use crate::expr::ast::{Catch, Expr, ExprKind, Region, Site, Span, Stmt, Value};
+use crate::expr::ast::{Catch, Expr, ExprKind, Region, Span, Stmt, Value};
 use crate::expr::inline::{PRELUDE_FUNCTIONS, typed_null};
 use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::parse_block_shaped;
@@ -497,8 +497,9 @@ struct Compiler<'p> {
     /// The regions open where the compiler is, innermost last: what a `drop()`, a `break`, a `continue` or a `return`
     /// can leave.
     regions: Vec<Region>,
-    /// The step's names first written `null` or `[]`, while `settle` compiles it.
-    untyped: Option<Untyped>,
+    /// The names the step first wrote `null` or `[]`, which have no type of their own, each with the error it is unless a
+    /// later write gives it one.
+    typeless: Vec<(String, CompileError)>,
     /// The vectorized loops being compiled, innermost last (`array_fold`).
     folding: Vec<Folding>,
     /// What `type_at` asks: the type of an expression where a step begins.
@@ -518,25 +519,6 @@ struct Folding {
     accs: Vec<String>,
     writes: Vec<(String, Fold, DataType)>,
     refused: bool,
-}
-
-/// What `settle` knows of the names a step first writes `null` or `[]`, which have no type of their own: each takes
-/// the type the writes after it blend to. A write whose type cannot blend with the writes before it is refused.
-#[derive(Clone, Default)]
-struct Untyped {
-    /// What each first write's later writes blended to in the rounds before, by its place among the round's first
-    /// writes of `null` or `[]`: two blocks may each bind a name of one spelling.
-    settled: HashMap<usize, DataType>,
-    /// Each first write this round bound with no type, by its place, name and binding (`SymbolTable::binding`), and
-    /// what the writes after it blend to so far.
-    found: Vec<(usize, String, Option<usize>, DataType)>,
-    /// How many first writes of `null` or `[]` this round has met.
-    seen: usize,
-    /// The last round: a name with no type here is an error.
-    last: bool,
-    /// For each `if`, loop or `try` being compiled, outermost first: whether each of `found` had a type where it
-    /// began, by its place.
-    entered: Vec<Vec<bool>>,
 }
 
 /// What a lookup reads, and how: a lookup step's settings, or a `lookup` call's.
@@ -600,7 +582,7 @@ impl<'p> Compiler<'p> {
             listed_columns: BTreeSet::new(),
             column_descriptions: BTreeMap::new(),
             regions: vec![Region::Pipeline],
-            untyped: None,
+            typeless: Vec::new(),
             folding: Vec::new(),
             syms: SymbolTable::new(ingest),
             res: ResourceBuilder::default(),
@@ -2035,32 +2017,6 @@ impl Compiler<'_> {
             && !(ty == DataType::Null && self.record_key(target, Span::default()).is_some())
         {
             let whole = place.name() == target;
-            if whole && let Some(untyped) = &mut self.untyped {
-                let at = untyped.seen;
-                untyped.seen += 1;
-                match untyped.settled.get(&at).filter(|t| !holds_null(t)) {
-                    // A round before found the type: the write declares it.
-                    Some(ty) => {
-                        let decl = Expr::new(
-                            value.span,
-                            ExprKind::Check {
-                                ty: ty.clone(),
-                                value: Box::new(value.clone()),
-                                site: Site::Declaration(target.to_string()),
-                                time: None,
-                            },
-                        );
-                        return self.assign(target, &decl, declares, true, here);
-                    }
-                    None if !untyped.last => {
-                        untyped
-                            .found
-                            .push((at, target.to_string(), self.syms.binding(target), ty));
-                        return self.bind_writes(target, writes, declares, here);
-                    }
-                    None => {}
-                }
-            }
             let shown = describe_expr(value);
             // An expression with no short spelling is "the value".
             let (what, written) = match shown.as_str() {
@@ -2075,34 +2031,10 @@ impl Compiler<'_> {
             } else {
                 format!("`{place}` has no type in {what}; write `{target}: type = {written}`, naming its type")
             };
-            self.err(Some(id), message);
-            // Bound as null, which takes any write without a second report, so each line after reports only its own.
-            if whole {
-                self.syms
-                    .bind_place(&Place::Leaf(target.to_string()), DataType::Null, Origin::Function(id));
+            if !whole {
+                return self.err(Some(id), message);
             }
-            return;
-        }
-        // A write to a name `settle` has not typed yet is taken as it is, and its type noted. A local of the same
-        // name, opened inside or after, is another binding and types itself.
-        if let Some(i) = self.untyped_found(target) {
-            // A name that was written before this construct, but had no type when the construct began, takes at each
-            // write here the blend of that write with the rows the write skips. Any other write's own type must meet
-            // the type the name has. A write of a path under the name blends as any write does.
-            let typed_here = self.untyped.as_ref().and_then(|u| u.entered.last()?.get(i).copied()) == Some(false);
-            let own = match writes.as_slice() {
-                [(Place::Leaf(n), r)] if n == target && !typed_here => Some(self.resolved_ty(r)),
-                _ => None,
-            };
-            self.bind_writes(target, writes, declares, here);
-            let now = own.unwrap_or_else(|| self.bound_type(target));
-            let found = &mut self.untyped.as_mut().expect("checked above").found[i].3;
-            // A write whose type cannot blend with the writes before it leaves the type as they made it, and is
-            // refused when the step compiles again with that type.
-            if let Some(t) = found.unify(&now) {
-                *found = t;
-            }
-            return;
+            self.typeless.push((target.to_string(), CompileError::new(Some(id), message)));
         }
         // An object written over an object replaces it, type and all, where the write reaches every row.
         let object = match writes.as_slice() {
@@ -2316,9 +2248,13 @@ impl Compiler<'_> {
         if *held == DataType::Null || self.syms.is_free(target) {
             return Some(writes);
         }
-        if let [(Place::Leaf(n), _)] = writes.as_slice()
+        if let [(Place::Leaf(n), r)] = writes.as_slice()
             && n == target
         {
+            // `[]` is an array of any type until a write says which.
+            if holds_null(held) && held.unify(&self.resolved_ty(r)).is_some_and(|ty| ty != DataType::Variant) {
+                return Some(writes);
+            }
             let (place, r) = writes.into_iter().next()?;
             // Null over an object takes its leaves out (Language); a guarded one nulls them on its rows.
             if matches!(held, DataType::Struct(..)) && self.resolved_ty(&r) == DataType::Null {
@@ -2562,6 +2498,14 @@ impl Compiler<'_> {
             return;
         }
         self.open_path(target, id);
+        if blended {
+            // The rows that skip the write keep each other key of the objects it makes.
+            let empty = Place::Unclaimed(target.to_string());
+            let places = writes.iter().map(|(place, _)| place);
+            for place in places.chain(writes.is_empty().then_some(&empty)) {
+                self.open_path(&place.to_string(), id);
+            }
+        }
         let replaced: Vec<Place> = self
             .places_at(target)
             .into_iter()
@@ -3301,7 +3245,7 @@ impl Compiler<'_> {
                     _ => None,
                 })
                 .cloned(),
-            None => (self.syms.lookup(name).map(|s| self.syms.type_of(s).clone())).filter(|t| *t != DataType::Variant),
+            None => (self.syms.lookup(name).map(|s| self.syms.known_type(s).clone())).filter(|t| *t != DataType::Variant),
         }
     }
 
@@ -3677,6 +3621,7 @@ impl Compiler<'_> {
             self.statement(stmt, here);
         }
         for scope in scopes.iter().rev() {
+            self.report_typeless(&scope.name);
             self.syms.close_scope(scope);
         }
     }
@@ -3686,7 +3631,8 @@ impl Compiler<'_> {
         let before = self.errors.len();
         self.statement_parts(stmt, here);
         if let Some(head) = stmt.head_span() {
-            for e in self.errors[before..].iter_mut().filter(|e| e.span.is_none()) {
+            let typeless = self.typeless.iter_mut().map(|(_, e)| e);
+            for e in self.errors[before..].iter_mut().chain(typeless).filter(|e| e.span.is_none()) {
                 e.span = Some(head);
             }
         }
@@ -3728,15 +3674,8 @@ impl Compiler<'_> {
                 // An `if` or a loop that writes a name nothing binds is a construct: typed in a pass of its own, then
                 // compiled (`construct`). One that writes only bound names has nothing for that pass to find.
                 Stmt::If { .. } | Stmt::For { .. } | Stmt::While { .. } | Stmt::Try { .. } | Stmt::Body(_) => {
-                    // Each `if`, loop and `try` notes which names `settle` typed before it; they keep that type inside it.
-                    if let Some(u) = &mut self.untyped {
-                        u.entered.push(u.found.iter().map(|f| !holds_null(&f.3)).collect());
-                    }
                     let loops = matches!(stmt, Stmt::For { .. } | Stmt::While { .. });
                     self.construct(loops, here, |c| c.construct_stmt(stmt, here));
-                    if let Some(u) = &mut self.untyped {
-                        u.entered.pop();
-                    }
                 }
                 // A `let` puts the name's own binding from before it out of reach, whatever its value binds. The scope
                 // puts it back when the block ends.
@@ -4012,13 +3951,12 @@ impl Compiler<'_> {
                 let mut leaves = Vec::new();
                 bind_element(&mut self.syms, var, element_slot, &Origin::Function(id), &mut leaves);
 
-                // A fold cannot stop part-way, which an exception inside a `try` must. Nor does it note what it writes,
-                // which a name `settle` has not typed yet needs, and a destination's field.
+                // A fold cannot stop part-way, which an exception inside a `try` must. It keeps its accumulator's type,
+                // and does not note what it writes, which a destination's field needs.
                 if self.tries == 0
                     && let Some(accs) = independent(body, var, &self.syms)
                     && accs.iter().all(|a| {
-                        self.syms.lookup(a).is_some()
-                            && self.untyped_found(a).is_none()
+                        (self.syms.lookup(a)).is_some_and(|slot| !holds_null(self.syms.type_of(slot)))
                             && !self.syms.is_narrowed(a)
                             && !self.syms.is_free(a)
                             && tree::head(a) != tree::DESTINATION
@@ -4594,10 +4532,9 @@ impl Compiler<'_> {
             Ok(both) => both,
             Err(e) => return self.err(Some(id), e.message),
         };
-        self.settle(|c| {
-            c.code_block(&body, here);
-            c.code_block(&after, Here { guard: outer, ..here });
-        });
+        self.code_block(&body, here);
+        self.code_block(&after, Here { guard: outer, ..here });
+        self.report_typeless("");
         self.chosen.clear();
     }
 
@@ -4605,53 +4542,23 @@ impl Compiler<'_> {
     fn code(&mut self, stmts: &[Stmt], here: Here) {
         let Here { id, .. } = here;
         match crate::expr::inline::expand(stmts) {
-            Ok(stmts) => self.settle(|c| c.code_block(&stmts, here)),
+            Ok(stmts) => {
+                self.code_block(&stmts, here);
+                self.report_typeless("");
+            }
             Err(e) => self
                 .errors
                 .push(CompileError::new(Some(id), e.message).at(Some(e.span))),
         }
     }
 
-    /// Compile a step, `f`, so each name it first writes `null` or `[]` has the type the writes after it blend to.
-    /// A round that meets such a name binds it with no type and notes what its writes blend to; the step is compiled
-    /// again with each first write declaring what was found. Each round can type what the one before left typeless,
-    /// as a `map` over a `map`'s result. The rounds end when one finds nothing new, and a last one reports each name
-    /// still typeless, or blended to a variant.
-    fn settle(&mut self, f: impl Fn(&mut Self)) {
-        let outer = self.untyped.take();
-        let mut untyped = Untyped::default();
-        for round in 1.. {
-            let saved = self.snapshot();
-            self.untyped = Some(untyped.clone());
-            f(self);
-            let found = std::mem::take(&mut self.untyped.as_mut().expect("set above").found);
-            if found.is_empty() || untyped.last {
-                break;
+    /// Reports each name at or under `at`, `""` for the record, that no write gave a type. Its writes are compiled.
+    fn report_typeless(&mut self, at: &str) {
+        for (name, error) in self.typeless.extract_if(.., |(name, _)| binding::at_or_under(name, at)) {
+            if self.syms.node(&name).is_some_and(|node| holds_null(&node_type(&self.syms, node))) {
+                self.errors.push(error);
             }
-            self.restore(saved);
-            let changed = found.iter().any(|(at, _, _, t)| untyped.settled.get(at) != Some(t));
-            untyped.settled.extend(found.into_iter().map(|(at, _, _, t)| (at, t)));
-            // A round types at least one more first write, or changes nothing.
-            untyped.last = !changed || round > untyped.settled.len();
         }
-        self.untyped = outer;
-    }
-
-    /// Where `name`'s binding here is among the first writes `settle` has not typed yet.
-    fn untyped_found(&self, name: &str) -> Option<usize> {
-        let binding = self.syms.binding(name);
-        let untyped = self.untyped.as_ref()?;
-        untyped
-            .found
-            .iter()
-            .rposition(|(_, n, b, _)| n == name && *b == binding)
-    }
-
-    /// The type the tree holds at `name`; null where it holds nothing.
-    fn bound_type(&self, name: &str) -> DataType {
-        self.syms
-            .node(name)
-            .map_or(DataType::Null, |n| node_type(&self.syms, n))
     }
 
     /// What the tree holds at `name`, for a step's declarations.
