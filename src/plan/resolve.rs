@@ -2435,7 +2435,6 @@ mod tests {
         assert!(lower("a[0]", &mut t).unwrap_err().message.contains("cannot index"));
     }
 
-    /// An array literal nests, and its items meet at every depth.
     #[test]
     fn an_object_splits_into_its_leaves_and_the_unclaimed_fields_of_each_open_object() {
         let inner = DataType::Struct(vec![("b.c".to_string(), DataType::I64)], true);
@@ -2456,6 +2455,7 @@ mod tests {
         );
     }
 
+    /// An array literal nests, and its items meet at every depth.
     #[test]
     fn an_array_literal_nests() {
         let mut t = table();
