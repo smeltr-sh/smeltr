@@ -161,7 +161,8 @@ export function tokenize(src: string): Token[] {
       const word = src.slice(i, j);
       const at = { prev, next: src.slice(j).trimStart(), inSwitch: !!top().switchBody };
       const kind: TokenKind =
-        KEYWORDS.has(word) || CONTEXTUAL_KEYWORDS[word]?.(at)
+        KEYWORDS.has(word) ||
+        (Object.hasOwn(CONTEXTUAL_KEYWORDS, word) && CONTEXTUAL_KEYWORDS[word](at))
           ? 'keyword'
           : LITERALS.has(word)
             ? 'literal'

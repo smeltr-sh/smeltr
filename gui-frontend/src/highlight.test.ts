@@ -66,6 +66,11 @@ describe('tokenize', () => {
     expect(kinds('duration(1, "s")')).toEqual(['function:duration', 'number:1', 'string:"s"']);
   });
 
+  it('a name that every JavaScript object has is not a keyword', () => {
+    expect(kinds('s = toString(n)')).toEqual(['function:toString']);
+    expect(kinds('constructor = __proto__')).toEqual([]);
+  });
+
   it('a string before a ternary colon is a string, not a key', () => {
     expect(kinds('a ? "ok" : "bad"')).toEqual(['string:"ok"', 'string:"bad"']);
     expect(kinds('{"a": 1}')).toEqual(['key:"a"', 'number:1']);
