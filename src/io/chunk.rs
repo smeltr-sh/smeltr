@@ -533,11 +533,13 @@ pub(crate) struct ChunkRows {
 }
 
 impl ChunkRows {
-    pub(crate) fn new(chunk: RecordChunk) -> ChunkRows {
-        ChunkRows {
-            chunk: Arc::new(chunk),
-            at: 0,
-        }
+    pub(crate) fn new(chunk: Arc<RecordChunk>) -> ChunkRows {
+        ChunkRows { chunk, at: 0 }
+    }
+
+    /// The chunk, including the rows already taken.
+    pub(crate) fn chunk(&self) -> &Arc<RecordChunk> {
+        &self.chunk
     }
 
     pub(crate) fn is_done(&self) -> bool {

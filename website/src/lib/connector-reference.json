@@ -4856,7 +4856,7 @@
       {
         "type": "socketReceiver",
         "name": "Socket receiver",
-        "summary": "Takes what senders send to its port over TCP or UDP: syslog, or a protocol of their own such as lines, length-prefixed binary messages, or messages of a fixed size. Over TCP `framing` says where each message ends. Delivery is best-effort: what a connection carries when it is cut, and what a worker holds when it stops, is lost.",
+        "summary": "Takes what senders send to its port over TCP or UDP: syslog, or a protocol of their own such as lines, length-prefixed binary messages, or messages of a fixed size. Over TCP `framing` says where each message ends. Delivery is best-effort: what a connection carries when it is cut is lost. A worker that restarts or deploys a new configuration saves the records it has not delivered to its state directory, and delivers them afterward.",
         "settings": [
           {
             "name": "port",

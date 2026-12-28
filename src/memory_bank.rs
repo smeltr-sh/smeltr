@@ -34,6 +34,10 @@
 //!    refused room or has a claim waiting ([`MemoryAccount::wanted`]). It gives back nothing until it has been down
 //!    for [`WANTED_FOR`]. Others stopped by the same outage within that time are already down, and it gives back
 //!    nothing for them.
+//! 8. What cannot be refused is taken even when there is no room ([`MemoryAccount::take_anyway`]), past the account's
+//!    share and the bank's capacity. The bank then lends nothing until enough is given back.
+//! 9. Room nobody borrows is spare. A [`SpareGrant`] takes some of it for what may be let go at any time. It never keeps
+//!    a grant from borrowing: its taker lets go of it once the room is borrowed ([`MemoryAccount::spare_wanted`]).
 //!
 //! A [`MemoryGrant`] never holds the turn. It keeps what it took until it is dropped.
 
@@ -64,6 +68,8 @@ struct BankState {
     reserved: usize,
     /// Bytes borrowed above the accounts' reserves.
     borrowed: usize,
+    /// Bytes [`SpareGrant`]s hold (rule 9).
+    spare: usize,
     next: u64,
     accounts: HashMap<u64, AccountState>,
     /// The claims waiting, by id, so the oldest is first: the account each is of, and the bytes it needs.
@@ -283,6 +289,35 @@ impl MemoryAccount {
     pub fn try_take(self: &Arc<Self>, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
         let mut grant = self.grant();
         Ok(grant.take(bytes, None)?.then_some(grant))
+    }
+
+    /// A grant of `bytes` whether or not there is room, for what cannot be refused (rule 8).
+    pub(crate) fn take_anyway(self: &Arc<Self>, bytes: usize) -> MemoryGrant {
+        let mut grant = self.grant();
+        let mut state = self.bank.state.lock();
+        grant.of_reserve = state.of_reserve(self.id, None, bytes);
+        grant.borrowed = bytes - grant.of_reserve;
+        state.hold(self.id, None, grant.of_reserve, grant.borrowed);
+        drop(state);
+        grant
+    }
+
+    /// A grant of `bytes` of the bank's spare room, or `None` when the bank has less (rule 9).
+    pub(crate) fn take_spare(&self, bytes: usize) -> Option<SpareGrant> {
+        let mut state = self.bank.state.lock();
+        state.free(state.spare + bytes, self.bank.capacity).then(|| {
+            state.spare += bytes;
+            SpareGrant {
+                bank: self.bank.clone(),
+                bytes,
+            }
+        })
+    }
+
+    /// Whether [`SpareGrant`]s now have more than the bank's spare room, so some must be let go.
+    pub(crate) fn spare_wanted(&self) -> bool {
+        let state = self.bank.state.lock();
+        !state.free(state.spare, self.bank.capacity)
     }
 
     /// A grant of nothing yet, which takes its bytes whole.
@@ -512,6 +547,19 @@ impl MemoryGrant {
     }
 }
 
+/// Bytes of a bank's spare room (rule 9), given back when it is dropped.
+pub(crate) struct SpareGrant {
+    bank: Arc<MemoryBank>,
+    bytes: usize,
+}
+
+impl Drop for SpareGrant {
+    fn drop(&mut self) {
+        // Nothing waits for spare room, so nothing is woken.
+        self.bank.state.lock().spare -= self.bytes;
+    }
+}
+
 /// A grant that takes its bytes piece by piece, as the data it is for arrives. It takes the reserve's turn with the
 /// first bytes it takes of its account's reserve (rule 3), so the rest of the reserve is kept for its next pieces.
 #[derive(Debug)]
@@ -714,6 +762,24 @@ impl Drop for MemoryGrant {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Rule 9: spare room is what nobody borrows, and never keeps a grant from borrowing.
+    #[test]
+    fn spare_room_is_lent_until_it_is_borrowed() {
+        let bank = MemoryBank::new(10);
+        let (copies, other) = (bank.open(2), bank.open(0));
+        let spare = copies.take_spare(8).expect("all but the reserve is spare");
+        assert!(copies.take_spare(1).is_none());
+        assert!(!copies.spare_wanted());
+        let borrowed = other.try_take(8).unwrap().expect("nothing is borrowed");
+        assert!(copies.spare_wanted());
+        assert!(!other.wanted(true), "nobody was refused");
+        drop(spare);
+        assert!(!copies.spare_wanted());
+        assert!(copies.take_spare(1).is_none());
+        drop(borrowed);
+        assert!(copies.take_spare(8).is_some());
+    }
 
     #[test]
     fn a_grant_resizes_to_what_it_is_told_while_there_is_room() {

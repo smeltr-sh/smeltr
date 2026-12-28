@@ -56,7 +56,7 @@ impl Value {
 }
 
 /// Bytes as JSON keeps them: base64, their one text spelling.
-mod base64 {
+pub(crate) mod base64 {
     use crate::format::bytes_text::BytesForm;
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 

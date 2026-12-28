@@ -1184,7 +1184,7 @@ pub struct ReceiverConfig {
     /// The largest request body it reads. A larger one is refused whole.
     pub max_request_bytes: usize,
     /// A request is answered once every destination has its records, rather than once it is in the inbox. A worker
-    /// that stops between the two loses what it answered for (design doc, delivery).
+    /// that crashes between the two loses what it answered for (design doc, delivery).
     pub answer_after_delivery: bool,
     /// How many connections it holds open, for a receiver whose senders stream over a connection held open.
     pub connections: ConnectionLimits,

@@ -277,6 +277,10 @@
             "prs": [2103]
           },
           {
+            "text": "Receivers now save the records they have not delivered when a worker restarts or deploys a new configuration, and deliver them afterward. If you run a worker in Docker, recreate its container with `--stop-timeout 430`, or use the new `compose.yaml`, so it has time to save them.",
+            "prs": [2182]
+          },
+          {
             "text": "The SFTP forms can now get the server's host key for you. Choose Get key, and check the fingerprint with the server's administrator.",
             "prs": [1746]
           },

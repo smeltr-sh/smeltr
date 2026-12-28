@@ -110,16 +110,18 @@ pub type Opener<T> = Box<dyn FnMut() -> Result<Box<T>, IoError> + Send>;
 /// Opens `source` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
 /// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share. A
-/// source that keeps a ledger keeps it in `ledgers`, a folder on the worker's disk.
+/// source that keeps a ledger, and a receiver whose buffers survive a restart, keep it under `state`, a folder on the
+/// worker's disk.
 pub fn build_source(
     source: &crate::io::settings::SourceConfig,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
     secrets: &crate::io::secrets::HeldSecrets,
     sources: &std::sync::Arc<crate::memory_bank::MemoryBank>,
-    ledgers: &std::path::Path,
+    state: &std::path::Path,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::SourceKind;
+    let ledgers = &state.join(ledger::FOLDER);
     let tls = source.tls.as_ref();
     match &source.kind {
         SourceKind::Kafka(cfg) => Ok(Box::new(kafka::KafkaSource::new(cfg, tls, secrets)?)),
@@ -129,7 +131,10 @@ pub fn build_source(
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
         SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources, ledgers),
         SourceKind::Api(cfg) => api::open(cfg, tls, secrets, sources),
-        SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, sources),
+        SourceKind::Receiver(cfg) => {
+            let saved = receiver::Saved::new(state, &source.name);
+            receiver::open(cfg, tls, secrets, sources, saved)
+        }
         SourceKind::Delta(cfg) => table_source::open::<delta::source::DeltaLog>(cfg, tls, secrets, sources, ledgers),
         SourceKind::Iceberg(cfg) => {
             table_source::open::<iceberg::source::IcebergLog>(cfg, tls, secrets, sources, ledgers)

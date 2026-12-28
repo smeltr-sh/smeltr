@@ -110,12 +110,13 @@ read again from its start.
 ### A receiver
 
 A receiver answers a request once it is in the inbox, so a sender never waits
-on a destination. What the inbox holds then has no other copy:
+on a destination. The worker then has the only copy, and keeps it in memory
+until it is delivered:
 
-- a stop delivers it;
+- a stop delivers it, or [saves it](#what-a-receiver-saves);
 - a crash loses it;
-- a destination that is down loses it when it [gives back its
-  memory](#giving-memory-back).
+- a receiver blocked by a destination that is down loses it when the
+  receiver [gives back its memory](#giving-memory-back).
 
 Set to answer after delivery, a receiver answers once every batch holding the
 request's records is done. A protocol whose answer is its acknowledgement
@@ -128,7 +129,42 @@ window before the line ends. The line is lost if the receiver stops before the
 line ends. It is also lost if, before the line is delivered, the receiver
 crashes or a destination gives back its memory.
 
-A receiver counts everything it holds against one ceiling.
+A receiver counts everything it uses against one ceiling, except the [copies
+it keeps to save](#what-a-receiver-saves), which use only spare memory.
+
+#### What a receiver saves
+
+A receiver's buffers survive a restart. What it answered for on receipt and
+has not delivered when it stops goes to a file on the worker's disk, and its
+next start takes the records back:
+
+```text
+  stop ──► drain ──► what is not delivered ──► file
+  next start ──► open the file and delete it ──► read it back into the inbox
+```
+
+- **A request is saved whole**, so records of it already delivered are
+  delivered again.
+- **The next start takes back the whole file**, even if that is more than its
+  memory. It then takes nothing from its senders until there is room again, so
+  a file never grows from one restart to the next.
+- **The file has the records as they arrived, unencrypted**
+  ([Security](security.md#what-a-receiver-leaves-on-disk)).
+- **The file is not synced.** It carries memory from one runtime to the next,
+  and a host that crashes loses it.
+- **A removed receiver's file is deleted** by the first deployment without it.
+  Its records are lost, counted, and logged as an error.
+- **What the operating system has is not saved:** what a connection carried
+  and the receiver had not read is lost when it stops.
+
+Once a pipeline takes a request, the receiver keeps a copy of it until it is
+delivered. Copies use only the spare memory of the sources' bank, so they never
+keep a source from taking more. Once a source borrows that memory, receivers let
+go of their oldest copies. A request with no copy is lost only if the receiver
+stops before the request is delivered, and the loss is logged as an error.
+
+A UDP receiver keeps no copies, because the network can lose a datagram too. It
+saves only what no pipeline has taken.
 
 ## Reader
 
@@ -347,8 +383,7 @@ What happens to records given up depends on who else has them:
 | smeltr's own metrics | their counts go in a later bucket, because the source kept them |
 | receiver that answers on receipt, and smeltr's own logs | they are lost, counted, and logged as an error |
 
-A record is lost only when the worker held the only copy, which a restart
-would lose too. There are two costs:
+A record is lost only when the worker held the only copy. There are two costs:
 
 - A source reads again everything it had not committed, so a destination that
   is up can get a record twice.
