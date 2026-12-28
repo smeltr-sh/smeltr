@@ -1,7 +1,7 @@
 // What a pipeline says of its own fields (`__destination.columnDescriptions`), which an opened record shows and writes.
 
 import type { PreviewResult } from './api';
-import { keySpans, pushKey } from './names';
+import { type KeySpan, keySpans, pushKey } from './names';
 import { newStep, type Step } from './pipeline';
 
 const OBJECT = '__destination.columnDescriptions';
@@ -33,16 +33,22 @@ export interface Describing {
 /** The field that a description of the record's line at `path` describes. An array's elements share their fields, which
  * its first element's lines describe. Null for a line that no description names. */
 export function describedField(path: string): string | null {
-  const field = path.replace(/\[0\](?!$)/g, '');
-  return /\[\d+\]/.test(field) ? null : keysOf(field);
+  const last = keySpans(path).length - 1;
+  const spelled = (span: KeySpan) => path.slice(span.start, span.end);
+  const field = keySpans(path).filter((span, i) => i === last || spelled(span) !== '[0]');
+  // An index is spelled bare, and a key with brackets in quotes.
+  if (field.some((span) => /^\[\d+\]$/.test(spelled(span)))) return null;
+  return field.map((span) => span.key).join('.');
 }
 
-/** The assignment that describes the field at `path` in the last eval step that does. */
+/** The assignment that describes the field at `path` in the last eval step that does. None when a later one writes the
+ * descriptions whole. */
 function assignmentOf(steps: Step[], path: string) {
   for (const step of steps.toReversed()) {
     if (step.type !== 'eval' || step.disabled) continue;
-    const at = step.assignments.findLastIndex((a) => keysOf(a.target) === `${OBJECT}.${path}`);
-    if (at >= 0) return { step, at };
+    const targets = step.assignments.map((a) => keysOf(a.target));
+    const at = targets.findLastIndex((t) => t === OBJECT || t === `${OBJECT}.${path}`);
+    if (at >= 0) return targets[at] === OBJECT ? undefined : { step, at };
   }
   return undefined;
 }
@@ -75,7 +81,7 @@ export function describeColumn(steps: Step[], path: string, text: string) {
       (s) =>
         s.type === 'eval' &&
         !s.disabled &&
-        s.assignments.some((a) => keysOf(a.target).startsWith(`${OBJECT}.`)),
+        s.assignments.some((a) => `${keysOf(a.target)}.`.startsWith(`${OBJECT}.`)),
     );
     if (step?.type === 'eval') step.assignments.push(assignment);
     else steps.push({ ...newStep('eval'), assignments: [assignment] } as Step);

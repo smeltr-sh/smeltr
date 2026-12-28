@@ -504,7 +504,7 @@ struct Compiler<'p> {
     chosen: Vec<String>,
     /// Each name a write of a `ColumnList` lists, with the step that writes it.
     listed_columns: BTreeSet<(FunctionId, ColumnList, String)>,
-    /// `Plan::column_descriptions`, so far.
+    /// Each name in `__destination.columnDescriptions` given text so far, with the step that gave it last and the text.
     column_descriptions: BTreeMap<String, (FunctionId, String)>,
 }
 
@@ -747,7 +747,15 @@ pub(crate) fn compile_steps(
         aliases: c.syms.aliases,
         warnings: c.syms.warnings,
         listed_columns: c.listed_columns,
-        column_descriptions: c.column_descriptions,
+        column_descriptions: (c.column_descriptions.into_iter())
+            // A name that a later write or `delete` took away is no longer bound, so it keeps no description.
+            .filter(|(name, (_, text))| tree.leaf(name).is_some() && !text.trim().is_empty())
+            .map(|(name, description)| {
+                // A quoted key contains a nested field's whole path, as a `ColumnList` names it.
+                let path: Vec<_> = tree::segments(name[COLUMN_DESCRIPTIONS.len()..].trim_start_matches('.')).collect();
+                (path.join("."), description)
+            })
+            .collect(),
         barriers,
         tree,
         reads_meta,
@@ -2707,22 +2715,18 @@ impl Compiler<'_> {
     /// Notes `value` as a column's description where `name`, the field written, is in `__destination.columnDescriptions`,
     /// and refuses any value but text written out in the code. `None` is a value only a row knows.
     fn note_column_description(&mut self, name: &str, value: Option<&Resolved>, id: FunctionId) {
-        let Some(column) = name.strip_prefix(COLUMN_DESCRIPTIONS) else {
+        if !name.starts_with(COLUMN_DESCRIPTIONS) {
             return;
-        };
-        // A quoted key holds a nested field's whole path, as a `ColumnList` names it.
-        let path = tree::segments(column.trim_start_matches('.'))
-            .collect::<Vec<_>>()
-            .join(".");
+        }
         match value {
             Some(Resolved::Ir(ir)) if matches!(ir.kind, IrKind::Literal(Value::Null)) => {
-                self.column_descriptions.remove(&path);
+                self.column_descriptions.remove(name);
             }
             Some(Resolved::Ir(Ir {
                 kind: IrKind::Literal(Value::Str(text)),
                 ..
-            })) if !path.is_empty() => {
-                self.column_descriptions.insert(path, (id, text.clone()));
+            })) if name != COLUMN_DESCRIPTIONS => {
+                self.column_descriptions.insert(name.to_string(), (id, text.clone()));
             }
             _ => self.err(
                 Some(id),
@@ -2768,10 +2772,6 @@ impl Compiler<'_> {
         }
         let blended = guard.is_some() || self.in_loop();
         let mut writes = self.split_objects(writes, here);
-        for (place, value) in &writes {
-            self.note_listed_columns(place.name(), Some(value), id);
-            self.note_column_description(place.name(), Some(value), id);
-        }
         // `null` over an object nulls its leaves and unclaimed fields, and the name stays the object it was, each leaf
         // at its type, so a later read of the whole object still has one.
         let nulled = !declares
@@ -2781,6 +2781,10 @@ impl Compiler<'_> {
             writes = (o.places().into_iter())
                 .map(|(p, slot)| (p.under(target), null(self.syms.type_of(slot))))
                 .collect();
+        }
+        for (place, value) in &writes {
+            self.note_listed_columns(place.name(), Some(value), id);
+            self.note_column_description(place.name(), Some(value), id);
         }
         let writes = self.staged(writes, here);
         if declares {
@@ -5301,6 +5305,26 @@ mod tests {
             (
                 r#"__destination.columnDescriptions.a = "one"; __destination.columnDescriptions.a = null;"#,
                 "",
+            ),
+            (
+                r#"__destination.columnDescriptions.a = "one"; __destination.columnDescriptions.a = " ";"#,
+                "",
+            ),
+            (
+                r#"__destination.columnDescriptions.a = "one"; __destination.columnDescriptions = null;"#,
+                "",
+            ),
+            (
+                r#"__destination.columnDescriptions = { a: "one", source: { ip: "two" } }; __destination.columnDescriptions.source = null;"#,
+                "a=one",
+            ),
+            (
+                r#"__destination.columnDescriptions = { a: "one", source: { ip: "two" } }; __destination.columnDescriptions = { a: "three" };"#,
+                "a=three",
+            ),
+            (
+                r#"__destination.columnDescriptions = { a: "one", source: { ip: "two" } }; delete(__destination.columnDescriptions.a);"#,
+                "source.ip=two",
             ),
         ] {
             assert_eq!(described(body), expected, "{body}");

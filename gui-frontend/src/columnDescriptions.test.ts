@@ -84,6 +84,18 @@ test('a description that a later step replaces cannot be changed beside its fiel
   expect(found.get('a')?.own).toBe(false);
 });
 
+test('a description that a later assignment writes over whole cannot be changed beside its field', () => {
+  const object = { target: '__destination.columnDescriptions', expr: '{ a: "new" }' };
+  const step = evalStep('one', { a: 'old' });
+  if (step.type === 'eval') step.assignments.push(object);
+  const column_descriptions = [['one', 'a', 'new']];
+  const found = describedBy([step], { ok: true, column_descriptions } as unknown as PreviewResult);
+  expect(found.get('a')?.own).toBe(false);
+  // A new description goes after the object, which would replace one before it.
+  describeColumn([step], 'b', 'of b');
+  expect(assigned([step])[0].at(-1)).toBe(`${target('b')} = "of b"`);
+});
+
 test('a description is changed where it is, and an empty one is taken away with a step left empty', () => {
   const steps = [evalStep('one', { a: 'of a', b: 'of b' }), evalStep('two', { c: 'of c' })];
   describeColumn(steps, 'a', 'changed');
@@ -106,6 +118,9 @@ test("a line's description is of its field, which an array's first element shows
     'users[1].name': null,
     'a[0].b[2].c': null,
     '["source.ip"]': 'source.ip',
+    '["metric[0]"]': 'metric[0]',
+    '["metric[1]"].max': 'metric[1].max',
+    'users[0]["[0]"]': 'users.[0]',
   };
   for (const [path, field] of Object.entries(fields)) expect(describedField(path)).toBe(field);
 });
