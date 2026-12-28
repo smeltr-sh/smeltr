@@ -124,11 +124,8 @@ struct Frame {
 struct Unclaimed<'d> {
     out: SlotId,
     closed: bool,
-    /// Its unclaimed fields before the parse, which this row's keys are laid over.
-    prior: Option<&'d Column>,
-    /// This row's keys, the prior's among them once a key lands here.
+    /// This row's keys.
     stage: Stage<'d>,
-    seeded: bool,
     builder: StrBuilder,
 }
 
@@ -194,8 +191,8 @@ fn sniffed<'t>(tag: &'t Tag<'_>) -> Tag<'t> {
     }
 }
 
-/// One batch's walk. `'d` is the batch's lifetime: a staged key or value may borrow straight from a row's bytes or
-/// from an object's prior unclaimed fields, so `collapse` must run before that borrow ends.
+/// One batch's walk. `'d` is the batch's lifetime: a staged key or value may borrow straight from a row's
+/// bytes, so `collapse` must run before that borrow ends.
 pub(crate) struct Spread<'d> {
     nodes: Vec<Node>,
     fields: Vec<(SlotId, DataType, String, TypedBuilder)>,
@@ -223,9 +220,6 @@ pub(crate) struct Spread<'d> {
     contradictions: Vec<(usize, String)>,
     /// Kept only for a preview.
     discovered: Option<Discovered>,
-    /// Whether a value its field's type does not take is a refused conversion, as a variant's is, rather than a
-    /// parse's exception.
-    converts: bool,
     /// Whether the parse's values are text. A preview reads them as `sniff_scalar` does, to suggest a type.
     sniffs: bool,
     /// What the row just scanned lost, which `parse_batch` marks.
@@ -250,16 +244,9 @@ pub(crate) struct Lost {
 }
 
 impl<'d> Spread<'d> {
-    /// `objects` take the keys `fields` does not name; each one's `under` is read from `batch`. Where `ctx` tallies
+    /// `objects` take the keys `fields` does not name. Where `ctx` tallies
     /// fields, for a preview, it also keeps what each unclaimed key held.
-    fn new(
-        rows: usize,
-        fields: &[Output],
-        objects: &[ParseObject],
-        split_dots: bool,
-        batch: &'d Batch,
-        ctx: &mut Ctx,
-    ) -> Self {
+    fn new(rows: usize, fields: &[Output], objects: &[ParseObject], split_dots: bool, ctx: &mut Ctx) -> Self {
         let mut s = Spread {
             nodes: vec![Node::default()],
             fields: Vec::with_capacity(fields.len()),
@@ -277,7 +264,6 @@ impl<'d> Spread<'d> {
             not_objects: Vec::new(),
             contradictions: Vec::new(),
             discovered: ctx.fields.is_some().then(Discovered::default),
-            converts: false,
             sniffs: false,
             lost: Lost::default(),
             schema: objects
@@ -297,13 +283,10 @@ impl<'d> Spread<'d> {
         for (i, o) in objects.iter().enumerate() {
             let n = s.node_at(&o.name);
             s.nodes[n].object = Some(i);
-            let prior = o.under.map(|u| batch.peek(u)).filter(|c| c.variant().is_ok());
             s.objects.push(Unclaimed {
                 out: o.out,
                 closed: o.closed,
-                prior,
                 stage: Stage::default(),
-                seeded: false,
                 builder: StrBuilder::new(ctx.pool, VarType::Variant, rows),
             });
         }
@@ -590,9 +573,8 @@ impl<'d> Spread<'d> {
         };
         let home = f.home.expect("a copied value has an object");
         let mut hit = self.stamp();
-        self.seed(home);
         let path = stage_path(&self.keys, f.home_depth);
-        hit |= self.objects[home].stage.insert(&path, Bytes::Arena(range), &self.arena);
+        hit |= self.objects[home].stage.insert(&path, range, &self.arena);
         if hit {
             self.contradicted();
         }
@@ -637,18 +619,6 @@ impl<'d> Spread<'d> {
             .map(|(k, c)| (k.clone(), self.type_at(*c)))
             .collect();
         DataType::Struct(fields, node.object.is_some_and(|o| !self.objects[o].closed))
-    }
-
-    /// The type of the object a source's row is spread into: the first that holds more than one name.
-    fn top_type(&self) -> DataType {
-        let mut n = 0;
-        while let Some(&(_, c)) = self.nodes[n].children.iter().next()
-            && self.nodes[n].children.len() == 1
-            && self.nodes[n].object.is_none()
-        {
-            n = c;
-        }
-        self.type_at(n)
     }
 
     /// Walk `entries`, a variant object's, as the row's keys, each made a key of the walk by `key`. Under split dots
@@ -733,50 +703,23 @@ impl<'d> Spread<'d> {
     }
 
     /// Whether the unclaimed fields of `home` hold a value at the walk's key.
-    fn holds(&mut self, home: usize, home_depth: usize) -> bool {
-        self.seed(home);
+    fn holds(&self, home: usize, home_depth: usize) -> bool {
         let path = stage_path(&self.keys, home_depth);
         self.objects[home].stage.holds(&path, &self.arena)
-    }
-
-    /// Lay the prior unclaimed fields of `home`, on this row, beneath the keys the row lays there.
-    fn seed(&mut self, home: usize) {
-        let o = &mut self.objects[home];
-        if o.seeded {
-            return;
-        }
-        o.seeded = true;
-        if let Some(prior) = o.prior
-            && let Ok(v) = prior.variant()
-            && v.validity.is_valid(self.row)
-            && let Value::Object(entries) = variant::read(v.get(self.row))
-        {
-            for (k, b) in entries {
-                o.stage.push(Cow::Borrowed(k), false, Held::Bytes(Bytes::Ref(b)));
-            }
-        }
     }
 
     /// Write the row's unclaimed fields, one object per row, and clear them for the next.
     fn flush(&mut self, pool: &mut BufferPool) {
         for o in &mut self.objects {
-            if o.seeded && o.stage.keys.len() > 0 {
-                self.out.clear();
-                if o.stage.write(&self.arena, &mut self.out) > 0 {
-                    // SAFETY: every string and key a stage holds was written from a `&str`, or from an `Encoded`.
-                    let written = unsafe { Encoded::unchecked(&self.out) };
-                    o.builder.push_encoded(pool, written);
-                } else {
-                    o.builder.push_null();
-                }
+            self.out.clear();
+            if o.stage.write(&self.arena, &mut self.out) > 0 {
+                // SAFETY: every string and key a stage holds was written from a `&str`, or from an `Encoded`.
+                let written = unsafe { Encoded::unchecked(&self.out) };
+                o.builder.push_encoded(pool, written);
             } else {
-                match o.prior.and_then(|p| p.variant().ok()) {
-                    Some(v) if v.validity.is_valid(self.row) => o.builder.push_encoded(pool, v.get(self.row)),
-                    _ => o.builder.push_null(),
-                }
+                o.builder.push_null();
             }
             o.stage.clear();
-            o.seeded = false;
         }
         self.arena.clear();
     }
@@ -798,19 +741,13 @@ impl<'d> Spread<'d> {
         }
         for (row, n, key, value) in std::mem::take(&mut self.not_objects) {
             let field = self.objects[self.nodes[n].object.expect("an object's node")].out;
-            let kind = match self.converts {
-                true => ExceptionKind::CoercionRefused { to: self.type_at(n) },
-                false => ExceptionKind::UnparsableField { to: self.type_at(n) },
-            };
+            let kind = ExceptionKind::UnparsableField { to: self.type_at(n) };
             ctx.raise_at(row, field, kind).read = vec![Read::new(Some((input, key)), value)];
         }
         if let Some(root) = self.nodes[0].object {
             let field = self.objects[root].out;
             for (row, key, value, to) in std::mem::take(&mut self.misfits) {
-                let kind = match self.converts {
-                    true => ExceptionKind::CoercionRefused { to },
-                    false => ExceptionKind::UnparsableField { to },
-                };
+                let kind = ExceptionKind::UnparsableField { to };
                 ctx.raise_at(row, field, kind).read = vec![Read::new(Some((input, key)), Some(value))];
             }
         }
@@ -824,10 +761,7 @@ impl<'d> Spread<'d> {
             let (col, failed) = stage.finish(rows, ctx.pool);
             let n = failed.len() as u32;
             for (row, value) in failed {
-                let kind = match self.converts {
-                    true => ExceptionKind::CoercionRefused { to: pinned.clone() },
-                    false => ExceptionKind::UnparsableField { to: pinned.clone() },
-                };
+                let kind = ExceptionKind::UnparsableField { to: pinned.clone() };
                 ctx.raise_at(row, slot, kind).read = vec![Read::new(Some((input, name.clone())), value)];
             }
             if let Some(tally) = ctx.fields.as_deref_mut() {
@@ -886,9 +820,6 @@ pub(crate) trait Scanner {
     const NAME: &'static str;
     /// What a row's scan reuses from the last row's, borrowing the row's bytes.
     type Scratch<'d>: Default;
-    /// Whether a value its field's type does not take is a refused conversion, as a variant's is, rather than a
-    /// parse's exception.
-    const CONVERTS: bool = false;
     /// Whether the scanner's values are text, each a guess at what it holds, as a key-value pair's is.
     const SNIFFS: bool = false;
 
@@ -924,8 +855,7 @@ pub(crate) fn parse_batch<S: Scanner>(
     // A scanner reads rows, and a `__source` field every record shares is one value.
     batch.get_mut(input_slot).expand(ctx.pool);
     let collapsed = {
-        let mut spread = Spread::new(rows, outputs, objects, scanner.split_dots(), batch, ctx);
-        spread.converts = S::CONVERTS;
+        let mut spread = Spread::new(rows, outputs, objects, scanner.split_dots(), ctx);
         spread.sniffs = S::SNIFFS;
         spread.read = taken.iter().filter(|&&l| l).count();
         let input = batch.peek(input_slot);
@@ -933,10 +863,7 @@ pub(crate) fn parse_batch<S: Scanner>(
         let start = ctx.errors.len();
         for row in (0..rows).filter(|&r| taken[r]) {
             if scanner.scan(input, row, &mut scratch, &mut spread, ctx.pool) == Some(false) {
-                let kind = match S::CONVERTS {
-                    true => ExceptionKind::CoercionRefused { to: spread.top_type() },
-                    false => ExceptionKind::Unparsable,
-                };
+                let kind = ExceptionKind::Unparsable;
                 // The record is spelled only where it did not parse: a repair names its source alone.
                 let a = ctx.raise_at(row, input_slot, kind);
                 (a.call, a.read) = (S::NAME, vec![Read::of(Some(input_slot), input, row)]);
@@ -956,43 +883,6 @@ pub(crate) fn parse_batch<S: Scanner>(
     };
     for (slot, col) in collapsed {
         batch.put(slot, col, ctx.pool);
-    }
-}
-
-/// A parse of `ParserKind::Variant`: each row's variant laid into the outputs and the unclaimed fields as a parse lays
-/// its keys. A value that does not fit the type its name declares is a refused conversion, and so is a row that holds
-/// a value that is not an object. A null row lays nothing.
-pub(crate) struct Variant;
-
-impl Scanner for Variant {
-    const NAME: &'static str = "";
-    type Scratch<'d> = ();
-    const CONVERTS: bool = true;
-
-    fn scan<'d>(
-        &self,
-        input: &'d Column,
-        row: usize,
-        _: &mut (),
-        spread: &mut Spread<'d>,
-        pool: &mut BufferPool,
-    ) -> Option<bool> {
-        let v = input.variant().ok()?;
-        match v.validity.is_valid(row).then(|| variant::read(v.get(row)))? {
-            Value::Object(entries) => {
-                spread.row(row, pool);
-                spread.walk(entries, Cow::Borrowed, pool);
-                Some(true)
-            }
-            // Text where the declared object takes it is that object's `#text` (`typed::takes_text`).
-            Value::Str(_) if spread.takes_text() => {
-                spread.row(row, pool);
-                spread.walk_key(Cow::Borrowed(typed::TEXT), v.get(row), Cow::Borrowed, pool);
-                Some(true)
-            }
-            Value::Null => None,
-            _ => Some(false),
-        }
     }
 }
 
@@ -1018,62 +908,27 @@ fn stage_path<'k, 'd>(keys: &'k [Cow<'d, str>], home_depth: usize) -> Cow<'k, [C
     Cow::Owned(path)
 }
 
-/// A staged value's encoding: in the row's arena, or in an object's prior unclaimed fields.
-#[derive(Clone)]
-enum Bytes<'d> {
-    Arena(Range<usize>),
-    Ref(Encoded<'d>),
-}
-
-impl<'d> Bytes<'d> {
-    fn get<'a>(&'a self, arena: &'a [u8]) -> &'a [u8] {
-        match self {
-            Bytes::Arena(r) => &arena[r.clone()],
-            Bytes::Ref(v) => v.bytes(),
-        }
-    }
-
-    /// The value, to read. Bytes in the arena are a source's to write, so they are checked here.
-    fn read<'a>(&'a self, arena: &'a [u8]) -> Encoded<'a> {
-        match self {
-            Bytes::Arena(r) => Encoded::check(&arena[r.clone()]),
-            Bytes::Ref(v) => *v,
-        }
-    }
-}
-
 enum Held<'d> {
-    Bytes(Bytes<'d>),
+    /// A value, encoded there in the row's arena.
+    Value(Range<usize>),
     Object(Stage<'d>),
 }
 
-/// One row's keys of an object, laid at their names, in time linear in their number. A key is `fresh` where this row
-/// laid it, not the prior; a key written again leaves a hole where it was and lands at the end.
+/// One row's keys of an object, laid at their names, in time linear in their number. A key written again leaves a hole
+/// where it was and lands at the end.
 #[derive(Default)]
 struct Stage<'d> {
-    keys: Keys<Cow<'d, str>, (bool, Held<'d>)>,
+    keys: Keys<Cow<'d, str>, Held<'d>>,
 }
 
 impl<'d> Stage<'d> {
-    /// The object `b` holds, as a level to lay more into; nothing where it holds no object.
-    fn of(b: &Bytes<'d>, fresh: bool, arena: &[u8]) -> Stage<'d> {
+    /// The object at `range` of the arena, as a level to lay more into; nothing where it holds no object.
+    fn of(range: &Range<usize>, arena: &[u8]) -> Stage<'d> {
         let mut stage = Stage::default();
-        match b {
-            Bytes::Ref(r) => {
-                if let Value::Object(entries) = variant::read(*r) {
-                    for (k, v) in entries {
-                        stage.push(Cow::Borrowed(k), fresh, Held::Bytes(Bytes::Ref(v)));
-                    }
-                }
-            }
-            Bytes::Arena(range) => {
-                if let Value::Object(entries) = variant::read(Encoded::check(&arena[range.clone()])) {
-                    for (k, v) in entries {
-                        let at = v.bytes().as_ptr() as usize - arena.as_ptr() as usize;
-                        let held = Held::Bytes(Bytes::Arena(at..at + v.bytes().len()));
-                        stage.push(Cow::Owned(k.to_string()), fresh, held);
-                    }
-                }
+        if let Value::Object(entries) = variant::read(Encoded::check(&arena[range.clone()])) {
+            for (k, v) in entries {
+                let at = v.bytes().as_ptr() as usize - arena.as_ptr() as usize;
+                stage.push(Cow::Owned(k.to_string()), Held::Value(at..at + v.bytes().len()));
             }
         }
         stage
@@ -1085,31 +940,29 @@ impl<'d> Stage<'d> {
 
     /// Lay `value` at `path`: inside the object at its first key, made where nothing is there, replacing what is at the
     /// rest. Whether that contradicts what this row laid there: a value at a name this row set, or under a value.
-    fn insert(&mut self, path: &[Cow<'d, str>], value: Bytes<'d>, arena: &[u8]) -> bool {
+    fn insert(&mut self, path: &[Cow<'d, str>], value: Range<usize>, arena: &[u8]) -> bool {
         let (key, rest) = path.split_first().expect("a key");
         let at = self.keys.find(key);
         if rest.is_empty() {
-            let hit = at.is_some_and(|i| self.keys.at(i).is_some_and(|(_, (fresh, _))| *fresh));
             if let Some(i) = at {
                 self.keys.take(i);
             }
-            self.push(key.clone(), true, Held::Bytes(value));
-            return hit;
+            self.push(key.clone(), Held::Value(value));
+            return at.is_some();
         }
         let (i, hit) = match at {
-            None => (self.push(key.clone(), true, Held::Object(Stage::default())), false),
+            None => (self.push(key.clone(), Held::Object(Stage::default())), false),
             Some(i) => {
-                let (_, (fresh, held)) = self.keys.at_mut(i).expect("a found key is held");
+                let (_, held) = self.keys.at_mut(i).expect("a found key is held");
                 let mut hit = false;
-                if let Held::Bytes(b) = held {
-                    hit = *fresh && !variant::is_object(b.read(arena));
-                    *held = Held::Object(Stage::of(b, *fresh, arena));
+                if let Held::Value(range) = held {
+                    hit = !variant::is_object(Encoded::check(&arena[range.clone()]));
+                    *held = Held::Object(Stage::of(range, arena));
                 }
-                *fresh = true;
                 (i, hit)
             }
         };
-        let Some((_, (_, Held::Object(inner)))) = self.keys.at_mut(i) else {
+        let Some((_, Held::Object(inner))) = self.keys.at_mut(i) else {
             unreachable!("made an object above")
         };
         inner.insert(rest, value, arena) | hit
@@ -1118,14 +971,14 @@ impl<'d> Stage<'d> {
     /// Whether a value sits at `path`.
     fn holds(&self, path: &[Cow<'d, str>], arena: &[u8]) -> bool {
         let (key, rest) = path.split_first().expect("a key");
-        let Some((_, (_, held))) = self.keys.find(key).and_then(|i| self.keys.at(i)) else {
+        let Some((_, held)) = self.keys.find(key).and_then(|i| self.keys.at(i)) else {
             return false;
         };
         match held {
             _ if rest.is_empty() => true,
             Held::Object(inner) => inner.holds(rest, arena),
-            Held::Bytes(b) => {
-                let mut b = b.read(arena);
+            Held::Value(range) => {
+                let mut b = Encoded::check(&arena[range.clone()]);
                 for k in rest {
                     match variant::member(b, k) {
                         Some(m) => b = m,
@@ -1141,12 +994,12 @@ impl<'d> Stage<'d> {
     fn write(&self, arena: &[u8], out: &mut Vec<u8>) -> usize {
         let open = variant::begin_object(out);
         let mut count = 0;
-        for (key, (_, held)) in self.keys.iter() {
+        for (key, held) in self.keys.iter() {
             let mark = out.len();
             variant::put_key(out, key);
             match held {
-                Held::Bytes(b) => {
-                    out.extend_from_slice(b.get(arena));
+                Held::Value(range) => {
+                    out.extend_from_slice(&arena[range.clone()]);
                     count += 1;
                 }
                 Held::Object(inner) if inner.write(arena, out) > 0 => count += 1,
@@ -1157,9 +1010,9 @@ impl<'d> Stage<'d> {
         count
     }
 
-    fn push(&mut self, key: Cow<'d, str>, fresh: bool, held: Held<'d>) -> usize {
+    fn push(&mut self, key: Cow<'d, str>, held: Held<'d>) -> usize {
         check();
-        self.keys.push(key, (fresh, held))
+        self.keys.push(key, held)
     }
 }
 

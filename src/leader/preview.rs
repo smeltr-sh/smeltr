@@ -2320,6 +2320,14 @@ mod tests {
                 "Object.assign($, kv(_raw));",
                 ["time=42 user.name=7 other=5", "time=soon"],
             ),
+            (
+                "$ = json(_raw);",
+                [r#"{"time":"42","user":{"name":7},"other":"5"}"#, r#"{"time":"soon"}"#],
+            ),
+            (
+                "if (length(_raw) > 1) { $ = json(_raw); }",
+                [r#"{"time":"42","user":{"name":7},"other":"5"}"#, r#"{"time":"soon"}"#],
+            ),
         ] {
             let step = format!(r#"{{"id":"s","type":"code","body":{}}}"#, serde_json::json!(body));
             let config = producing(r#"["login"]"#).replace(r#"{"id":"s","type":"code","body":"x = 1;"}"#, &step);
@@ -2360,6 +2368,17 @@ mod tests {
             assert_eq!(first("other"), serde_json::json!("5"), "{body}: no schema types it");
             assert!(cell(&sample, 1, "time").is_null(), "{body}");
         }
+    }
+
+    /// A parse that replaces the record is credited with the keys it found, and not with a field a later step writes.
+    #[test]
+    fn a_parse_that_replaces_the_record_is_not_credited_with_later_fields() {
+        let steps = r#"{"id":"a","type":"code","body":"$ = json(_raw);"},
+            {"id":"b","type":"code","body":"x = 1;"}"#;
+        let rows = attributed(steps, &[r#"{"k":2}"#]).rows;
+        let by = rows[0].steps.as_ref().expect("steps changed the row");
+        assert_eq!(by["k"], ["a"]);
+        assert_eq!(by["x"], ["b"]);
     }
 
     /// A sample of a captured sample's output says how the output was made, in place of how its input was captured:
@@ -2491,6 +2510,57 @@ mod tests {
             })
         );
         assert_eq!(row["event"], serde_json::json!({"category": "network"}));
+    }
+
+    /// A key of the data replaces a source's column of its name, converted to the column's type. One that does not
+    /// convert keeps the column's value and raises an exception. The parse counts as declared only what its step
+    /// declares, including a field that no record had.
+    #[test]
+    fn a_parse_over_a_sources_columns_replaces_them_and_counts_what_its_step_declares() {
+        let docs = [r#"{"id": 7}"#, r#"{"id": "a-17"}"#, r#"{"q": 1}"#];
+        let captured = crate::heartbeat::CaptureBatch {
+            columns: [("id", "i64"), ("doc", "str"), (r#"["k8s.namespace"]"#, "str")]
+                .map(|(name, ty)| crate::heartbeat::CaptureColumn {
+                    name: name.into(),
+                    ty: ty.into(),
+                })
+                .to_vec(),
+            rows: docs
+                .map(|doc| crate::heartbeat::CapturedRow {
+                    values: vec![1.into(), doc.into(), "web".into()],
+                    ..Default::default()
+                })
+                .to_vec(),
+        };
+        let config = r#"{"version":1,"pipelines":[{"id":"p","name":"P","steps":[
+            {"id":"j","type":"parser","input":"doc","kind":{"type":"json"},
+             "declared":[{"name":"missing","type":"str"}]}]}]}"#;
+        let previewed = run_preview(
+            PreviewRequest {
+                config: config.into(),
+                pipeline: Some("p".into()),
+                sample: None,
+                show_internal: false,
+                filter: None,
+                attribution: false,
+                stops_early: false,
+                as_sample: None,
+                dictionary: false,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &captured,
+        );
+        let read: Vec<_> = (previewed.body.rows.iter())
+            .map(|r| (r.json.as_ref().unwrap()["id"].clone(), r.exceptions.len()))
+            .collect();
+        assert_eq!(read, [(7.into(), 0), (1.into(), 1), (1.into(), 0)]);
+        let declared: Vec<_> = (previewed.body.parsers[0].fields.iter())
+            .filter(|f| f.declared)
+            .map(|f| (f.name.as_str(), f.present, f.rows))
+            .collect();
+        assert_eq!(declared, [("missing", 0, 3)]);
     }
 
     fn after(text: &str, at: DotAt) -> Completions {

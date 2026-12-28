@@ -22,7 +22,7 @@
     },
     {
       "form": "Object.assign(o, e);",
-      "rule": "Writes each field of the object `e` into the object `o`, converting each value to the type of its field in `o`. `Object.assign($, e)` writes into the record."
+      "rule": "Merges the object `e` into the object `o`, nested objects included. Null fields in `e` are skipped. `Object.assign($, e)` writes into the record."
     },
     {
       "form": "if (c) { … } else { … }",

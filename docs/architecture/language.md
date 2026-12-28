@@ -299,9 +299,8 @@ grok(text, ["%{INT:status}"], {patterns: {NAME: "regex"}, formats: {ts: "%d/%m/%
 lookup("geo", ip, {match: "cidr", column: "net", first: true, fields: {city: "city_name", cc: ["country", "?"]}})
 ```
 
-`Object.assign($, f(…))` writes into the record: on each record, every key it
-finds replaces what was under that name, whoever wrote it, and a key it does
-not find leaves the prior value. Last write wins. `$ = f(…)` replaces the
+`Object.assign($, f(…))` merges into the record, as it merges any object
+([below](#a-name-is-a-leaf-or-an-object)). `$ = f(…)` replaces the
 record with what the parse gives. Each bound field is a declared field
 of the parse, converted to its type, and a key no field claims goes to the
 unclaimed fields. `x = f(…)` makes `x` the object the parse gives, and binds a
@@ -320,8 +319,7 @@ its keys only on the record, so it converts each key the schemas type as it
 lays it into the unclaimed fields: a value that does not convert becomes null
 and raises an exception on its record. A key no schema types keeps what it
 arrived as. Every such key stays a variant to the steps after the parse, so a
-step that reads one by name declares it. A `json`, `kv`, `cef` or `xml` parse
-lays keys no guard reaches, so it runs outside every `if` and loop.
+step that reads one by name declares it.
 
 `grok`'s built-in patterns include whole lines, a syslog line or a web access
 log line, and each of those names its own fields as the Elastic Common Schema
@@ -530,10 +528,11 @@ switch (c) { case "a": x = 1; break; default: x = 0; }
   local hides among them; the locals stay. It is refused inside an `if`, a
   loop and a `try`.
 - `$ = e` replaces the record's fields and unclaimed fields; the engine's
-  `__` fields and the locals stay, and `_raw` goes unless `e` carries it.
-  Inside an `if`, a loop or a `try` it does so on the records it runs on, and, as
-  with `Object.assign($, a)`, an `e` that may hold keys nothing names is a
-  compile error there.
+  `__` fields stay unless `e` names them, the locals stay, and `_raw` goes
+  unless `e` carries it.
+  Inside an `if`, a loop or a `try` it does so on the records it runs on. In a
+  `try`, a record whose parse fails keeps what it had. In a loop, a field that
+  has a type keeps it.
 - A `try` stops where an exception happens: the record leaves the body, and every
   block and loop inside it, for the nearest `try` with a `catch`. A write
   whose value fails does not happen: the name keeps what it held. The `catch`
@@ -581,36 +580,48 @@ or an object a leaf, is a compile error.
 
 An object literal is an object, its entries applied in order, bound to a name
 or held as a value alike, and `o.key = 5` rebinds one of its leaves. A key the
-literal names twice, itself or through a spread of a literal, is a compile
-error. A write under an object keeps the rest of it: `a.b.c = v` keeps what
-else `a.b` holds. Where `a.b` is still a key of `a`'s unclaimed fields, the
-write makes `a.b` an object whose unclaimed fields are that key's other keys;
-on a record where the key holds no object, the write replaces it. Under a guard
-it does so only on the records the guard takes: a record the guard leaves keeps the
-key's value, object or not. A write under a variant or a scalar is a compile
-error: convert the variant to an object first, `q: {...} = q`. A name that holds `null` gives way to the
-object.
+literal names twice is a compile error. A write under an object keeps the rest
+of it: `a.b.c = v` keeps the rest of `a.b`. Where `a.b` is still a key of `a`'s
+unclaimed fields, the write makes `a.b` an object whose unclaimed fields are
+that key's other keys; on a record where the key holds no object, the write
+replaces it. Under a guard it does so only on the records the guard takes: a
+record the guard leaves keeps the key's value, object or not. A write under a
+variant or a scalar is a compile error: convert the variant to an object first,
+`q: {...} = q`. A name that holds `null` gives way to the object.
 
-A spread `...p` lays `p` over what is before it: each leaf over the leaf of
-its name where it holds a value, each object over the object of its name, and
-its unclaimed fields over the unclaimed fields there, a key at a time. A
-variant lays down the keys its value has on each record. A spread takes an object
-or a variant, by name or as a literal; a spread of a scalar is a compile
-error. A variant that is no object on a record lays down nothing there.
-`Object.assign(p, a)` is `p = {...p, ...a} as T`, `T` the type `p` holds, so a
-closed `p` keeps only its fields; each source merges in turn, and a parse,
-`Object.assign(v, grok(s, […]))`, is parsed first and merged as an object.
-Inside an `if` or a loop, `Object.assign($, a)` writes each key `a` is known to
-hold, as `key = a.key` would, so the records it skips keep theirs; an `a` that may
-hold other keys is a compile error there.
+`Object.assign(p, a)` writes each key of `a` that is not null into `p`, as
+`p.key = value` would. Where both hold an object under a key, it does the same
+with that object's keys. `{...p, ...a}` makes a new object by the same rule.
+
+- An undeclared key takes the type of the value written to it. A record where
+  that value is null keeps the key's own value, converted to that type.
+- A value that does not fit its field's type is a compile error. So is a scalar
+  or an array written over an object, or an object written over a scalar or an
+  array. `n: i64 = …` gives `n` a new type.
+- A variant, such as what `json` returns, writes the keys its value has on each
+  record, each converted to its field's type. A key that does not convert raises
+  an exception, and the field keeps its value. A value that is no object, where
+  `p` has an object, does the same. An object that is open or has a `#text`
+  field takes text as its `#text` instead. In a merged literal, such as
+  `{user: v.user}` or `{...p, ...v}`, a value that is no object, where `p` has
+  an object, writes nothing and raises no exception.
+- A spread of anything but an object or a variant is a compile error.
+
+A key written in a literal, `{...p, k: v}`, replaces whatever `p` has under `k`,
+even when `v` is null.
+
+`a` may also be a parse, and several sources merge in turn. A closed `p` keeps
+only its fields. `Object.assign($, {__destination: {…}})` merges into
+`__destination`. Inside an `if`, a loop or a `try`, `Object.assign` merges on
+the records it runs on, and the others keep what they had.
+
 `y = o` gives `y` the fields and
 unclaimed fields of `o`. A whole read of an object is the value its fields and
 unclaimed fields make, and the encoder nests them the same way.
 
 A `struct` is a value whose shape the compiler knows: a whole read of an
 object, an object literal, an element of an array whose element type is
-declared. A field a spread lays over another meets it as a ternary's branches
-do. A path read under it has the leaf's type. A `variant` is a value whose
+declared. A path read under it has the leaf's type. A `variant` is a value whose
 shape only the record knows: a blend or a member of a variant. It holds a value
 of any type, a `datetime`, a `duration` and `bytes` among them, and a value of
 any other type widens to a variant wherever a variant goes: in a name, a

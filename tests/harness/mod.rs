@@ -370,7 +370,7 @@ pub fn payloads(payload: &plan::config::Payload, documents: &[&str]) -> Vec<Resu
 /// payload, or no value and why it has none. Unlike [`encoded`]'s record, it keeps no `_raw` the document lacks.
 pub fn written(payload: &plan::config::Payload, document: &str) -> io::OwnedRecord {
     thread_local! {
-        static DOCUMENT: Plan = compile_ok(vec![code(0, "let d = json(_raw); _raw = null; Object.assign($, d);")]);
+        static DOCUMENT: Plan = compile_ok(vec![code(0, "$ = json(_raw);")]);
     }
     DOCUMENT.with(|plan| {
         let mut env = Env::new();

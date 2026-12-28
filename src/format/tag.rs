@@ -553,9 +553,9 @@ fn suggested(c: TagCounts, elements: Option<&Suggestion>) -> DataType {
     }
 }
 
-/// Each of `writes` laid over `fields` in turn: its key goes from where it was, and a value lands at the end, where
-/// nothing takes the key away. The same as one write at a time, in time linear in their number.
-pub(crate) fn write_each<'d>(fields: &mut Vec<(Cow<'d, str>, Tag<'d>)>, writes: Vec<(Cow<'d, str>, Option<Tag<'d>>)>) {
+/// The fields that `writes` make, as if applied one at a time. A written key leaves where it was, and its new value
+/// lands at the end. A write with no value takes the key away.
+pub(crate) fn write_each<'d>(writes: Vec<(Cow<'d, str>, Option<Tag<'d>>)>) -> Vec<(Cow<'d, str>, Tag<'d>)> {
     let mut last = Keys::default();
     for (key, value) in writes {
         if let Some(i) = last.find(&key) {
@@ -563,8 +563,22 @@ pub(crate) fn write_each<'d>(fields: &mut Vec<(Cow<'d, str>, Tag<'d>)>, writes: 
         }
         last.push(key, value);
     }
-    fields.retain(|(k, _)| last.find(k).is_none());
-    fields.extend(last.into_iter().filter_map(|(k, v)| Some((k, v?))));
+    last.into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
+}
+
+/// `over` laid over `fields`: an object over the object of its name, a key at a time, and any other value in place of
+/// what is there.
+pub(crate) fn lay<'d>(fields: &mut Vec<(Cow<'d, str>, Tag<'d>)>, over: Vec<(Cow<'d, str>, Tag<'d>)>) {
+    let mut laid: Keys<_, _> = std::mem::take(fields).into_iter().collect();
+    for (key, value) in over {
+        let beneath = laid.find(&key).and_then(|i| laid.at_mut(i));
+        match (beneath, value) {
+            (Some((_, Tag::Object(beneath))), Tag::Object(over)) => lay(beneath, over),
+            (Some((_, beneath)), value) => *beneath = value,
+            (None, value) => _ = laid.push(key, value),
+        }
+    }
+    fields.extend(laid);
 }
 
 #[cfg(test)]
@@ -573,6 +587,35 @@ mod tests {
 
     fn object_tag<'d>(fields: Vec<(&'d str, Tag<'d>)>) -> Tag<'d> {
         Tag::Object(fields.into_iter().map(|(k, v)| (Cow::Borrowed(k), v)).collect())
+    }
+
+    /// An object merges into the object of its name at any depth. Any other pair is replaced, and a new key is added.
+    #[test]
+    fn an_object_laid_over_an_object_keeps_the_keys_it_lacks() {
+        let one = |k, v| object_tag(vec![(k, v)]);
+        let Tag::Object(mut fields) = object_tag(vec![
+            ("o", one("in", one("a", Tag::I64(1)))),
+            ("n", Tag::I64(2)),
+            ("was", one("x", Tag::I64(3))),
+        ]) else {
+            unreachable!("an object")
+        };
+        let Tag::Object(over) = object_tag(vec![
+            ("o", one("in", one("b", Tag::I64(4)))),
+            ("n", one("y", Tag::I64(5))),
+            ("was", Tag::I64(6)),
+            ("new", Tag::I64(7)),
+        ]) else {
+            unreachable!("an object")
+        };
+        lay(&mut fields, over);
+        let want = object_tag(vec![
+            ("o", one("in", object_tag(vec![("a", Tag::I64(1)), ("b", Tag::I64(4))]))),
+            ("n", one("y", Tag::I64(5))),
+            ("was", Tag::I64(6)),
+            ("new", Tag::I64(7)),
+        ]);
+        assert_eq!(Tag::Object(fields), want);
     }
 
     #[test]

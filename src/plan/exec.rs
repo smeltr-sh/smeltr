@@ -150,9 +150,6 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
                         let xml = xml_scan::Xml(*split_dots);
                         spread::parse_batch(xml, input, outputs, objects, &taken, batch, ctx)
                     }
-                    ParserKind::Variant => {
-                        spread::parse_batch(spread::Variant, input, outputs, objects, &taken, batch, ctx)
-                    }
                     ParserKind::Grok(config) => {
                         let matcher = matcher.as_deref().expect("a grok parse has its matcher");
                         let grok = grok_parse::Grok::new(matcher, config.split_dots, outputs, batch.peek(input));
@@ -442,8 +439,7 @@ fn retract_masked(instr: &Instr, start: usize, batch: &Batch, ctx: &mut Ctx) {
 
 /// The slots `instr` writes where its guard takes no row of `batch`: an `Eval` lifted ahead of the
 /// guarded expression that reads it (`Instr::guard`), or a call under a guard. What either writes is read only on the
-/// rows its guard takes, by a blend that keeps the prior elsewhere, so it is not computed. A parse that merges into
-/// an object's unclaimed fields is the exception and runs. `None` where it runs.
+/// rows its guard takes, by a blend that keeps the prior elsewhere, so it is not computed. `None` where it runs.
 fn skipped(instr: &Instr, batch: &Batch) -> Option<Vec<SlotId>> {
     let (guard, written) = match &instr.op {
         Op::Eval { .. } => (instr.guard?, vec![instr.out]),
@@ -455,11 +451,6 @@ fn skipped(instr: &Instr, batch: &Batch) -> Option<Vec<SlotId>> {
         } => {
             let mut written: Vec<SlotId> = outputs.iter().map(|o| o.slot).collect();
             if let Call::Parse { objects, .. } = call {
-                // A merge's unclaimed fields are the object's on every row, unblended: the kernel carries the prior
-                // through a row the guard skips, so it runs.
-                if objects.iter().any(|o| o.under.is_some()) {
-                    return None;
-                }
                 written.extend(objects.iter().map(|o| o.out));
             }
             (*guard, written)
