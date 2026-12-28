@@ -290,7 +290,16 @@ fn a_missing_lookup_file_is_a_compile_error() {
         )],
         &[("codes", csv("/does/not/exist/smeltr-lookup.csv"))],
     );
-    assert!(!errs.is_empty());
+    assert!(errs[0].message.contains("lookup: "), "{errs:?}");
+
+    let errs = compile_err_with(
+        vec![code(
+            0,
+            r#"Object.assign($, lookup("geo", "10.1.5.5", {match: "cidr", fields: {out: "city"}}));"#,
+        )],
+        &[("geo", mmdb("/does/not/exist/smeltr-lookup.mmdb"))],
+    );
+    assert!(errs[0].message.contains("lookup: "), "{errs:?}");
 }
 
 #[test]
