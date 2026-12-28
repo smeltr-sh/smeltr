@@ -293,39 +293,26 @@ export function parseInputFor(record: Record<string, unknown> | undefined): stri
 /** A new step of the given type, pre-filled with a runnable default.
  * `parseInput` is the field a parse step reads (`parseInputFor`). */
 export function newStep(type: StepType, parseInput = '_raw'): Step {
+  const common = (prefix: string) => ({ id: nextId(prefix), filter: '', disabled: false });
   switch (type) {
     case 'if':
       return { type, id: nextId('if'), condition: 'true', then: [], else: [] };
     case 'comment':
       return { type, id: nextId('comment'), text: '' };
     case 'eval':
-      return {
-        type,
-        id: nextId('eval'),
-        filter: '',
-        disabled: false,
-        assignments: [{ target: '', expr: '' }],
-      };
+      return { type, ...common('eval'), assignments: [{ target: '', expr: '' }] };
     case 'code':
-      return { type, id: nextId('code'), filter: '', disabled: false, body: '' };
+      return { type, ...common('code'), body: '' };
     case 'drop':
-      return { type, id: nextId('drop'), filter: '', disabled: false, condition: 'false' };
+      return { type, ...common('drop'), condition: 'false' };
     case 'rename':
-      return {
-        type,
-        id: nextId('rename'),
-        filter: '',
-        disabled: false,
-        pairs: [{ from: '', to: '' }],
-      };
+      return { type, ...common('rename'), pairs: [{ from: '', to: '' }] };
     case 'remove':
-      return { type, id: nextId('remove'), filter: '', disabled: false, fields: [] };
+      return { type, ...common('remove'), fields: [] };
     case 'parser':
       return {
         type,
-        id: nextId('parse'),
-        filter: '',
-        disabled: false,
+        ...common('parse'),
         input: parseInput,
         into: '$',
         kind: { type: 'json' },
@@ -334,9 +321,7 @@ export function newStep(type: StepType, parseInput = '_raw'): Step {
     case 'lookup':
       return {
         type,
-        id: nextId('lookup'),
-        filter: '',
-        disabled: false,
+        ...common('lookup'),
         input: '',
         table: '',
         matchKind: 'exact',
@@ -348,14 +333,12 @@ export function newStep(type: StepType, parseInput = '_raw'): Step {
     case 'unroll':
       return {
         type,
-        id: nextId('unroll'),
-        filter: '',
-        disabled: false,
+        ...common('unroll'),
         field: '',
         keepParentFields: false,
       };
     case 'call':
-      return { type, id: nextId('call'), filter: '', disabled: false, pipeline: '' };
+      return { type, ...common('call'), pipeline: '' };
   }
 }
 
@@ -954,8 +937,8 @@ function dtoToParserFormat(o: Record<string, unknown>, where: string): ParserKin
 function dtoToStep(dto: unknown, where: string): Step {
   const o = rec(dto, where);
   const t = o.type;
-  const common = (id: string) => ({
-    id,
+  const common = () => ({
+    id: str(o, 'id', where),
     filter: optStr(o, 'filter'),
     disabled: bool(o, 'disabled'),
   });
@@ -971,53 +954,42 @@ function dtoToStep(dto: unknown, where: string): Step {
       };
     case 'comment':
       return { type: 'comment', id: str(o, 'id', where), text: optStr(o, 'text') };
-    case 'eval': {
-      const id = str(o, 'id', where);
+    case 'eval':
       return {
         type: 'eval',
-        ...common(id),
+        ...common(),
         assignments: arr(o, 'assignments', where).map((a) => {
           const ao = rec(a, `${where}.assignments`);
           return { target: str(ao, 'target', where), expr: str(ao, 'expr', where) };
         }),
       };
-    }
-    case 'code': {
-      const id = str(o, 'id', where);
-      return { type: 'code', ...common(id), body: optStr(o, 'body') };
-    }
-    case 'drop': {
-      const id = str(o, 'id', where);
-      return { type: 'drop', ...common(id), condition: str(o, 'condition', where) };
-    }
-    case 'rename': {
-      const id = str(o, 'id', where);
+    case 'code':
+      return { type: 'code', ...common(), body: optStr(o, 'body') };
+    case 'drop':
+      return { type: 'drop', ...common(), condition: str(o, 'condition', where) };
+    case 'rename':
       return {
         type: 'rename',
-        ...common(id),
+        ...common(),
         pairs: arr(o, 'pairs', where).map((p) => {
           const po = rec(p, `${where}.pairs`);
           return { from: str(po, 'from', where), to: str(po, 'to', where) };
         }),
       };
-    }
-    case 'remove': {
-      const id = str(o, 'id', where);
+    case 'remove':
       return {
         type: 'remove',
-        ...common(id),
+        ...common(),
         fields: arr(o, 'fields', where).map((f) => {
           if (typeof f !== 'string')
             throw new PipelineJsonError(`${where}: expected each of "fields" to be a string`);
           return f;
         }),
       };
-    }
-    case 'parser': {
-      const id = str(o, 'id', where);
+    case 'parser':
       return {
         type: 'parser',
-        ...common(id),
+        ...common(),
         input: str(o, 'input', where),
         into: typeof o.into === 'string' ? o.into : '$',
         kind: dtoToParserKind(o.kind, `${where}.kind`),
@@ -1029,9 +1001,7 @@ function dtoToStep(dto: unknown, where: string): Step {
           };
         }),
       };
-    }
     case 'lookup': {
-      const id = str(o, 'id', where);
       const outputs = arr(o, 'outputs', where).map((out) => {
         if (typeof out !== 'string')
           throw new PipelineJsonError(`${where}: expected each of "outputs" to be a string`);
@@ -1039,7 +1009,7 @@ function dtoToStep(dto: unknown, where: string): Step {
       });
       return {
         type: 'lookup',
-        ...common(id),
+        ...common(),
         input: str(o, 'input', where),
         table: str(o, 'table', where),
         matchKind: oneOf(o.matchKind, MATCH_KINDS, `${where}.matchKind`),
@@ -1052,19 +1022,15 @@ function dtoToStep(dto: unknown, where: string): Step {
         outputs,
       };
     }
-    case 'unroll': {
-      const id = str(o, 'id', where);
+    case 'unroll':
       return {
         type: 'unroll',
-        ...common(id),
+        ...common(),
         field: str(o, 'field', where),
         keepParentFields: bool(o, 'keepParentFields'),
       };
-    }
-    case 'call': {
-      const id = str(o, 'id', where);
-      return { type: 'call', ...common(id), pipeline: str(o, 'pipeline', where) };
-    }
+    case 'call':
+      return { type: 'call', ...common(), pipeline: str(o, 'pipeline', where) };
     default:
       throw new PipelineJsonError(`${where}: unknown step type "${String(t)}"`);
   }
@@ -1077,9 +1043,8 @@ export function stepsFromDto(dtoSteps: unknown[]): Step[] {
 
 /**
  * A hand-edited `PipelineDto` document (`{"id", "name", "steps"}`) to the
- * builder's model. `id` is ignored: the backend
- * resynthesizes it from `name` on save. Throws `PipelineJsonError` naming
- * what the builder could not represent.
+ * builder's model. `id` is ignored: a save keeps the id the pipeline has.
+ * Throws `PipelineJsonError` naming what the builder could not represent.
  */
 export function parsePipelineDtoJson(text: string): {
   pipelineName: string;
