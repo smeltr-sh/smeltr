@@ -1651,6 +1651,35 @@ test('a backlog says that it is growing only while the leader warns of it', asyn
   await expect(panel.getByText('growing', { exact: true })).toBeVisible();
 });
 
+test('a backlog says how far behind its source is, in time', async ({ admin, leader, api }) => {
+  await api.put(`/api/areas/default/pipelines/keep${ON}`, { id: 'keep', name: 'keep', steps: [] });
+  await api.put(`/api/areas/default/sources-and-routes${ON}`, {
+    sources: [{ id: 'orders', type: 'kafka', brokers: '127.0.0.1:9', topics: ['t'], groupId: 'g' }],
+    routes: [{ id: 'r', source: 'orders', pipeline: 'keep', deliver: [] }],
+  });
+  let reading: object = {};
+  await admin.route('**/api/map/measurements*', async (route) => {
+    const answer = await (await route.fetch()).json();
+    answer.nodes = [{ group: 'default', kind: 'source', id: 'orders', warnings: [], ...reading }];
+    await route.fulfill({ json: answer });
+  });
+  await goto(admin, leader, '#/map?group=default&kind=source&id=orders&panel=backlog');
+  const behind = admin
+    .getByRole('complementary', { name: 'orders' })
+    .locator('dl', { hasText: 'Time behind' })
+    .locator('dd');
+  for (const [reports, says] of [
+    [{}, '—'],
+    [{ lag: 1200, behindMillis: 616_000 }, '10 minutes'],
+    [{ lag: 2, behindMillis: 90 }, 'under a minute'],
+    [{ lag: 1200 }, 'unknown'],
+  ] as const) {
+    reading = reports;
+    await admin.reload();
+    await expect(behind).toHaveText(says);
+  }
+});
+
 test("the map lists a worker group's errors above its drawing", async ({ admin, leader, api }) => {
   await api.put(`/api/areas/default/sources-and-routes${ON}`, {
     sources: [
