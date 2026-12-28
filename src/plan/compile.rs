@@ -1861,6 +1861,7 @@ impl Compiler<'_> {
                         format!("`{target}` has no type: `null` is null; write `{target}: {{...}} = null` before it"),
                     );
                 }
+                // A deleted local must not take the keys of a record field with the same name, so it starts with none.
                 if self.syms.is_local_itself(name) {
                     self.open_new(name, id);
                 } else {
