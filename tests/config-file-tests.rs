@@ -700,7 +700,7 @@ fn grok_and_for_loop_config_json() -> &'static str {
 }
 
 #[test]
-fn a_route_regex_condition_actually_matches_real_raw_bytes() {
+fn a_route_regex_condition_actually_matches_the_raw_text() {
     let system = load_str(grok_and_for_loop_config_json()).unwrap_or_else(|e| {
         panic!("load failed: {e}");
     });

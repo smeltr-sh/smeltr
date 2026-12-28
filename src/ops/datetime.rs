@@ -186,14 +186,14 @@ pub(crate) fn is_known_unit(unit: &str) -> bool {
 /// `duration(n, unit)`: `n` whole or fractional. An unknown unit, or a span past the `i64` microsecond range, is null.
 pub fn duration_from(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let units = side::var(ins[1]).unwrap();
+    let units = side::str(ins[1]).unwrap();
     let (ints, floats) = (ins[0].i64().ok(), ins[0].f64().ok());
     let n = ints
         .as_ref()
         .map(|c| c.validity)
         .or(floats.as_ref().map(|c| c.validity));
     map_i64(ctx, &DataType::Duration, len, &[n, units.validity()], |i| {
-        let (num, den) = unit_scale(&String::from_utf8_lossy(units.at(i)))?;
+        let (num, den) = unit_scale(units.get(i))?;
         match (&ints, &floats) {
             // Multiply before dividing: `duration(1000, "ns")` is exactly one microsecond, and a span finer than the
             // stored microsecond truncates toward zero, as a fractional count of any unit already does.
@@ -213,9 +213,9 @@ pub fn duration_from(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 pub fn duration_count_in(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
     let d = ins[0].duration().unwrap();
-    let units = side::var(ins[1]).unwrap();
+    let units = side::str(ins[1]).unwrap();
     map_f64(ctx, len, &[Some(d.validity), units.validity()], |i| {
-        let (num, den) = unit_scale(&String::from_utf8_lossy(units.at(i)))?;
+        let (num, den) = unit_scale(units.get(i))?;
         Some(d.values[i] as f64 * den as f64 / num as f64)
     })
 }
@@ -224,7 +224,7 @@ pub fn duration_count_in(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 /// where the format opens a specifier `parseTime` does not read.
 pub(crate) fn format_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
-    let (Some(t), Some(formats)) = (side::datetime(ins[0]), side::var(ins[1])) else {
+    let (Some(t), Some(formats)) = (side::datetime(ins[0]), side::str(ins[1])) else {
         return Column::empty(DataType::Str, len);
     };
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
@@ -235,8 +235,7 @@ pub(crate) fn format_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
             continue;
         }
         text.clear();
-        let format = String::from_utf8_lossy(formats.at(i));
-        if super::timeparse::format_into(t.at(i), &format, &mut text) {
+        if super::timeparse::format_into(t.at(i), formats.get(i), &mut text) {
             b.push_grow(ctx.pool, &text);
         } else {
             b.push_null();

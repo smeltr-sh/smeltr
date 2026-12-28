@@ -306,7 +306,8 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// queues nor table maintenance waits on memory the other holds. Otherwise its reserve is on the egress bank, and a
 /// checkpoint that needs more borrows there.
 ///
-/// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure.
+/// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure. A regex table's
+/// cache (`lookup::REGEX_CACHE_BYTES`) is left out too, though the kernel cannot drop it.
 pub(super) fn fit(
     topology: &mut TopologyConfig,
     delivered: &[DestId],

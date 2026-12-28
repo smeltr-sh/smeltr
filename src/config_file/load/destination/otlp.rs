@@ -11,7 +11,7 @@ pub struct OtlpDestinationDto {
     #[serde(flatten)]
     address: AddressDto,
     /// The signal it sends. Absent is logs.
-    #[serde(default, skip_serializing_if = "is_logs")]
+    #[serde(default, skip_serializing_if = "is_default")]
     signal: Signal,
     #[serde(flatten)]
     compression: GzipByDefaultDto,
@@ -23,12 +23,12 @@ pub struct OtlpDestinationDto {
     credentials: BTreeMap<String, SecretRefDto>,
     #[serde(flatten)]
     tls: TlsDto,
-    #[serde(default, skip_serializing_if = "InFlight::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) in_flight: InFlight,
-    #[serde(default, skip_serializing_if = "RequestBytes::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) max_request_bytes: RequestBytes,
     /// Seconds one batch may take to deliver before it is a stall.
-    #[serde(default, skip_serializing_if = "StallAfter::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) stall_after_secs: StallAfter,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,

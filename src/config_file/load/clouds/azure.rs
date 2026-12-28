@@ -2,7 +2,9 @@
 
 use super::super::{ItemErrors, blank, check_entra_sign_in, check_not_blank, check_queue, to_secret_ref};
 use super::{AccessDto, AnnouncedDto, ContainerDto, DefaultEncryptionDto, NameRule, QueueDto, plain_name};
-use crate::config_file::dto::{AZURE_ENDPOINT, AzureAccessDto, MaxDeliveries, SecretRefDto, VisibilitySecs};
+use crate::config_file::dto::{
+    AZURE_ENDPOINT, AzureAccessDto, MaxDeliveries, SecretRefDto, VisibilitySecs, is_default,
+};
 use crate::io::settings::{AzureAccess, AzureCredential, AzureStore, Cloud, ListPlace, ObjectQueue};
 use crate::plan::fields::SourceMeta;
 use serde::{Deserialize, Serialize};
@@ -85,9 +87,9 @@ impl AccessDto for AzureAccessDto {
 pub struct StorageQueueDto {
     /// The queue's own URL.
     queue_url: String,
-    #[serde(default, skip_serializing_if = "VisibilitySecs::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     visibility_secs: VisibilitySecs,
-    #[serde(default, skip_serializing_if = "MaxDeliveries::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     max_deliveries: MaxDeliveries,
 }
 

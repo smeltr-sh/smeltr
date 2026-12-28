@@ -5,7 +5,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import KafkaSecurity from './KafkaSecurity.svelte';
-  import { brokersWarning, SECTION_PROPS } from './kafka';
+  import { brokersWarning, setByHand } from './kafka';
   import SecretRefInput from './SecretRefInput.svelte';
   import ConnectorAccess, { accessModified } from './ConnectorAccess.svelte';
   import Advanced from './Advanced.svelte';
@@ -79,22 +79,13 @@
 
   provideDocs(() => docsOfType('destination', destination.type));
 
-  /** Properties set by hand: the security section's own are its business,
-   * and Advanced's marker speaks only for what Advanced hides. */
-  function hasProps(d: DestinationDto): boolean {
-    if (d.type !== 'kafka') return false;
-    const byHand = (m: Record<string, unknown> | undefined) =>
-      Object.keys(m ?? {}).filter((k) => !SECTION_PROPS.includes(k)).length > 0;
-    return byHand(d.properties) || byHand(d.credentials);
-  }
-
   /** Drives the Advanced header's marker (STYLE_GUIDE, "Advanced
    * settings"): a collapsed section must say when it hides a live
    * setting. */
   function kafkaModified(d: DestinationDto): boolean {
     if (d.type !== 'kafka') return false;
     return (
-      hasProps(d) ||
+      setByHand(d) ||
       (d.compression ?? 'zstd') !== 'zstd' ||
       d.compressionLevel !== undefined ||
       (d.acks ?? 'all') !== 'all' ||
