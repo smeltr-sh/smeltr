@@ -2444,11 +2444,12 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     }
     let sources = system.topology.sources.len();
     let delivered = delivered(&system, &topology);
+    let regex = memory::RegexMemory::open(&topology.regex_tables(), spec.memory, spec.thread_limit);
     let fitted = memory::fit(
         &mut system.topology,
         &delivered,
         sources * lane_depth(spec.thread_limit, sources),
-        spec.memory,
+        spec.memory.saturating_sub(regex.most()),
         spec.thread_limit,
         crate::startup_config::stated_memory_budget_bytes(),
         spec.memory_weights,
@@ -2461,6 +2462,7 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
         spec.thread_limit,
         spec.heartbeat_interval,
         fitted,
+        regex,
         runtime,
     )
     .map_err(|e| e.to_string())

@@ -1014,6 +1014,20 @@ fn every_eval(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
     }
 }
 
+/// The table of each lookup in `instrs`, inside loops too.
+pub(crate) fn every_lookup<'i>(instrs: &'i [Instr], f: &mut impl FnMut(&'i crate::lookup::Table)) {
+    for instr in instrs {
+        match &instr.op {
+            Op::Call {
+                call: Call::Lookup(lookup),
+                ..
+            } => f(&lookup.table),
+            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_lookup(body, f),
+            _ => {}
+        }
+    }
+}
+
 /// How a field of type `ty` reads time text: a `datetime` reads any format the automatic reading knows.
 fn auto_time(ty: &DataType) -> Option<TimeSource> {
     (*ty == DataType::DateTime).then_some(TimeSource::Auto)

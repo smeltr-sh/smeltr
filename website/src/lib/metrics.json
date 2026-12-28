@@ -449,6 +449,13 @@
   },
   {
     "group": "Memory",
+    "name": "smeltr_regex_table_memory_bytes",
+    "kind": "gauge",
+    "labels": [],
+    "what": "Bytes the lookup tables that match by regex use now. The `regex tables` part of smeltr_memory_part_bytes is what the worker sets aside for them."
+  },
+  {
+    "group": "Memory",
     "name": "smeltr_memory_part_bytes",
     "kind": "gauge",
     "labels": ["part", "source", "destination"],
