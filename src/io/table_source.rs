@@ -956,8 +956,8 @@ pub(crate) mod tests {
         assert_eq!(read.len(), files + 1);
         for _ in 0..files / GONE_AT_ONCE + 2 {
             assert!(receive(&queue, 10, HOUR).is_empty());
+            keep(&mut leader, queue.take_progress());
         }
-        keep(&mut leader, queue.take_progress());
         assert_eq!(leader, at_commit(2));
     }
 

@@ -103,6 +103,16 @@
       <code>s3:ListBucket</code>. With <code>start</code> <code>new</code>, the source does not read
       an object already there when it first started until it changes.
     </dd>
+    <dt>
+      <strong
+        >listing takes longer than the source's poll interval, so new objects or files are read late</strong
+      >
+    </dt>
+    <dd>
+      Raise <code>listConnections</code>. If a delay is acceptable, increase
+      <code>pollIntervalSecs</code>
+      instead. <a href="/docs/sources/s3-sqs">Amazon S3 via SQS</a> does not list the bucket.
+    </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>Check that at least one worker in the group is running and can reach the leader.</dd>
     <dt><strong>Objects stay in the bucket with delete or move</strong></dt>
