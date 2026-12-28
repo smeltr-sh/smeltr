@@ -1067,7 +1067,7 @@ mod tests {
         assert_eq!(read.values[1], 1_700_000_000_250_000);
         time.reclaim(&mut pool);
 
-        crate::io::own_rows(&mut records[1..]);
+        crate::io::own_rows(records[1..].iter_mut());
         assert_eq!(records[1].int("__source.time"), Some(1_700_000_000_250_000));
 
         let objects = meta.objects(&records[1..], None);

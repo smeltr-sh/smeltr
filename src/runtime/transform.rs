@@ -164,10 +164,8 @@ impl Transform {
                 return None;
             }
             ParkedTake::Held => {
-                if let (Some(captures), Some(name)) = (&self.captures, &self.lanes[i].source_name)
-                    && captures.watching(name)
-                {
-                    self.lanes[i].show_held(captures, name);
+                if let Some(captures) = &self.captures {
+                    self.lanes[i].show_held(captures);
                 }
                 return None;
             }
@@ -245,7 +243,7 @@ impl Transform {
         let _span = tracing::trace_span!(
             target: "pipelines",
             "a transform",
-            source = lane.source_name.as_deref().unwrap_or(&source_label),
+            source = lane.source.name.as_deref().unwrap_or(&source_label),
             batch
         )
         .entered();
@@ -346,7 +344,7 @@ impl Transform {
             Ok(HandOff::Delivered(outcomes)) => outcomes,
         };
         reports.send(Report::Finished { batch });
-        if let (Some(streams), Some(name)) = (&self.streams, &lane.source_name) {
+        if let (Some(streams), Some(name)) = (&self.streams, &lane.source.name) {
             streams.saw_senders(name, std::mem::take(&mut outcomes.senders));
         }
         self.count_outcomes(&source_label, outcomes);
@@ -396,6 +394,7 @@ impl Transform {
             if these.is_empty() {
                 continue;
             }
+            crate::io::own_sources(&mut these);
             loop {
                 let bytes = crate::io::held_bytes(&these);
                 let room = match taken.take_if(|r| r.bytes == bytes) {
@@ -433,6 +432,7 @@ impl Transform {
                     // More than the destination could ever hold at once: handed over in parts that fit, each
                     // waiting for room like any delivery unit. A row too large on its own meets the `Unprocessable`
                     // answer, alone.
+                    Err(_) if crate::io::drop_sources(&mut these) => continue,
                     Err(too_large) => {
                         let fits = fitting(&these, too_large.most);
                         let mut tail = these.split_off(fits.max(1));
@@ -618,6 +618,7 @@ impl Transform {
                         }
                     }
                 }
+                crate::io::own_sources(&mut rows);
                 self.offer_salvage(Salvage {
                     lane,
                     batch,
@@ -670,6 +671,7 @@ impl Transform {
                     out.value = &[];
                 }
                 let mut row = OwnedRecord::from(&out);
+                row.source = r.source.clone();
                 // A DLQ further down may write the form the row was sent in, which only its own value holds.
                 if r.unfit.is_none() && !row.kept.iter().any(|(p, _)| *p == r.payload) {
                     row.kept.push((r.payload.clone(), r.value.as_slice().into()));
@@ -695,6 +697,11 @@ impl Transform {
                 Ok(None) => {
                     still.push(dlq);
                     continue;
+                }
+                Err(_) if crate::io::drop_sources(&mut s.rows) => {
+                    still.push(dlq);
+                    still.extend(left);
+                    return self.offer_salvage(Salvage { left: still, ..s });
                 }
                 // Larger together than the DLQ could ever hold: each half goes on by itself to every DLQ still left.
                 Err(_) if s.rows.len() > 1 => {
@@ -761,7 +768,8 @@ impl Transform {
             })
             .collect();
         // Every record counts its stream key once, whichever routes take it.
-        if let (Some(streams), Some(name), Some(field)) = (&self.streams, &lane.source_name, lane.meta.stream_field())
+        if let (Some(streams), Some(name), Some(field)) =
+            (&self.streams, &lane.source.name, lane.source.meta.stream_field())
             && streams.counts_stream(name, field)
         {
             // A poll's records, every row of one batch in order, are counted from the batch's column rather than
@@ -782,8 +790,10 @@ impl Transform {
                     let rows: Vec<usize> = (0..records.len()).collect();
                     out.outcomes.senders.count_column(field, &from.column, &rows, |row| row);
                 }
-                None => (out.outcomes.senders)
-                    .count_rows(field, records.iter().map(|r| lane.meta.stream_key(r)).enumerate()),
+                None => (out.outcomes.senders).count_rows(
+                    field,
+                    records.iter().map(|r| lane.source.meta.stream_key(r)).enumerate(),
+                ),
             }
         }
         let mut diverted = 0usize;
@@ -886,11 +896,11 @@ impl Transform {
         // Routing, every route's pipeline and every delivery rule read the same `now()`, the one a split carries over.
         let now = attempt.now.unwrap_or_else(DateTime::now);
         let routed = buffer::catch_over_budget(|| {
-            let mut decoded = lane.meta.decode(
+            let mut decoded = lane.source.meta.decode(
                 slice,
                 None::<&[&str]>,
-                lane.writers.as_ref(),
-                lane.source_name.as_deref(),
+                lane.source.writers.as_ref(),
+                lane.source.name.as_deref(),
                 pool,
             );
             let masks = {
@@ -909,10 +919,10 @@ impl Transform {
         // A capture sees what this batch is about to be run over: after decode, before any pipeline, so what it
         // keeps is the record as it arrived. A worker nobody is debugging answers `watching` from one atomic load
         // and takes no lock. A full session drops rather than blocking, so watching a flow can never slow it.
-        if let (Some(captures), Some(name)) = (&self.captures, &lane.source_name)
+        if let (Some(captures), Some(name)) = (&self.captures, &lane.source.name)
             && captures.watching(name)
         {
-            captures.tap(name, slice, &lane.meta, &decoded);
+            captures.tap(name, slice, &lane.source.meta, &decoded);
         }
         let ran = 'routes: {
             let rows = decoded.rows();
@@ -954,7 +964,7 @@ impl Transform {
             // Each record and source bytes destination it was written to, over every route of the batch: a record's bytes
             // go once.
             let mut delivered: FoldHashSet<(usize, DestId)> = FoldHashSet::default();
-            let kept = self.topology.kept_bytes(&lane.meta);
+            let kept = self.topology.kept_bytes(&lane.source.meta);
             let at_destinations = self.captures.as_ref().map_or_else(Vec::new, |c| c.at_destinations());
             self.capture_filters.retain(|(session, admission, _), _| {
                 at_destinations
@@ -996,12 +1006,12 @@ impl Transform {
                     .map(|p| slice[p].read_size() as u64)
                     .sum();
                 let took_rows = matched > 0;
-                let observed = match (&self.streams, &lane.source_name) {
+                let observed = match (&self.streams, &lane.source.name) {
                     (Some(streams), Some(name)) if took_rows && streams.due(route_idx) => Some((streams, name)),
                     _ => None,
                 };
                 let mut tally = observed.map(|_| crate::core::tally::FieldTally::new());
-                let counted = match (&self.streams, &lane.source_name) {
+                let counted = match (&self.streams, &lane.source.name) {
                     (Some(streams), Some(name)) if took_rows => streams.sender_fields(name, plan),
                     _ => Vec::new(),
                 };
@@ -1018,7 +1028,7 @@ impl Transform {
                     run_and_encode(
                         plan,
                         Ingest {
-                            meta: &lane.meta,
+                            meta: &lane.source.meta,
                             decoded: &mut decoded,
                             last,
                             kept: &kept,
@@ -1095,7 +1105,7 @@ impl Transform {
                     }
                 }
                 let arrived = Arrived {
-                    meta: &lane.meta,
+                    meta: &lane.source.meta,
                     records: slice,
                     decoded: Some(&decoded),
                 };
@@ -1185,10 +1195,10 @@ impl Transform {
     /// delivered or blocked: a stream nothing routes is what these rows are, and the leader learns of it from here or
     /// not at all. A blocked batch is held until a new config, so its rows are keyed once.
     fn key_unmatched(&self, lane: &Lane, slice: &[SourceRecord], decoded: &DecodedBatch, taken: &[u64]) {
-        if let (Some(streams), Some(name)) = (&self.streams, &lane.source_name) {
+        if let (Some(streams), Some(name)) = (&self.streams, &lane.source.name) {
             let keys = (0..decoded.rows())
                 .filter(|&i| !bits::get_row(taken, i))
-                .map(|i| lane.meta.stream_key(&slice[decoded.payload[i] as usize]));
+                .map(|i| lane.source.meta.stream_key(&slice[decoded.payload[i] as usize]));
             streams.saw_unmatched(name, keys);
         }
     }
@@ -1218,7 +1228,7 @@ impl Transform {
         }
         let left: Vec<usize> = (0..decoded.rows()).filter(|i| !bits::get_row(taken, *i)).collect();
         let arrived = Arrived {
-            meta: &lane.meta,
+            meta: &lane.source.meta,
             records: slice,
             decoded: Some(decoded),
         };
@@ -1248,6 +1258,7 @@ impl Transform {
         // `destinations`.
         let payload_at: Vec<Payload> = self.destinations.iter().map(|t| self.topology.payload(t.id)).collect();
         let kept_at: Vec<Vec<Payload>> = self.destinations.iter().map(|t| self.kept(t.id)).collect();
+        let blocks_at: Vec<bool> = self.destinations.iter().map(|t| self.blocks(t.id)).collect();
         // Each record's bytes once, shared by every row and destination that keeps them: a record unrolled into many
         // rows would otherwise copy its whole source once for each.
         let mut source_bytes_of = SourceBytes::new();
@@ -1347,6 +1358,7 @@ impl Transform {
                         record_of: Some(RecordOf::Route(route as u32)),
                         columns: row.columns.clone(),
                         riders: Vec::new(),
+                        source: blocks_at[slot].then(|| arrived.records[arrived.payload_of(origin)].clone()),
                     },
                 );
             }
@@ -1494,11 +1506,11 @@ impl Transform {
         let mut pool = BufferPool::with_budget(self.memory.clone());
         let decoded = read.then(|| {
             buffer::catch_over_budget(|| {
-                lane.meta.decode(
+                lane.source.meta.decode(
                     records,
                     None::<&[&str]>,
-                    lane.writers.as_ref(),
-                    lane.source_name.as_deref(),
+                    lane.source.writers.as_ref(),
+                    lane.source.name.as_deref(),
                     &mut pool,
                 )
             })
@@ -1516,7 +1528,7 @@ impl Transform {
         };
         let rows: Vec<usize> = (0..decoded.as_ref().map_or(records.len(), DecodedBatch::rows)).collect();
         let arrived = Arrived {
-            meta: &lane.meta,
+            meta: &lane.source.meta,
             records,
             decoded: decoded.as_ref(),
         };
@@ -1556,11 +1568,12 @@ impl Transform {
             }
             let payload = self.topology.payload(to);
             let kept = self.kept(to);
+            let blocks = self.blocks(to);
             let chunk = match (columns.reads(&[to], &self.topology.dlq_of).columns, columns.schema) {
                 (true, Some(schema)) => arrived.decoded.map(|decoded| {
                     cut.get_or_insert_with(|| {
                         let at: Vec<u32> = rows.iter().map(|&row| row as u32).collect();
-                        Arc::new(decoded.cut(&lane.meta, schema, &at, &mut BufferPool::new()))
+                        Arc::new(decoded.cut(&lane.source.meta, schema, &at, &mut BufferPool::new()))
                     })
                     .clone()
                 }),
@@ -1584,6 +1597,7 @@ impl Transform {
                             .collect(),
                         record_of: Some(of),
                         columns: chunk.clone().map(|chunk| Columns { chunk, row: i as u32 }),
+                        source: blocks.then(|| arrived.records[arrived.payload_of(row)].clone()),
                         ..OwnedRecord::default()
                     },
                 );
@@ -1595,6 +1609,14 @@ impl Transform {
     fn kept(&self, dest: DestId) -> Vec<Payload> {
         self.topology
             .kept(dest, self.topology.dlq_of.get(&dest).into_iter().flatten())
+    }
+
+    /// Whether `dest` or a DLQ down its chain is set to block on the records it refuses.
+    fn blocks(&self, dest: DestId) -> bool {
+        let chain = self.topology.dlq_of.get(&dest).into_iter().flatten();
+        std::iter::once(&dest)
+            .chain(chain)
+            .any(|&to| (self.destinations.iter()).any(|t| t.id == to && t.on_reject == Answer::Block))
     }
 
     /// Rows `dest` refused with nowhere left to send them.

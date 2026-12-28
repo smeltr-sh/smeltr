@@ -203,6 +203,7 @@ a bastion offers an address its workers cannot use.
 - **A finished capture's workers stay "filling"** (`AddSampleDialog.svelte`) until the capture is saved or discarded.
 - **A capture open when a batch blocks holds its blocking records twice:** once as read, and once as held, with why.
 - **A capture of a blocked source shows only the records that blocked first:** a batch stops at the first slice and route that blocks, so records a later one would have blocked are not shown.
+- **A capture of a blocked source can leave out a refused record.** A delivery unit keeps no source records when they would make it too large for its destination's account.
 - **A record a destination refused and keeps names no route** in a capture at it: egress knows the record, not the route that sent it.
 - **A captured record shows only its start,** so for syslog the text a filter matched is not visible.
 - **A capture as sent of an OTLP receiver shows what arrives at its port for every signal,** since a read is not yet an export of any one.

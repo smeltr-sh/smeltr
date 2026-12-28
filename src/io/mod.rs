@@ -443,7 +443,7 @@ impl fmt::Display for IoError {
 /// One record a destination refused, by its position in the records sent to that destination for the batch. A
 /// destination whose acknowledgment is batched refuses after `send` has returned, and the position is enough to
 /// find the record again.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Rejection {
     pub doc: usize,
     pub reason: String,
@@ -782,7 +782,7 @@ impl<'a> OutgoingRecord<'a> {
 
 /// An [`OutgoingRecord`] held past the batch it borrows from: queued for a destination on another thread, or handed
 /// back with its refusal.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct OwnedRecord {
     pub value: Vec<u8>,
     pub payload: Payload,
@@ -801,6 +801,9 @@ pub struct OwnedRecord {
     /// have no value of their own. If the DLQ refuses it, each goes on as itself, with the value in its `kept`, one copy
     /// for all.
     pub riders: Vec<OwnedRecord>,
+    /// The source record it was made from, for a capture of the source to show if this record is refused. Kept only on a
+    /// record bound for a destination set to block, or with a DLQ set to block.
+    pub source: Option<SourceRecord>,
 }
 
 impl OwnedRecord {
@@ -825,6 +828,7 @@ impl OwnedRecord {
             record_of: r.record_of,
             columns: r.columns.cloned(),
             riders: Vec::new(),
+            source: None,
         }
     }
 
@@ -966,6 +970,10 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
         {
             chunks.push(&c.chunk);
         }
+        if let Some(source) = &r.source {
+            kept.entry(Arc::as_ptr(&source.chunk).cast())
+                .or_insert_with(|| source.chunk.held());
+        }
         for (_, form) in &r.kept {
             // Shared bytes have two reference counts in front of them.
             kept.insert(form.as_ptr(), allocated(2 * std::mem::size_of::<usize>() + form.len()));
@@ -974,6 +982,23 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
     rows().map(OwnedRecord::bytes).sum::<usize>()
         + chunks.iter().map(|c| c.bytes()).sum::<usize>()
         + kept.values().sum::<usize>()
+}
+
+/// The `source` of each of `rows` and their riders.
+fn sources(rows: &mut [OwnedRecord]) -> impl Iterator<Item = &mut Option<SourceRecord>> {
+    rows.iter_mut()
+        .flat_map(|r| std::iter::once(&mut r.source).chain(r.riders.iter_mut().map(|rider| &mut rider.source)))
+}
+
+/// Copies the source records of `rows` out of their polls, as [`own_rows`] does for records.
+pub(crate) fn own_sources(rows: &mut [OwnedRecord]) {
+    own_rows(sources(rows).flatten());
+}
+
+/// Let go of the source records of `rows`, which only a capture reads. Called when the rows are too large to be handed
+/// over with them. False when there were none.
+pub(crate) fn drop_sources(rows: &mut [OwnedRecord]) -> bool {
+    sources(rows).filter_map(Option::take).count() > 0
 }
 
 /// Names one batch: what a source read in one poll, and every delivery unit made of it, so each report and
@@ -1177,6 +1202,7 @@ mod tests {
                 record_of: None,
                 columns: None,
                 riders: Vec::new(),
+                source: None,
             };
             // Pushed as `offer_salvage` does, which leaves spare room in the list.
             row.kept.push((payload.clone(), value.into()));
@@ -1199,6 +1225,25 @@ mod tests {
                 "values of {length} bytes: {held} counted, {allocated} allocated"
             );
         }
+    }
+
+    /// The chunk of a poll's records is counted once, however many rows were made from them, riders included.
+    #[test]
+    fn a_chunk_rows_were_made_from_is_counted_once() {
+        let source = SourceRecord::of_topic([b'x'; 4096], "t", 0, 0);
+        let made = |source: Option<SourceRecord>| OwnedRecord {
+            source,
+            ..OwnedRecord::default()
+        };
+        let rows = |source: Option<SourceRecord>| {
+            let mut rows = vec![made(source.clone()); 2];
+            rows[1].riders.push(made(source));
+            rows
+        };
+        assert_eq!(
+            held_bytes(&rows(Some(source.clone()))),
+            held_bytes(&rows(None)) + source.chunk.held()
+        );
     }
 
     #[test]

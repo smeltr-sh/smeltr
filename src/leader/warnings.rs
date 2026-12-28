@@ -1114,7 +1114,7 @@ fn source_texts<'a>(
 ///
 /// The registry keeps a silent worker's last reports, so an old report says nothing about now.
 ///
-/// A source blocked on a destination holds nothing a capture of the source sees: its rows wait at the destination.
+/// A source waiting on a destination that has no room or cannot be reached has no blocked records to show.
 pub fn holding_for_capture(
     snapshot: &[ThreadHealth],
     group: &str,
@@ -1128,7 +1128,7 @@ pub fn holding_for_capture(
             label(&m.labels, "source") == Some(source)
                 && label(&m.labels, "cause")
                     .and_then(BlockCause::named)
-                    .is_none_or(|c| c == BlockCause::Held)
+                    .is_none_or(|c| c != BlockCause::Waiting)
         }
         (MetricValueDto::Gauge(rows), _, Some(destination)) if m.metric == DESTINATION_HELD_ROWS => {
             label(&m.labels, "destination") == Some(destination) && *rows > 0.0
@@ -6289,7 +6289,7 @@ mod tests {
             .into_iter()
             .collect();
         source.sort();
-        assert_eq!(source, ["held", "unnamed"]);
+        assert_eq!(source, ["held", "refused", "unnamed"]);
         let destination = holding_for_capture(&snapshot, "g", &expected, WITHIN, None, Some("search"));
         assert_eq!(destination, HashSet::from(["keeps".to_string()]));
     }

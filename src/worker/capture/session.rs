@@ -586,7 +586,6 @@ impl Captures {
         why: &[String],
     ) {
         if self.at_destinations.load(Ordering::Relaxed) == 0 {
-            shown.clear();
             return;
         }
         let owed = self.owed(shown, |s| s.sends(destination));
@@ -622,11 +621,11 @@ impl Captures {
         let owed = sessions
             .iter_mut()
             .filter_map(|(id, s)| {
-                if !(s.open() && at(s)) {
+                if !s.open() {
                     return None;
                 }
                 open.insert(s.admission);
-                (!shown.contains(&s.admission)).then(|| (id.clone(), s.admission))
+                (at(s) && !shown.contains(&s.admission)).then(|| (id.clone(), s.admission))
             })
             .collect();
         shown.retain(|admission| open.contains(admission));
@@ -708,10 +707,8 @@ impl Captures {
 
     /// Whether a session watching `source` has an admission not in `shown`: one a block's records are still owed to.
     pub(crate) fn owed_held(&self, source: &str, shown: &HashSet<u64>) -> bool {
-        self.sessions
-            .lock()
-            .values_mut()
-            .any(|s| s.open() && s.reads(source) && !shown.contains(&s.admission))
+        self.reading.load(Ordering::Relaxed) > 0
+            && (self.sessions.lock().values_mut()).any(|s| s.open() && s.reads(source) && !shown.contains(&s.admission))
     }
 
     /// Offer the records a block holds on `source` to every session watching it whose admission is not in `shown`,
