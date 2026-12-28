@@ -179,7 +179,7 @@ refused along it would go round forever.
 ## Releasing a block
 
 A block answers for a destination, never for a source: a source's own commit
-refused across a rebalance is dropped and counted.
+refused across a rebalance is dropped.
 
 Releasing a block is a separate obligation, since a blocked source cannot
 deliver its way back to health. What releases it depends on what blocked:

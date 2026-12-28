@@ -4419,8 +4419,9 @@ mod tests {
     }
 
     /// A commit is answered from `poll`, and the answer is read by the next `commit`: a landed one is what the broker
-    /// then reports as committed; a stale one is dropped and counted; a refusal reaches the caller one call late. The
-    /// stale and refused answers are pushed by hand, since a mock broker rebalances nobody and refuses nothing.
+    /// then reports as committed; a stale one is dropped and goes to the stale-commit log; a refusal reaches the caller
+    /// one call late. The stale and refused answers are pushed by hand, since a mock broker rebalances nobody and
+    /// refuses nothing.
     #[test]
     fn a_commit_is_answered_from_poll_and_read_by_the_next_commit() {
         let mock = mock_cluster_with_topic("commit-topic");
