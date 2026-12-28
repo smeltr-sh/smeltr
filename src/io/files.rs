@@ -1761,7 +1761,7 @@ impl Encoder {
                 upload_taken(file)?;
                 file.upload.land_parts()?;
             } else {
-                tracing::debug!(name: "closed_for_room", target: "destinations", destination = %self.shared.subject, "an open file with nothing to upload was closed early: the open files filled the encoder's share of the buffer");
+                tracing::debug!(name: "closed_for_room", target: "destinations", destination = %self.shared.subject, "an open file with nothing to upload was closed early: the open files' rows, codecs, dictionaries, Bloom filters and unfinished uploads filled the encoder's share of the buffer");
                 let file = self.open.remove(&most).expect("found just now");
                 self.close(vec![file])?;
             }
