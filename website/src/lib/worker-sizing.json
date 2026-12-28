@@ -32,6 +32,14 @@
       "what": "One batch waiting for a transform thread. A batch is 4 MiB, cut smaller only when the lanes and queues would take more than half the memory."
     },
     {
+      "id": "regexTables",
+      "part": "Regex tables",
+      "least": "the compiled patterns, plus a reserve of up to 4 MiB per transform thread",
+      "most": "32 MiB per transform thread, plus the compiled patterns. The caches get less when all the tables together would pass an eighth of the worker's memory",
+      "each": "Lookup step that matches by `regex`",
+      "what": "The compiled patterns, and a cache in which each transform thread remembers how to match them faster. A table with no room to remember more forgets what it remembered and starts again, so it matches more slowly."
+    },
+    {
       "id": "kafka",
       "part": "Fetch queue",
       "kinds": ["kafka", "eventHubs"],

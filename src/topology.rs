@@ -329,6 +329,15 @@ impl CompiledTopology {
         self.pipelines.get(&(self.meta_for(source), pipeline))
     }
 
+    /// The regex table of each Lookup step that has one.
+    pub(crate) fn regex_tables(&self) -> Vec<&crate::lookup::RegexTable> {
+        let mut tables = Vec::new();
+        for plan in self.pipelines.values() {
+            crate::plan::compile::every_lookup(&plan.instrs, &mut |table| tables.extend(table.regex()));
+        }
+        tables
+    }
+
     /// Each route that sends rows to `dest`, with its index.
     pub(crate) fn delivering(&self, dest: DestId) -> impl Iterator<Item = (usize, &CompiledRoute)> {
         self.routes.iter().enumerate().filter(move |(_, r)| r.delivers_to(dest))

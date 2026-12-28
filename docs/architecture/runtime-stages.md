@@ -367,6 +367,26 @@ a checkpoint that fits in the reserve. A larger checkpoint borrows the rest.
 Maintenance works on one table at a time, so one reserve serves every table. The
 cost is that no destination can use the reserve while no checkpoint is written.
 
+### The regex table bank
+
+A regex table's patterns are compiled when a deployment loads, and the
+transform threads share them. A worker measures them and sets that memory
+aside. Each transform thread also fills a cache for each regex table as it
+matches. A large table matches many times slower without it. A worker with a regex
+table has a bank for these caches, scaled to the size of the compiled patterns
+and limited to a part of the worker's memory.
+
+- Each regex table has an account. Its reserve has room for a small table's caches,
+  so only a large table borrows.
+- A cache is charged as it grows. When its account has no room, the table
+  empties its caches on every thread and fills them again. A transform thread
+  never waits for this memory.
+- A batch keeps the caches it began with, so a table can use more than its
+  account until the batches using the old caches end.
+
+The cost is that the other banks and the columnar budget get less memory when
+a worker has a regex table, even while the caches are small.
+
 ### How a worker divides its memory
 
 The columnar budget takes half of what is left after the reserves, up to a

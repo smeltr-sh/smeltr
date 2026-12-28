@@ -16,23 +16,26 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ipnetwork::IpNetwork;
-use regex::{Regex, RegexSet, RegexSetBuilder};
+use regex::{Regex, RegexSet, RegexSetBuilder, SetMatches};
 
 use crate::config_file::LookupPath;
 use crate::core::batch::Batch;
 use crate::core::bits;
-use crate::core::buffer::BufferPool;
+use crate::core::buffer::{BufferPool, thread_allocated_bytes};
 use crate::core::column::{Column, DataType, StrBuilder, Validity, VarType};
 use crate::core::id::SlotId;
 use crate::format::csv_scan;
 use crate::format::spread::sniff_scalar;
 use crate::format::tag::{Suggestion, Tag};
+use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::ops::convert::{parse_bool, parse_f64, parse_i64};
 use crate::ops::timeparse;
 use crate::plan::compile::Output;
 use crate::plan::config::{MatchKind, Multiplicity, TimeSource};
+use crate::sync::Mutex;
 
 #[derive(Debug)]
 pub struct LookupError(pub String);
@@ -58,7 +61,7 @@ pub struct RowTable {
     layout: Layout,
     match_kind: MatchKind,
     /// Pattern `i` is row `i`'s key, compiled from the cells at every load. A regex table is small.
-    regex: Option<RegexSet>,
+    regex: Option<RegexTable>,
 }
 
 /// The end of a `same_key` chain, and an empty slot.
@@ -282,7 +285,7 @@ struct View<'a> {
     v4: &'a [[u32; 3]],
     v6: &'a [[u32; 3]],
     types: &'a [u32],
-    regex: Option<&'a RegexSet>,
+    regex: Option<RegexInUse<'a>>,
 }
 
 /// The slot of an exact table holding `hash`'s key, or the empty one it would take. The table is open-addressed,
@@ -464,7 +467,7 @@ impl RowTable {
             .filter(View::sound)
             .ok_or_else(unsound)?;
         let regex = match match_kind {
-            MatchKind::Regex => Some(regex_set(&view)?),
+            MatchKind::Regex => Some(RegexTable::compile(&view)?),
             MatchKind::Exact | MatchKind::Cidr => None,
         };
         Ok(RowTable {
@@ -480,7 +483,14 @@ impl RowTable {
     /// The table's arrays, for a run of lookups.
     fn view(&self) -> View<'_> {
         let text = self.file.as_deref().unwrap_or(&[]);
-        View::of(text, &self.index, &self.layout, self.match_kind, self.regex.as_ref()).expect("checked at open")
+        View::of(
+            text,
+            &self.index,
+            &self.layout,
+            self.match_kind,
+            self.regex.as_ref().map(RegexTable::in_use),
+        )
+        .expect("checked at open")
     }
 
     pub(crate) fn column(&self, name: &str) -> Option<usize> {
@@ -510,7 +520,7 @@ impl<'a> View<'a> {
         index: &'a [u8],
         layout: &Layout,
         match_kind: MatchKind,
-        regex: Option<&'a RegexSet>,
+        regex: Option<RegexInUse<'a>>,
     ) -> Option<View<'a>> {
         let section = |i: usize| index.get(layout.sections[i].clone());
         let view = View {
@@ -605,8 +615,8 @@ impl<'a> View<'a> {
                 }
             }
             MatchKind::Regex => {
-                let set = self.regex.expect("a regex table has its set");
-                let matches = set.matches(key);
+                let regex = self.regex.as_ref().expect("a regex table has its set");
+                let matches = regex.matches(key);
                 match multiplicity {
                     Multiplicity::All => out.extend(matches.iter()),
                     Multiplicity::First => out.extend(matches.iter().next()),
@@ -617,7 +627,7 @@ impl<'a> View<'a> {
                     Multiplicity::Best => out.extend(
                         matches
                             .iter()
-                            .max_by_key(|&i| (set.patterns()[i].len(), std::cmp::Reverse(i))),
+                            .max_by_key(|&i| (regex.set.regexes.patterns()[i].len(), std::cmp::Reverse(i))),
                     ),
                 }
             }
@@ -720,8 +730,110 @@ fn index(
 /// The limit the `regex` crate puts on one thread's cache for matching a regex table. The cache can take up to twice
 /// this, because the crate does not count the spare room in its lists. Patterns that need more fall back to a search
 /// many times slower, and a thousand can outgrow the crate's default of 2 MiB. The cache grows only as the text being
-/// matched needs it. `worker::memory::fit` does not count it.
+/// matched needs it.
 const REGEX_CACHE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+
+/// The most one thread's cache for a regex table is counted at: [`REGEX_CACHE_BYTES`] and the spare room the crate does
+/// not count.
+pub const MOST_REGEX_CACHE_BYTES: usize = 2 * REGEX_CACHE_BYTES;
+
+/// The most one thread's cache for a regex table is counted at, for each byte of the table's compiled patterns. Measured
+/// at up to 7 on six kinds of pattern, in tables of 1 to 1,000 patterns.
+const CACHE_PER_COMPILED_BYTE: usize = 8;
+
+/// A regex table's patterns, and the caches the transform threads match them with. The caches are charged to a memory
+/// account. When it has no room for more, the table empties them and starts again.
+#[derive(Debug)]
+pub(crate) struct RegexTable {
+    /// The bytes the compiled patterns use, whatever is matched.
+    pub(crate) compiled: usize,
+    current: Mutex<Arc<CachedSet>>,
+}
+
+/// A regex table's set with one cache for each thread that matched with it. Dropping it frees the caches, and so gives
+/// back what they were charged.
+#[derive(Debug)]
+struct CachedSet {
+    regexes: RegexSet,
+    charged: Mutex<MemoryGrant>,
+}
+
+/// A regex table while one batch is looked up. The batch keeps the set it began with, so emptying the caches waits for
+/// no other thread.
+struct RegexInUse<'a> {
+    table: &'a RegexTable,
+    set: Arc<CachedSet>,
+}
+
+impl RegexTable {
+    /// Compiles `view`'s keys.
+    fn compile(view: &View<'_>) -> Result<RegexTable, LookupError> {
+        let before = thread_allocated_bytes();
+        let regexes = regex_set(view)?;
+        let compiled = usize::try_from(thread_allocated_bytes() - before).unwrap_or(0);
+        Ok(RegexTable::new(regexes, compiled))
+    }
+
+    /// A table whose compiled patterns use `compiled` bytes. Until [`RegexTable::charge_to`] its caches have no room, so
+    /// each batch empties them.
+    pub(crate) fn new(regexes: RegexSet, compiled: usize) -> RegexTable {
+        let charged = Mutex::new(MemoryGrant::nothing());
+        RegexTable {
+            compiled,
+            current: Mutex::new(Arc::new(CachedSet { regexes, charged })),
+        }
+    }
+
+    /// The most one thread's cache is counted at.
+    pub(crate) fn cache_most(&self) -> usize {
+        (self.compiled.saturating_mul(CACHE_PER_COMPILED_BYTE)).min(MOST_REGEX_CACHE_BYTES)
+    }
+
+    /// Charges the caches to `account` from now on.
+    pub(crate) fn charge_to(&self, account: &Arc<MemoryAccount>) {
+        self.empty(&mut self.current.lock(), account.grant());
+    }
+
+    /// Puts a set with no caches in place of `current`. The old caches are freed once no batch uses them.
+    fn empty(&self, current: &mut Arc<CachedSet>, charged: MemoryGrant) {
+        // A clone shares the compiled patterns and none of the caches.
+        *current = Arc::new(CachedSet {
+            regexes: current.regexes.clone(),
+            charged: Mutex::new(charged),
+        });
+    }
+
+    fn in_use(&self) -> RegexInUse<'_> {
+        RegexInUse {
+            table: self,
+            set: self.current.lock().clone(),
+        }
+    }
+}
+
+impl RegexInUse<'_> {
+    /// The patterns `key` matches. What this adds to the thread's cache is charged, and the table's caches are emptied
+    /// when there is no room for it.
+    fn matches(&self, key: &str) -> SetMatches {
+        let before = thread_allocated_bytes();
+        let matches = self.set.regexes.matches(key);
+        // One flag for each pattern, freed by the caller.
+        let answer = self.set.regexes.len().cast_signed();
+        let grew = thread_allocated_bytes() - before - answer;
+        if grew != 0 {
+            let mut charged = self.set.charged.lock();
+            let holds = charged.bytes().saturating_add_signed(grew);
+            if charged.resize(holds).is_err() {
+                let mut current = self.table.current.lock();
+                // Another thread may have emptied them already.
+                if Arc::ptr_eq(&current, &self.set) {
+                    self.table.empty(&mut current, charged.split(0));
+                }
+            }
+        }
+        matches
+    }
+}
 
 /// A regex table's set, row `i`'s key as pattern `i`.
 fn regex_set(view: &View<'_>) -> Result<RegexSet, LookupError> {
@@ -911,6 +1023,16 @@ pub(crate) fn fits(text: &str, ty: &DataType, time_source: Option<&TimeSource>) 
 pub(crate) enum Table {
     Row(RowTable),
     Mmdb(mmdb::MmdbTable),
+}
+
+impl Table {
+    /// Its patterns, when it is a regex table.
+    pub(crate) fn regex(&self) -> Option<&RegexTable> {
+        match self {
+            Table::Row(table) => table.regex.as_ref(),
+            Table::Mmdb(_) => None,
+        }
+    }
 }
 
 /// Every `DataType` a lookup key can come from — stringified the same way regardless, so a numeric field (a status
@@ -1647,16 +1769,75 @@ mod tests {
         batch.reclaim(&mut pool);
     }
 
+    fn thousand_patterns() -> RowTable {
+        let rows = (0..1000)
+            .map(|i| vec![format!(".*value{i}x.*"), format!("owner{i}")])
+            .collect();
+        RowTable::build(vec!["pat".into(), "owner".into()], rows, "pat", MatchKind::Regex).unwrap()
+    }
+
+    /// Matches a key for each of `table`'s first 200 patterns, checks each answer, and calls `after` after each.
+    fn match_200_keys(table: &RowTable, mut after: impl FnMut()) {
+        let mut found = Vec::with_capacity(1);
+        for i in 0..200 {
+            let key = format!("{i:x} value{i}x {}", i * 7919);
+            table.view().match_rows(&key, Best, &mut Vec::new(), &mut found);
+            assert_eq!(found, [i], "{key}");
+            after();
+        }
+    }
+
+    /// What is charged for a table's caches is what they hold, on every thread, and dropping the table gives it back.
+    #[test]
+    fn a_regex_tables_caches_are_charged_what_they_hold() {
+        let table = thousand_patterns();
+        let compiled = table.regex.as_ref().unwrap().compiled;
+        assert!(compiled > 1 << 20, "a thousand patterns compile to {compiled} bytes");
+        let account = crate::memory_bank::ample();
+        table.regex.as_ref().unwrap().charge_to(&account);
+        let grew = |table: &RowTable| {
+            let before = thread_allocated_bytes();
+            match_200_keys(table, || ());
+            usize::try_from(thread_allocated_bytes() - before).unwrap()
+        };
+        let first = grew(&table);
+        assert!(first > 1 << 20, "the cache holds {first} bytes");
+        assert_eq!(account.held(), first);
+        let second = std::thread::scope(|s| s.spawn(|| grew(&table)).join().unwrap());
+        assert!(
+            second > 1 << 20,
+            "a second thread has a cache of its own: {second} bytes"
+        );
+        assert_eq!(account.held(), first + second);
+        drop(table);
+        assert_eq!(account.held(), 0);
+    }
+
+    /// A table whose caches outgrow their account empties them, fills them again, and still matches every key.
+    #[test]
+    fn a_regex_table_empties_its_caches_when_its_account_has_no_room() {
+        const ROOM: usize = 2 << 20;
+        let table = thousand_patterns();
+        let account = crate::memory_bank::MemoryBank::new(ROOM).open(ROOM / 2);
+        table.regex.as_ref().unwrap().charge_to(&account);
+        let (mut last, mut emptied, mut refilled) = (0, 0, false);
+        match_200_keys(&table, || {
+            let held = account.held();
+            assert!(held <= ROOM);
+            emptied += usize::from(held < last);
+            refilled |= emptied > 0 && held > last;
+            last = held;
+        });
+        assert!(emptied > 1 && refilled, "emptied {emptied} times");
+    }
+
     /// A thousand patterns with `.*` outgrow the `regex` crate's default cache, and then matching the same keys again
     /// takes about as long as the first time. With room to remember them, it takes a small fraction of that time.
     #[test]
     fn a_large_regex_table_matches_known_keys_from_its_cache() {
         const KEYS: usize = 200;
-        let rows = (0..1000)
-            .map(|i| vec![format!(".*value{i}x.*"), format!("owner{i}")])
-            .collect();
-        let table = RowTable::build(vec!["pat".into(), "owner".into()], rows, "pat", MatchKind::Regex).unwrap();
-        let table = std::sync::Arc::new(Table::Row(table));
+        let table = Arc::new(Table::Row(thousand_patterns()));
+        table.regex().unwrap().charge_to(&crate::memory_bank::ample());
         let mut rng = crate::fuzz::Rng::seeded(1);
         let keys: Vec<String> = (0..KEYS)
             .map(|i| format!("{:x} value{i}x {:x}", rng.next_u64(), rng.next_u64()))
