@@ -66,6 +66,10 @@ body {
   font-family: var(--mono);
 }
 
+:where(.small) {
+  font-size: var(--text-label);
+}
+
 :where(.ellipsis) {
   overflow: hidden;
   text-overflow: ellipsis;
