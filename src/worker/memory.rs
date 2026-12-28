@@ -298,7 +298,7 @@ const COMPILED_PER_CACHE: usize = 2;
 
 /// The least the account of the other regexes' caches reserves for each transform thread. A small regex's cache can be
 /// many times its compiled size: the most measured is 5 MB.
-const LEAST_OTHER_CACHES_PER_THREAD: usize = 4 * 1024 * 1024;
+pub const LEAST_OTHER_CACHES_PER_THREAD: usize = 4 * 1024 * 1024;
 
 /// What a deployment's regexes need of its worker's memory, on all its transform threads together.
 pub(super) struct RegexNeeds {

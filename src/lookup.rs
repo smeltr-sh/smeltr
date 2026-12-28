@@ -618,8 +618,9 @@ impl<'a> View<'a> {
             }
             MatchKind::Regex => {
                 let RegexInUse { regexes, caches } = self.regex.as_ref().expect("a regex table has its set");
+                let mut caches = caches.as_ref().map(|caches| caches.lock());
                 // The answer has a flag for each pattern.
-                let matches = regexes.matching_with(caches.as_deref(), |set| (set.matches(key), set.len()));
+                let matches = regexes.matching_with(caches.as_deref_mut(), |set| (set.matches(key), set.len()));
                 match multiplicity {
                     Multiplicity::All => out.extend(matches.iter()),
                     Multiplicity::First => out.extend(matches.iter().next()),
@@ -812,7 +813,7 @@ impl RegexTable {
         let caches = self.account.get().map(|account| {
             let mut threads = self.threads.lock();
             let caches = threads.entry(std::thread::current().id());
-            caches.or_insert_with(|| ThreadCaches::charged_to(account)).clone()
+            (caches.or_insert_with(|| Arc::new(Mutex::new(ThreadCaches::charged_to(account))))).clone()
         });
         RegexInUse {
             regexes: &self.regexes,
