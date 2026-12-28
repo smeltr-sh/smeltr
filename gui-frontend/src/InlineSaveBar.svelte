@@ -1,9 +1,10 @@
 <!--
-  Discard and Save at the foot of a short settings panel, shown only while it holds a change. The panel is the form:
-  Save submits it. A form long enough to scroll its Save away takes `SaveBar.svelte` instead.
+  Discard and Save at the foot of a settings panel, shown only while it holds a change. The panel is the form: Save
+  submits it. A page that edits the config takes `SaveBar.svelte` instead, which shows the branch and group that its
+  Save writes to.
 -->
 <script lang="ts">
-  import Button from './Button.svelte';
+  import Button, { BUSY } from './Button.svelte';
   import type { Snippet } from 'svelte';
 
   let {
@@ -16,7 +17,7 @@
     dirty: boolean;
     /** The Save button's text. */
     label: string;
-    /** Why saving is disabled, or `''` when it is not. */
+    /** Why saving is disabled, or `''` when it is not. `BUSY`, which means a save is running, disables Discard too. */
     disabled?: string;
     ondiscard: () => void;
     /** What saving would do that the person should know first, beside the buttons. */
@@ -28,7 +29,9 @@
   <div class="savebar">
     {@render children?.()}
     <div class="buttons">
-      <button type="button" onclick={ondiscard}>Discard</button>
+      <Button type="button" onclick={ondiscard} disabled={disabled === BUSY ? BUSY : ''}
+        >Discard</Button
+      >
       <Button class="primary" type="submit" {disabled}>{label}</Button>
     </div>
   </div>

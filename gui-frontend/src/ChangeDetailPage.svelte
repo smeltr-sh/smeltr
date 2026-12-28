@@ -5,6 +5,7 @@
 -->
 <script lang="ts">
   import { Busy } from './busy.svelte';
+  import { Load } from './load.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { reported, unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
@@ -44,7 +45,8 @@
   import SectionShell from './SectionShell.svelte';
   import SecondaryTabs from './SecondaryTabs.svelte';
   import PageHeader from './PageHeader.svelte';
-  import PencilIcon from './PencilIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import { ask } from './Confirm.svelte';
   import { deployAsking } from './deployAnyway';
   import Help from './Help.svelte';
@@ -65,8 +67,7 @@
 
   type Loaded = { branch: BranchDto; change: ChangeDto };
 
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const pageLoad = new Load();
   let notFound = $state(false);
   let noChange = $state(false);
   let loaded = $state<Loaded | null>(null);
@@ -269,12 +270,10 @@
   }
 
   async function load() {
-    loading = true;
-    loadFailed = false;
     notFound = false;
     noChange = false;
     loaded = null;
-    try {
+    await pageLoad.run(async () => {
       const res = await listBranches();
       remote = res.remote;
       approvePushes = res.approvePushes;
@@ -296,12 +295,7 @@
       void loadNames(found.touches);
       loadTests();
       loadSchemaFindings();
-    } catch (e) {
-      loadFailed = true;
-      reported(e);
-    } finally {
-      loading = false;
-    }
+    });
   }
   load();
 
@@ -315,7 +309,7 @@
       loadTests();
       loadSchemaFindings();
     } catch (e) {
-      loadFailed = true;
+      pageLoad.loadFailed = true;
       reported(e);
     }
   }
@@ -412,10 +406,10 @@
 </script>
 
 <SectionShell>
-  {#if loading}
+  {#if pageLoad.loading}
     <p class="dim">Loading&hellip;</p>
   {:else}
-    {#if loadFailed}
+    {#if pageLoad.loadFailed}
       <!-- The error bar says why. -->
     {:else if notFound}
       <PageHeader title={branch} />
@@ -438,7 +432,7 @@
                   aria-label="Rename this change"
                   title="Rename"
                 >
-                  <PencilIcon />
+                  <GlyphMark glyph={ICONS.edit} />
                 </button>
               </Locked>
             {/snippet}

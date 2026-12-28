@@ -128,13 +128,13 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
 /// transform, such as `day(ts)`, names none, because one of its partitions can have many values of its column.
 fn partition_columns(kind: &DestinationKindDto) -> Vec<String> {
     match kind {
-        DestinationKindDto::Iceberg(i) if i.changes.auto_create => (i.partition_by.iter())
+        DestinationKindDto::Iceberg(i) if i.settings.auto_create => (i.partition_by.iter())
             .filter_map(|term| match partition_term(term) {
                 Ok((Transform::Identity, path)) => Some(path.join(".")),
                 _ => None,
             })
             .collect(),
-        DestinationKindDto::Delta(d) if d.changes.auto_create => d.partition_by.clone(),
+        DestinationKindDto::Delta(d) if d.settings.auto_create => d.partition_by.clone(),
         _ => Vec::new(),
     }
 }

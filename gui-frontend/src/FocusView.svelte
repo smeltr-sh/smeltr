@@ -28,7 +28,8 @@
 <script lang="ts">
   import { Latest } from './latest.svelte';
   import Ticked from './Ticked.svelte';
-  import LogsIcon from './LogsIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import { toHash as logsHash } from './logs';
   import Button, { FIRST_PAGE, LAST_PAGE } from './Button.svelte';
   import { chartRange, type SourceGap } from './map';
@@ -56,7 +57,6 @@
   import { Busy } from './busy.svelte';
   import { count, dateTime, lasted } from './time';
   import { untrack, type Snippet } from 'svelte';
-  import PencilIcon from './PencilIcon.svelte';
   import MapPanel from './MapPanel.svelte';
   import Help from './Help.svelte';
   import SecondaryTabs from './SecondaryTabs.svelte';
@@ -455,9 +455,11 @@
         [node.kind]: node.name,
         pipelineId: node.kind === 'pipeline' ? node.authorId : undefined,
       })}
-      title="Logs of {node.name}"><LogsIcon /></a
+      title="Logs of {node.name}"><GlyphMark glyph={ICONS.logs} /></a
     >
-    <a class="btn icon" href={editHash} onclick={onedit} title="Edit {node.name}"><PencilIcon /></a>
+    <a class="btn icon" href={editHash} onclick={onedit} title="Edit {node.name}"
+      ><GlyphMark glyph={ICONS.edit} /></a
+    >
   {/snippet}
   <div class="sub dim">
     {#if node.kind !== 'pipeline'}<span>{system}</span>{/if}

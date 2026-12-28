@@ -6,12 +6,14 @@
 
 <script lang="ts">
   import { Baseline } from './baseline.svelte';
+  import { Load } from './load.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
-  import WorkerGroupIcon from './WorkerGroupIcon.svelte';
+  import GlyphMark from './GlyphMark.svelte';
+  import { ICONS } from './icons';
   import { slugify } from './slugify';
   import { provideValidation } from './validation.svelte';
-  import { bareError, errors, reported, unreported } from './errors.svelte';
+  import { bareError, errors, unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import { untrack } from 'svelte';
   import { Polled } from './poll.svelte';
@@ -23,7 +25,6 @@
   import { dropScope } from './edits';
   import Dialog from './Dialog.svelte';
   import HueWheel from './HueWheel.svelte';
-  import MoreIcon from './MoreIcon.svelte';
   import ChipPicker from './ChipPicker.svelte';
   import SortButton from './SortButton.svelte';
   import { TableSort } from './sort.svelte';
@@ -79,8 +80,7 @@
   let sharedHue: number | null = $state(null);
   let workerRows: WorkerRow[] = $state([]);
   let codes = $state<EnrollmentCodeDto[]>([]);
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const pageLoad = new Load();
 
   /** The groups, the workers and their threads: what a worker's state is drawn from. */
   const readRoster = () => Promise.all([listWorkerGroups(true), listWorkers()]);
@@ -92,9 +92,7 @@
   }
 
   async function load() {
-    loading = true;
-    loadFailed = false;
-    try {
+    await pageLoad.run(async () => {
       const [, outstanding, settings] = await Promise.all([
         readRoster().then(adoptRoster),
         listEnrollmentCodes(),
@@ -102,12 +100,7 @@
       ]);
       codes = outstanding.codes;
       if (settings.settings) forgetForm.adopt(settings.settings);
-    } catch (e) {
-      loadFailed = true;
-      reported(e);
-    } finally {
-      loading = false;
-    }
+    });
   }
   // The page stays mounted across its tabs, so opening one is the moment to read the roster again.
   $effect(() => {
@@ -687,9 +680,9 @@
   {#if page === 'workers' && section === 'workers'}
     <section>
       <InlineError message={workerError} />
-      {#if loading}
+      {#if pageLoad.loading}
         <p>Loading…</p>
-      {:else if loadFailed && workerRows.length === 0}
+      {:else if pageLoad.loadFailed && workerRows.length === 0}
         <!-- The error bar says why. -->
       {:else if workerRows.length === 0}
         <p>No worker has ever enrolled.</p>
@@ -702,7 +695,8 @@
                   ><SortButton sort={workerSort} key="worker">Worker</SortButton></th
                 >
                 <th aria-sort={workerSort.aria('group')}
-                  ><SortButton sort={workerSort} key="group"><WorkerGroupIcon />Group</SortButton
+                  ><SortButton sort={workerSort} key="group"
+                    ><GlyphMark glyph={ICONS.workerGroup} />Group</SortButton
                   ></th
                 >
                 <th aria-sort={workerSort.aria('kind')}
@@ -746,7 +740,7 @@
                       }
                     >
                       {#snippet face()}
-                        <MoreIcon />
+                        <GlyphMark glyph={ICONS.more} />
                       {/snippet}
                       {#if canAsk(w, 'restart')}
                         <Button
@@ -832,7 +826,7 @@
       <div class="mintrow">
         <Field
           label="Group"
-          icon={WorkerGroupIcon}
+          icon={ICONS.workerGroup}
           help="Only live worker groups can receive new workers."
           note={mintableGroups.length === 0
             ? 'Add a worker group on Worker groups and deploy it, then mint.'
@@ -902,9 +896,9 @@
     {/if}
 
     <section>
-      {#if loading}
+      {#if pageLoad.loading}
         <p>Loading…</p>
-      {:else if loadFailed}
+      {:else if pageLoad.loadFailed}
         <!-- The error bar says why. -->
       {:else if codes.length === 0}
         <p>There are no enrollment codes to show.</p>
@@ -914,7 +908,9 @@
             <thead>
               <tr>
                 <th aria-sort={codeSort.aria('group')}
-                  ><SortButton sort={codeSort} key="group"><WorkerGroupIcon />Group</SortButton></th
+                  ><SortButton sort={codeSort} key="group"
+                    ><GlyphMark glyph={ICONS.workerGroup} />Group</SortButton
+                  ></th
                 >
                 <th aria-sort={codeSort.aria('kind')}
                   ><SortButton sort={codeSort} key="kind">Kind</SortButton></th
@@ -1049,7 +1045,7 @@
 
     <section>
       <h2>Groups</h2>
-      {#if loading}
+      {#if pageLoad.loading}
         <p>Loading…</p>
       {:else}
         <div class="table-wrap">
@@ -1144,7 +1140,7 @@
                       }
                     >
                       {#snippet face()}
-                        <MoreIcon />
+                        <GlyphMark glyph={ICONS.more} />
                       {/snippet}
                       <button
                         type="button"

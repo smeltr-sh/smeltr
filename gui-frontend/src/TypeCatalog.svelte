@@ -6,6 +6,7 @@
   chips stay, so another kind is one click away; each tile carries its kind's sign.
 -->
 <script lang="ts" module>
+  import GlyphMark from './GlyphMark.svelte';
   import type { Glyph } from './stepGlyphs';
   import Help from './Help.svelte';
   import Chips from './Chips.svelte';
@@ -94,12 +95,6 @@
   }
 </script>
 
-{#snippet sign(glyph: Glyph)}
-  <svg viewBox="0 0 64 64" aria-hidden="true"
-    ><path d={glyph.d} fill="currentColor" fill-rule={glyph.evenodd ? 'evenodd' : 'nonzero'} /></svg
-  >
-{/snippet}
-
 <!-- A big card: a kind with its first types beside a `?`, or, given `helpId`, a type with its help under its name. -->
 {#snippet card(glyph: Glyph, label: string, text: string, onclick: () => void, helpId?: string)}
   <!-- A type is named by its label alone, so its help reads as its description rather than its name. -->
@@ -111,7 +106,7 @@
     aria-describedby={helpId !== undefined && text !== '' ? helpId : undefined}
     {onclick}
   >
-    {@render sign(glyph)}
+    <GlyphMark {glyph} size="1.8rem" />
     <span>
       <b>{label}</b>
       <span class={helpId === undefined ? 'examples' : 'card-text'} id={helpId}>{text}</span>
@@ -217,10 +212,10 @@
                     class:helped={t.help}
                     onclick={() => onpick(t.type)}
                   >
-                    {@render sign(t.glyph)}
+                    <GlyphMark glyph={t.glyph} size="1.3rem" />
                     {t.label}
                     {#if glyphOf(t.kind)}<span class="kind-sign"
-                        >{@render sign(glyphOf(t.kind)!)}</span
+                        ><GlyphMark glyph={glyphOf(t.kind)!} size="1rem" /></span
                       >{/if}
                   </button>
                   {#if t.help}<span class="tile-help"><Help label={t.label}>{t.help}</Help></span
@@ -268,10 +263,8 @@
     border-color: var(--accent);
   }
 
-  .kind-card svg {
+  .kind-card :global(svg) {
     flex: none;
-    width: 1.8rem;
-    height: 1.8rem;
   }
 
   .kind-card b {
@@ -420,10 +413,8 @@
     border-color: var(--accent);
   }
 
-  .tile svg {
+  .tile :global(svg) {
     flex: none;
-    width: 1.3rem;
-    height: 1.3rem;
     color: var(--dim);
   }
 
@@ -431,11 +422,6 @@
   .kind-sign {
     display: flex;
     margin-left: auto;
-  }
-
-  .tile .kind-sign svg {
-    width: 1rem;
-    height: 1rem;
   }
 
   .none {

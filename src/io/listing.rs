@@ -704,19 +704,12 @@ impl Queue for Listing {
         // A source switched to a mode that keeps no ledger ignores the ledger it resumed with. It reads again what the
         // ledger held.
         if self.settings.after_commit.keeps_ledger() {
-            let mut ledger = self.ledger.lock();
-            for item in &from.removed {
-                ledger.remove(item).map_err(|why| self.failed(&why))?;
-            }
             let added = added.iter().map(|(key, entry)| (key.as_str(), entry.as_str()));
-            ledger
+            (self.ledger.lock())
                 .keep(added, |_| Generation::default())
                 .map_err(|why| self.failed(&why))?;
         }
         let mut state = self.state();
-        for item in &from.removed {
-            state.read.to_keep.remove(item);
-        }
         if let Some(cursor) = from.cursor.filter(|_| self.settings.start == ListStart::New) {
             state.started = true;
             // A cursor that names no time, `listed`, is a source whose ledger holds what its start skipped.
@@ -1127,9 +1120,17 @@ mod tests {
     fn a_resumed_ledger_is_kept_however_large() {
         let s = Setup::new();
         let listing = kept_in(&s, &ledgers());
-        listing.resume(resumed(MANY)).unwrap();
+        let mut first = resumed(MANY);
+        let rest = Progress {
+            added: first.added.split_off(MANY / 2),
+            ..Progress::default()
+        };
+        listing.resume(first).unwrap();
+        listing.resume(rest).unwrap();
         assert!(listing.state().read.to_keep.is_empty());
-        assert!(listing.ledger.lock().holds("k0000", "{}").unwrap());
+        for key in ["k0000", "k1999"] {
+            assert!(listing.ledger.lock().holds(key, "{}").unwrap(), "{key}");
+        }
     }
 
     /// A source switched from `keep` to deleting reads again what its old ledger held, and keeps no ledger.

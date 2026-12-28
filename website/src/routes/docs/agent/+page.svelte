@@ -59,7 +59,7 @@
   <ProductScreenshot
     source="agent-settings"
     width={1664}
-    height={2048}
+    height={2012}
     alt="The AI agents settings: Enabled is on, the provider is Anthropic, and the endpoint, model, context window, API key and Kept for are filled in."
     caption="The settings for Anthropic, ready to save."
   />

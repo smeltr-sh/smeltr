@@ -4,7 +4,7 @@
   any other, on the branch and against the commit it was read at.
 -->
 <script lang="ts">
-  import { reported } from './errors.svelte';
+  import { Load } from './load.svelte';
   import { getConfigFile, putConfigFile } from './api';
   import JsonEditPage from './JsonEditPage.svelte';
   import SectionShell from './SectionShell.svelte';
@@ -13,27 +13,19 @@
 
   let { path, back }: { path: string; back: string } = $props();
 
-  let text = $state<string | null>(null);
-  let loadFailed = $state(false);
+  let text = $state('');
+  const pageLoad = new Load();
   // The commit the text was read at, where the leader says; otherwise the save goes against the
   // base the rest of the editor holds.
   let readAt: string | undefined;
 
   async function load(of: string) {
-    text = null;
-    loadFailed = false;
-    try {
+    await pageLoad.run(async () => {
       const res = await getConfigFile(of);
-      if (res.ok) {
-        text = res.text;
-        readAt = res.commit;
-      } else {
-        loadFailed = true;
-      }
-    } catch (e) {
-      loadFailed = true;
-      reported(e);
-    }
+      if (!res.ok) return false;
+      text = res.text;
+      readAt = res.commit;
+    });
   }
 
   $effect(() => {
@@ -49,10 +41,10 @@
   }
 </script>
 
-{#if loadFailed}
-  <SectionShell />
-{:else if text === null}
+{#if pageLoad.loading}
   <SectionShell><p class="dim">Loading…</p></SectionShell>
+{:else if pageLoad.loadFailed}
+  <SectionShell />
 {:else}
   <!-- A file belongs to the area its path is under, whichever scope the chip is on. -->
   <JsonEditPage

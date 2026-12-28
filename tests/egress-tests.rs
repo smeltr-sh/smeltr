@@ -1154,6 +1154,43 @@ fn a_blocking_destination_holds_its_refusals_and_sends_them_again() {
     );
 }
 
+/// A row refused in the same answer as rows that did not land is kept and sent again too, once those have landed.
+#[test]
+fn a_blocking_destination_holds_a_refusal_answered_beside_a_failure() {
+    let dest = AsyncDestination::new();
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        crate::harness::account(BUDGET),
+        metrics(),
+    )
+    .holding_refusals();
+    let mut h = Handle::of(&egress);
+    hand(
+        &mut h,
+        1,
+        &[OutgoingRecord::new(b"refused"), OutgoingRecord::new(b"lost")],
+    );
+    let unit = |n: usize| {
+        let sent = wait_for("the destination to be sent a batch", timeout(), || {
+            dest.units().get(n).cloned()
+        });
+        sent.unwrap_or_else(|late| panic!("{late}"))
+    };
+    let refused = smeltr::io::Rejection::of(&[], 0, "refused it");
+    dest.fail_rows(unit(0).0, vec![1], vec![refused], "the connection was reset");
+    assert_eq!(unit(1).1, vec![b"lost".to_vec()]);
+    dest.complete(unit(1).0);
+    assert_eq!(unit(2).1, vec![b"refused".to_vec()], "the refused row goes again");
+    dest.complete(unit(2).0);
+    let done = completions_within(&mut h, timeout());
+    assert_eq!(done.len(), 1, "done once the refused row landed");
+    assert!(done[0].rejections.is_empty());
+}
+
 /// Egress blocks the source for the rows it holds on the reader's own channel, so the block is always ahead of the
 /// acknowledgment that the retry sends: a reader never sees a block for a batch it has already retired. It counts
 /// them too, as refusals of that source's rows.
@@ -2095,7 +2132,7 @@ fn a_destination_that_throttles_everything_gives_back_what_another_waits_for() {
 /// threshold. Each unit handed over has two rows, and `answer` is given how many the unit to answer has.
 fn borrows_after(answer: impl Fn(&AsyncDestination, BatchId, usize)) -> bool {
     const STALL_AFTER: Duration = Duration::from_millis(200);
-    const ROW: usize = 10_000;
+    const ROW: usize = 20_000;
     let unit = smeltr::io::held_bytes(&[OwnedRecord::from(&OutgoingRecord::new(&[0; ROW]))]);
     let bank = MemoryBank::new(unit * 8);
     let dest = AsyncDestination::new();

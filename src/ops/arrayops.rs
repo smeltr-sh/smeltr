@@ -62,7 +62,14 @@ pub fn regex_split(ctx: &mut Ctx, value: &Column, pattern: &CompiledPattern) -> 
             continue;
         }
         let text = v.get(i);
-        rows.row(text, |t| pattern.regex.split(t).map(Some));
+        rows.row(text, |t| {
+            let pieces = pattern.matching(|regex| {
+                let pieces: Vec<&str> = regex.split(t).collect();
+                let allocated = pieces.capacity() * size_of::<&str>();
+                (pieces, allocated)
+            });
+            pieces.into_iter().map(Some)
+        });
     }
     rows.finish(ctx)
 }
@@ -75,7 +82,7 @@ pub fn regex_match(ctx: &mut Ctx, value: &Column, pattern: &CompiledPattern) -> 
         return Column::empty(DataType::Array(Box::new(DataType::Str)), len);
     };
     // One set of capture slots for the batch, not one per row.
-    let mut locs = pattern.regex.capture_locations();
+    let mut locs = pattern.compiled().capture_locations();
     let mut rows = ListRows::new(ctx, v.rows(), len);
     for i in 0..len {
         if !v.validity.is_valid(i) {
@@ -83,7 +90,7 @@ pub fn regex_match(ctx: &mut Ctx, value: &Column, pattern: &CompiledPattern) -> 
             continue;
         }
         let text = v.get(i);
-        if pattern.regex.captures_read(&mut locs, text).is_none() {
+        if !pattern.matching(|regex| (regex.captures_read(&mut locs, text).is_some(), 0)) {
             rows.null_row();
             continue;
         }

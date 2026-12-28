@@ -128,7 +128,7 @@ export class SectionEditor<T> extends Baseline<T> {
   /** Loads this file, and each of `rest` from the same read. */
   async loadAlong(rest: Section[]): Promise<void> {
     this.bundleProblems = [];
-    await this.loadWith(async () => {
+    await this.run(async () => {
       const res = await getConfig();
       if (!(await this.adoptRead(res))) return false;
       for (const e of rest) await e.adoptRead(res);
