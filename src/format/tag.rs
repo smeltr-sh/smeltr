@@ -390,6 +390,19 @@ pub(crate) fn row_tag(col: &Column, row: usize) -> Option<Tag<'_>> {
     })
 }
 
+/// Row `row` of `col`, a variant column, as its bytes. `None` for a null.
+pub(crate) fn row_encoded(col: &Column, row: usize) -> Option<Encoded<'_>> {
+    use crate::core::column::Scalar;
+    let value = match col.constant_value() {
+        Some(Scalar::Variant(value)) => value.get(),
+        _ => {
+            let rows = col.variant().ok()?;
+            rows.validity.is_valid(row).then(|| rows.get(row))?
+        }
+    };
+    (!matches!(variant::read(value), Value::Null)).then_some(value)
+}
+
 /// Row `row` of `col`, a struct, as an object of the keys `keep` takes, or the value of its
 /// unclaimed fields where they are no object and nothing lies over them. `None` where there is neither.
 fn struct_tag(col: &Column, row: usize, keep: impl Fn(&str) -> bool) -> Option<Tag<'_>> {
@@ -566,56 +579,12 @@ pub(crate) fn write_each<'d>(writes: Vec<(Cow<'d, str>, Option<Tag<'d>>)>) -> Ve
     last.into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
 }
 
-/// `over` laid over `fields`: an object over the object of its name, a key at a time, and any other value in place of
-/// what is there.
-pub(crate) fn lay<'d>(fields: &mut Vec<(Cow<'d, str>, Tag<'d>)>, over: Vec<(Cow<'d, str>, Tag<'d>)>) {
-    let mut laid: Keys<_, _> = std::mem::take(fields).into_iter().collect();
-    for (key, value) in over {
-        let beneath = laid.find(&key).and_then(|i| laid.at_mut(i));
-        match (beneath, value) {
-            (Some((_, Tag::Object(beneath))), Tag::Object(over)) => lay(beneath, over),
-            (Some((_, beneath)), value) => *beneath = value,
-            (None, value) => _ = laid.push(key, value),
-        }
-    }
-    fields.extend(laid);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn object_tag<'d>(fields: Vec<(&'d str, Tag<'d>)>) -> Tag<'d> {
         Tag::Object(fields.into_iter().map(|(k, v)| (Cow::Borrowed(k), v)).collect())
-    }
-
-    /// An object merges into the object of its name at any depth. Any other pair is replaced, and a new key is added.
-    #[test]
-    fn an_object_laid_over_an_object_keeps_the_keys_it_lacks() {
-        let one = |k, v| object_tag(vec![(k, v)]);
-        let Tag::Object(mut fields) = object_tag(vec![
-            ("o", one("in", one("a", Tag::I64(1)))),
-            ("n", Tag::I64(2)),
-            ("was", one("x", Tag::I64(3))),
-        ]) else {
-            unreachable!("an object")
-        };
-        let Tag::Object(over) = object_tag(vec![
-            ("o", one("in", one("b", Tag::I64(4)))),
-            ("n", one("y", Tag::I64(5))),
-            ("was", Tag::I64(6)),
-            ("new", Tag::I64(7)),
-        ]) else {
-            unreachable!("an object")
-        };
-        lay(&mut fields, over);
-        let want = object_tag(vec![
-            ("o", one("in", object_tag(vec![("a", Tag::I64(1)), ("b", Tag::I64(4))]))),
-            ("n", one("y", Tag::I64(5))),
-            ("was", Tag::I64(6)),
-            ("new", Tag::I64(7)),
-        ]);
-        assert_eq!(Tag::Object(fields), want);
     }
 
     #[test]

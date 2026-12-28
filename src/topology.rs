@@ -309,16 +309,6 @@ impl CompiledTopology {
         kept
     }
 
-    /// By `meta`'s record field, whether a destination writes it as bytes, as the source read it.
-    pub(crate) fn kept_bytes(&self, meta: &SourceMeta) -> Vec<bool> {
-        let written = |field: &str| {
-            (self.payloads.values()).any(|p| matches!(p, Payload::Bytes { field: f, .. } if **f == *field))
-        };
-        (meta.record.iter())
-            .map(|(entry, ty)| *ty == DataType::Bytes && entry.field().is_some_and(written))
-            .collect()
-    }
-
     /// What `source`'s records carry, as its plans were compiled to expect.
     pub fn meta_for(&self, source: SourceId) -> SourceMeta {
         meta_of(&self.metas, source)

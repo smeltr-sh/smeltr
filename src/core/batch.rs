@@ -3,6 +3,8 @@
 //! `SlotId` is a column index fixed by the compiler before any data arrives. Every column in a batch has exactly `rows`
 //! rows; a cardinality change produces a new batch through `gather`.
 
+use std::sync::Arc;
+
 use super::id::{SlotId, Slots};
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType};
@@ -34,8 +36,9 @@ pub fn raw_layout() -> Vec<DataType> {
 }
 
 pub struct Batch {
-    /// Fixed length = plan.slot_count. Unbound slots hold `Empty`, not `None`.
-    slots: Slots<Column>,
+    /// Fixed length = plan.slot_count. Unbound slots hold `Empty`, not `None`. Slots with the same values may share one
+    /// column (`share`).
+    slots: Slots<Arc<Column>>,
     rows: usize,
     partition: i32,
 
@@ -49,8 +52,17 @@ impl Batch {
     /// Every slot starts `Empty`: zero buffers, `rows` rows.
     pub fn new(layout: &[DataType], rows: usize, partition: i32) -> Batch {
         debug_assert!(layout.len() >= PREFIX_SLOTS, "layout must begin with the prefix");
+        // A loop makes a batch on every trip, so the unbound slots of one type share one column.
+        let mut unbound: Vec<(&DataType, Arc<Column>)> = Vec::new();
+        let mut empty = |ty| {
+            let at = unbound.iter().position(|(held, _)| *held == ty).unwrap_or_else(|| {
+                unbound.push((ty, Column::empty(ty.clone(), rows).into()));
+                unbound.len() - 1
+            });
+            unbound[at].1.clone()
+        };
         Batch {
-            slots: layout.iter().map(|t| Column::empty(t.clone(), rows)).collect(),
+            slots: layout.iter().map(&mut empty).collect(),
             rows,
             partition,
             #[cfg(debug_assertions)]
@@ -88,22 +100,40 @@ impl Batch {
         &self.slots[slot]
     }
 
-    /// Write a bound column in place: a region's mask, whose bits clear as rows leave it.
+    /// `slot`'s column, for another slot to share.
     #[inline]
-    pub(crate) fn get_mut(&mut self, slot: SlotId) -> &mut Column {
-        &mut self.slots[slot]
+    pub(crate) fn share(&self, slot: SlotId) -> &Arc<Column> {
+        &self.slots[slot]
+    }
+
+    /// Write a bound column in place: a region's mask, whose bits clear as rows leave it. A slot that shares its column
+    /// takes a copy first, so no other slot sees the write.
+    pub(crate) fn get_mut<'b>(&'b mut self, slot: SlotId, pool: &mut BufferPool) -> &'b mut Column {
+        if Arc::get_mut(&mut self.slots[slot]).is_none() {
+            let copy = self.slots[slot].deep_copy(pool);
+            self.put(slot, copy, pool);
+        }
+        Arc::get_mut(&mut self.slots[slot]).expect("the slot alone holds it")
+    }
+
+    /// Turn a constant in `slot` into its rows, for a reader that takes only rows.
+    pub(crate) fn expand(&mut self, slot: SlotId, pool: &mut BufferPool) {
+        if self.slots[slot].constant_value().is_some() {
+            self.get_mut(slot, pool).expand(pool);
+        }
     }
 
     /// Bind `col` to `slot`, reclaiming whatever was there. `col` must have exactly `rows` rows.
     #[inline]
-    pub fn put(&mut self, slot: SlotId, col: Column, pool: &mut BufferPool) {
+    pub fn put(&mut self, slot: SlotId, col: impl Into<Arc<Column>>, pool: &mut BufferPool) {
+        let col = col.into();
         assert_eq!(
             col.len(),
             self.rows,
             "every column in a batch must have exactly `rows` rows"
         );
         let old = std::mem::replace(&mut self.slots[slot], col);
-        old.reclaim(pool);
+        Column::release(old, pool);
         #[cfg(debug_assertions)]
         {
             self.bound[slot] = true;
@@ -112,20 +142,20 @@ impl Batch {
 
     /// Move a column out, leaving `Empty` behind. Only legal once liveness has proven the slot dead.
     #[inline]
-    pub(crate) fn take_dead(&mut self, slot: SlotId) -> Column {
+    pub(crate) fn take_dead(&mut self, slot: SlotId) -> Arc<Column> {
         let ty = self.slots[slot].data_type();
         #[cfg(debug_assertions)]
         {
             self.bound[slot] = false;
         }
-        std::mem::replace(&mut self.slots[slot], Column::empty(ty, self.rows))
+        std::mem::replace(&mut self.slots[slot], Column::empty(ty, self.rows).into())
     }
 
     // -- cardinality ---------------------------------------------------------
 
     /// A new batch containing only `indices`: row `i` of the result is row `indices[i]` of `self`, across every slot. Consuming, because `rows` is fixed for a batch's lifetime.
     pub(crate) fn gather(self, pool: &mut BufferPool, indices: &[u32]) -> Batch {
-        let new_slots: Slots<Column> = self.slots.iter().map(|c| c.gather(pool, indices)).collect();
+        let new_slots: Slots<Arc<Column>> = self.slots.iter().map(|c| c.gather(pool, indices).into()).collect();
         let partition = self.partition;
         #[cfg(debug_assertions)]
         let bound = self.bound.clone();
@@ -142,7 +172,7 @@ impl Batch {
     /// Return every buffer to the pool.
     pub fn reclaim(self, pool: &mut BufferPool) {
         for col in self.slots {
-            col.reclaim(pool);
+            Column::release(col, pool);
         }
     }
 }
@@ -236,8 +266,41 @@ mod tests {
         assert!(b.peek(EXTRA_I64).is_unbound());
         assert_eq!(b.peek(EXTRA_I64).data_type(), DataType::I64);
         assert_eq!(b.peek(EXTRA_I64).len(), 8);
-        taken.reclaim(&mut p);
+        Column::release(taken, &mut p);
         b.reclaim(&mut p);
+    }
+
+    #[test]
+    fn a_write_to_a_shared_column_leaves_the_other_slot_as_it_was() {
+        let mut p = BufferPool::new();
+        let mut b = Batch::new(&layout(), 2, 0);
+        let mut col = Column::alloc(&mut p, &DataType::I64, 2);
+        col.i64_mut().unwrap().values.copy_from_slice(&[1, 2]);
+        b.put(EXTRA_I64, col, &mut p);
+        let shared = b.share(EXTRA_I64).clone();
+        b.put(EXTRA_I64_B, shared, &mut p);
+        assert!(std::ptr::eq(b.get(EXTRA_I64), b.get(EXTRA_I64_B)));
+
+        b.get_mut(EXTRA_I64_B, &mut p).i64_mut().unwrap().values[0] = 9;
+        assert_eq!(b.get(EXTRA_I64).i64().unwrap().values, &[1, 2]);
+        assert_eq!(b.get(EXTRA_I64_B).i64().unwrap().values, &[9, 2]);
+        b.reclaim(&mut p);
+    }
+
+    #[test]
+    fn a_shared_column_goes_back_to_the_pool_with_its_last_slot() {
+        let budget = crate::core::buffer::MemoryBudget::new(1 << 20);
+        let mut p = BufferPool::with_budget(budget.clone());
+        let mut b = Batch::new(&layout(), 8, 0);
+        b.put(EXTRA_I64, Column::alloc(&mut p, &DataType::I64, 8), &mut p);
+        let shared = b.share(EXTRA_I64).clone();
+        b.put(EXTRA_I64_B, shared, &mut p);
+        Column::release(b.take_dead(EXTRA_I64), &mut p);
+        assert!(!p.holds_idle(), "the other slot still reads it");
+        b.reclaim(&mut p);
+        assert!(p.holds_idle());
+        drop(p);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

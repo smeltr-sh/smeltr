@@ -74,8 +74,8 @@ struct DeliveryUnit {
     /// Set on the rows of a batch this destination refused and keeps, being sent again. Boxed: a delivery unit is
     /// handed over by value, and most delivery units are never held.
     held: Option<Box<Held>>,
-    /// Refusals of the batch's other rows, which are not sent again, reported with the batch once it completes: the
-    /// ones a held delivery unit's transport kept no record for, and the ones answered before part of the batch failed.
+    /// Refusals of the batch's other rows, answered once these rows are: the ones a held delivery unit's transport kept
+    /// no record for, and the ones answered before part of the batch failed.
     carried: Vec<Rejection>,
     /// Set once the delivery unit was not delivered: the wait before this attempt, doubling up to [`RETRY_MAX`]. The
     /// destination is not recovered while any delivery unit has one.
@@ -284,7 +284,8 @@ impl Queue {
     /// is none: the destination has not opened, the pacing budget is full, or the account has no room. An empty queue
     /// passes the budget: a delivery unit larger than it goes in alone, and the budget stops a second joining it. A
     /// closed queue needs no room: it gives an empty grant, so the hand-over reaches the refusal that says so.
-    /// `TooLarge` means the delivery unit can never fit in its account.
+    /// `TooLarge` means the delivery unit can never fit in its account, or that it has several rows and does not fit
+    /// beside the extra senders.
     ///
     /// While the destination is down, the queue's reserve is its budget.
     fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
@@ -293,8 +294,10 @@ impl Queue {
             return Ok((self.phase() == Phase::Closed).then(|| account.grant()));
         }
         let charged = self.charged(rows);
-        // The senders hold theirs for as long as the queue runs, so that room is never there for a delivery unit.
-        let largest = account.largest().saturating_sub(self.senders_held());
+        // Several rows are split to fit beside the senders. One row cannot be split, so it waits for the extra
+        // senders to end.
+        let senders = if rows.len() > 1 { self.senders_held() } else { 0 };
+        let largest = account.largest().saturating_sub(senders);
         if charged > largest {
             return Err(TooLarge {
                 bytes: charged,
@@ -354,13 +357,16 @@ impl Queue {
         }
     }
 
-    /// Give back what `delivery_unit` holds past what its rows `keep` hold: on acknowledgment, never merely on send.
-    /// Every lane waiting for room is woken, since a lane parked on another queue of the same bank may be waiting on
-    /// these bytes too.
+    /// Give back what `delivery_unit` takes beyond what its `keep` rows and its carried refusals need: on
+    /// acknowledgment, never merely on send. Every lane waiting for room is woken, since a lane parked on another queue
+    /// of the same bank may be waiting on these bytes too.
     fn release(&self, delivery_unit: &mut DeliveryUnit, keep: &[OwnedRecord]) {
-        let kept = self.charged(keep).min(delivery_unit.grant.bytes());
+        let mut kept = self.charged(keep);
+        for refusal in &delivery_unit.carried {
+            kept += self.charged(refusal.record.as_slice());
+        }
         // The kept bytes take the reserve first, so rows kept for a long time borrow no more than they must.
-        delivery_unit.grant = delivery_unit.grant.split(kept);
+        delivery_unit.grant = delivery_unit.grant.split(kept.min(delivery_unit.grant.bytes()));
         self.wake_for_room();
     }
 
@@ -587,6 +593,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
     // The rows refused and kept, written on change.
     let mut kept_reported: Option<u64> = None;
     let mut open_reported: Option<usize> = None;
+    let mut senders_held = 0;
     // Held while any are kept, so a capture at this destination waits to be shown them.
     let mut holding: Option<crate::worker::capture::session::Holding> = None;
     let mut phase = Phase::Running;
@@ -760,6 +767,12 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
             &mut cut_off,
             &mut backoff,
         );
+        // A sender that ended gave back its memory. This wakes a lane waiting for that memory at once, without it waiting
+        // for the next regular look at every lane.
+        let senders_held_before = std::mem::replace(&mut senders_held, queue.senders_held());
+        if senders_held < senders_held_before {
+            queue.wake_for_room();
+        }
         note_concurrency(metrics, id, destination.concurrency(), &mut reported);
         note_open(metrics, id, destination.open_bytes(), &mut open_reported);
         let mut ledger = queue.ledger.lock();
@@ -855,7 +868,8 @@ fn finish(
     for r in &mut rejections {
         queue.answered(&mut delivery_unit.rows, r);
     }
-    let mut carried = std::mem::take(&mut delivery_unit.carried);
+    // Refused by an earlier send of the batch, beside rows that did not land.
+    rejections.append(&mut delivery_unit.carried);
     let (since, backoff, shown) = match delivery_unit.held.take() {
         Some(h) => (h.since, (h.backoff * 2).min(HELD_RETRY_MAX), h.shown),
         None => (Instant::now(), HELD_RETRY_MIN, HashSet::new()),
@@ -872,11 +886,10 @@ fn finish(
     // A row too large for the destination would be refused every time it is sent again: its answer is `Unprocessable`.
     let (kept, passed): (Vec<Rejection>, Vec<Rejection>) = (rejections.into_iter())
         .partition(|r| holds && r.kind != crate::io::RejectionKind::TooLarge && r.record.is_some());
-    carried.extend(passed);
     if kept.is_empty() {
         // Released first: the reader may commit on the acknowledgment, and what it held is free by then.
         queue.release(&mut delivery_unit, &[]);
-        if carried.is_empty() {
+        if passed.is_empty() {
             delivery_unit.to.send(Report::Acked {
                 batch: delivery_unit.batch,
             });
@@ -884,7 +897,7 @@ fn finish(
             delivery_unit.to.give_back(Returned {
                 batch: delivery_unit.batch,
                 dest: id,
-                rejections: carried,
+                rejections: passed,
             });
         }
         return;
@@ -907,18 +920,16 @@ fn finish(
     again.push((
         Instant::now() + backoff,
         DeliveryUnit {
-            to: delivery_unit.to,
-            batch: delivery_unit.batch,
             rows,
-            grant: delivery_unit.grant,
             held: Some(Box::new(Held {
                 since,
                 backoff,
                 why,
                 shown,
             })),
-            carried,
+            carried: passed,
             retry: None,
+            ..delivery_unit
         },
     ));
 }
@@ -1303,6 +1314,9 @@ mod tests {
 
     const STALL_AFTER: Duration = Duration::from_secs(30);
 
+    /// Long enough for the egress thread to have looked at its destination several times.
+    const SETTLED: Duration = Duration::from_millis(50);
+
     /// What one of `rows` holds.
     const ROW: usize = std::mem::size_of::<OwnedRecord>();
 
@@ -1509,7 +1523,13 @@ mod tests {
     }
 
     /// A destination whose senders hold the given bytes of its queue's account.
-    struct Senders(usize);
+    struct Senders(Arc<AtomicUsize>);
+
+    impl Senders {
+        fn holding(bytes: usize) -> Senders {
+            Senders(Arc::new(AtomicUsize::new(bytes)))
+        }
+    }
 
     impl Destination for Senders {
         fn send(&self, _: BatchId, _: &[OwnedRecord]) -> Result<Vec<crate::io::Rejection>, crate::io::Unsent> {
@@ -1521,7 +1541,7 @@ mod tests {
         }
 
         fn senders_held(&self) -> usize {
-            self.0
+            self.0.load(Ordering::Relaxed)
         }
     }
 
@@ -1544,7 +1564,7 @@ mod tests {
         let account = bank.open(4 * ROW);
         let senders = account.try_take(12 * ROW).unwrap().expect("room for two senders");
         assert_eq!(bank.borrowed(), (12 - 4) * ROW, "the reserve first");
-        let queue = opened(100, account, Box::new(Senders(12 * ROW)));
+        let queue = opened(100, account, Box::new(Senders::holding(12 * ROW)));
         assert_eq!(
             queue.share(),
             (20 - 12) * ROW,
@@ -1628,24 +1648,60 @@ mod tests {
         );
     }
 
-    /// The senders hold theirs for as long as the queue runs, so a delivery unit too large beside them is too large
-    /// for good, and one that fits beside them still fits.
+    /// Traffic can keep the extra senders busy, so several rows that do not fit beside them count as too large, and go
+    /// in parts. A single row cannot be split, so it waits until the extra senders end.
     #[test]
-    fn a_unit_larger_than_its_account_holds_beside_its_senders_is_too_large() {
+    fn only_a_single_row_waits_for_the_senders_to_end() {
         let bank = bank(4 + 16);
         let account = bank.open(4 * ROW);
-        let _sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
-        let queue = opened(100, account, Box::new(Senders(6 * ROW)));
+        let sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
+        let held = Arc::new(AtomicUsize::new(6 * ROW));
+        let queue = opened(100, account, Box::new(Senders(held.clone())));
         assert_eq!(
             queue.try_take(&rows(15)).map(|g| g.is_some()),
             Err(TooLarge {
                 bytes: 15 * ROW,
                 most: 14 * ROW
             }),
-            "the sender's 6 is never there for a unit"
+            "the sender has 6 of the 20"
         );
-        queued(&queue, 14);
-        assert_eq!(bank.borrowed(), 16 * ROW, "the unit took what the sender left");
+        assert!(room(&queue, 14), "what fits beside the sender goes at once");
+        let more = queue
+            .account
+            .try_take(14 * ROW)
+            .unwrap()
+            .expect("room for more senders");
+        held.store(20 * ROW, Ordering::Relaxed);
+        assert!(queue.try_take(&rows(2)).is_err(), "two rows can go one at a time");
+        assert!(matches!(queue.try_take(&rows(1)), Ok(None)), "one row waits");
+        drop((sender, more));
+        held.store(0, Ordering::Relaxed);
+        assert!(room(&queue, 1), "the senders ended");
+        assert!(room(&queue, 15), "and left all their room");
+    }
+
+    /// Nothing is acknowledged as a sender ends, so its queue wakes the lanes that wait for the memory it gave back.
+    #[test]
+    fn a_sender_that_ends_wakes_a_lane_waiting_for_room() {
+        const WITHIN: Duration = Duration::from_secs(5);
+        let ready = Arc::new(Ready::new());
+        let held = Arc::new(AtomicUsize::new(ROW));
+        let _egress = Egress::start(
+            DestId::new(0),
+            "d",
+            Box::new(Senders(held.clone())),
+            STALL_AFTER,
+            ROW,
+            bank(1).open(0),
+            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test"),
+        )
+        .with_pool(ready.clone());
+        let waiting = ready.lane();
+        while ready.next(SETTLED).is_some() {}
+        waiting.wait_for_room();
+        assert_eq!(ready.next(SETTLED), None, "the sender still holds its memory");
+        held.store(0, Ordering::Relaxed);
+        assert_eq!(ready.next(WITHIN), Some(waiting.lane()));
     }
 
     /// Only a refusal of the credentials names them, and only when the destination signs in with any.
@@ -1689,6 +1745,35 @@ mod tests {
             rest.carried[0].reason,
             "HTTP 401. The destination signed in with the environment variable ES_AUTH"
         );
+    }
+
+    /// A refusal answered beside rows that did not land keeps its bytes counted while they are sent again, and while it
+    /// is then held.
+    #[test]
+    fn a_refusal_answered_beside_a_failure_stays_counted() {
+        const LARGE: usize = 1 << 16;
+        let q = queue(1000, &bank(1000), 1000);
+        q.holds_refusals.store(true, Ordering::Relaxed);
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test");
+        let mut unit = delivery_unit(&q, 0);
+        unit.rows = rows(2);
+        unit.rows[0].value = vec![b'x'; LARGE];
+        unit.grant = q.try_take(&unit.rows).unwrap().expect("there is room");
+        let both = unit.grant.bytes();
+        let refused = Rejection {
+            record: None,
+            ..Rejection::of(&[], 0, "no such column")
+        };
+
+        let rest = remainder(&q, &metrics, DestId::new(0), unit, vec![refused], &[1]);
+        assert_eq!(rest.rows.len(), 1);
+        assert_eq!(rest.grant.bytes(), both);
+
+        let mut again = Vec::new();
+        finish(&q, &metrics, (DestId::new(0), "d"), rest, Vec::new(), &mut again);
+        let (_, held) = &again[0];
+        assert_eq!(held.rows[0].value.len(), LARGE);
+        assert_eq!(held.grant.bytes(), both - ROW);
     }
 
     /// `queue`'s destination first failed its stall threshold ago.

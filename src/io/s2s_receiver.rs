@@ -836,6 +836,8 @@ fn filed(event: &Event) -> Result<Filed, String> {
     if let Some(micros) = micros {
         filed.push((hec::TIME, micros.to_string().into_bytes()));
     }
+    // A null inside an object is no entry.
+    fields.retain(|_, values| !matches!(values.as_slice(), [Scalar::Null]));
     if !fields.is_empty() {
         let mut encoded = Vec::new();
         let open = variant::begin_object(&mut encoded);
@@ -1905,7 +1907,7 @@ mod tests {
             "{:?}",
             read("o.b{}")
         );
-        assert_eq!(read("z").as_deref(), Some("Null"));
+        assert_eq!(read("z"), None, "a null is no entry");
         assert_eq!(read("_event_status").as_deref(), Some(r#"Str("resent")"#));
         for dropped in ["_path", "_tcpoutTime", "_MetaData:Index", "date_hour", "timestamp"] {
             assert_eq!(read(dropped), None, "{dropped} is the forwarder's bookkeeping");
