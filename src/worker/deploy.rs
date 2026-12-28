@@ -762,8 +762,10 @@ pub(crate) fn deploy(
     record_memory_parts(registry, &ceilings);
     // Runs once nothing can refuse the deployment. Until then, the deployment before it may start again and need these
     // files.
-    let sources: Vec<&str> = system.topology.sources.iter().map(|s| s.name.as_str()).collect();
-    if let Err(e) = crate::io::receiver::delete_others(state, &sources, registry) {
+    let receivers =
+        (system.topology.sources.iter()).filter(|s| matches!(s.kind, crate::io::settings::SourceKind::Receiver(_)));
+    let receivers: Vec<&str> = receivers.map(|s| s.name.as_str()).collect();
+    if let Err(e) = crate::io::receiver::delete_others(state, &receivers, registry) {
         tracing::warn!(name: "undelivered_not_deleted", target: "sources", error = %e, "the undelivered records of removed receivers could not be deleted, so they stay on the disk");
     }
     deployment.memory_warning = memory::check(ceilings, crate::resources::memory_limit_bytes());

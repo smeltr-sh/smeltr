@@ -1121,10 +1121,10 @@ impl Shared {
                 inbox.answers.end(done.key);
                 if let Some(receipt) = inbox.receipts.get_mut(done.key) {
                     let bytes = receipt.copy.held() + COPY_COST;
-                    // When a bank refuses room, sources that are down give up what they queued, so the bank is asked
-                    // only for room the copies have.
-                    let fits = self.copies.held() + bytes <= self.copies.reserve();
-                    receipt.bytes = fits.then(|| self.copies.try_take(bytes).ok()?).flatten();
+                    // Only a receiver changed to answer after delivery borrows here, for the requests it took back,
+                    // because such a receiver keeps no room for copies.
+                    let fits = self.copies.held() + bytes <= COPIES_BYTES;
+                    receipt.bytes = fits.then(|| self.copies.take_anyway(bytes));
                     if receipt.bytes.is_none() {
                         inbox.receipts.remove(done.key);
                     }

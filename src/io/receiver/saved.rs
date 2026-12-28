@@ -46,7 +46,12 @@ pub(crate) struct Saved(PathBuf);
 impl Saved {
     /// The file of receiver `source`, under the worker's state folder.
     pub(in super::super) fn new(state: &Path, source: &str) -> Saved {
-        Saved(state.join(FOLDER).join(percent_encode(source) + EXTENSION))
+        // A file system may not tell a capital from a small letter, so capitals are encoded too.
+        let name = source.chars().map(|c| match c {
+            'A'..='Z' => format!("%{:02X}", u32::from(c)),
+            _ => percent_encode(&c.to_string()),
+        });
+        Saved(state.join(FOLDER).join(name.collect::<String>() + EXTENSION))
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -317,6 +322,30 @@ mod tests {
         assert_eq!(shared.copies.held(), 0, "a delivered request's copy is freed");
     }
 
+    /// A receiver changed to answer after delivery keeps no room for copies, but still answers for what it took back.
+    #[test]
+    fn what_was_taken_back_survives_another_restart_once_senders_wait() {
+        let state = state("again");
+        let shared = receiver("r", &state, INBOX_BYTES);
+        send(&shared, "a\n", false);
+        shared.save();
+        let mut shared = Shared::new(MemoryBank::new(0).open(0));
+        shared.copies = MemoryBank::new(0).open(0);
+        shared.saved = Some(Saved::new(&state, "r"));
+        shared.take_back();
+        assert_eq!(take(&shared, 1, 9), ["a"]);
+        shared.save();
+        assert_eq!(after_restart(&state), ["a"]);
+    }
+
+    /// Ids that differ only in case are two files, on a file system that ignores case too.
+    #[test]
+    fn ids_that_differ_in_case_have_files_of_their_own() {
+        let name = |source| Saved::new("".as_ref(), source).path().to_string_lossy().to_lowercase();
+        assert_ne!(name("logs"), name("Logs"));
+        assert_ne!(name("a%4c"), name("aL"));
+    }
+
     /// What was given back or given up was counted lost then, so a stop does not save it.
     #[test]
     fn what_was_counted_lost_is_not_saved() {
@@ -354,7 +383,7 @@ mod tests {
         let state = state("removed");
         let metrics = Metrics::new();
         delete_others(&state, &["r"], &metrics).unwrap();
-        for source in ["r", "gone for good"] {
+        for source in ["r", "Gone for good"] {
             let shared = receiver(source, &state, INBOX_BYTES);
             send(&shared, "a\nb\n", false);
             shared.save();
@@ -362,7 +391,7 @@ mod tests {
         delete_others(&state, &["r"], &metrics).unwrap();
         let counted = metrics.snapshot();
         assert_eq!(counted.len(), 1);
-        assert_eq!(counted[0].key.labels, [("source", "gone for good".to_string())]);
+        assert_eq!(counted[0].key.labels, [("source", "Gone for good".to_string())]);
         assert!(matches!(counted[0].value, crate::metrics::MetricValue::Counter(2)));
         assert_eq!(after_restart(&state), ["a", "b"]);
         assert_eq!(std::fs::read_dir(state.join(FOLDER)).unwrap().count(), 0);

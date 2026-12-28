@@ -2189,21 +2189,26 @@ fn a_full_receivers_records_survive_a_redeploy() {
     );
 }
 
-/// A receiver removed before its records were delivered loses them, and says so.
+/// A receiver removed, or replaced by another type of source, before its records were delivered loses them, and says
+/// so.
 #[test]
 fn a_removed_receivers_records_are_counted_lost() {
     let (refuses, _) = answering("127.0.0.1", "400 Bad Request");
     let receiver = Unacknowledged::start("undelivered-removed", &refuses);
     let (good, bodies) = collector("127.0.0.1");
     let outcome = (|| {
-        receiver.send(10)?;
-        std::thread::sleep(BLOCKS_WITHIN);
-        receiver.redeploy(&[receiver.source("other")], &good)?;
-        wait_for("the loss logged", Duration::from_secs(30), || {
-            let said = receiver.standalone.said();
-            said.contains("a receiver was removed before its undelivered records were delivered")
-                .then_some(())
-        })?;
+        let metrics = r#"{"id":"sys","type":"metrics","bucketSeconds":1}"#.to_string();
+        for (losses, instead) in [receiver.source("other"), metrics].into_iter().enumerate() {
+            receiver.send(10)?;
+            std::thread::sleep(BLOCKS_WITHIN);
+            receiver.redeploy(&[instead], &good)?;
+            wait_for("the loss logged", Duration::from_secs(30), || {
+                let said = receiver.standalone.said();
+                let lost = said.matches("a receiver was removed before its undelivered records were delivered");
+                (lost.count() > losses).then_some(())
+            })?;
+            receiver.redeploy(&[receiver.source("sys")], &refuses)?;
+        }
         // The source comes back: nothing of what it held before does.
         receiver.redeploy(&[receiver.source("sys")], &good)?;
         std::thread::sleep(BLOCKS_WITHIN);
