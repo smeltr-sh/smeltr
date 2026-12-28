@@ -23,7 +23,7 @@ pub(crate) fn csv_rebuild(ctx: &mut Ctx, ins: &[&Column]) -> Column {
         let skipped = args.elements(1, row, |valid, _| !valid)?;
         Some(
             csv_scan::blank_columns(text, &config, |c| skipped.get(c).copied().unwrap_or(false))
-                .unwrap_or_else(|| text.to_vec()),
+                .unwrap_or_else(|| text.as_bytes().to_vec()),
         )
     })
 }
@@ -42,12 +42,15 @@ pub(crate) fn kv_rebuild(ctx: &mut Ctx, ins: &[&Column]) -> Column {
         };
         let skip = args.elements(1, row, |valid, key| valid.then(|| key.to_vec()))?;
         let skip: Vec<&[u8]> = skip.iter().flatten().map(Vec::as_slice).collect();
-        Some(kv_scan::drop_pairs(text, &config, |k| skip.contains(&k.as_bytes())).unwrap_or_else(|| text.to_vec()))
+        Some(
+            kv_scan::drop_pairs(text, &config, |k| skip.contains(&k.as_bytes()))
+                .unwrap_or_else(|| text.as_bytes().to_vec()),
+        )
     })
 }
 
 /// Runs `each` on every row whose arguments are all there; a null one makes the row null.
-fn rebuild(ctx: &mut Ctx, ins: &[&Column], each: impl Fn(&Args, usize, &[u8]) -> Option<Vec<u8>>) -> Column {
+fn rebuild(ctx: &mut Ctx, ins: &[&Column], each: impl Fn(&Args, usize, &str) -> Option<Vec<u8>>) -> Column {
     let len = ins[0].len();
     let filled: Vec<Column> = ins
         .iter()
@@ -62,7 +65,7 @@ fn rebuild(ctx: &mut Ctx, ins: &[&Column], each: impl Fn(&Args, usize, &[u8]) ->
         .map(|(c, f)| if c.constant_value().is_some() { f } else { *c })
         .collect();
     let args = Args(&cols);
-    let text = cols[0].var().expect("a Str text");
+    let text = cols[0].str().expect("a Str text");
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
     for row in 0..len {
         match cols

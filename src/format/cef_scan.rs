@@ -21,23 +21,19 @@ const HEADER: [&str; 7] = [
 ];
 
 /// The fields of one record into `pairs`, cleared first. `false` where the record has no `CEF:`, fewer than seven header
-/// fields, text before its first extension key, or invalid UTF-8; the fields read before that are kept.
-pub fn split_record<'d>(line: &'d [u8], pairs: &mut Vec<Pair<'d>>) -> bool {
+/// fields, or text before its first extension key; the fields read before that are kept.
+pub fn split_record<'d>(line: &'d str, pairs: &mut Vec<Pair<'d>>) -> bool {
     pairs.clear();
-    let Some(start) = line.windows(4).position(|w| w == b"CEF:") else {
+    let Some(start) = line.find("CEF:") else {
         return false;
     };
-    if std::str::from_utf8(&line[..start]).is_err() {
-        return false;
-    }
+    let bytes = line.as_bytes();
     let mut i = start + 4;
     for key in HEADER {
-        let Some(end) = (i..line.len()).find(|&j| line[j] == b'|' && !escaped(line, i, j)) else {
+        let Some(end) = (i..line.len()).find(|&j| bytes[j] == b'|' && !escaped(bytes, i, j)) else {
             return false;
         };
-        if !push(pairs, key, &line[i..end], b"|") {
-            return false;
-        }
+        push(pairs, key, &line[i..end], &['|']);
         i = end + 1;
     }
     split_extension(&line[i..], pairs)
@@ -50,7 +46,7 @@ fn escaped(line: &[u8], from: usize, j: usize) -> bool {
 
 /// The extension's pairs. A key is the text after a space (or the extension's start) up to an unescaped `=`; its value
 /// runs to the space before the next key; the last value drops the line's trailing spaces.
-fn split_extension<'d>(ext: &'d [u8], pairs: &mut Vec<Pair<'d>>) -> bool {
+fn split_extension<'d>(ext: &'d str, pairs: &mut Vec<Pair<'d>>) -> bool {
     let seps = Seps {
         pair: b' ',
         kv: b'=',
@@ -60,43 +56,38 @@ fn split_extension<'d>(ext: &'d [u8], pairs: &mut Vec<Pair<'d>>) -> bool {
     next_key_pieces(ext, &seps, |piece| match piece {
         // Only spaces may come before the first key.
         Piece::Bare(_) => false,
-        Piece::Pair { key, value, .. } => match std::str::from_utf8(key) {
-            Ok(key) => push(pairs, key, value, b"=nr"),
-            Err(_) => false,
-        },
+        Piece::Pair { key, value, .. } => {
+            push(pairs, key, value, &['=', 'n', 'r']);
+            true
+        }
     })
 }
 
-/// Pushes `key` holding `raw` with `escapes` decoded; `false` where `raw` is not UTF-8.
-fn push<'d>(pairs: &mut Vec<Pair<'d>>, key: &'d str, raw: &'d [u8], escapes: &[u8]) -> bool {
-    let Some(value) = unescape(raw, escapes) else {
-        return false;
-    };
+/// Pushes `key` with `raw` as its value, `escapes` decoded.
+fn push<'d>(pairs: &mut Vec<Pair<'d>>, key: &'d str, raw: &'d str, escapes: &[char]) {
     pairs.push(Pair {
         key,
-        value,
+        value: unescape(raw, escapes),
         quoted: false,
     });
     crate::core::buffer::check();
-    true
 }
 
 /// `raw` with a backslash before itself or one of `escapes` decoded; `n` and `r` stand for a newline and a carriage
 /// return. Any other escape keeps both characters, and a backslash with nothing after it is itself.
-fn unescape<'d>(raw: &'d [u8], escapes: &[u8]) -> Option<Cow<'d, str>> {
-    let s = std::str::from_utf8(raw).ok()?;
-    if !raw.contains(&b'\\') {
-        return Some(Cow::Borrowed(s));
+fn unescape<'d>(raw: &'d str, escapes: &[char]) -> Cow<'d, str> {
+    if !raw.contains('\\') {
+        return Cow::Borrowed(raw);
     }
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
             out.push(c);
             continue;
         }
         match chars.clone().next() {
-            Some(next) if next == '\\' || next.is_ascii() && escapes.contains(&(next as u8)) => {
+            Some(next) if next == '\\' || escapes.contains(&next) => {
                 chars.next();
                 out.push(match next {
                     'n' => '\n',
@@ -107,7 +98,7 @@ fn unescape<'d>(raw: &'d [u8], escapes: &[u8]) -> Option<Cow<'d, str>> {
             _ => out.push('\\'),
         }
     }
-    Some(Cow::Owned(out))
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -117,7 +108,7 @@ mod tests {
     /// The fields of `line`, and whether the record was whole.
     fn read(line: &str) -> (Vec<(String, String)>, bool) {
         let mut pairs = Vec::new();
-        let whole = split_record(line.as_bytes(), &mut pairs);
+        let whole = split_record(line, &mut pairs);
         let fields = pairs
             .into_iter()
             .map(|p| (p.key.to_string(), p.value.into_owned()))
@@ -160,10 +151,16 @@ mod tests {
     #[test]
     fn a_record_that_breaks_off_keeps_the_fields_before_it() {
         assert_eq!(read("no cef here"), (vec![], false));
-        assert!(!split_record(b"\xffCEF:0|a|b|c|d|e|f|", &mut Vec::new()));
         let (fields, whole) = read("CEF:0|a|b|c");
         assert_eq!((fields.len(), whole), (3, false));
         let (fields, whole) = read("CEF:0|a|b|c|d|e|f|junk src=1");
         assert_eq!((fields.len(), whole), (7, false));
+    }
+
+    #[test]
+    fn characters_of_every_length_are_read_beside_separators_and_escapes() {
+        let v = values(r"é CEF:0|€\|ü|b|c|d|e|f|msg=😀\=é \ü é=\\€");
+        assert_eq!(v[1], "€|ü");
+        assert_eq!(v[7..], [r"😀=é \ü", r"\€"]);
     }
 }

@@ -49,16 +49,13 @@ pub struct Scratch<'d> {
     compact: Vec<u8>,
 }
 
-/// Read `bytes` as XML, each top-level element a key of one object in the compact shape. Returns whether the whole of
+/// Read `text` as XML, each top-level element a key of one object in the compact shape. Returns whether the whole of
 /// it read as XML with at least one element, and the object, which holds the elements read before any break.
-pub fn parse_document<'d, 's>(bytes: &'d [u8], scratch: &'s mut Scratch<'d>) -> (bool, Encoded<'s>) {
+pub fn parse_document<'d, 's>(text: &'d str, scratch: &'s mut Scratch<'d>) -> (bool, Encoded<'s>) {
     scratch.compact.clear();
     scratch.elements.clear();
     scratch.roots.clear();
-    let whole = match simdutf8::basic::from_utf8(bytes) {
-        Ok(text) => read(text, scratch).is_some() && !scratch.roots.is_empty(),
-        Err(_) => false,
-    };
+    let whole = read(text, scratch).is_some() && !scratch.roots.is_empty();
     let mut out = std::mem::take(&mut scratch.compact);
     scratch.object(&[], &scratch.roots, &mut out);
     scratch.compact = out;
@@ -86,9 +83,9 @@ impl Scanner for Xml {
         spread: &mut Spread<'d>,
         pool: &mut BufferPool,
     ) -> Option<bool> {
-        let bytes = spread::row_bytes(input, row)?;
+        let text = spread::row_text(input, row)?;
         spread.row(row, pool);
-        let (whole, document) = parse_document(bytes, scratch);
+        let (whole, document) = parse_document(text, scratch);
         if let Value::Object(entries) = variant::read(document) {
             spread.walk(entries, |k| Cow::Owned(k.to_owned()), pool);
         }
@@ -355,12 +352,12 @@ mod tests {
         assert_eq!(doc.text(Some(ms[0]), "x"), None);
     }
 
-    /// Bytes that are no UTF-8 read as no document, whatever the scratch read before.
+    /// Text with no element reads as no document, whatever the scratch read before.
     #[test]
-    fn bytes_that_are_no_text_keep_nothing_of_the_last_document() {
+    fn text_with_no_element_keeps_nothing_of_the_last_document() {
         let mut scratch = Scratch::default();
-        assert!(parse_document(b"<a>1</a>", &mut scratch).0);
-        let (whole, compact) = parse_document(b"\xff", &mut scratch);
+        assert!(parse_document("<a>1</a>", &mut scratch).0);
+        let (whole, compact) = parse_document("no element", &mut scratch);
         assert!(!whole);
         let Value::Object(entries) = variant::read(compact) else {
             panic!("an object")

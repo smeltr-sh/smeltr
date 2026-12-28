@@ -1044,8 +1044,9 @@ fn csv_rows(text: &[u8], other_keys: &OtherKeys) -> Result<Vec<Vec<u8>>, String>
     }
     records.push(&text[start..]);
     let cells = |record: &[u8]| -> Result<Vec<Option<String>>, String> {
-        let fields = smeltr::format::csv_scan::split_line(record, b',')
-            .ok_or_else(|| format!("not one CSV record: {:?}", String::from_utf8_lossy(record)))?;
+        let fields =
+            smeltr::format::csv_scan::split_line(std::str::from_utf8(record).map_err(|e| e.to_string())?, b',')
+                .ok_or_else(|| format!("not one CSV record: {:?}", String::from_utf8_lossy(record)))?;
         Ok(fields
             .into_iter()
             .map(|f| (f.quoted || !f.text.is_empty()).then(|| f.text.into_owned()))
