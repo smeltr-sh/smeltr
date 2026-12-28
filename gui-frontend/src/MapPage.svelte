@@ -305,11 +305,10 @@
       (n.kind === 'source'
         ? sourceTypeLabel(n.type as SourceDto['type'])
         : destinationTypeLabel(n.type as DestinationDto['type']));
-    if (named) return named;
-    if (!n.system) return '';
     // `MapSystem` mirrors the leader's enum by hand: a system this build does not know reads as
     // the leader named it.
-    return (SYSTEM_LABELS as Partial<Record<string, string>>)[n.system] ?? n.system;
+    const systems: Partial<Record<string, string>> = SYSTEM_LABELS;
+    return named ?? systems[n.system ?? ''] ?? n.system ?? '';
   }
 
   /** A group's display name and whether it is deployed yet -- the same two facts the nav's scope
@@ -1099,6 +1098,7 @@
           <div class="side">
             <FocusView
               node={selected}
+              system={cardMeta(selected)}
               tab={panelTab}
               reading={selectedKey ? readings.get(selectedKey) : undefined}
               nowMillis={measurements?.nowMillis}
