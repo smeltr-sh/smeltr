@@ -115,6 +115,7 @@
   import { ask } from './Confirm.svelte';
   import { errors, reported, unreported } from './errors.svelte';
   import { Latest } from './latest.svelte';
+  import { Load } from './load.svelte';
   import { canonicalJson } from './objectChanges';
   import { Standings } from './standings.svelte';
   import SaveConflictPanel from './SaveConflict.svelte';
@@ -177,8 +178,7 @@
   let steps: Step[] = $state([]);
   /** The schemas its rows are held to, by id (`PipelineDto.produces`). */
   let produces: string[] = $state([]);
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const pageLoad = new Load();
 
   // -- unsaved-edit protection ------------------------------------------
   //
@@ -211,13 +211,12 @@
   let savedProduces: string[] = $state([]);
   // Until the pipeline is read, the editor holds the "New pipeline" default and
   // `savedSignature` is empty, so the default would look like unsaved changes.
-  let loaded = $derived(!loading && !loadFailed);
-  let isDirty = $derived(loaded && editSignature !== savedSignature);
+  let isDirty = $derived(pageLoad.loaded && editSignature !== savedSignature);
   // A brand new pipeline that nothing has touched yet is not dirty (its
   // edit and saved signatures already match), but it has never been
   // written either -- an empty pipeline is a real, useful pass-through
   // one, so Save has to reach it without an otherwise unnecessary edit.
-  let neverSaved = $derived(!loading && id === 'new' && loadedId === '');
+  let neverSaved = $derived(!pageLoad.loading && id === 'new' && loadedId === '');
 
   /** The file this editor holds unsaved work for (`edits.ts`). Derived, because
    * a new pipeline's first save moves `id` from `new` to the id it was saved
@@ -318,7 +317,7 @@
   // The trail names a pipeline by what was last saved, here and on a locked
   // test reached from here (`nav.ts`, `trail`).
   $effect(() => {
-    if (loading) return;
+    if (pageLoad.loading) return;
     announcePipelineNames({ ...pipelineNames, [id]: savedPipelineName });
   });
   // Read on the same branch as the scope's own, so the two halves are one
@@ -373,8 +372,8 @@
     if (id === 'new') {
       result = lastGoodResult = null;
       show({ pipelineName: newPipelineName(), steps: [] });
-      loading = false;
-      loadFailed = false;
+      pageLoad.loading = false;
+      pageLoad.loadFailed = false;
       // Literals, not a read-back of `pipelineName`/`steps`: reading them
       // here, right after this same effect just wrote them, would make the
       // effect depend on its own output and re-run itself indefinitely.
@@ -389,33 +388,21 @@
     // than a refetch, and a Loading flash would remount JsonEditPage
     // before its "Saved." shows.
     if (id === loadedId) return;
-    loading = true;
-    loadFailed = false;
     result = lastGoodResult = null;
-    getPipeline(id)
-      .then((res) => {
-        if (res.ok && res.pipeline) {
-          const read = res.pipeline;
-          const draft = {
-            pipelineName: read.name,
-            steps: stepsFromDto(read.steps),
-            produces: read.produces,
-          };
-          loadedId = read.id;
-          show(draft);
-          markSaved(draft, res.commit);
-          untrack(() => adoptHeld());
-        } else {
-          loadFailed = true;
-        }
-      })
-      .catch((e) => {
-        loadFailed = true;
-        reported(e);
-      })
-      .finally(() => {
-        loading = false;
-      });
+    void pageLoad.run(async () => {
+      const res = await getPipeline(id);
+      if (!res.ok || !res.pipeline) return false;
+      const read = res.pipeline;
+      const draft = {
+        pipelineName: read.name,
+        steps: stepsFromDto(read.steps),
+        produces: read.produces,
+      };
+      loadedId = read.id;
+      show(draft);
+      markSaved(draft, res.commit);
+      untrack(() => adoptHeld());
+    });
   });
 
   // The edit, held for the tab's life rather than this component's. This is the
@@ -426,7 +413,7 @@
   // hand. The label is the name box, since the key holds an id.
   $effect(() => {
     // A pipeline that did not load holds only the defaults, nothing of the person's.
-    if (!loaded || moved) return;
+    if (!pageLoad.loaded || moved) return;
     hold(FILE, {
       ...snapshotFor(pipelineName, steps, produces),
       baseline: savedSignature,
@@ -465,7 +452,7 @@
     const base = branchBase;
     const at = readAtCommit;
     const pipelineId = loadedId;
-    const ready = !loading;
+    const ready = !pageLoad.loading;
     const scope = currentScope();
     void comparing.ask(
       async () =>
@@ -774,7 +761,7 @@
   // change it while this pipeline is open.
   let openedFor: string | undefined;
   $effect(() => {
-    if (!choices.loaded || loading || sample === openedFor) return;
+    if (!choices.loaded || pageLoad.loading || sample === openedFor) return;
     openedFor = sample;
     // `sample` came in from the URL (a sample row's "Run in a pipeline"
     // link, or a pipeline opened from the list while it held one). With
@@ -1575,7 +1562,7 @@
   {/if}
 {/snippet}
 
-{#if showJson && loaded}
+{#if showJson && pageLoad.loaded}
   <JsonEditPage
     title={`Edit JSON — ${pipelineName}`}
     help={`The pipeline as the editor holds it, unsaved edits included, in the form of pipelines/${id}.json.`}
@@ -1587,9 +1574,9 @@
   />
 {:else}
   <SectionShell>
-    {#if loading}
+    {#if pageLoad.loading}
       <p class="dim">Loading…</p>
-    {:else if !loadFailed}
+    {:else if !pageLoad.loadFailed}
       <header class="head">
         <input
           id="pipeline-name"
@@ -1853,7 +1840,7 @@
       />
     {/if}
   </SectionShell>
-  {#if loaded}
+  {#if pageLoad.loaded}
     <SaveBar
       dirty={isDirty || neverSaved}
       {saving}

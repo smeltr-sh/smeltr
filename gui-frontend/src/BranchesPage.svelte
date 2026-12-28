@@ -6,8 +6,8 @@
 -->
 <script lang="ts">
   import { Busy } from './busy.svelte';
+  import { Load } from './load.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
-  import { reported } from './errors.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import { ask } from './Confirm.svelte';
@@ -38,8 +38,7 @@
   let branches = $state<BranchDto[]>([]);
   /** The remote's URL while one is set, which is when each branch has a push state to show. */
   let remote = $state<string | undefined>(undefined);
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const pageLoad = new Load();
 
   const current = currentBranch();
 
@@ -133,9 +132,7 @@
   }
 
   async function load() {
-    loading = true;
-    loadFailed = false;
-    try {
+    await pageLoad.run(async () => {
       const res = await listBranches();
       branches = res.branches;
       remote = res.remote;
@@ -146,12 +143,7 @@
         .filter((b) => !testsStarted.has(b.name) || testTallies[b.name] === null);
       untried.forEach((b) => testsStarted.add(b.name));
       loadTests(untried);
-    } catch (e) {
-      loadFailed = true;
-      reported(e);
-    } finally {
-      loading = false;
-    }
+    });
   }
   load();
 
@@ -290,9 +282,9 @@
     </form>
   {/if}
 
-  {#if loading}
+  {#if pageLoad.loading}
     <p class="dim">Loading&hellip;</p>
-  {:else if loadFailed}
+  {:else if pageLoad.loadFailed}
     <!-- The error bar says why. -->
   {:else}
     {#if owners.some((o) => o.key !== NO_OWNER)}
