@@ -834,7 +834,7 @@
             "prs": [2155, 2157]
           },
           {
-            "text": "On the Map, a source's or destination's side panel now names its type as its card does. Before, the panel of a syslog receiver said `http`.",
+            "text": "On the Map, the side panel for a source or destination now shows the same type name as its card. Before, the panel for a syslog receiver said `http`.",
             "prs": [2169]
           }
         ]
