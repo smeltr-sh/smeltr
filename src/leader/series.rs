@@ -621,8 +621,8 @@ pub(crate) const STEPS: &[&str] = &[
     // directories are forgotten, and learned again.
     "DELETE FROM sender_fields WHERE field = '__source.key';
      DELETE FROM sender_values WHERE field = '__source.key';",
-    // 21 -- points that move or expire are deleted by primary key (`delete_buckets`), so this index only added work: every
-    // point written or deleted changed it too.
+    // 21 -- points that move or expire are deleted by primary key (`delete_buckets`), so this index only added work:
+    // every point written or deleted changed it too.
     "DROP INDEX series_points_tier_bucket;",
 ];
 
