@@ -13,6 +13,7 @@
   directly in the bar's flex.
 -->
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import { CHANGE_EVENT, SAVED_EVENT, listBranches, type BranchDto } from './api';
   import { count } from './time';
 
@@ -29,18 +30,13 @@
   } = $props();
 
   let here = $state<BranchDto | null>(null);
-  /** The latest load. One started earlier may answer later with what the branch was. */
-  let loads = 0;
+  const loading = new Latest();
 
-  async function load() {
-    const mine = ++loads;
-    if (branch === 'main') {
-      here = null;
-      return;
-    }
-    const { branches } = await listBranches();
-    if (mine !== loads) return;
-    here = branches.find((b) => b.name === branch) ?? null;
+  function load() {
+    return loading.ask(
+      async () => (branch === 'main' ? [] : (await listBranches()).branches),
+      (branches) => (here = branches.find((b) => b.name === branch) ?? null),
+    );
   }
 
   $effect(() => {

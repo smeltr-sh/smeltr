@@ -6,6 +6,7 @@
   or says it is normal. A sender opens on its own chart and warnings, as History shows a source.
 -->
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import Button, { BUSY } from './Button.svelte';
   import ChevronIcon from './ChevronIcon.svelte';
   import Help from './Help.svelte';
@@ -85,20 +86,19 @@
   );
   let past = $state<SourcePastResponse | null>(null);
 
+  const senders = new Latest();
+
   function read() {
-    const asked = { group, source };
-    const current = () => asked.group === group && asked.source === source;
-    return getSourceSenders(asked.group, asked.source)
-      .then((answer) => {
-        if (!current()) return;
+    return senders.ask(
+      () => getSourceSenders(group, source),
+      (answer) => {
         fields = answer.ok ? answer.fields : null;
         watchesNew = answer.ok ? answer.watchesNew : true;
         preset = answer.ok ? answer.preset : null;
         problem = answer.ok ? '' : errorText(answer.errors);
-      })
-      .catch((e) => {
-        if (current()) problem = errorMessage(e);
-      });
+      },
+      (e) => (problem = errorMessage(e)),
+    );
   }
 
   $effect(() => {
