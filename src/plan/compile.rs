@@ -8,7 +8,7 @@
 //! `Unroll` is a compile error inside a conditional: it changes how many rows there are, and a row the guard does not
 //! take has no element.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::core::batch::SLOT_LIVE;
 use crate::core::column::DataType;
@@ -25,7 +25,7 @@ use crate::plan::config::{
     CompileError, DeclaredField, FunctionKind, GrokPatterns, LookupOutput, LookupSource, LookupTable, MatchKind,
     Multiplicity, ParserKind, PipelineConfig, Step, TimeSource,
 };
-use crate::plan::fields::{ColumnList, Placement, SourceMeta};
+use crate::plan::fields::{COLUMN_DESCRIPTIONS, ColumnList, Placement, SourceMeta};
 use crate::plan::lower;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
@@ -366,6 +366,9 @@ pub struct Plan {
     pub warnings: Vec<CompileError>,
     /// Each column that a step names in a `ColumnList`.
     pub(crate) listed_columns: BTreeSet<(FunctionId, ColumnList, String)>,
+    /// What the pipeline describes in `__destination.columnDescriptions`: a field's keys, dotted, to the step that
+    /// describes it last and its text.
+    pub(crate) column_descriptions: BTreeMap<String, (FunctionId, String)>,
     /// Instruction indices that are row barriers. Declared by the function, never discovered from the data: finding
     /// one at runtime would cost roughly a thousandfold over the vectorized path while looking identical in the config.
     pub barriers: Vec<usize>,
@@ -501,6 +504,8 @@ struct Compiler<'p> {
     chosen: Vec<String>,
     /// Each name a write of a `ColumnList` lists, with the step that writes it.
     listed_columns: BTreeSet<(FunctionId, ColumnList, String)>,
+    /// Each name in `__destination.columnDescriptions` given text so far, with the step that gave it last and the text.
+    column_descriptions: BTreeMap<String, (FunctionId, String)>,
 }
 
 /// A vectorized loop being compiled: its accumulators, each one's write with the type it binds once compiled, and
@@ -617,6 +622,7 @@ impl<'p> Compiler<'p> {
             ingest: ingest.iter().map(|(n, _)| n.to_string()).collect(),
             tries: 0,
             listed_columns: BTreeSet::new(),
+            column_descriptions: BTreeMap::new(),
             regions: vec![Region::Pipeline],
             untyped: None,
             folding: Vec::new(),
@@ -741,6 +747,15 @@ pub(crate) fn compile_steps(
         aliases: c.syms.aliases,
         warnings: c.syms.warnings,
         listed_columns: c.listed_columns,
+        column_descriptions: (c.column_descriptions.into_iter())
+            // A name that a later write or `delete` took away is no longer bound, so it keeps no description.
+            .filter(|(name, (_, text))| tree.leaf(name).is_some() && !text.trim().is_empty())
+            .map(|(name, description)| {
+                // A quoted key contains a nested field's whole path, as a `ColumnList` names it.
+                let path: Vec<_> = tree::segments(name[COLUMN_DESCRIPTIONS.len()..].trim_start_matches('.')).collect();
+                (path.join("."), description)
+            })
+            .collect(),
         barriers,
         tree,
         reads_meta,
@@ -755,6 +770,17 @@ pub(crate) fn compile_steps(
         .collect();
     if !stops_early && !misfits.is_empty() {
         return Err(misfits);
+    }
+    if !stops_early {
+        let record = crate::plan::dictionary::record_type(&plan, crate::plan::config::DEFAULT_TAG_FIELD);
+        for (path, (step, _)) in &plan.column_descriptions {
+            if !crate::plan::dictionary::has_field(&record, path) {
+                let why = format!(
+                    "`{COLUMN_DESCRIPTIONS}` describes `{path}`, which is not a field of the pipeline's record"
+                );
+                plan.warnings.push(CompileError::new(Some(*step), why));
+            }
+        }
     }
     let mut instrs = std::mem::take(&mut plan.instrs);
     let mut names = None;
@@ -2686,6 +2712,29 @@ impl Compiler<'_> {
         }
     }
 
+    /// Notes `value` as a column's description where `name`, the field written, is in `__destination.columnDescriptions`,
+    /// and refuses any value but text written out in the code. `None` is a value only a row knows.
+    fn note_column_description(&mut self, name: &str, value: Option<&Resolved>, id: FunctionId) {
+        if !name.starts_with(COLUMN_DESCRIPTIONS) {
+            return;
+        }
+        match value {
+            Some(Resolved::Ir(ir)) if matches!(ir.kind, IrKind::Literal(Value::Null)) => {
+                self.column_descriptions.remove(name);
+            }
+            Some(Resolved::Ir(Ir {
+                kind: IrKind::Literal(Value::Str(text)),
+                ..
+            })) if name != COLUMN_DESCRIPTIONS => {
+                self.column_descriptions.insert(name.to_string(), (id, text.clone()));
+            }
+            _ => self.err(
+                Some(id),
+                format!("`{COLUMN_DESCRIPTIONS}` takes text written in quotes for each field, such as `{{ user: \"Who signed in\" }}`"),
+            ),
+        }
+    }
+
     /// What `source` fills a slot with: a copy is the slot it copies, and anything else what `resolve::source_ir`
     /// computes. `None` means an error was recorded.
     fn resolve_source(&mut self, source: &Source, id: FunctionId) -> Option<Resolved> {
@@ -2723,9 +2772,6 @@ impl Compiler<'_> {
         }
         let blended = guard.is_some() || self.in_loop();
         let mut writes = self.split_objects(writes, here);
-        for (place, value) in &writes {
-            self.note_listed_columns(place.name(), Some(value), id);
-        }
         // `null` over an object nulls its leaves and unclaimed fields, and the name stays the object it was, each leaf
         // at its type, so a later read of the whole object still has one.
         let nulled = !declares
@@ -2735,6 +2781,10 @@ impl Compiler<'_> {
             writes = (o.places().into_iter())
                 .map(|(p, slot)| (p.under(target), null(self.syms.type_of(slot))))
                 .collect();
+        }
+        for (place, value) in &writes {
+            self.note_listed_columns(place.name(), Some(value), id);
+            self.note_column_description(place.name(), Some(value), id);
         }
         let writes = self.staged(writes, here);
         if declares {
@@ -4351,6 +4401,7 @@ impl Compiler<'_> {
         let mut first = None;
         for (name, mut fold, ty) in folding.writes {
             self.note_listed_columns(&name, None, id);
+            self.note_column_description(&name, None, id);
             fold.out = self.bind(&name, ty.clone(), Origin::Function(id), id);
             first.get_or_insert((fold.out, ty));
             folds.push(fold);
@@ -5208,6 +5259,109 @@ mod tests {
         ] {
             let said = check(value).unwrap_or_else(|| panic!("{value} is taken"));
             assert!(said.contains(why), "{value}: {said}");
+        }
+    }
+
+    /// `__destination.columnDescriptions` takes text written out in the code for each field, by its key or its whole path
+    /// in quotes, and the last text for a field is its description.
+    #[test]
+    fn column_descriptions_are_text_written_out_in_the_code() {
+        let record = r#"a = "x"; source = { ip: "10.0.0.1" }; users = [{ name: "n" }]; "#;
+        let described = |body: &str| {
+            let plan = compile(&code_pipeline(&format!("{record}{body}")), &SourceMeta::KAFKA)
+                .unwrap_or_else(|e| panic!("{body}: {e:?}"));
+            assert!(plan.warnings.is_empty(), "{body}: {:?}", plan.warnings);
+            (plan.column_descriptions.into_iter())
+                .map(|(path, (_, text))| format!("{path}={text}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for (body, expected) in [
+            (r#"__destination.columnDescriptions.a = "one";"#, "a=one"),
+            (
+                r#"__destination.columnDescriptions.source.ip = "one";"#,
+                "source.ip=one",
+            ),
+            (
+                r#"__destination.columnDescriptions["source.ip"] = "one"; __destination.columnDescriptions.source = "two";"#,
+                "source=two,source.ip=one",
+            ),
+            (
+                r#"__destination.columnDescriptions.users.name = "one";"#,
+                "users.name=one",
+            ),
+            (
+                r#"__destination.columnDescriptions = { a: "one", source: { ip: "two" } };"#,
+                "a=one,source.ip=two",
+            ),
+            (
+                r#"__destination.columnDescriptions = { a: "one", "source.ip": "two" };"#,
+                "a=one,source.ip=two",
+            ),
+            (
+                r#"if (a == "x") { __destination.columnDescriptions.a = "one"; }"#,
+                "a=one",
+            ),
+            (
+                r#"__destination.columnDescriptions.a = "one"; __destination.columnDescriptions.a = null;"#,
+                "",
+            ),
+            (
+                r#"__destination.columnDescriptions.a = "one"; __destination.columnDescriptions.a = " ";"#,
+                "",
+            ),
+            (
+                r#"__destination.columnDescriptions.a = "one"; __destination.columnDescriptions = null;"#,
+                "",
+            ),
+            (
+                r#"__destination.columnDescriptions = { a: "one", source: { ip: "two" } }; __destination.columnDescriptions.source = null;"#,
+                "a=one",
+            ),
+            (
+                r#"__destination.columnDescriptions = { a: "one", source: { ip: "two" } }; __destination.columnDescriptions = { a: "three" };"#,
+                "a=three",
+            ),
+            (
+                r#"__destination.columnDescriptions = { a: "one", source: { ip: "two" } }; delete(__destination.columnDescriptions.a);"#,
+                "source.ip=two",
+            ),
+        ] {
+            assert_eq!(described(body), expected, "{body}");
+        }
+        for refused in [
+            "__destination.columnDescriptions.a = a;",
+            r#"__destination.columnDescriptions.a = "of " + a;"#,
+            "__destination.columnDescriptions.a = 1;",
+            r#"__destination.columnDescriptions = "one";"#,
+            "__destination.columnDescriptions = json(a);",
+            r#"for (let x of a.split(",")) { __destination.columnDescriptions.a = x; }"#,
+        ] {
+            let errors = compile(&code_pipeline(&format!("{record}{refused}")), &SourceMeta::KAFKA)
+                .err()
+                .unwrap_or_else(|| panic!("{refused} is taken"));
+            assert_eq!(errors[0].function, Some(FunctionId::new(0)));
+            assert!(
+                errors[0].message.contains("takes text written in quotes"),
+                "{refused}: {errors:?}"
+            );
+        }
+    }
+
+    /// A description of a field the final record lacks is a warning, since a table is written without it.
+    #[test]
+    fn describing_a_field_the_record_lacks_is_a_warning() {
+        let of = |path: &str| {
+            warnings(&format!(
+                r#"a = "x"; __hidden = "x"; __destination.columnDescriptions{path} = "one";"#
+            ))
+        };
+        assert!(of(".a").is_empty());
+        for (path, name) in [(".b", "b"), (".a.b", "a.b"), (".__hidden", "__hidden")] {
+            let expected = format!(
+                "`__destination.columnDescriptions` describes `{name}`, which is not a field of the pipeline's record"
+            );
+            assert_eq!(of(path), [expected]);
         }
     }
 

@@ -24,10 +24,11 @@
   typed, and so is any field given its own `paint`: the text is drawn by a highlighted copy
   behind the input, whose own text is transparent. The copy matches the input's box and follows its scroll.
 
-  A `wrap` field is a condition shown whole in a narrow box. Left, it is drawn broken before its operators
+  A `wrap` field is text shown whole in a narrow box. Left, a condition is drawn broken before its operators
   (`conditionWrap.ts`) to the width it has, three lines at most, and a click or focus opens it to edit. Inside a
   `[data-wrap-room]`, the room is that element's width, and the box (`[data-wrap-box]`) shrinks to the longest line.
-  Any other `wrap` field, a grok pattern, is broken at its spaces instead (`wrapWords`).
+  Any other `wrap` field, such as a grok pattern or an assignment's expression, is broken at its spaces instead
+  (`wrapWords`).
 -->
 <script lang="ts">
   import { tick } from 'svelte';
@@ -164,7 +165,7 @@
     return measurer.measureText('0').width;
   }
 
-  /** A condition is laid out at its operators and colored; any other `wrap` text, at its spaces. */
+  /** A condition is laid out at its operators; any other `wrap` text, at its spaces. */
   let condition = $derived(autocomplete === 'condition');
   /** The most lines a left `wrap` field shows. */
   const WRAP_LINES = 3;
@@ -198,10 +199,10 @@
           const longest = Math.max(...lines.map((l) => l.length));
           el.style.width = `${Math.ceil(longest * ch + edges)}px`;
         }
-        if (condition || painter)
-          el.innerHTML = lines.map(condition ? highlight : painter!).join('\n');
-        else el.textContent = lines.join('\n');
         restText = lines.join('\n');
+        // Colored whole, since a line can end inside a string.
+        if (colored) el.innerHTML = (painter ?? highlight)(restText);
+        else el.textContent = restText;
       };
       draw();
       const ro = new ResizeObserver(draw);

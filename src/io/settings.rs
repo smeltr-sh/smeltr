@@ -1073,7 +1073,8 @@ pub type Records = HashMap<RecordOf, WrittenRecord>;
 #[derive(Clone, Debug)]
 pub struct WrittenRecord {
     pub record: crate::core::column::DataType,
-    /// The schemas its pipeline produces, which describe its fields. Empty for a source's record.
+    /// What describes its fields: the pipeline's own descriptions, then the schemas it produces. The first to describe a
+    /// field wins. Empty for a source's record.
     pub(crate) schemas: std::sync::Arc<[std::sync::Arc<crate::schema::Schema>]>,
 }
 

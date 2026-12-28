@@ -437,7 +437,8 @@ describe('the warning for text too long to search in Elasticsearch', () => {
 
 describe('a warning about an eval row', () => {
   it('is marked on its row on screen while a row above it is still being written', async () => {
-    const expr = '[1].map(v => { if (true) { return v; } return 2; })';
+    // It has no spaces, or it would be broken into lines, since a box here has no width.
+    const expr = '(true?1:2)';
     saved = [
       {
         id: 'on',
@@ -456,7 +457,7 @@ describe('a warning about an eval row', () => {
         function: 0,
         assignmentIndex: 0,
         field: 'expr',
-        span: { start: 19, end: 23 },
+        span: { start: 1, end: 5 },
         message: '`true` is always true',
       },
     ];

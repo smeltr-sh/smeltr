@@ -2471,6 +2471,9 @@ export interface PreviewResult {
   /** Each column that a step names in `__destination.sortOrder`: the step's id, the column, and its type where a Delta
    * table's files have no lowest or highest value for it. */
   sort_columns?: [string, string, string | null][];
+  /** Each description the pipeline gives a field in `__destination.columnDescriptions`: the id of the step that gives it,
+   * the field's path and the text. */
+  column_descriptions?: [string, string, string][];
   /** How many of `warnings` are where the rows break the schemas the pipeline produces. */
   schema_findings?: number;
   /** The fields the schemas the pipeline produces require or recommend and its rows lack. */

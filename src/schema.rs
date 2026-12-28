@@ -79,7 +79,7 @@ impl Fields {
 }
 
 /// One contract, by its id in the bundle.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Schema {
     pub(crate) id: String,
     pub(crate) title: String,
@@ -106,6 +106,24 @@ impl Field {
     /// The field's keys from the record's root.
     pub(crate) fn keys(&self) -> Vec<String> {
         self.path.split('.').map(str::to_string).collect()
+    }
+}
+
+impl Schema {
+    /// The descriptions a pipeline gives its own fields, by path. It requires nothing of the record.
+    pub(crate) fn of_descriptions<'d>(descriptions: impl Iterator<Item = (&'d String, &'d String)>) -> Schema {
+        let fields = descriptions.map(|(path, description)| Field {
+            path: path.clone(),
+            ty: DataType::Variant,
+            requirement: Requirement::Optional,
+            description: description.clone(),
+            example: String::new(),
+            elasticsearch: None,
+        });
+        Schema {
+            fields: fields.collect(),
+            ..Schema::default()
+        }
     }
 }
 
