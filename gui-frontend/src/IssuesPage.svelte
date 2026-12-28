@@ -17,7 +17,7 @@
   import Button, { BUSY } from './Button.svelte';
   import Segmented from './Segmented.svelte';
   import { ask } from './Confirm.svelte';
-  import { askMark } from './WarningList.svelte';
+  import { WAS, askMark } from './WarningList.svelte';
   import { holds } from './access';
   import {
     listWarnings,
@@ -55,10 +55,6 @@
     holds(w.group, 'editor');
 
   const marking = new Busy();
-  const WAS: { value: 'normal' | 'outage'; label: string }[] = [
-    { value: 'normal', label: 'Normal' },
-    { value: 'outage', label: 'Outage' },
-  ];
 
   async function markUp(
     group: string,

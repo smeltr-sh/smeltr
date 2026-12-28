@@ -832,11 +832,15 @@ fn sender_readings(
         .filter_map(|(key, mut of)| {
             let warned = &warned[&key];
             let source = (key.0.clone(), key.1.clone());
-            // Workers count no field while a source delivers nothing. A sender's normal is learned only where its field
-            // was counted, so a quiet source's senders read no rows only while a warning says the quiet is a drop.
+            // Workers count no field while a source delivers nothing, so a sender's normal is learned only from the
+            // buckets its source delivered in. A bucket the source read nothing in is a drop, and not one of its usual
+            // gaps, only where a warning says it dropped and its own range for the bucket starts above 0.
             if below.contains(&source) || warned.stops.iter().any(|(_, ended)| ended.is_none()) {
+                let mut widths = learned.widths.get(&source).into_iter().flatten();
+                let bucket = widths.find(|normal| normal.width == WIDTHS[0]);
                 for (&at, &rows) in sources.get(&source).into_iter().flatten() {
-                    if rows == 0.0 {
+                    let range = bucket.and_then(|normal| normal.band(at + BUCKET.bucket_ms()));
+                    if rows == 0.0 && range.is_some_and(|range| range.low > 0.0) {
                         of.entry(at).or_insert(0.0);
                     }
                 }
@@ -2377,6 +2381,31 @@ mod tests {
             [],
             "nothing says the source is not just quiet"
         );
+    }
+
+    /// A source that reads a file an hour reads no rows between two files even when it is healthy. So while it is below
+    /// normal, a sender that is still in each file is not marked.
+    #[test]
+    fn a_gap_a_source_usually_has_reads_as_none_for_no_sender() {
+        let file = |at: i64| at % HOUR == 0;
+        let stopped = END - 8 * HOUR;
+        let store = store_with(7, |at| {
+            Some(if !file(at) {
+                0.0
+            } else if at >= stopped {
+                500.0
+            } else {
+                1000.0
+            })
+        });
+        send(&store, 7, "web-1", |at| file(at).then_some(500));
+        send(&store, 7, "web-2", |at| (file(at) && at < stopped).then_some(500));
+        warned(&store, "sourceRowsBelow", stopped + HOUR, None);
+        let learned = learn(&store, END, &Marks::default(), None);
+        assert_eq!(learned.senders.len(), 2, "both are watched");
+        let read = compute(&store, END, &Marks::default(), &learned);
+        let marked = read.iter().filter(|r| r.sender.is_some() && r.outside.is_some());
+        assert_eq!(marked.count(), 0);
     }
 
     /// A source with no point kept, as when its worker has been down for days, leaves its senders not judged.
