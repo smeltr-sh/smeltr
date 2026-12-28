@@ -66,7 +66,7 @@
     class="adds"
     label={adding}
     value=""
-    placeholder="+ add schema"
+    placeholder="+ Add schema"
     choices={offered.map((d) => d.id)}
     newLabel="+ New schema…"
     onnew={() => (making = true)}

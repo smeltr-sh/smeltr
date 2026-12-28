@@ -1349,7 +1349,7 @@
         choices={offCard(destinationIds, onCard)}
         choiceLabel={label}
         placeholder="choose destination"
-        empty="every destination is on the card"
+        empty="Every destination is on the card"
         newLabel="+ New destination…"
         onnew={onnewdest &&
           (() => {

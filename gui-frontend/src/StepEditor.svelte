@@ -1297,7 +1297,7 @@
                 mono
                 value={step.table}
                 choices={lookupTables.map((t) => t.id)}
-                choiceLabel={(id) => `${id} (${tableOf(id)?.type ?? 'unknown table!'})`}
+                choiceLabel={(id) => `${id} (${tableOf(id)?.type ?? 'unknown table'})`}
                 placeholder="(choose a table)"
                 invalid={step.table !== '' && !tableOf(step.table)}
                 onpick={(id) => {
