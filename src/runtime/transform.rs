@@ -668,7 +668,7 @@ impl Transform {
                 if r.unfit.is_none() && !row.kept.iter().any(|(p, _)| *p == r.payload) {
                     row.kept.push((r.payload.clone(), r.value.as_slice().into()));
                 }
-                // A DLQ that writes source bytes gets each source record once; its other rows ride along.
+                // A DLQ that writes source bytes gets each source record once in each part; its other rows ride along.
                 if matches!(payload, Payload::Bytes { .. }) && !row.value.is_empty() {
                     if let Some(&carrier) = carriers.get(&at) {
                         row.value = Vec::new();

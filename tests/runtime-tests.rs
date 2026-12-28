@@ -4010,16 +4010,18 @@ fn refused_rows_too_large_together_for_a_dlq_go_in_parts() {
     let rows = ["a", "b", &big, "d", "e"];
     let src = FakeSource::new(rows.iter().zip(10..).map(|(text, offset)| record(text, offset, 0)));
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
-    let (main, small, roomy) = (FakeDestination::new(), AsyncDestination::new(), FakeDestination::new());
+    let (main, small) = (FakeDestination::new(), AsyncDestination::new());
+    let (before, after) = (FakeDestination::new(), FakeDestination::new());
     main.reject_next_sends(rows.len());
     w.add_destination(target_with(
         DestId::new(0),
         main.clone(),
-        salvage_to(&[DestId::new(1), DestId::new(2)]),
+        salvage_to(&[DestId::new(1), DestId::new(2), DestId::new(3)]),
     ));
+    w.add_destination(target(DestId::new(1), before.clone()));
     // Room for one refused row at a time.
     let one_row = Egress::start(
-        DestId::new(1),
+        DestId::new(2),
         "d",
         Box::new(small.clone()),
         Duration::from_secs(5),
@@ -4027,8 +4029,8 @@ fn refused_rows_too_large_together_for_a_dlq_go_in_parts() {
         crate::harness::account(salvaged_unit_bytes("a")),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
-    w.add_destination(Target::of(DestId::new(1), one_row));
-    w.add_destination(target(DestId::new(2), roomy.clone()));
+    w.add_destination(Target::of(DestId::new(2), one_row));
+    w.add_destination(target(DestId::new(3), after.clone()));
 
     turn(&mut w).unwrap();
     for part in 1..=4 {
@@ -4041,9 +4043,11 @@ fn refused_rows_too_large_together_for_a_dlq_go_in_parts() {
     settle_until(&mut w, "the batch to be committed", || !src.committed().is_empty());
 
     assert_eq!(small.sent(), 4, "each row that fits, once");
-    assert_eq!(counter(&w, "smeltr_rows_lost_total", &[("destination", "1")]), Some(1));
-    assert_eq!(roomy.sent().len(), rows.len(), "each row, once");
-    assert_eq!(counter(&w, "smeltr_rows_lost_total", &[("destination", "2")]), None);
+    assert_eq!(counter(&w, "smeltr_rows_lost_total", &[("destination", "2")]), Some(1));
+    for (id, roomy) in [("1", before), ("3", after)] {
+        assert_eq!(roomy.sent().len(), rows.len(), "DLQ {id} takes each row once");
+        assert_eq!(counter(&w, "smeltr_rows_lost_total", &[("destination", id)]), None);
+    }
 }
 
 /// A destination set to block that keeps none of its own refusals cannot send them again: the batch stays owed and the

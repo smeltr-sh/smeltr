@@ -31,7 +31,7 @@ flowchart LR
 | the pipeline marked a record | the answer to each of its kinds: the route's over the group's | under block, the batch in hand is kept until the config changes; otherwise nothing buffers, and the record leaves on this tick |
 | the code panicked on a batch | the group's `Unprocessable` answer takes the batch: the same records meet the same code again, so a second attempt has nothing to find out | as the answer says |
 | a batch's own materialization exceeds the memory budget | the runtime: split the route's range and re-run, down to one record | only a record too large on its own meets the `Unprocessable` answer |
-| a delivery unit exceeds what its destination could ever hold | the runtime: hand it over in parts that fit, down to one record | only a record too large on its own meets the `Unprocessable` answer |
+| a delivery unit exceeds what its destination could ever hold | the runtime: hand it over in parts that fit, down to one record | only a record too large on its own meets the `Unprocessable` answer; a refused record too large alone for its DLQ is lost, logged and counted |
 
 ## Kinds and categories
 
@@ -135,9 +135,10 @@ as the source read it.
   `none`, or a typed record's fields.
 - **A field's text.** A record without the field a text destination writes is
   refused there.
-- **A field's bytes** go once per payload, however many records it became. A
-  source that does not declare the field a bytes destination writes cannot
-  reach it: loading refuses the config.
+- **A field's bytes** go once per payload, however many records it became.
+  When refused records go to a DLQ in parts, the field's bytes go once in each
+  part. A source that does not declare the field a bytes destination writes
+  cannot reach it: loading refuses the config.
 
 A record keeps the form each destination down its chain of refusals writes,
 so a refused record reaches a DLQ in that DLQ's own format.
