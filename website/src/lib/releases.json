@@ -401,6 +401,10 @@
           {
             "text": "Some Code steps that write to the same object during and after a loop no longer fail to compile.",
             "prs": [2195]
+          },
+          {
+            "text": "Writing to an object with a key held in a variable, such as `$.user[key] = 1`, no longer removes the object's other fields.",
+            "prs": [2196]
           }
         ]
       },
