@@ -28,7 +28,7 @@ use crate::plan::tree;
 use crate::schema::Schema;
 use axum::http::StatusCode;
 
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
 pub struct PreviewRequest {
     /// A single-file `config_file` JSON document.
     pub config: String,
@@ -72,7 +72,7 @@ pub struct PreviewRequest {
 }
 
 /// The fields and rows on screen: what a saved sample keeps of the output.
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShownCut {
     /// Leaf names, as the records grid names its columns. `None` keeps every field the rows hold.
@@ -665,22 +665,22 @@ pub fn check_capture_filter(
     Ok(check)
 }
 
-/// The answer to `asked`. `columns` are those of its sample.
+/// The answer to `asked`. `tables` are the ones its pipeline is checked over.
 pub fn completions(
     asked: &CompletionsRequest,
     declared_at: &config_file::DeclaredAt,
-    columns: &[crate::heartbeat::CaptureColumn],
+    tables: &[crate::heartbeat::CaptureBatch],
 ) -> Result<Completions, Refusal> {
-    completions_in(asked, &load(&asked.config, declared_at)?, columns).map_err(Refusal::invalid)
+    completions_in(asked, &load(&asked.config, declared_at)?, tables).map_err(Refusal::invalid)
 }
 
-/// The answer to `asked` against `system`. A step's names read the record its pipeline's sample was captured under, as
-/// a preview of that pipeline does; a source's, the record the source gives; a `when`'s, the route's pipeline's output
+/// The answer to `asked` against `system`. A step's names read the columns of `tables`, and a name in several tables has
+/// the type that covers them all; a source's, the record the source gives; a `when`'s, the route's pipeline's output
 /// for that source. `Err` names an id `system` does not hold.
 fn completions_in(
     asked: &CompletionsRequest,
     system: &config_file::LoadedSystem,
-    columns: &[crate::heartbeat::CaptureColumn],
+    tables: &[crate::heartbeat::CaptureBatch],
 ) -> Result<Completions, String> {
     use plan::dot::{Before, before_dot, fields_of, methods_for, type_in};
     use plan::resolve::SymbolTable;
@@ -706,9 +706,12 @@ fn completions_in(
             let step = p
                 .function_id(step)
                 .ok_or_else(|| format!("this pipeline has no step {step:?}"))?;
-            let meta = SourceMeta::of_columns(columns)?;
-            let cut = plan::dot::cut_at(&asked.text, asked.dot);
-            expr.and_then(|e| plan::compile::type_at(p, &meta, step, &e, cut))
+            let metas: Result<Vec<_>, _> = tables.iter().map(|t| SourceMeta::of_columns(&t.columns)).collect();
+            (metas?.iter())
+                .filter_map(|meta| {
+                    plan::compile::type_at(p, meta, step, expr.as_ref()?, plan::dot::cut_at(&asked.text, asked.dot))
+                })
+                .reduce(|a, b| plan::dictionary::meet(a, &b))
         }
         DotAt::Source(id) => {
             let source = (system.topology.sources.iter())
@@ -778,7 +781,8 @@ pub fn run_preview(
 
     // A pipeline preview is of the pipeline alone, over the columns its sample was captured under, each read from the
     // record as it was stored, `__source` fields included. Not the metadata of a source that routes to this pipeline,
-    // which would make `__source.topic` compile here and read null against records that never carried one.
+    // which would make `__source.topic` compile here and read null against records that never carried one. A preview
+    // with no sample has no such records, so its caller passes the columns of a source that routes here.
     let meta = match SourceMeta::of_columns(&table.columns) {
         Ok(meta) => meta,
         Err(e) => return Preview::failed("sample", vec![ApiError::new(e)], pipeline_names),
@@ -2473,7 +2477,7 @@ mod tests {
             text: text.into(),
             at,
         };
-        completions(&asked, &Default::default(), &[]).unwrap_or_else(|e| panic!("{:?}", e.errors))
+        completions(&asked, &Default::default(), &[Default::default()]).unwrap_or_else(|e| panic!("{:?}", e.errors))
     }
 
     fn method<'a>(answer: &'a Completions, name: &str) -> &'a plan::dot::Method {
@@ -2572,7 +2576,7 @@ mod tests {
             dot: 4,
             at: DotAt::Source("nope".into()),
         };
-        assert!(completions(&asked, &Default::default(), &[]).is_err());
+        assert!(completions(&asked, &Default::default(), &[Default::default()]).is_err());
     }
 
     /// An unroll copies none of a record's payload into the rows it makes: a large record, its bulk deleted, unrolls
