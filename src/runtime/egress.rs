@@ -201,8 +201,6 @@ struct Queue {
     holds_refusals: AtomicBool,
     /// Where its bytes are held: its account on the egress bank.
     account: Arc<MemoryAccount>,
-    /// The claim for a single row that does not fit beside the extra senders, and the bytes the row needs.
-    claim: Mutex<Option<(usize, Claim)>>,
     /// The captures told this destination is sent to here. See [`Egress::with_captures`].
     captures: OnceLock<Arc<crate::worker::capture::session::Captures>>,
     /// Where the rows it refuses and keeps are counted. See [`Egress::with_refusals`].
@@ -248,7 +246,6 @@ impl Queue {
             pool: Mutex::new(None),
             holds_refusals: AtomicBool::new(false),
             account,
-            claim: Mutex::new(None),
             captures: OnceLock::new(),
             refusals: OnceLock::new(),
             signs_in: OnceLock::new(),
@@ -290,26 +287,25 @@ impl Queue {
     /// `TooLarge` means the delivery unit can never fit in its account, or that it has several rows and does not fit
     /// beside the extra senders.
     ///
+    /// One row that does not fit beside the extra senders waits with a `claim`, which the caller keeps for as long as
+    /// the row asks for room. No other queue on the bank borrows until the claim is served or dropped.
+    ///
     /// While the destination is down, the queue's reserve is its budget.
-    fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
+    fn try_take(&self, rows: &[OwnedRecord], claim: &mut Option<Claim>) -> Result<Option<MemoryGrant>, TooLarge> {
         let account = &self.account;
+        // Dropped unless the row still waits.
+        let waiting = claim.take();
         if self.opened.get().is_none() {
             return Ok((self.phase() == Phase::Closed).then(|| account.grant()));
         }
         let charged = self.charged(rows);
         // Several rows are split to fit beside the senders. One row cannot be split, so it claims its room, and the
         // extra senders end for it.
-        let beside_senders = account.largest().saturating_sub(self.senders_held());
-        let largest = if rows.len() > 1 {
-            beside_senders
-        } else {
-            account.largest()
-        };
-        if charged > largest {
-            return Err(TooLarge {
-                bytes: charged,
-                most: largest,
-            });
+        let largest = account.largest();
+        let beside = largest.saturating_sub(self.senders_held());
+        let most = if rows.len() > 1 { beside } else { largest };
+        if charged > most {
+            return Err(TooLarge { bytes: charged, most });
         }
         // The lock is held while it looks and takes, so threads taking at once each see what the others took. What the
         // delivery units hold is measured off the account: room taken and not yet queued counts, and gives itself back
@@ -328,22 +324,19 @@ impl Queue {
             true => Ok(None),
             false => account.try_take(charged),
         };
-        let mut waiting = self.claim.lock();
-        // Dropped unless this row still waits.
-        let own = waiting.take_if(|(bytes, _)| *bytes == charged);
         if !matches!(taken, Ok(None)) {
             return taken;
         }
         self.denied.store(true, Ordering::Relaxed);
         // While the destination is down, no sender ends soon, and a claim would only keep others from borrowing.
-        if self.is_down() || (own.is_none() && charged <= beside_senders) {
+        if self.is_down() || (waiting.is_none() && charged <= beside) {
             return Ok(None);
         }
-        let mut claim = (own.or_else(|| waiting.take())).map_or_else(|| account.claim(), |(_, claim)| claim);
-        if claim.try_fill(charged)? {
-            return Ok(Some(claim.into_room()));
+        let mut waiting = waiting.unwrap_or_else(|| account.claim());
+        if waiting.try_fill(charged)? {
+            return Ok(Some(waiting.into_room()));
         }
-        *waiting = Some((charged, claim));
+        *claim = Some(waiting);
         Ok(None)
     }
 
@@ -1283,9 +1276,9 @@ pub struct EgressHandle {
 impl EgressHandle {
     /// Room for a delivery unit of `rows`, with what sending them holds, taken now, or `None` while there is none: the
     /// rows wait for room, which is asked for again once it is given back. `TooLarge` is a delivery unit that could
-    /// never fit: the caller hands it over in parts that do.
-    pub fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
-        self.queue.try_take(rows)
+    /// never fit: the caller hands it over in parts that do. `claim` is as in [`Queue::try_take`].
+    pub fn try_take(&self, rows: &[OwnedRecord], claim: &mut Option<Claim>) -> Result<Option<MemoryGrant>, TooLarge> {
+        self.queue.try_take(rows, claim)
     }
 
     /// Hand `batch`'s rows, with the room taken for them, to the destination as one delivery unit whose answer goes to
@@ -1329,8 +1322,12 @@ impl EgressHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::id::SourceId;
     use crate::logs::tried;
     use crate::memory_bank::MemoryBank;
+    use crate::plan::fields::SourceMeta;
+    use crate::runtime::handoff::Handoff;
+    use crate::runtime::{Lane, Outcomes, ParkedTake, Processed, Waiting};
 
     const STALL_AFTER: Duration = Duration::from_secs(30);
 
@@ -1361,7 +1358,7 @@ mod tests {
     fn delivery_unit(queue: &Queue, count: usize) -> DeliveryUnit {
         let rows = rows(count);
         let grant = queue
-            .try_take(&rows)
+            .try_take(&rows, &mut None)
             .expect("it fits the account")
             .expect("there is room");
         DeliveryUnit {
@@ -1414,12 +1411,15 @@ mod tests {
         while ready.next(Duration::ZERO).is_some() {}
         let queue = Queue::new(100 * ROW, STALL_AFTER, bank(100).open(100 * ROW));
         *queue.pool.lock() = Some(ready.clone());
-        assert!(matches!(queue.try_take(&rows(1)), Ok(None)), "it has not opened");
+        assert!(
+            matches!(queue.try_take(&rows(1), &mut None), Ok(None)),
+            "it has not opened"
+        );
         waiting.wait_for_room();
 
         queue.open(fake());
         assert_eq!(ready.next(Duration::ZERO), Some(waiting.lane()));
-        assert!(matches!(queue.try_take(&rows(1)), Ok(Some(_))));
+        assert!(matches!(queue.try_take(&rows(1), &mut None), Ok(Some(_))));
     }
 
     /// Take room for a delivery unit of `count` rows and keep it, as one handed over and not yet answered.
@@ -1447,7 +1447,7 @@ mod tests {
     }
 
     fn room(queue: &Queue, count: usize) -> bool {
-        matches!(queue.try_take(&rows(count)), Ok(Some(_)))
+        matches!(queue.try_take(&rows(count), &mut None), Ok(Some(_)))
     }
 
     #[test]
@@ -1522,7 +1522,10 @@ mod tests {
         let queue = Arc::new(queue(100, &bank(100), 100));
         let mut grown = Vec::with_capacity(8);
         grown.extend(rows(5));
-        let room = queue.try_take(&grown).unwrap().expect("an empty queue has room");
+        let room = queue
+            .try_take(&grown, &mut None)
+            .unwrap()
+            .expect("an empty queue has room");
         let to = crate::runtime::handoff::reports(crate::core::id::SourceId::new(0), Arc::new(Ready::new()).lane()).0;
         EgressHandle { queue: queue.clone() }.send(0, grown, room, &to).unwrap();
         let ledger = queue.ledger.lock();
@@ -1538,14 +1541,17 @@ mod tests {
         let queue = queue(100, &bank(100), 100);
         let _ = queue.paced.set(4 * ROW);
         queue.set_budget(4 * ROW);
-        let first = queue.try_take(&rows(4)).unwrap().expect("an empty queue has room");
+        let first = queue
+            .try_take(&rows(4), &mut None)
+            .unwrap()
+            .expect("an empty queue has room");
         assert!(
-            queue.try_take(&rows(4)).unwrap().is_none(),
+            queue.try_take(&rows(4), &mut None).unwrap().is_none(),
             "the first is not queued yet, but holds the budget"
         );
         drop(first);
         assert!(
-            queue.try_take(&rows(4)).unwrap().is_some(),
+            queue.try_take(&rows(4), &mut None).unwrap().is_some(),
             "dropped, it gave the budget back"
         );
     }
@@ -1616,7 +1622,7 @@ mod tests {
         let mut queue = queue(100, &bank, 4);
         queue.opened.get_mut().expect("it opened").sending = Some(Arc::new(crate::io::held_bytes));
         assert_eq!(
-            queue.try_take(&rows(3)).map(|g| g.is_some()),
+            queue.try_take(&rows(3), &mut None).map(|g| g.is_some()),
             Err(TooLarge {
                 bytes: 6 * ROW,
                 most: 5 * ROW
@@ -1658,7 +1664,7 @@ mod tests {
         let bank = bank(4 + 6);
         let queue = queue(100, &bank, 4);
         assert_eq!(
-            queue.try_take(&rows(11)).map(|g| g.is_some()),
+            queue.try_take(&rows(11), &mut None).map(|g| g.is_some()),
             Err(TooLarge {
                 bytes: 11 * ROW,
                 most: 10 * ROW
@@ -1667,7 +1673,7 @@ mod tests {
         );
         queued(&queue, 5);
         assert_eq!(
-            queue.try_take(&rows(11)).map(|g| g.is_some()),
+            queue.try_take(&rows(11), &mut None).map(|g| g.is_some()),
             Err(TooLarge {
                 bytes: 11 * ROW,
                 most: 10 * ROW
@@ -1686,7 +1692,7 @@ mod tests {
         let held = Arc::new(AtomicUsize::new(6 * ROW));
         let queue = opened(100, account, Box::new(Senders(held.clone())));
         assert_eq!(
-            queue.try_take(&rows(15)).map(|g| g.is_some()),
+            queue.try_take(&rows(15), &mut None).map(|g| g.is_some()),
             Err(TooLarge {
                 bytes: 15 * ROW,
                 most: 14 * ROW
@@ -1700,8 +1706,11 @@ mod tests {
             .unwrap()
             .expect("room for more senders");
         held.store(20 * ROW, Ordering::Relaxed);
-        assert!(queue.try_take(&rows(2)).is_err(), "two rows can go one at a time");
-        assert!(matches!(queue.try_take(&rows(1)), Ok(None)), "one row waits");
+        assert!(
+            queue.try_take(&rows(2), &mut None).is_err(),
+            "two rows can go one at a time"
+        );
+        assert!(matches!(queue.try_take(&rows(1), &mut None), Ok(None)), "one row waits");
         drop((sender, more));
         held.store(0, Ordering::Relaxed);
         assert!(room(&queue, 1), "the senders ended");
@@ -1711,36 +1720,118 @@ mod tests {
     /// While a row's claim waits, no other queue borrows. The claim ends once the row has its room.
     #[test]
     fn a_row_that_does_not_fit_beside_the_senders_claims_its_room() {
+        let mut claim = None;
         let bank = bank(20);
         let (account, neighbor) = (bank.open(0), queue(100, &bank, 0));
         let sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
         let held = Arc::new(AtomicUsize::new(6 * ROW));
         let queue = opened(100, account, Box::new(Senders(held.clone())));
-        assert!(matches!(queue.try_take(&large_row(15)), Ok(None)), "14 are free");
+        assert!(
+            matches!(queue.try_take(&large_row(15), &mut claim), Ok(None)),
+            "14 are free"
+        );
         assert!(sender.claimed(), "so the sender ends");
         assert!(!room(&neighbor, 1), "nobody else borrows");
         assert!(!room(&queue, 1), "nor does the queue's other traffic");
-        assert!(matches!(queue.try_take(&large_row(15)), Ok(None)), "it waits on");
+        assert!(
+            matches!(queue.try_take(&large_row(15), &mut claim), Ok(None)),
+            "it waits on"
+        );
         drop(sender);
         held.store(0, Ordering::Relaxed);
         assert!(
-            matches!(queue.try_take(&large_row(15)), Ok(Some(_))),
+            matches!(queue.try_take(&large_row(15), &mut claim), Ok(Some(_))),
             "the sender ended"
         );
         assert!(room(&neighbor, 1), "the claim ended");
     }
 
+    /// A lane on which nothing is parked.
+    fn lane() -> Lane {
+        let ready = Arc::new(Ready::new());
+        Lane::new(
+            SourceId::new(0),
+            None,
+            SourceMeta::KAFKA,
+            None,
+            Handoff::watched(ready.lane(), 1),
+            Vec::new(),
+            crate::runtime::handoff::reports(SourceId::new(0), ready.lane()).0,
+        )
+    }
+
+    /// Asks `queue`, which has no room for `rows`, and parks them on `lane`.
+    fn park(lane: &Lane, queue: &Queue, batch: BatchId, rows: Vec<OwnedRecord>) {
+        let mut claim = None;
+        assert!(matches!(queue.try_take(&rows, &mut claim), Ok(None)), "no room");
+        let waiting = Waiting {
+            dest: DestId::new(0),
+            bytes: crate::io::held_bytes(&rows),
+            rows: rows.len(),
+            since: Instant::now(),
+            stall_after: STALL_AFTER,
+            hold_reported: false,
+        };
+        let processed = Processed {
+            dests: vec![DestId::new(0)],
+            rows: [(DestId::new(0), rows)].into_iter().collect(),
+            outcomes: Outcomes::default(),
+        };
+        lane.park_waiting(batch, Vec::new(), waiting, false, Some(processed), claim);
+    }
+
+    /// The parked batch `lane` hands over now, if `queue` has room for it.
+    fn handed_over(lane: &Lane, queue: &Queue) -> Option<BatchId> {
+        match lane.take_parked(|_, rows, claim| queue.try_take(rows, claim)) {
+            ParkedTake::Batch(batch, _) => Some(batch.batch),
+            _ => None,
+        }
+    }
+
+    /// Two transform threads each park a batch of one source. The one parked last asks for room first, so the claim of
+    /// the one behind it does not keep it waiting.
     #[test]
-    fn a_row_waiting_on_a_destination_that_is_down_has_no_claim() {
+    fn a_batch_parked_in_front_of_a_large_row_goes_first_and_the_row_after_it() {
+        let account = bank(20).open(0);
+        let sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
+        let held = Arc::new(AtomicUsize::new(6 * ROW));
+        let queue = opened(100, account, Box::new(Senders(held.clone())));
+        let lane = lane();
+        park(&lane, &queue, 1, large_row(15).to_vec());
+        park(&lane, &queue, 2, rows(2));
+        drop(sender);
+        held.store(0, Ordering::Relaxed);
+        assert_eq!(handed_over(&lane, &queue), Some(2));
+        assert_eq!(handed_over(&lane, &queue), Some(1));
+        assert_eq!(handed_over(&lane, &queue), None, "both are handed over");
+    }
+
+    /// A lane with a held batch in front asks for no room, so the large row behind that batch has no claim.
+    #[test]
+    fn a_large_row_behind_a_held_batch_lets_others_borrow() {
         let bank = bank(20);
         let (account, neighbor) = (bank.open(0), queue(100, &bank, 0));
         let _sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
         let queue = opened(100, account, Box::new(Senders(Arc::new(AtomicUsize::new(6 * ROW)))));
-        assert!(matches!(queue.try_take(&large_row(15)), Ok(None)));
+        let lane = lane();
+        park(&lane, &queue, 1, large_row(15).to_vec());
+        assert!(!room(&neighbor, 1), "its claim waits");
+        lane.park_held(2, Vec::new(), Vec::new(), None);
+        assert!(room(&neighbor, 1));
+    }
+
+    #[test]
+    fn a_row_waiting_on_a_destination_that_is_down_has_no_claim() {
+        let mut claim = None;
+        let bank = bank(20);
+        let (account, neighbor) = (bank.open(0), queue(100, &bank, 0));
+        let _sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
+        let queue = opened(100, account, Box::new(Senders(Arc::new(AtomicUsize::new(6 * ROW)))));
+        assert!(matches!(queue.try_take(&large_row(15), &mut claim), Ok(None)));
         assert!(!room(&neighbor, 1), "its claim waits");
         take_down(&queue);
         assert!(
-            matches!(queue.try_take(&large_row(15)), Ok(None)),
+            matches!(queue.try_take(&large_row(15), &mut claim), Ok(None)),
             "the row still waits"
         );
         assert!(room(&neighbor, 1), "its claim does not");
@@ -1824,7 +1915,7 @@ mod tests {
         let mut unit = delivery_unit(&q, 0);
         unit.rows = rows(2);
         unit.rows[0].value = vec![b'x'; LARGE];
-        unit.grant = q.try_take(&unit.rows).unwrap().expect("there is room");
+        unit.grant = q.try_take(&unit.rows, &mut None).unwrap().expect("there is room");
         let both = unit.grant.bytes();
         let refused = Rejection {
             record: None,
@@ -1924,11 +2015,11 @@ mod tests {
         ];
         give_up_borrowed(&refusing, "d", &mut again);
         assert_eq!(again.len(), 3, "nobody was refused");
-        assert!(waiting.try_take(&rows(10)).unwrap().is_none());
+        assert!(waiting.try_take(&rows(10), &mut None).unwrap().is_none());
         give_up_borrowed(&refusing, "d", &mut again);
         assert_eq!(again.len(), 2);
         assert_eq!(refusing.account.held(), 10 * ROW);
-        assert!(waiting.try_take(&rows(10)).unwrap().is_some());
+        assert!(waiting.try_take(&rows(10), &mut None).unwrap().is_some());
     }
 
     /// Rows kept of a delivery unit that borrowed keep its part of the reserve, so no other queue wants them.
@@ -1937,7 +2028,7 @@ mod tests {
         let bank = bank(4 + 20);
         let (keeping, waiting) = (queue(100, &bank, 4), queue(100, &bank, 0));
         let mut unit = delivery_unit(&keeping, 24);
-        assert!(waiting.try_take(&rows(4)).unwrap().is_none());
+        assert!(waiting.try_take(&rows(4), &mut None).unwrap().is_none());
         keeping.account.went_down_long_ago();
         assert!(keeping.account.wanted(true));
         keeping.release(&mut unit, &rows(4));

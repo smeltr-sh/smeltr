@@ -209,7 +209,7 @@ impl<S: Sender> Pool<S> {
     }
 
     /// The pool, each sender it spawns past those spawned at the start taking `bytes` of `account` first. Such a sender
-    /// ends once it is idle for `EXTRA_IDLE`, and gives them back.
+    /// ends once it is idle for `EXTRA_IDLE` or a claim waits in the account's bank, and gives them back.
     pub fn charging(mut self, account: Arc<MemoryAccount>, bytes: usize) -> Pool<S> {
         self.charge = Some(Charge {
             bytes,

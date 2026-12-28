@@ -31,6 +31,8 @@ const SETTLED: Duration = Duration::from_millis(50);
 /// completions and blocks for held refusals.
 struct Handle {
     egress: EgressHandle,
+    /// The claim of the row that last found no room.
+    claim: std::cell::RefCell<Option<smeltr::memory_bank::Claim>>,
     reports: Reports,
     acks: Acks,
     /// Why egress blocked the source for rows it refused and keeps, taken off the lane while looking for completions,
@@ -46,6 +48,7 @@ impl Handle {
             smeltr::runtime::handoff::reports(smeltr::core::id::SourceId::new(0), Arc::new(Ready::new()).lane());
         Handle {
             egress: egress.handle(),
+            claim: Default::default(),
             reports,
             acks,
             held: Vec::new(),
@@ -57,7 +60,7 @@ impl Handle {
         &self,
         rows: &[OwnedRecord],
     ) -> Result<Option<smeltr::memory_bank::MemoryGrant>, smeltr::memory_bank::TooLarge> {
-        self.egress.try_take(rows)
+        self.egress.try_take(rows, &mut self.claim.borrow_mut())
     }
 
     /// Everything that came back since the last look, sorted into completions and blocks for held refusals.
@@ -2071,7 +2074,7 @@ fn a_down_destination_gives_back_what_another_waits_for() {
 
     let mut given_up = Vec::new();
     wait_until("the healthy destination to have room", GIVES_BACK, || {
-        let room = to_up.egress.try_take(&wants).unwrap();
+        let room = to_up.egress.try_take(&wants, &mut None).unwrap();
         given_up.extend(to_down.acks.drain().into_iter().filter_map(|r| match r {
             Report::GivenUp { batch, rows } => Some((batch, rows)),
             _ => None,
@@ -2122,7 +2125,7 @@ fn a_destination_that_throttles_everything_gives_back_what_another_waits_for() {
         for batch in throttling.outstanding() {
             throttling.throttle_rows(batch, vec![0], timeout());
         }
-        to_up.egress.try_take(&wants).unwrap().is_some()
+        to_up.egress.try_take(&wants, &mut None).unwrap().is_some()
     });
     let given_up = to_throttled.acks.drain().into_iter();
     assert!(given_up.filter(|r| matches!(r, Report::GivenUp { .. })).count() > 0);

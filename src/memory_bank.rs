@@ -593,7 +593,7 @@ impl GrowingGrant {
 
 /// A taker's place in its bank's line for room past its account's reserve (rule 5), and the room it was granted. It
 /// keeps its place while it waits again for more, and leaves the line when dropped.
-pub(crate) struct Claim {
+pub struct Claim {
     account: Arc<MemoryAccount>,
     id: u64,
     /// Granted, and not yet moved to the taker's grant.
