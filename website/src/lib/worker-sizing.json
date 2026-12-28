@@ -34,10 +34,10 @@
     {
       "id": "regexTables",
       "part": "Regex tables",
-      "least": "the compiled patterns, plus a reserve of up to 4 MiB per transform thread",
+      "least": "the compiled patterns, plus a reserve per transform thread: up to 4 MiB, or what matching one value needs if that is more",
       "most": "32 MiB per transform thread, plus the compiled patterns. The caches get less when all the tables together would pass an eighth of the worker's memory",
-      "each": "Lookup step that matches by `regex`",
-      "what": "The compiled patterns, and a cache in which each transform thread remembers how to match them faster. A table with no room to remember more forgets what it remembered and starts again, so it matches more slowly."
+      "each": "lookup that matches by `regex`, and again for each source type or format that runs it",
+      "what": "The compiled patterns, and a cache in which each transform thread remembers how to match them faster. A thread with no room to remember more forgets what it remembered and starts again, so it matches more slowly. The caches can pass their limit by what matching one value adds on each thread."
     },
     {
       "id": "kafka",
