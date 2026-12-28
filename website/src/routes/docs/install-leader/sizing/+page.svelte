@@ -56,6 +56,10 @@
       that runs it. Add 2 GiB for each further 1,000 routes.
     </li>
     <li>
+      <strong>Your worker groups run more than 1,000 routes in total.</strong> Count a route once for
+      each worker group that runs it. Add 5 GiB for each further 1,000 routes.
+    </li>
+    <li>
       <strong>Your Kafka sources read more than 4,000 partitions in total.</strong> Count a partition
       once for each worker group that reads it. Add 1 GiB for each further 4,000 partitions.
     </li>
@@ -69,9 +73,9 @@
     </li>
   </ul>
   <p>
-    For example, give the leader 17 GiB for 200 workers that each run 10 routes, with 400 MiB of
-    lookup tables: the first 10 GiB, 1 GiB for the workers, 2 GiB for the routes and 4 GiB for the
-    lookup tables.
+    For example, give the leader 17 GiB for 200 workers in 20 worker groups, where each worker runs
+    10 routes, with 400 MiB of lookup tables: the first 10 GiB, 1 GiB for the workers, 2 GiB for the
+    routes and 4 GiB for the lookup tables.
   </p>
 
   <h2 id="see-also">See also</h2>
