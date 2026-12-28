@@ -1,7 +1,7 @@
 //! What a closing receiver still has, saved to a file so that its buffers survive a restart.
 //!
 //! ```text
-//!   close ──► every request it answered on receipt and has not seen delivered ──► <id>.jsonl
+//!   close ──► every request it answered on receipt and still has ──► <id>.jsonl
 //!   next open ──► file opened and deleted ──► read back into the inbox, as if sent again
 //! ```
 //!
@@ -220,6 +220,23 @@ mod tests {
 
         assert_eq!(after_restart(&state), ["handed over", "queued"]);
         assert_eq!(after_restart(&state), [""; 0], "the file is deleted once read back");
+    }
+
+    /// A request that a batch has taken only part of is saved whole, once and in order, even when that batch is delivered.
+    #[test]
+    fn a_partly_taken_request_is_saved_once() {
+        for delivered in [false, true] {
+            let state = state(&format!("partly-{delivered}"));
+            let shared = receiver("r", &state, INBOX_BYTES);
+            send(&shared, "a\nb\n", false);
+            send(&shared, "c\n", false);
+            assert_eq!(take(&shared, 1, 1), ["a"]);
+            if delivered {
+                shared.answer_done(&[1]);
+            }
+            shared.save();
+            assert_eq!(after_restart(&state), ["a", "b", "c"], "delivered: {delivered}");
+        }
     }
 
     /// A UDP receiver saves the datagrams in its queue. One that a batch has taken is logged as lost.
