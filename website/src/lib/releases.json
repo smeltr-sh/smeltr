@@ -278,6 +278,10 @@
           {
             "text": "Lookup steps now match large `regex` tables faster. In our tests with 1,000 patterns that contain `.*`, a pipeline with such a table ran 3 to 10 times faster. Each large table can use more memory for this. In our tests, a table of 3,000 patterns used up to 27 MB for each of a worker's transform threads, where it used 2 MB before.",
             "prs": [2162]
+          },
+          {
+            "text": "A worker now sets aside memory for its `regex` lookup tables. This makes it less likely that large tables use so much memory that the worker is killed. Other parts of the worker then get less memory. Workers with no Lookup step that matches by `regex` are not affected. If a table needs more memory than its limit, it matches more slowly.",
+            "prs": [2171]
           }
         ]
       },
