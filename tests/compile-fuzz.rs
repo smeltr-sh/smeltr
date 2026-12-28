@@ -6,9 +6,9 @@
 //! 2. Each record comes out of a batch of all of them as it comes out alone.
 //! 3. The program rewritten to mean the same thing with a different layout -- its locals renamed, each write taken
 //!    through a `let`, a dead `let` before each statement, each step split where no local crosses, each call written
-//!    as a method, each step written as the code it lowers to, each open object declared with its type -- gives the
-//!    same records. A name resolved to the wrong slot breaks this, where no assertion on the resolution path can see
-//!    it.
+//!    as a method, each step written as the code it lowers to, each open object declared with its type, each write under
+//!    a record key by a computed key -- gives the same records. A name resolved to the wrong slot breaks this, where no
+//!    assertion on the resolution path can see it.
 //! 4. The program broken in one place -- a write of another type, an operator on an operand it does not take, a
 //!    condition that is not `bool`, a local declared twice in its block -- is refused.
 //!
@@ -60,7 +60,13 @@ const DOCS: &[&str] = &[
     r#"{}"#,
     r#"{"a": null, "s": "ab,c", "u": "", "xs": [0, -1], "fs": [1, 2.5], "o": {"q": "z", "r": {"k": 1}}}"#,
     r#"{"b": 10, "u": "Ab", "f": 3, "o": {}, "zz": null}"#,
+    r#"{"a": 2, "rec": {"x": 1, "w": "w", "in": {"x": 2, "w": [1]}}}"#,
+    r#"{"b": 3, "rec": {"in": 7, "w": null}}"#,
+    r#"{"rec": 7}"#,
 ];
+
+/// Names under a key of the record that no field declares: one key deep, then two.
+const RECORD_KEYS: &[&[&str]] = &[&["rec", "x"], &["rec", "y"], &["rec", "in", "x"], &["rec", "in", "y"]];
 
 // -- what the engine accepts ----------------------------------------------------
 
@@ -313,6 +319,8 @@ enum S {
     Throw(usize),
     /// `name.key = e` or `name[i] = e`.
     Put(usize, Place, E),
+    /// `$.rec.x = e`, a name of `RECORD_KEYS`.
+    RecordKey(&'static [&'static str], E),
     /// `name = name op e`, or the same at a place under the name: what `name op= e`, `name++` and `name--` say.
     Update(usize, Option<Place>, BinOp, E),
     /// `Object.assign(name, e)`, or `Object.assign($, e)` with no name.
@@ -1613,11 +1621,42 @@ impl Gen {
                 steps.push(step);
             }
         }
+        // Last, so no step reads what it wrote: a name written by name has a type, and one written by key is a variant.
+        if self.rng.chance(4) {
+            forms.push(Form::Code);
+            steps.push(self.record_key_writes(0));
+        }
         Program {
             bindings: self.bindings,
             steps,
             forms,
         }
+    }
+
+    /// Writes under a key of the record that no field declares, in loops and `if`s in any order.
+    fn record_key_writes(&mut self, depth: usize) -> Vec<S> {
+        self.scopes.push(Vec::new());
+        let mut out = Vec::new();
+        for _ in 0..1 + self.rng.below(3) {
+            out.push(match self.rng.below(5) {
+                0 if depth < 3 => {
+                    let c = self.leaf(&DataType::Bool, 0);
+                    S::If(c, self.record_key_writes(depth + 1), Vec::new())
+                }
+                1 if depth < 3 => {
+                    self.scopes.push(Vec::new());
+                    let k = self.fixed(DataType::I64, None);
+                    let body = self.record_key_writes(depth + 1);
+                    self.scopes.pop();
+                    S::For(k, E::Arr(vec![E::Lit("1".into()), E::Lit("2".into())]), body)
+                }
+                // Never null: a null written by name in an `if` or a loop leaves a number the record has in the
+                // object's place, and one written by key takes it out.
+                _ => S::RecordKey(self.rng.pick(RECORD_KEYS), E::Lit(self.rng.below(9).to_string())),
+            });
+        }
+        self.scopes.pop();
+        out
     }
 
     /// A step that adds keys to two objects, copies them and reads them into a field, in loops and `if`s in any order.
@@ -1995,6 +2034,8 @@ struct Style {
     as_code: bool,
     /// Each local that holds an open object declared so. Undeclared, the compiler tracks which keys it holds.
     declare_open: bool,
+    /// Each write under a record key by a computed key.
+    by_key: bool,
 }
 
 struct Writer<'p> {
@@ -2109,6 +2150,17 @@ impl Writer<'_> {
                     out.push_str("} ");
                 }
             }
+            S::RecordKey(keys, e) if self.style.by_key => {
+                let t = self.temps;
+                self.temps += 1;
+                let (last, object) = keys.split_last().expect("a name has a key");
+                out.push_str(&format!(
+                    "let key{t} = \"{last}\"; $.{}[key{t}] = {}; ",
+                    object.join("."),
+                    self.expr(e)
+                ));
+            }
+            S::RecordKey(keys, e) => out.push_str(&format!("$.{} = {}; ", keys.join("."), self.expr(e))),
             S::For(elem, over, body) => {
                 out.push_str(&format!("for (let {} of {}) {{ ", self.name(*elem), self.expr(over)));
                 body.iter().for_each(|s| self.stmt(s, out));
@@ -2555,6 +2607,7 @@ fn each<'a>(stmts: &'a [S], f: &mut dyn FnMut(Node<'a>)) {
                 expr(e, f);
             }
             S::Update(_, None, _, e) | S::Merge(_, e) | S::Replace(e) | S::Typed(_, e) | S::Bare(e) => expr(e, f),
+            S::RecordKey(_, e) => expr(e, f),
             S::Delete(_) | S::Move(..) | S::Unroll(..) | S::Drop | S::Parse(_) | S::Lookup(_) => {}
         }
     }
@@ -2647,6 +2700,8 @@ const CONSTRUCTS: &[&str] = &[
     "key write",
     "index write",
     "key write in a loop",
+    "write under a record key",
+    "write two keys under a record key",
     "update",
     "compound",
     "increment",
@@ -2757,6 +2812,10 @@ fn covers(p: &Program) -> BTreeSet<String> {
                 Node::S(S::Put(id, Place::At(_), _)) => match p.bindings[*id].ty {
                     DataType::Struct(..) => "key write in a loop".into(),
                     _ => "index write".into(),
+                },
+                Node::S(S::RecordKey(keys, _)) => match keys.len() {
+                    2 => "write under a record key".into(),
+                    _ => "write two keys under a record key".into(),
                 },
                 Node::S(S::Update(_, place, op, e)) => {
                     out.insert("compound".into());
@@ -3217,6 +3276,7 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
         ("assigning operators", one(|s| s.compound = true)),
         ("steps written as code", one(|s| s.as_code = true)),
         ("open objects declared", one(|s| s.declare_open = true)),
+        ("record keys written by key", one(|s| s.by_key = true)),
         (
             "all of them",
             Style {
@@ -3228,6 +3288,7 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
                 compound: true,
                 as_code: true,
                 declare_open: true,
+                by_key: true,
             },
         ),
     ];

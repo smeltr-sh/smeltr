@@ -1812,26 +1812,15 @@ impl Compiler<'_> {
     /// the key's path takes. A name nothing binds first becomes an open object with the keys the record has under that
     /// name.
     fn keyed_write(&mut self, target: &str, index: &Expr, value: &Expr, here: Here) {
-        let Here { guard, id } = here;
+        let id = here.id;
         let (name, node) = self.syms.named(target);
         if let Some(e) = self.syms.write_refused(name) {
             self.err(Some(id), e.message);
             return;
         }
-        if guard.is_some() || self.in_loop() {
-            // A typing pass notes a name first written by key as an open object with no fields.
-            if node.is_none()
-                && let Pass::Typing(typing) = &mut self.pass
-                && !typing.iter().any(|(n, _)| n == name)
-            {
-                typing.push((
-                    name.to_string(),
-                    FirstWrite {
-                        ty: DataType::Struct(Vec::new(), true),
-                        declared: 0,
-                    },
-                ));
-            }
+        // A typing pass notes a name first written by key as an open object with no fields.
+        if node.is_none() && matches!(self.pass, Pass::Typing(_)) && (here.guard.is_some() || self.in_loop()) {
+            self.note_write(name, None, DataType::Struct(Vec::new(), true));
         }
         match node {
             Some(Node::Leaf(slot)) => match self.syms.type_of(slot) {
@@ -3927,6 +3916,13 @@ impl Compiler<'_> {
                 true => DataType::Variant,
                 false => first.ty,
             };
+            if let Pass::Compiling { declared, .. } = &mut self.pass {
+                declared.push(name.clone());
+            }
+            if keyed && first.declared == 0 && ty == DataType::Struct(Vec::new(), true) {
+                self.open_path(&Place::Unclaimed(name).to_string(), here.id);
+                continue;
+            }
             // Where the record may hold a key of the name, a row no write runs on keeps it: the name is declared from
             // the key, `name: T = name`, which converts it.
             let prior = match self.record_key(&name, span) {
@@ -3944,10 +3940,7 @@ impl Compiler<'_> {
             );
             self.assign(&name, &decl, false, true, here);
             if !keyed && !self.syms.is_local(&name) {
-                null_ahead.push(name.clone());
-            }
-            if let Pass::Compiling { declared, .. } = &mut self.pass {
-                declared.push(name);
+                null_ahead.push(name);
             }
         }
         self.syms.unwritten.get_or_insert_default().extend(null_ahead);
