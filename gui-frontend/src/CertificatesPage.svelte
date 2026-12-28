@@ -10,6 +10,7 @@
   import Advanced from './Advanced.svelte';
   import KeyTypeField from './KeyTypeField.svelte';
   import { Busy } from './busy.svelte';
+  import { Load } from './load.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { untrack } from 'svelte';
   import SectionShell from './SectionShell.svelte';
@@ -40,15 +41,12 @@
   let { adding: startAdding = false }: { adding?: boolean } = $props();
 
   let certificates: CertificateDto[] = $state([]);
-  let loading = $state(true);
+  const pageLoad = new Load();
 
   async function load() {
-    loading = true;
-    try {
+    await pageLoad.run(async () => {
       certificates = await listCertificates();
-    } finally {
-      loading = false;
-    }
+    });
   }
   load();
 
@@ -279,8 +277,10 @@
     {/snippet}
   </Dialog>
 
-  {#if loading}
+  {#if pageLoad.loading}
     <p class="dim">Loading…</p>
+  {:else if pageLoad.loadFailed}
+    <!-- The error bar says why. -->
   {:else if certificates.length === 0}
     <p class="dim">No certificates yet.</p>
   {:else}
