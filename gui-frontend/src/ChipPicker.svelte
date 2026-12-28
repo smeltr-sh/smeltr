@@ -13,8 +13,8 @@
   rather than whenever one was pressed.
 
   The panel floats from its chip (`float.ts`), so a scrolling table around a row's chip cannot clip
-  it. A compact panel -- a row's own actions -- takes keyboard focus as it opens and gives it back to
-  the chip as it closes, as a menu does.
+  it. A compact panel -- a row's own actions -- and a panel with a search take keyboard focus as they
+  open and give it back to the chip as they close, as a menu does.
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';

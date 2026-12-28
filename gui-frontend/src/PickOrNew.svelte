@@ -1,6 +1,7 @@
 <!--
-  A picker whose last choice makes a new one: `+ New source…` and the like. That choice is never the value, so the
-  picker is controlled: a pick goes to `onpick`, and the picker shows `value` again until the caller changes it.
+  A dropdown that is searched by typing. Its last choice can make a new one: `+ New source…` and the like. That choice
+  is never the value, so the picker is controlled: a pick goes to `onpick`, and the picker shows `value` again until
+  the caller changes it.
 -->
 <script lang="ts">
   import SearchBox from './SearchBox.svelte';
