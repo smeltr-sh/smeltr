@@ -15,6 +15,8 @@
 //! `expr::eval`; it never travels as a column, so a row with one has no kernel. A row with no parameters (`now`)
 //! takes its row count from `Ctx::rows`.
 
+use std::borrow::Cow;
+
 use crate::core::bits;
 use crate::core::column::{Column, DataType, StrBuilder, VarType};
 use crate::core::ctx::{CompiledPattern, Ctx};
@@ -658,7 +660,7 @@ pub fn regex_test(ctx: &mut Ctx, value: &Column, pattern: &CompiledPattern) -> C
         let o = out.bool_mut().unwrap();
         for i in 0..len {
             // Every row's bit is written: a pooled buffer is not zeroed.
-            let hit = v.validity.is_valid(i) && pattern.regex.is_match(v.get(i));
+            let hit = v.validity.is_valid(i) && pattern.matching(|regex| (regex.is_match(v.get(i)), 0));
             bits::set_row(o.values, i, hit);
         }
     }
@@ -670,9 +672,9 @@ pub fn regex_test(ctx: &mut Ctx, value: &Column, pattern: &CompiledPattern) -> C
 /// 12 when the pattern has that many groups, else as group 1 and a `2`, and reads a reference to a group the pattern
 /// lacks as written. The regex crate reads every name character after a `$` as one name, so `$1px` would be a group
 /// named `1px`. `$$` is spelled the same in both and is left alone. `repl` is rewritten only when it has a `$`.
-fn js_replacement(repl: &str, groups: usize) -> std::borrow::Cow<'_, str> {
+fn js_replacement(repl: &str, groups: usize) -> Cow<'_, str> {
     if !repl.contains('$') {
-        return std::borrow::Cow::Borrowed(repl);
+        return Cow::Borrowed(repl);
     }
     let mut out = String::with_capacity(repl.len() + 8);
     let mut rest = repl;
@@ -704,7 +706,7 @@ fn js_replacement(repl: &str, groups: usize) -> std::borrow::Cow<'_, str> {
         }
     }
     out.push_str(rest);
-    std::borrow::Cow::Owned(out)
+    Cow::Owned(out)
 }
 
 /// The `len` digits after `tail`'s `$`, when they name one of a pattern's `groups` groups.
@@ -728,6 +730,7 @@ pub fn regex_replace(
     let (Ok(v), Some(r)) = (value.str(), side::str(replacement)) else {
         return Column::empty(DataType::Str, len);
     };
+    let groups = pattern.compiled().captures_len() - 1;
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
     for i in 0..len {
         if !v.validity.is_valid(i) || !r.is_valid(i) {
@@ -735,12 +738,19 @@ pub fn regex_replace(
             continue;
         }
         let text = v.get(i);
-        let repl = js_replacement(r.get(i), pattern.regex.captures_len() - 1);
-        let out = if all {
-            pattern.regex.replace_all(text, repl.as_ref())
-        } else {
-            pattern.regex.replace(text, repl.as_ref())
-        };
+        let repl = js_replacement(r.get(i), groups);
+        let out = pattern.matching(|regex| {
+            let out = if all {
+                regex.replace_all(text, repl.as_ref())
+            } else {
+                regex.replace(text, repl.as_ref())
+            };
+            let allocated = match &out {
+                Cow::Owned(replaced) => replaced.capacity(),
+                Cow::Borrowed(_) => 0,
+            };
+            (out, allocated)
+        });
         b.push_grow(ctx.pool, out.as_bytes());
     }
     b.finish()
@@ -1240,9 +1250,7 @@ mod constants {
             assert!(rows.iter().all(Option::is_none), "{tys:?}: {rows:?}");
         }
         let mut p = BufferPool::new();
-        let pattern = CompiledPattern {
-            regex: regex::Regex::new("a").unwrap(),
-        };
+        let pattern = CompiledPattern::new(regex::Regex::new("a").unwrap());
         let value = rows_of(&mut p, &Str);
         let number = rows_of(&mut p, &I64);
         let mut errors = crate::core::error::ErrorSink::new();
@@ -1277,9 +1285,7 @@ mod constants {
     #[test]
     fn regex_replace_reads_a_constant_replacement() {
         let mut p = BufferPool::new();
-        let pattern = CompiledPattern {
-            regex: regex::Regex::new("a").unwrap(),
-        };
+        let pattern = CompiledPattern::new(regex::Regex::new("a").unwrap());
         let value = rows_of(&mut p, &DataType::Str);
         let one = Column::constant(one_of(&DataType::Str), 4);
         let filled = Column::filled(&mut p, &one_of(&DataType::Str), 4);

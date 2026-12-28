@@ -37,6 +37,7 @@ pub mod plan;
 #[path = "../tests/harness/port.rs"]
 mod port;
 pub mod process;
+pub mod regex_cache;
 #[cfg(test)]
 mod releases;
 mod resources;

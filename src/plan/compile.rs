@@ -1014,15 +1014,12 @@ fn every_eval(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
     }
 }
 
-/// The table of each lookup in `instrs`, inside loops too.
-pub(crate) fn every_lookup<'i>(instrs: &'i [Instr], f: &mut impl FnMut(&'i crate::lookup::Table)) {
+/// Each call in `instrs`, inside loops too.
+pub(crate) fn every_call<'i>(instrs: &'i [Instr], f: &mut impl FnMut(&'i Call)) {
     for instr in instrs {
         match &instr.op {
-            Op::Call {
-                call: Call::Lookup(lookup),
-                ..
-            } => f(&lookup.table),
-            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_lookup(body, f),
+            Op::Call { call, .. } => f(call),
+            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_call(body, f),
             _ => {}
         }
     }
@@ -1106,7 +1103,7 @@ pub(crate) fn compile_patterns(
                 .dot_matches_new_line(p.flags.dot_matches_newline)
                 .build()
                 .map_err(|e| CompileError::new(None, format!("invalid regex `/{}/`: {e}", p.source)))?;
-            Ok(crate::core::ctx::CompiledPattern { regex })
+            Ok(crate::core::ctx::CompiledPattern::new(regex))
         })
         .collect()
 }

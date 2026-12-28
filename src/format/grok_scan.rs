@@ -18,18 +18,25 @@ use regex_syntax::hir::{Hir, HirKind, Look};
 
 use crate::format::grok_pattern::{self, GrokError, Holds};
 use crate::plan::config::{GrokConfig, GrokPatterns};
+use crate::regex_cache::CachedRegex;
 
 #[derive(Debug)]
 pub struct Matcher {
-    set: RegexSet,
-    patterns: Vec<Pattern>,
+    regexes: CachedRegex<Regexes>,
     /// What each capture holds: its pattern's type where every candidate that captures it gives it the same one, else
     /// text.
     holds: HashMap<String, Holds>,
 }
 
+/// What a matcher matches a row with.
+#[derive(Clone, Debug)]
+struct Regexes {
+    set: RegexSet,
+    patterns: Vec<Pattern>,
+}
+
 /// One candidate, cut into the parts that read its captures.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Pattern {
     /// The capture names by index, `None` for a capture without one.
     names: Vec<Option<String>>,
@@ -43,7 +50,7 @@ struct Pattern {
 }
 
 /// A stretch of a pattern, matched from where the part before it ended.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Part {
     regex: meta::Regex,
     /// The capture this part reads: the part's match less its last `literal` bytes. `None` where the part has no
@@ -261,7 +268,10 @@ impl Matcher {
             .dot_matches_new_line(true)
             .build()
             .map_err(|e| GrokError(format!("pattern set failed to compile: {e}")))?;
-        Ok(Matcher { set, patterns, holds })
+        Ok(Matcher {
+            regexes: CachedRegex::new(Regexes { set, patterns }),
+            holds,
+        })
     }
 
     /// What is wrong with the pattern `name` of a bundle's patterns `shared`: a built-in's name, or a definition
@@ -288,7 +298,7 @@ impl Matcher {
     /// top-level text never names, so this reads the compiled regexes rather than the pattern strings.
     pub(crate) fn capture_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = Vec::new();
-        for pattern in &self.patterns {
+        for pattern in &self.regexes.compiled().patterns {
             for name in pattern.names.iter().flatten() {
                 if !names.contains(&name.as_str()) {
                     names.push(name);
@@ -307,29 +317,32 @@ impl Matcher {
     /// The first candidate (declared order) that matches `text`, with its captures, or `None`. One pattern needs no
     /// set pass: its own capture search already answers whether it matches.
     pub(crate) fn match_row<'t>(&self, text: &'t str) -> Option<Matched<'t>> {
-        let pattern = if self.patterns.len() == 1 {
-            0
-        } else {
-            let hits = self.set.matches(text);
-            (0..self.patterns.len()).find(|i| hits.matched(*i))?
-        };
+        let (pattern, captures) = self.regexes.matching(|Regexes { set, patterns }| {
+            let pattern = match patterns.len() {
+                1 => Some(0),
+                _ => set.matches(text).iter().next(),
+            };
+            let found = pattern.and_then(|pattern| Some((pattern, patterns[pattern].captures(text)?)));
+            let allocated = found.as_ref().map_or(0, |(_, captures)| size_of_val(&captures[..]));
+            (found, allocated)
+        })?;
         Some(Matched {
             pattern,
             text,
-            captures: self.patterns[pattern].captures(text)?,
+            captures,
             #[cfg(test)]
-            names: self.patterns[pattern].names.clone(),
+            names: self.regexes.compiled().patterns[pattern].names.clone(),
         })
     }
 
     /// How many candidate patterns there are.
     pub(crate) fn pattern_count(&self) -> usize {
-        self.patterns.len()
+        self.regexes.compiled().patterns.len()
     }
 
     /// The index of the capture `name` in candidate `pattern`, if it has one.
     pub(crate) fn capture_index(&self, pattern: usize, name: &str) -> Option<usize> {
-        self.patterns[pattern]
+        self.regexes.compiled().patterns[pattern]
             .names
             .iter()
             .position(|n| n.as_deref() == Some(name))
@@ -664,7 +677,7 @@ mod tests {
                     }
                 }
                 let start = want.get(0).expect("the whole match").start();
-                let pattern = &m.patterns[candidate];
+                let pattern = &m.regexes.compiled().patterns[candidate];
                 let way = match () {
                     _ if pattern.read(&pattern.parts, &text, 0).is_some() => 0,
                     _ if pattern.read(&pattern.parts, &text, start).is_some() => 1,

@@ -16,7 +16,7 @@ use crate::io::secrets::{NamedCertificate, NamedSecret};
 use crate::io::settings::{DestinationConfig, Records, SourceConfig, SourceMetas, meta_of};
 use crate::ops::BinOp;
 use crate::plan::compile::parse;
-use crate::plan::compile::{Plan, compile, ingest_fields};
+use crate::plan::compile::{Call, Plan, compile, ingest_fields};
 use crate::plan::config::{CompileError, OnException, Payload, PipelineConfig};
 use crate::plan::fields::SourceMeta;
 use crate::plan::resolve::{ResourceBuilder, SymbolTable, resolve};
@@ -329,13 +329,22 @@ impl CompiledTopology {
         self.pipelines.get(&(self.meta_for(source), pipeline))
     }
 
-    /// The regex table of each lookup that matches by regex.
-    pub(crate) fn regex_tables(&self) -> Vec<&crate::lookup::RegexTable> {
-        let mut tables = Vec::new();
+    /// The regexes its rows are matched with.
+    pub(crate) fn regexes(&self) -> Regexes<'_> {
+        let mut regexes = Regexes::default();
         for plan in self.pipelines.values() {
-            crate::plan::compile::every_lookup(&plan.instrs, &mut |table| tables.extend(table.regex()));
+            regexes.others |= !plan.compiled_patterns.is_empty();
+            crate::plan::compile::every_call(&plan.instrs, &mut |call| match call {
+                Call::Lookup(lookup) => regexes.tables.extend(lookup.table.regex()),
+                Call::Parse { matcher: Some(_), .. } => regexes.others = true,
+                _ => {}
+            });
         }
-        tables
+        for route in &self.routes {
+            let mut rules = route.deliver.iter().map(|rule| &rule.compiled_patterns);
+            regexes.others |= !route.compiled_patterns.is_empty() || rules.any(|patterns| !patterns.is_empty());
+        }
+        regexes
     }
 
     /// Each route that sends rows to `dest`, with its index.
@@ -569,6 +578,16 @@ fn compile_deliver_rule(
         to: rule.to.clone(),
         compiled_patterns,
     })
+}
+
+/// The regexes a topology matches rows with.
+#[derive(Default)]
+pub(crate) struct Regexes<'t> {
+    /// The table of each lookup that matches by regex.
+    pub(crate) tables: Vec<&'t crate::lookup::RegexTable>,
+    /// Whether a pipeline or route matches with any other: a Grok pattern, or a regex in its code or conditions. The
+    /// rules of `parseUserAgent` are not looked for.
+    pub(crate) others: bool,
 }
 
 /// The names an expression over `plan`'s finished batch reads, for a row from a source of `meta`: the pipeline's
@@ -1107,6 +1126,28 @@ mod tests {
         );
         batch.reclaim(&mut pool);
         masks.into_iter().for_each(|(_, c)| c.reclaim(&mut pool));
+    }
+
+    /// A regex in a Grok parser, in code, in a route's condition or in a delivery rule's is one the topology matches
+    /// with.
+    #[test]
+    fn a_topology_knows_whether_it_matches_regexes() {
+        let matches = |step: &str, when: &str, rule: &str| {
+            let bundle = serde_json::json!({
+                "version": 1,
+                "sources": [{"id": "s", "type": "httpReceiver", "port": 8088, "tokens": {"t": {"secret": "t", "version": 1}}}],
+                "destinations": [{"id": "d", "type": "kafka", "brokers": "k:9092", "defaultTopic": "t"}],
+                "pipelines": [{"id": "p", "name": "p", "steps": [{"id": "c", "type": "code", "body": step}]}],
+                "routes": [{"id": "r", "source": "s", "pipeline": "p", "condition": when, "deliver": [{"when": rule, "to": ["d"]}]}],
+            });
+            let mut system = crate::config_file::load_str(&bundle.to_string()).expect("the bundle loads");
+            system.compile_runnable().regexes().others
+        };
+        assert!(!matches("x = 1;", "true", "true"));
+        assert!(matches(r#"x = grok(_raw, ["%{WORD:w}"]);"#, "true", "true"));
+        assert!(matches("x = test(_raw, /a+/);", "true", "true"));
+        assert!(matches("x = 1;", "test(_raw, /a+/)", "true"));
+        assert!(matches("x = 1;", "true", "test(_raw, /a+/)"));
     }
 
     #[test]

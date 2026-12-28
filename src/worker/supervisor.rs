@@ -2448,7 +2448,7 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     }
     let sources = system.topology.sources.len();
     let delivered = delivered(&system, &topology);
-    let regex = memory::RegexMemory::open(&topology.regex_tables(), compiled, spec.memory, spec.thread_limit);
+    let regex = memory::RegexMemory::open(&topology.regexes(), compiled, spec.memory, spec.thread_limit);
     let fitted = memory::fit(
         &mut system.topology,
         &delivered,
