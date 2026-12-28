@@ -142,7 +142,8 @@ pub trait Queue: Send + Sync {
         None
     }
 
-    /// Resume from what an earlier assigned worker's [`Queue::take_progress`] gave, before the first receive.
+    /// Resume from what an earlier assigned worker's [`Queue::take_progress`] gave, before the first receive, in
+    /// parts, as [`Source::resume`] takes it.
     fn resume(&self, _from: Progress) -> Result<(), IoError> {
         Ok(())
     }
