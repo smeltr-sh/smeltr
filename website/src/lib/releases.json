@@ -519,6 +519,10 @@
           {
             "text": "Date and time pickers now show your browser's time zone, and its equivalent in UTC. Pick the time in your own time zone. Before, some pickers did not say which time zone they used.",
             "prs": [2148]
+          },
+          {
+            "text": "To see why a destination refuses records and blocks a source, capture the source. The capture now shows the refused records as they arrived, each with why it was refused.",
+            "prs": [2180]
           }
         ]
       },
