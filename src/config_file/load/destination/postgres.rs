@@ -12,10 +12,10 @@ pub struct PostgresDestinationDto {
     tls: TlsDto,
     /// The table, as `schema.table` or `table`.
     pub(crate) table: String,
-    #[serde(default, skip_serializing_if = "InFlight::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) in_flight: InFlight,
     /// Seconds one batch may take to deliver before it is a stall.
-    #[serde(default, skip_serializing_if = "StallAfter::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) stall_after_secs: StallAfter,
     /// What the table holds of an object's other keys. Absent is `"column"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -5,6 +5,7 @@
 //! member access.
 
 use crate::expr::ast::{RegexFlags, Span};
+use crate::expr::parse::ParseError;
 use crate::ops::BinOp;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -25,6 +26,14 @@ pub(crate) enum Token {
     /// entry point.
     Template(Vec<TemplatePart>),
     Eof,
+}
+
+impl Token {
+    /// Whether this makes the expression before it a place written to: `:`, `=`, `op=`, `++` or `--`.
+    pub(crate) fn assigns(&self) -> bool {
+        use Punct::*;
+        matches!(self, Token::Punct(Colon | Assign | AssignOp(_) | PlusPlus | MinusMinus))
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -122,12 +131,6 @@ pub(crate) struct Spanned {
     pub(crate) span: Span,
 }
 
-#[derive(Clone, PartialEq, Debug)]
-pub(crate) struct LexError {
-    pub(crate) span: Span,
-    pub(crate) message: String,
-}
-
 /// The ASCII bytes a token can begin or end with, which is where a would-be name stops when the lexer names it in an
 /// error. Everything else, a non-ASCII byte included, is taken as part of the name.
 const NAME_BREAKERS: &[u8] = b"+-*/%<>=!&|?:,;()[]{}\"'`";
@@ -150,7 +153,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(crate) fn tokenize(text: &'a str) -> Result<Vec<Spanned>, LexError> {
+    pub(crate) fn tokenize(text: &'a str) -> Result<Vec<Spanned>, ParseError> {
         let mut lx = Lexer::new(text);
         let mut out = Vec::new();
         loop {
@@ -165,7 +168,7 @@ impl<'a> Lexer<'a> {
 
     /// A character no token begins with. Most often it is part of a field name the bare form cannot spell --
     /// `@timestamp`, `naïve` -- so the message shows the name the run around it makes and the `$["..."]` that reads it.
-    fn unexpected_character(&mut self, start: usize) -> LexError {
+    fn unexpected_character(&mut self, start: usize) -> ParseError {
         let c = self.text[start..].chars().next().expect("a character at the error");
         self.pos = start + c.len_utf8();
         let is_word = |b: u8| !(b.is_ascii_whitespace() || NAME_BREAKERS.contains(&b));
@@ -189,11 +192,8 @@ impl<'a> Lexer<'a> {
         )
     }
 
-    fn err(&self, start: usize, msg: impl Into<String>) -> LexError {
-        LexError {
-            span: Span::new(start, self.pos),
-            message: msg.into(),
-        }
+    fn err(&self, start: usize, msg: impl Into<String>) -> ParseError {
+        ParseError::new(Span::new(start, self.pos), msg)
     }
 
     fn peek(&self) -> Option<u8> {
@@ -240,7 +240,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(crate) fn next_token(&mut self) -> Result<Spanned, LexError> {
+    pub(crate) fn next_token(&mut self) -> Result<Spanned, ParseError> {
         self.skip_trivia();
         let start = self.pos;
 
@@ -276,7 +276,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_ident(&mut self, start: usize) -> Result<Spanned, LexError> {
+    fn lex_ident(&mut self, start: usize) -> Result<Spanned, ParseError> {
         while self
             .peek()
             .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$')
@@ -319,7 +319,7 @@ impl<'a> Lexer<'a> {
         })
     }
 
-    fn lex_number(&mut self, start: usize) -> Result<Spanned, LexError> {
+    fn lex_number(&mut self, start: usize) -> Result<Spanned, ParseError> {
         if self.peek() == Some(b'0')
             && let Some(base_char) = self.peek_at(1)
         {
@@ -372,27 +372,19 @@ impl<'a> Lexer<'a> {
         }
 
         let text = self.text[start..self.pos].replace('_', "");
-        if is_float {
-            match text.parse::<f64>() {
-                Ok(v) if !v.is_finite() => Err(self.err(start, format!("`{text}` is too large for a float"))),
-                Ok(v) => Ok(self.emit(Token::Float(v), start, true)),
-                Err(e) => Err(self.err(start, format!("bad float literal: {e}"))),
-            }
-        } else {
-            match text.parse::<i64>() {
-                Ok(v) => Ok(self.emit(Token::Int(v), start, true)),
-                // An integer too large for i64 becomes a float.
-                Err(_) => match text.parse::<f64>() {
-                    Ok(v) if !v.is_finite() => Err(self.err(start, format!("`{text}` is too large for a float"))),
-                    Ok(v) => Ok(self.emit(Token::Float(v), start, true)),
-                    Err(e) => Err(self.err(start, format!("bad number: {e}"))),
-                },
-            }
+        if !is_float && let Ok(v) = text.parse::<i64>() {
+            return Ok(self.emit(Token::Int(v), start, true));
+        }
+        // An integer too large for i64 becomes a float.
+        match text.parse::<f64>() {
+            Ok(v) if !v.is_finite() => Err(self.err(start, format!("`{text}` is too large for a float"))),
+            Ok(v) => Ok(self.emit(Token::Float(v), start, true)),
+            Err(e) => Err(self.err(start, format!("bad number: {e}"))),
         }
     }
 
     /// A hole ends at its matching `}`: brace depth is tracked and string literals are skipped.
-    fn lex_template(&mut self, start: usize) -> Result<Spanned, LexError> {
+    fn lex_template(&mut self, start: usize) -> Result<Spanned, ParseError> {
         self.pos += 1; // opening backtick
         let mut parts = Vec::new();
         let mut lit = String::new();
@@ -455,34 +447,16 @@ impl<'a> Lexer<'a> {
                 let Some(esc) = self.bump() else {
                     return Err(self.err(start, "unterminated escape in template literal"));
                 };
-                match esc {
-                    b'n' => lit.push('\n'),
-                    b't' => lit.push('\t'),
-                    b'r' => lit.push('\r'),
-                    b'0' => lit.push('\0'),
-                    b'u' => lit.push(self.lex_unicode_escape(start)?),
-                    b'\'' => lit.push('\''),
-                    b'"' => lit.push('"'),
-                    b'`' => lit.push('`'),
-                    b'$' => lit.push('$'),
-                    b'\\' => lit.push('\\'),
-                    other => {
-                        return Err(self.err(
-                            start,
-                            format!("unknown escape '\\{}' in template literal", other as char),
-                        ));
-                    }
-                }
+                lit.push(match esc {
+                    b'`' | b'$' => char::from(esc),
+                    _ => self.escaped(esc, start)?.ok_or_else(|| {
+                        let escape = char::from(esc);
+                        self.err(start, format!("unknown escape '\\{escape}' in template literal"))
+                    })?,
+                });
                 continue;
             }
-            // Whole UTF-8 sequences, so multi-byte characters survive.
-            let s = self.pos;
-            let mut e = self.pos + 1;
-            while e < self.src.len() && (self.src[e] & 0xC0) == 0x80 {
-                e += 1;
-            }
-            lit.push_str(&self.text[s..e]);
-            self.pos = e;
+            lit.push(self.bump_char());
         }
 
         if !lit.is_empty() {
@@ -491,48 +465,53 @@ impl<'a> Lexer<'a> {
         Ok(self.emit(Token::Template(parts), start, true))
     }
 
-    fn lex_string(&mut self, start: usize, quote: u8) -> Result<Spanned, LexError> {
+    fn lex_string(&mut self, start: usize, quote: u8) -> Result<Spanned, ParseError> {
         self.pos += 1; // opening quote
         let mut out = String::new();
         loop {
-            let Some(c) = self.bump() else {
+            let Some(c) = self.peek() else {
                 return Err(self.err(start, "unterminated string literal"));
             };
+            if c != quote && c != b'\\' {
+                out.push(self.bump_char());
+                continue;
+            }
+            self.pos += 1;
             if c == quote {
                 break;
-            }
-            if c != b'\\' {
-                let s = self.pos - 1;
-                let mut e = self.pos;
-                while e < self.src.len() && (self.src[e] & 0xC0) == 0x80 {
-                    e += 1;
-                }
-                out.push_str(&self.text[s..e]);
-                self.pos = e;
-                continue;
             }
             let Some(esc) = self.bump() else {
                 return Err(self.err(start, "unterminated escape"));
             };
-            match esc {
-                b'n' => out.push('\n'),
-                b't' => out.push('\t'),
-                b'r' => out.push('\r'),
-                b'0' => out.push('\0'),
-                b'\\' => out.push('\\'),
-                b'\'' => out.push('\''),
-                b'"' => out.push('"'),
-                b'u' => out.push(self.lex_unicode_escape(start)?),
-                other => {
-                    return Err(self.err(start, format!("unknown escape \\{}", other as char)));
-                }
-            }
+            let c = self.escaped(esc, start)?;
+            out.push(c.ok_or_else(|| self.err(start, format!("unknown escape \\{}", char::from(esc))))?);
         }
         Ok(self.emit(Token::Str(out), start, true))
     }
 
+    /// Reads the whole character at `pos`, however many bytes it has.
+    fn bump_char(&mut self) -> char {
+        let c = self.text[self.pos..].chars().next().expect("a character at `pos`");
+        self.pos += c.len_utf8();
+        c
+    }
+
+    /// The character the escape `\` then `esc` names, for the escapes that strings and templates share, or `None` for
+    /// any other.
+    fn escaped(&mut self, esc: u8, start: usize) -> Result<Option<char>, ParseError> {
+        Ok(Some(match esc {
+            b'n' => '\n',
+            b't' => '\t',
+            b'r' => '\r',
+            b'0' => '\0',
+            b'\\' | b'\'' | b'"' => char::from(esc),
+            b'u' => self.lex_unicode_escape(start)?,
+            _ => return Ok(None),
+        }))
+    }
+
     /// The character a `\u` escape names, after its `\u`: four hex digits, or any number of them in braces.
-    fn lex_unicode_escape(&mut self, start: usize) -> Result<char, LexError> {
+    fn lex_unicode_escape(&mut self, start: usize) -> Result<char, ParseError> {
         let hex_start;
         let hex_end;
         if self.peek() == Some(b'{') {
@@ -564,7 +543,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_regex(&mut self, start: usize) -> Result<Spanned, LexError> {
+    fn lex_regex(&mut self, start: usize) -> Result<Spanned, ParseError> {
         self.pos += 1; // opening slash
         let body_start = self.pos;
         let mut in_class = false;
@@ -603,7 +582,7 @@ impl<'a> Lexer<'a> {
         Ok(self.emit(Token::Regex { source, flags }, start, true))
     }
 
-    fn lex_punct(&mut self, start: usize) -> Result<Spanned, LexError> {
+    fn lex_punct(&mut self, start: usize) -> Result<Spanned, ParseError> {
         use Punct::*;
         let c = self.src[self.pos];
         let c1 = self.peek_at(1);
@@ -911,6 +890,20 @@ mod tests {
         assert_eq!(toks(r"'single'")[0], Token::Str("single".into()));
         assert_eq!(toks(r#""\u0041""#)[0], Token::Str("A".into()));
         assert_eq!(toks(r#""\u{1F44B}""#)[0], Token::Str("\u{1F44B}".into()));
+    }
+
+    #[test]
+    fn an_escape_that_names_no_character_is_refused() {
+        for (src, message) in [
+            (r#""a\q""#, r"unknown escape \q"),
+            (r"`a\q`", r"unknown escape '\q' in template literal"),
+            (r#""\$""#, r"unknown escape \$"),
+            ("\"a\\", "unterminated escape"),
+            ("`a\\", "unterminated escape in template literal"),
+        ] {
+            let err = Lexer::tokenize(src).unwrap_err();
+            assert_eq!((err.message.as_str(), err.span.start), (message, 0), "{src}");
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@
 use crate::core::bits;
 use crate::core::column::{Column, DataType, StrBuilder, VarType};
 use crate::core::ctx::{CompiledPattern, Ctx};
-use crate::ops::helpers::{Operand, side};
+use crate::ops::helpers::side;
 use crate::ops::{
     OpKernel, arith, arrayops, byteops, convert, datetime, hashops, logic, netops, rebuildops, strops, useragent,
     webops,
@@ -650,7 +650,7 @@ text_or_array!(
 /// `test(value, /pattern/)` -> `Bool`. Null propagates.
 pub fn regex_test(ctx: &mut Ctx, value: &Column, pattern: &CompiledPattern) -> Column {
     let len = value.len();
-    let Ok(v) = value.var() else {
+    let Ok(v) = value.str() else {
         return Column::empty(DataType::Bool, len);
     };
     let mut out = crate::ops::helpers::alloc_with_merged_validity(ctx, &DataType::Bool, len, &[Some(v.validity), None]);
@@ -658,7 +658,7 @@ pub fn regex_test(ctx: &mut Ctx, value: &Column, pattern: &CompiledPattern) -> C
         let o = out.bool_mut().unwrap();
         for i in 0..len {
             // Every row's bit is written: a pooled buffer is not zeroed.
-            let hit = v.validity.is_valid(i) && pattern.regex.is_match(&String::from_utf8_lossy(v.get(i)));
+            let hit = v.validity.is_valid(i) && pattern.regex.is_match(v.get(i));
             bits::set_row(o.values, i, hit);
         }
     }
@@ -725,7 +725,7 @@ pub fn regex_replace(
     all: bool,
 ) -> Column {
     let len = value.len();
-    let (Ok(v), Some(r)) = (value.var(), side::var(replacement)) else {
+    let (Ok(v), Some(r)) = (value.str(), side::str(replacement)) else {
         return Column::empty(DataType::Str, len);
     };
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
@@ -734,13 +734,12 @@ pub fn regex_replace(
             b.push_null();
             continue;
         }
-        let text = String::from_utf8_lossy(v.get(i));
-        let repl = String::from_utf8_lossy(r.at(i));
-        let repl = js_replacement(&repl, pattern.regex.captures_len() - 1);
+        let text = v.get(i);
+        let repl = js_replacement(r.get(i), pattern.regex.captures_len() - 1);
         let out = if all {
-            pattern.regex.replace_all(&text, repl.as_ref())
+            pattern.regex.replace_all(text, repl.as_ref())
         } else {
-            pattern.regex.replace(&text, repl.as_ref())
+            pattern.regex.replace(text, repl.as_ref())
         };
         b.push_grow(ctx.pool, out.as_bytes());
     }

@@ -1262,13 +1262,13 @@ mod tests {
         for (name, takes, refuses) in CASES.iter().filter(|(n, ..)| matches!(*n, "IPV4" | "IPV6" | "IP")) {
             for text in *takes {
                 assert!(
-                    crate::ops::netops::parse_ip(text.as_bytes()).is_some(),
+                    crate::ops::netops::parse_ip(text).is_some(),
                     "{name}: the stdlib reads {text:?}"
                 );
             }
             for text in *refuses {
                 assert!(
-                    crate::ops::netops::parse_ip(text.as_bytes()).is_none(),
+                    crate::ops::netops::parse_ip(text).is_none(),
                     "{name}: the stdlib refuses {text:?}"
                 );
             }

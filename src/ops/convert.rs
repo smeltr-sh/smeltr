@@ -143,11 +143,11 @@ pub fn parse_int(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     if let Some(e) = short_circuit_empty(ins, &DataType::I64, len) {
         return e;
     }
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let radix = ins.get(1).and_then(|c| side::i64(c));
     let radix_bits = radix.as_ref().and_then(|r| r.validity());
     map_i64(ctx, &DataType::I64, len, &[Some(v.validity), radix_bits], |i| {
-        let s = std::str::from_utf8(v.get(i)).ok()?.trim();
+        let s = v.get(i).trim();
         if ins.len() < 2 {
             return s.parse::<i64>().ok();
         }
@@ -179,11 +179,14 @@ pub(crate) fn convert_or_refuse(ctx: &mut Ctx, ins: &[&Column], kernel: OpKernel
 
 fn refuse(ctx: &mut Ctx, ins: &[&Column], kernel: OpKernel, blank_is_clean: bool) -> Column {
     let out = kernel(ctx, ins);
-    let Some(text) = side::var(ins[0]) else { return out };
+    if side::var(ins[0]).is_none() {
+        return out;
+    }
+    let text = side::str(ins[0]).filter(|_| blank_is_clean);
     let to = out.data_type();
     for row in 0..out.len() {
         let read = out.is_valid(row) || ins.iter().any(|c| !c.is_valid(row));
-        let blank = blank_is_clean && std::str::from_utf8(text.at(row)).is_ok_and(|s| s.trim().is_empty());
+        let blank = text.as_ref().is_some_and(|t| t.get(row).trim().is_empty());
         if !read && !blank {
             ctx.raise(row, ExceptionKind::CoercionRefused { to: to.clone() });
         }
@@ -209,9 +212,9 @@ pub(crate) fn parse_time_with_format(ctx: &mut Ctx, value: &Column, fmt: &str) -
         return e;
     }
     let now = ctx.now.as_micros();
-    let v = value.var().unwrap();
+    let v = value.str().unwrap();
     map_i64(ctx, &DataType::DateTime, len, &[Some(v.validity)], |i| {
-        timeparse::parse_with_format_at(&String::from_utf8_lossy(v.get(i)), fmt, Some(now))
+        timeparse::parse_with_format_at(v.get(i), fmt, Some(now))
     })
 }
 
@@ -228,11 +231,11 @@ pub fn parse_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
         return e;
     }
     let now = ctx.now.as_micros();
-    let v = ins[0].var().unwrap();
+    let v = ins[0].str().unwrap();
     let fmt_col = ins
         .get(1)
         .filter(|c| c.data_type() != DataType::DateTime)
-        .and_then(|c| side::var(c));
+        .and_then(|c| side::str(c));
     let has_fmt_arg = ins.len() >= 2 && ins[1].data_type() != DataType::DateTime;
     let ref_col = ins
         .iter()
@@ -247,11 +250,11 @@ pub fn parse_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     ];
     map_i64(ctx, &DataType::DateTime, len, &inputs, |i| {
         let reference = Some(ref_col.as_ref().map_or(now, |r| r.at(i)));
-        let text = String::from_utf8_lossy(v.get(i));
+        let text = v.get(i);
         match &fmt_col {
-            Some(f) => timeparse::parse_with_format_at(&text, &String::from_utf8_lossy(f.at(i)), reference),
+            Some(f) => timeparse::parse_with_format_at(text, f.get(i), reference),
             None if has_fmt_arg => None,
-            None => timeparse::parse_auto_hinted_at(&text, hint, reference).map(|(us, idx)| {
+            None => timeparse::parse_auto_hinted_at(text, hint, reference).map(|(us, idx)| {
                 hint = idx;
                 us
             }),

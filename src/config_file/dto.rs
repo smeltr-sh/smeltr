@@ -17,7 +17,6 @@ pub use super::load::source::{
 pub use super::load::source::{KafkaSourceDto, MetricsSourceDto, S3ListSourceDto};
 use std::collections::BTreeMap;
 
-use crate::plan::fields::Signal;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -420,7 +419,7 @@ pub enum SourceKindDto {
 pub(crate) struct ReceiverSettingsDto {
     /// The port it listens on, at the address its worker's startup settings name.
     pub(crate) port: u16,
-    #[serde(default, skip_serializing_if = "MaxRequestBytes::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) max_request_bytes: MaxRequestBytes,
 }
 
@@ -481,10 +480,6 @@ impl MaxRequestBytes {
     pub(crate) const DEFAULT: u64 = 64 * 1024 * 1024;
     /// RFC 5425 (4.3.1) has a syslog receiver take messages of 2048 octets.
     pub(crate) const MIN: u64 = 2048;
-
-    fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for MaxRequestBytes {
@@ -500,12 +495,6 @@ pub(crate) enum ApiMethodDto {
     #[default]
     Get,
     Post,
-}
-
-impl ApiMethodDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == ApiMethodDto::Get
-    }
 }
 
 impl SourceKindDto {
@@ -562,12 +551,6 @@ pub enum StartPositionDto {
 impl Default for StartPositionDto {
     fn default() -> Self {
         StartPositionDto::Earliest {}
-    }
-}
-
-impl StartPositionDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == StartPositionDto::default()
     }
 }
 
@@ -939,11 +922,11 @@ pub struct ListingDto {
     /// Only the objects whose name, under the bucket, container or directory, starts with it. Empty is all of them.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) prefix: String,
-    #[serde(default, skip_serializing_if = "PollIntervalSecs::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) poll_interval_secs: PollIntervalSecs,
-    #[serde(default, skip_serializing_if = "ListStartDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) start: ListStartDto,
-    #[serde(default, skip_serializing_if = "AfterCommitDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) after_commit: AfterCommitDto,
     /// Where `"move"` puts an object, in place of `prefix`. Allowed only with `"move"`. Its leading `/` is dropped, and
     /// it ends in `/` exactly when `prefix` does (`load::shared::files::move_target`).
@@ -980,13 +963,13 @@ pub struct FramingSettingsDto {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct LengthPrefixDto {
     /// How many bytes of the message come before its length. Absent is none.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) offset: u64,
     /// How many bytes the length is, 1 to 8.
     pub(crate) bytes: u64,
-    #[serde(default, skip_serializing_if = "ByteOrderDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) order: ByteOrderDto,
-    #[serde(default, skip_serializing_if = "CountsDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) counts: CountsDto,
 }
 
@@ -1000,12 +983,6 @@ pub(crate) enum ByteOrderDto {
     Little,
 }
 
-impl ByteOrderDto {
-    fn is_default(&self) -> bool {
-        *self == ByteOrderDto::Big
-    }
-}
-
 /// What a message's length counts.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1015,12 +992,6 @@ pub(crate) enum CountsDto {
     Rest,
     /// The whole message, its header and length among them.
     Message,
-}
-
-impl CountsDto {
-    fn is_default(&self) -> bool {
-        *self == CountsDto::Rest
-    }
 }
 
 impl FramingSettingsDto {
@@ -1084,10 +1055,6 @@ impl VisibilitySecs {
     /// SQS's own bounds on a visibility timeout: a second to twelve hours. A Storage queue takes these too.
     pub(crate) const MIN: u64 = 1;
     pub(crate) const MAX: u64 = 43_200;
-
-    pub(crate) fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for VisibilitySecs {
@@ -1103,10 +1070,6 @@ pub struct PollIntervalSecs(pub u64);
 
 impl PollIntervalSecs {
     pub(crate) const DEFAULT: u64 = 60;
-
-    pub(crate) fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for PollIntervalSecs {
@@ -1133,10 +1096,10 @@ pub struct SqlSourceDto {
     pub(crate) mode: SqlModeDto,
     /// Each field of the record, read from the result column of the same name.
     pub fields: Vec<SqlFieldDto>,
-    #[serde(default, skip_serializing_if = "PollIntervalSecs::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub poll_interval_secs: PollIntervalSecs,
     /// The most rows one poll reads by a position, and every poll sends.
-    #[serde(default, skip_serializing_if = "SqlBatch::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub batch: SqlBatch,
     #[serde(flatten, default)]
     pub(crate) unknown: NoUnknownKeys,
@@ -1159,7 +1122,7 @@ pub struct SqlConnectionDto {
     /// `"require"` (default) encrypts and verifies the server's certificate and name; `"disable"` sends
     /// everything, the password too, in the clear.
     // The file's `tls` is this mode; `tls` in Rust is the TLS settings below, as on every other connector.
-    #[serde(default, rename = "tls", skip_serializing_if = "SqlTlsDto::is_default")]
+    #[serde(default, rename = "tls", skip_serializing_if = "is_default")]
     pub(crate) encrypted: SqlTlsDto,
 }
 
@@ -1251,12 +1214,6 @@ pub(crate) enum SqlTlsDto {
     Disable,
 }
 
-impl SqlTlsDto {
-    fn is_default(&self) -> bool {
-        *self == SqlTlsDto::Require
-    }
-}
-
 /// How an SQL source knows a row is due, cheapest first (`io::sql_source::Mode`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
@@ -1270,7 +1227,7 @@ pub(crate) enum SqlModeDto {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settle_secs: Option<u32>,
         /// Where a source with no progress begins: `"now"` (default), `"beginning"`, or `"from"` `startFrom`.
-        #[serde(default, skip_serializing_if = "SqlStartDto::is_default")]
+        #[serde(default, skip_serializing_if = "is_default")]
         start: SqlStartDto,
         /// Where `"from"` begins: an integer for an i64 position, an ISO 8601 time with its offset for a datetime one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1284,7 +1241,7 @@ pub(crate) enum SqlModeDto {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settle_secs: Option<u32>,
         /// Where a source with no progress begins: `"now"` (default), `"beginning"`, or `"from"` `startFrom`.
-        #[serde(default, skip_serializing_if = "SqlStartDto::is_default")]
+        #[serde(default, skip_serializing_if = "is_default")]
         start: SqlStartDto,
         /// Where `"from"` begins: an integer for an i64 position, an ISO 8601 time with its offset for a datetime one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1308,12 +1265,6 @@ pub(crate) enum SqlStartDto {
     Beginning,
     /// At `startFrom`.
     From,
-}
-
-impl SqlStartDto {
-    fn is_default(&self) -> bool {
-        *self == SqlStartDto::Now
-    }
 }
 
 /// A Confluent Schema Registry, reached under its connector's TLS.
@@ -1427,10 +1378,6 @@ pub struct SqlBatch(pub u32);
 impl SqlBatch {
     pub(crate) const DEFAULT: u32 = 100_000;
     pub(crate) const MAX: u32 = 100_000;
-
-    fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for SqlBatch {
@@ -1448,12 +1395,6 @@ pub(crate) enum ListStartDto {
     Everything,
     /// Only objects modified after the source first lists.
     New,
-}
-
-impl ListStartDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == ListStartDto::Everything
-    }
 }
 
 /// When a listing source reads an object it lists.
@@ -1481,22 +1422,16 @@ pub(crate) enum AfterCommitDto {
     Move,
 }
 
-impl AfterCommitDto {
-    fn is_default(&self) -> bool {
-        *self == AfterCommitDto::Keep
-    }
-}
-
 /// What every object store destination writes, and how much at once. Flattened into each cloud's own fields.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ObjectSettingsDto {
     /// What every object key starts with, for a row with no `__destination.prefix`. `%Y %m %d %H %M` are the
     /// write time, UTC.
-    #[serde(default, skip_serializing_if = "ObjectPrefix::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) prefix: ObjectPrefix,
     /// `"ndjson"` (default), `"json"`, `"parquet"`, `"avro"`, `"csv"`, `"text"` or `"bytes"`.
-    #[serde(default, skip_serializing_if = "ObjectFormatDto::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) format: ObjectFormatDto,
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1520,16 +1455,16 @@ pub(crate) struct ObjectSettingsDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) compression_level: Option<u8>,
     /// Parts of one file uploading at once.
-    #[serde(default, skip_serializing_if = "InFlight::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) in_flight: InFlight,
-    #[serde(default, skip_serializing_if = "ObjectBytes::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) max_object_bytes: ObjectBytes,
     /// Seconds one store call, or one finishing of the files, may take before it is a stall.
-    #[serde(default, skip_serializing_if = "StallAfter::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) stall_after_secs: StallAfter,
     /// Seconds a file stays open, taking batch after batch, before it is finished and its batches
     /// acknowledged.
-    #[serde(default, skip_serializing_if = "FileInterval::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) file_interval_secs: FileInterval,
 }
 
@@ -1558,10 +1493,6 @@ impl FileInterval {
     pub(crate) const DEFAULT: u64 = 300;
     pub(crate) const MIN: u64 = 5;
     pub(crate) const MAX: u64 = 3600;
-
-    pub(crate) fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for FileInterval {
@@ -1592,10 +1523,6 @@ impl MaxDeliveries {
     pub(crate) const DEFAULT: u32 = 5;
     pub(crate) const MIN: u32 = 1;
     pub(crate) const MAX: u32 = 1_000;
-
-    pub(crate) fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for MaxDeliveries {
@@ -1620,10 +1547,6 @@ pub(crate) struct ObjectPrefix(pub(crate) String);
 
 impl ObjectPrefix {
     const DEFAULT: &str = "%Y/%m/%d/%H/";
-
-    fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for ObjectPrefix {
@@ -1646,12 +1569,6 @@ pub(crate) enum FormatDto {
     Avro,
 }
 
-impl FormatDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == FormatDto::Json
-    }
-}
-
 /// Wire form of `io::settings::RequestBody`.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1662,12 +1579,6 @@ pub(crate) enum RequestBodyDto {
     Single,
 }
 
-impl RequestBodyDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == RequestBodyDto::Lines
-    }
-}
-
 /// Wire form of `io::settings::RemoteWriteVersion`.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub(crate) enum RemoteWriteVersionDto {
@@ -1676,12 +1587,6 @@ pub(crate) enum RemoteWriteVersionDto {
     V1,
     #[serde(rename = "2.0")]
     V2,
-}
-
-impl RemoteWriteVersionDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == RemoteWriteVersionDto::V1
-    }
 }
 
 /// Wire form of `io::settings::ObjectFormat`, less the text field.
@@ -1708,10 +1613,6 @@ impl ObjectFormatDto {
             ObjectFormatDto::Parquet => Compressor::Parquet,
             _ => Compressor::Smeltr,
         }
-    }
-
-    fn is_default(&self) -> bool {
-        *self == ObjectFormatDto::Ndjson
     }
 }
 
@@ -1801,10 +1702,6 @@ impl ObjectBytes {
     pub(crate) const MIN: usize = 64 * 1024;
     /// Under S3's largest multipart upload, 10,000 parts of `io::files`' 8 MiB.
     pub(crate) const MAX: usize = 64 * 1024 * 1024 * 1024;
-
-    pub(crate) fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for ObjectBytes {
@@ -1822,12 +1719,6 @@ pub(crate) enum EndpointDto {
     Raw,
 }
 
-impl EndpointDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == EndpointDto::Event
-    }
-}
-
 /// Wire form of `io::settings::Acknowledgement`.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1835,12 +1726,6 @@ pub(crate) enum AcknowledgementDto {
     #[default]
     Indexer,
     Receipt,
-}
-
-impl AcknowledgementDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == AcknowledgementDto::Indexer
-    }
 }
 
 /// Bytes of events one request may carry before the destination sends early, `DEFAULT` when unset. Stated as a size
@@ -1871,10 +1756,6 @@ impl RequestBytes {
 
 impl<const DEFAULT: usize> RequestBytes<DEFAULT> {
     pub(crate) const DEFAULT: usize = DEFAULT;
-
-    pub(crate) fn is_default(&self) -> bool {
-        self.0 == DEFAULT
-    }
 }
 
 impl<const DEFAULT: usize> Default for RequestBytes<DEFAULT> {
@@ -1895,10 +1776,6 @@ pub(crate) enum AcksDto {
 }
 
 impl AcksDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == AcksDto::All
-    }
-
     pub(crate) fn to_plan(self) -> crate::io::settings::Acks {
         use crate::io::settings::Acks;
         match self {
@@ -1923,10 +1800,6 @@ pub(crate) enum CompressionDto {
 }
 
 impl CompressionDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == CompressionDto::None
-    }
-
     /// The default of a table destination, and of Kafka.
     pub(crate) fn zstd() -> Self {
         CompressionDto::Zstd
@@ -2033,10 +1906,6 @@ impl BulkBytes {
     pub(crate) const MIN: usize = 64 * 1024;
     /// Elasticsearch's default `http.max_content_length`.
     pub(crate) const MAX: usize = 100 * 1024 * 1024;
-
-    pub(crate) fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for BulkBytes {
@@ -2057,10 +1926,6 @@ pub struct EncodingLabel(pub String);
 impl EncodingLabel {
     /// Detect per record. See `format::encoding`.
     pub(crate) const DEFAULT: &str = "auto";
-
-    pub(crate) fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 
     /// The encoding this label names. A source with an unknown label is refused and never opens, so only a
     /// capture reaches the fallback, which detects the encoding of each record.
@@ -2084,10 +1949,6 @@ impl LevelLabel {
     /// The startup level unless one is set, so a source that names nothing carries what a process keeps until an
     /// operator sets levels.
     const DEFAULT: &str = "info";
-
-    pub(crate) fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for LevelLabel {
@@ -2107,10 +1968,6 @@ impl StallAfter {
     /// An hour, long enough for the slowest single call to a store. A deadline is the present instant plus the
     /// threshold, so the threshold has a ceiling, or a huge one would overflow that sum.
     pub(crate) const MAX: u64 = 3600;
-
-    pub(crate) fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for StallAfter {
@@ -2128,10 +1985,6 @@ impl InFlight {
     /// Where pacing starts, not where it stops: a destination climbs from here to what its memory account holds, at
     /// most `io::settings::MAX_SENDERS`.
     pub(crate) const DEFAULT: usize = 4;
-
-    pub(crate) fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for InFlight {
@@ -2150,12 +2003,6 @@ pub(crate) enum BulkActionDto {
     Create,
     #[serde(alias = "overwrite")]
     Index,
-}
-
-impl BulkActionDto {
-    pub(super) fn is_default(&self) -> bool {
-        *self == BulkActionDto::default()
-    }
 }
 
 // -- routes -------------------------------------------------------------------
@@ -2473,7 +2320,7 @@ pub(crate) struct SchemaFieldDto {
     #[serde(rename = "type")]
     pub(crate) ty: String,
     /// Whether a row must hold it, should, or may.
-    #[serde(default, skip_serializing_if = "Requirement::is_optional")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) requirement: Requirement,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) description: String,
@@ -2499,10 +2346,6 @@ pub(crate) enum Requirement {
 }
 
 impl Requirement {
-    fn is_optional(&self) -> bool {
-        *self == Requirement::Optional
-    }
-
     /// The requirement a standard or a spreadsheet names: `required`, `recommended` or `optional`, without regard
     /// to case.
     pub(crate) fn named(name: &str) -> Option<Requirement> {
@@ -2682,12 +2525,8 @@ pub enum CompoundTypeDto {
     },
 }
 
-pub(super) fn is_zero(n: &u64) -> bool {
-    *n == 0
-}
-
-pub(super) fn is_logs(signal: &Signal) -> bool {
-    *signal == Signal::Logs
+pub(super) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 #[cfg(test)]
@@ -2742,6 +2581,49 @@ mod tests {
             r#"{"sortedFileClusterBytes":"4 GiB"}"#
         );
         assert!(read(r#"{"sortedFileClusterBytes":"4 lots"}"#).is_err());
+    }
+
+    /// Saving leaves out a setting that is at its default, and keeps one that is not.
+    #[test]
+    fn a_setting_at_its_default_is_not_saved() {
+        fn saves_only_other_values<T: serde::Serialize + serde::de::DeserializeOwned>(
+            required: serde_json::Value,
+            defaults: serde_json::Value,
+            others: serde_json::Value,
+        ) {
+            let saved = |settings: &serde_json::Value| {
+                let mut item = required.clone();
+                item.as_object_mut()
+                    .unwrap()
+                    .extend(settings.as_object().unwrap().clone());
+                let dto: T = serde_json::from_value(item.clone()).unwrap();
+                (item, serde_json::to_value(&dto).unwrap())
+            };
+            assert_eq!(saved(&defaults).1, required);
+            let (given, kept) = saved(&others);
+            assert_eq!(kept, given);
+        }
+        use serde_json::json;
+        saves_only_other_values::<SourceDto>(
+            json!({"id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["orders"]}),
+            json!({"start": {"type": "earliest"}, "encoding": "auto"}),
+            json!({"start": {"type": "latest"}, "encoding": "utf-8"}),
+        );
+        saves_only_other_values::<SourceDto>(
+            json!({"id": "api", "type": "httpApi", "url": "http://127.0.0.1:9"}),
+            json!({"method": "GET", "sinceOverlapSecs": 0, "pollIntervalSecs": 60, "start": "everything"}),
+            json!({"method": "POST", "sinceOverlapSecs": 5, "pollIntervalSecs": 61, "start": "new"}),
+        );
+        saves_only_other_values::<DestinationDto>(
+            json!({"id": "k", "type": "kafka", "brokers": "b:9092", "defaultTopic": "out"}),
+            json!({"format": "json", "acks": "all", "stallAfterSecs": 30}),
+            json!({"format": "text", "acks": "one", "stallAfterSecs": 31}),
+        );
+        saves_only_other_values::<DestinationDto>(
+            json!({"id": "es", "type": "elasticsearch", "url": "http://127.0.0.1:9", "defaultIndex": "a"}),
+            json!({"action": "create", "inFlight": 4, "maxBulkBytes": 5 * 1024 * 1024}),
+            json!({"action": "index", "inFlight": 5, "maxBulkBytes": "6 MiB"}),
+        );
     }
 
     /// A postgres source as an earlier build stored it: every field it has, in the order it writes them.
