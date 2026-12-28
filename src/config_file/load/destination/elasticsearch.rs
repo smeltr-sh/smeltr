@@ -22,19 +22,19 @@ pub struct ElasticsearchDestinationDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password: Option<SecretRefDto>,
     /// `"create"` (default) or `"index"`; see `io::settings::BulkAction`.
-    #[serde(default, alias = "docId", skip_serializing_if = "BulkActionDto::is_default")]
+    #[serde(default, alias = "docId", skip_serializing_if = "is_default")]
     pub(crate) action: BulkActionDto,
     /// The row field holding the document's `_id`. Omitted, it is `__destination.id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id_field: Option<String>,
     #[serde(flatten)]
     compression: GzipByDefaultDto,
-    #[serde(default, skip_serializing_if = "InFlight::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) in_flight: InFlight,
-    #[serde(default, skip_serializing_if = "BulkBytes::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) max_bulk_bytes: BulkBytes,
     /// Seconds one batch may take to deliver before it is a stall.
-    #[serde(default, skip_serializing_if = "StallAfter::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) stall_after_secs: StallAfter,
     /// Whether a worker learns the cluster's nodes from `url` and spreads its requests across them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

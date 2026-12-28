@@ -598,7 +598,7 @@ impl<'a> View<'a> {
             }
             MatchKind::Cidr => {
                 scratch.clear();
-                match crate::ops::netops::parse_ip(key.as_bytes()) {
+                match crate::ops::netops::parse_ip(key) {
                     Some(IpAddr::V4(a)) => trie_hits(self.v4, u128::from(u32::from(a)) << 96, 32, scratch),
                     Some(IpAddr::V6(a)) => trie_hits(self.v6, u128::from(a), 128, scratch),
                     None => return,
@@ -1059,8 +1059,8 @@ fn stringify_key(col: &Column, row: usize) -> Option<Cow<'_, str>> {
         }
         // Borrowed: a `Str` column always holds text.
         DataType::Str => {
-            let v = col.var().ok()?;
-            v.validity.is_valid(row).then(|| String::from_utf8_lossy(v.get(row)))
+            let v = col.str().ok()?;
+            v.validity.is_valid(row).then(|| Cow::Borrowed(v.get(row)))
         }
         // As bytes are spelled everywhere they become text.
         DataType::Bytes => {
@@ -1230,7 +1230,7 @@ pub(crate) fn run(
             Table::Mmdb(m) => {
                 let record = key
                     .as_deref()
-                    .and_then(|k| crate::ops::netops::parse_ip(k.as_bytes()))
+                    .and_then(crate::ops::netops::parse_ip)
                     .and_then(|ip| m.find(ip));
                 let values: Option<&Vec<Option<String>>> = record.map(|record| {
                     let offset = record.offset().expect("a found record has data");

@@ -694,6 +694,10 @@
           {
             "text": "In a Code step, a number, text or an object that you add to an `array<variant>` with `push` or `insert` now keeps its value. Before, a number or an object became null, and text made the whole batch fail.",
             "prs": [2020]
+          },
+          {
+            "text": "Fixed: pressing Tab or Enter inside quoted text in an expression could replace the text with a function.",
+            "prs": [2168]
           }
         ]
       },
@@ -832,6 +836,10 @@
           {
             "text": "The SBOM now lists Smeltr by its release version. In earlier releases, it listed Smeltr as version 0.1.0.",
             "prs": [2155, 2157]
+          },
+          {
+            "text": "On the Map, the side panel for a source or destination now shows the same type name as its card. Before, the panel for a syslog receiver said `http`.",
+            "prs": [2169]
           }
         ]
       }

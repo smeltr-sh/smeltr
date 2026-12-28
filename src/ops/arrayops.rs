@@ -32,7 +32,7 @@ pub fn str_split(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let d = side::str(ins[1]).unwrap();
     let mut rows = ListRows::new(ctx, v.rows(), len);
     for i in 0..len {
-        if !v.rows().validity.is_valid(i) || !d.is_valid(i) {
+        if !v.validity.is_valid(i) || !d.is_valid(i) {
             rows.null_row();
             continue;
         }
@@ -57,7 +57,7 @@ pub fn regex_split(ctx: &mut Ctx, value: &Column, pattern: &CompiledPattern) -> 
     };
     let mut rows = ListRows::new(ctx, v.rows(), len);
     for i in 0..len {
-        if !v.rows().validity.is_valid(i) {
+        if !v.validity.is_valid(i) {
             rows.null_row();
             continue;
         }
@@ -78,7 +78,7 @@ pub fn regex_match(ctx: &mut Ctx, value: &Column, pattern: &CompiledPattern) -> 
     let mut locs = pattern.regex.capture_locations();
     let mut rows = ListRows::new(ctx, v.rows(), len);
     for i in 0..len {
-        if !v.rows().validity.is_valid(i) {
+        if !v.validity.is_valid(i) {
             rows.null_row();
             continue;
         }

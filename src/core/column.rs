@@ -164,7 +164,7 @@ pub struct BitsMut<'a> {
     pub validity: &'a mut Validity,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct VarLen<'a> {
     pub offsets: &'a [u32],
     pub(crate) data: &'a [u8],
@@ -199,21 +199,24 @@ impl<'a> VarLen<'a> {
 
 /// A `Str` column's rows. Its bytes were checked as UTF-8 once, when the column was sealed (`StrBuilder`'s `finish`
 /// or `finish_growing`), so a row is read as text with no check of its own.
-#[derive(Debug)]
-pub(crate) struct StrRows<'a>(VarLen<'a>);
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StrRows<'a> {
+    rows: VarLen<'a>,
+    pub(crate) validity: &'a Validity,
+}
 
 impl<'a> StrRows<'a> {
     #[inline]
     pub(crate) fn get(&self, row: usize) -> &'a str {
         // SAFETY: only a sealed `Str` column makes a `StrRows`. Sealing one checked that its whole buffer is UTF-8 and
         // that each row starts on a character boundary, so each row is UTF-8 too.
-        unsafe { std::str::from_utf8_unchecked(self.0.get(row)) }
+        unsafe { std::str::from_utf8_unchecked(self.rows.get(row)) }
     }
 
     /// The rows as bytes, with their validity.
     #[inline]
     pub(crate) fn rows(&self) -> &VarLen<'a> {
-        &self.0
+        &self.rows
     }
 }
 
@@ -656,7 +659,10 @@ impl Column {
         match &self.storage {
             Storage::VarLen {
                 var_type: VarType::Str, ..
-            } => self.varlen().map(StrRows),
+            } => self.varlen().map(|rows| StrRows {
+                validity: rows.validity,
+                rows,
+            }),
             _ => Err(self.wrong("Str")),
         }
     }
