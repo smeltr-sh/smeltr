@@ -359,7 +359,7 @@ fn eval_merge<'a>(layers: &[Layer], batch: &'a Batch, ctx: &mut Ctx, rows: usize
 }
 
 /// The layer that alone gives the merge's result: the only spread with a value on any row. Each of its values is an
-/// object with a key and no null member, and every other layer removes a key that none of its rows has.
+/// object with a key, and every other layer removes a key that none of its rows has.
 fn merged_whole(layers: &[Layer], cols: &[(Option<Column>, Val)], rows: usize) -> Option<usize> {
     use crate::core::variant::{self, Value};
     let holds = |at: usize| (0..rows).any(|row| cols[at].1.as_col().is_valid(row));
@@ -375,10 +375,7 @@ fn merged_whole(layers: &[Layer], cols: &[(Option<Column>, Val)], rows: usize) -
     }
     let objects = cols[at].1.as_col().variant().ok()?;
     let unchanged = |row: usize| match variant::read(objects.get(row)) {
-        Value::Object(mut entries) => {
-            entries.len() > 0
-                && entries.all(|(key, value)| !taken_out.contains(&key) && !matches!(variant::read(value), Value::Null))
-        }
+        Value::Object(mut entries) => entries.len() > 0 && !entries.any(|(key, _)| taken_out.contains(&key)),
         _ => false,
     };
     (0..rows)

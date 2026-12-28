@@ -309,6 +309,7 @@ impl<'a> Iterator for Entries<'a> {
         let after = &self.rest[4 + klen..];
         let n = len_of(after);
         let (value, rest) = after.split_at(n);
+        debug_assert!(value[0] != NULL, "a null inside an object is no entry");
         self.rest = rest;
         self.left -= 1;
         // SAFETY: as for the key.
@@ -469,13 +470,13 @@ pub(crate) struct Laid<'a> {
 
 impl<'a> Laid<'a> {
     /// Lays the keys of the object `over` on these. Where both have an object under one name, the two merge key by key.
-    /// Any other value replaces the one there. A null is no entry, so it leaves the value there.
+    /// Any other value replaces the one there.
     pub(crate) fn spread(&mut self, over: Encoded<'a>) {
         let Value::Object(entries) = read(over) else {
             return;
         };
         let empty = self.keys.len() == 0;
-        for (key, value) in entries.filter(|(_, value)| !matches!(read(*value), Value::Null)) {
+        for (key, value) in entries {
             let at = if empty { None } else { self.keys.find(key) };
             let Some((_, held)) = at.and_then(|at| self.keys.at_mut(at)) else {
                 self.keys.push(key.into(), value.bytes().into());
@@ -584,29 +585,37 @@ mod tests {
         assert!(matches!(read(items[2]), Value::F64(f) if f == 1.5));
     }
 
-    /// A null member is no entry: laid over a value it leaves the value, and alone it adds no key.
+    /// Above 32 keys, where a map finds them, a merge gives the same result as below that, including when keys are taken
+    /// out.
     #[test]
-    fn a_null_member_lays_nothing() {
-        let object = |entries: &[(&str, Option<i64>)]| {
+    fn a_merge_of_many_keys_keeps_their_order() {
+        let object = |keys: &[(usize, i64)]| {
             let mut out = Vec::new();
             let open = begin_object(&mut out);
-            for (key, value) in entries {
-                put_key(&mut out, key);
-                match value {
-                    Some(value) => put_i64(&mut out, *value),
-                    None => put_null(&mut out),
-                }
+            for (key, value) in keys {
+                put_key(&mut out, &format!("k{key}"));
+                put_i64(&mut out, *value);
             }
-            end(&mut out, open, entries.len());
+            end(&mut out, open, keys.len());
             out
         };
-        let (beneath, over) = (
-            object(&[("a", Some(1)), ("n", None)]),
-            object(&[("a", None), ("b", Some(2))]),
-        );
-        let mut out = Vec::new();
-        lay(Encoded::check(&beneath), Encoded::check(&over), &mut out);
-        assert_eq!(out, object(&[("a", Some(1)), ("b", Some(2))]));
+        for keys in [4, 31, 32, 33, 70] {
+            let beneath = object(&(0..keys).map(|k| (k, 0)).collect::<Vec<_>>());
+            let over = object(&(1..=keys).map(|k| (k, 1)).collect::<Vec<_>>());
+            let (mut laid, mut out) = (Laid::default(), Vec::new());
+            // The second time round it starts from what `write` left.
+            for _ in 0..2 {
+                laid.spread(Encoded::check(&beneath));
+                laid.put("k2".into(), None);
+                laid.put("k0".into(), Some(Encoded::check(&[TRUE]).into()));
+                laid.put("k0".into(), None);
+                laid.spread(Encoded::check(&over));
+                let mut want: Vec<(usize, i64)> = (1..keys).filter(|k| *k != 2).map(|k| (k, 1)).collect();
+                want.extend([(2, 1), (keys, 1)]);
+                assert_eq!(laid.write(&mut out), want.len());
+                assert_eq!(out, object(&want), "{keys} keys");
+            }
+        }
     }
 
     #[test]
