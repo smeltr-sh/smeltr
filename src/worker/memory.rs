@@ -11,6 +11,7 @@
 //! columnar budget, the fetches, and what the destination queues and the sources borrow share the rest.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::core::id::{DestId, SourceId};
@@ -19,6 +20,8 @@ use crate::io::settings::{
     SourceConfig, SourceKind, StartPosition,
 };
 use crate::io::settings::{LEAST_FETCH_BYTES, MOST_FETCH_BYTES};
+use crate::lookup::RegexTable;
+use crate::memory_bank::{MemoryAccount, MemoryBank};
 use crate::topology::TopologyConfig;
 
 /// One thing a deployment holds memory for, and the most it may hold.
@@ -278,6 +281,58 @@ pub const CHECKPOINT_RESERVE: usize = 160 * 1024 * 1024;
 /// The least a batch may be cut to when memory is short: below it the work per batch outweighs the batch.
 pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 
+/// The most of its bank a regex table's account reserves for each transform thread, unless a thread's cache uses more
+/// after its first key. A small table's caches fit in it, so only a large one borrows.
+const REGEX_RESERVE_PER_THREAD: usize = 4 * 1024 * 1024;
+
+/// The bank for regex tables' caches takes at most one part in this many of the worker's memory, or the accounts'
+/// reserves where those are more.
+const REGEX_BANK_PART: usize = 8;
+
+/// What a deployment's regex tables hold.
+pub(crate) struct RegexMemory {
+    /// Their compiled patterns, whatever is matched.
+    compiled: usize,
+    /// The capacity of the bank their caches are charged to.
+    bank: usize,
+    /// Each table's account on that bank.
+    accounts: Vec<Arc<MemoryAccount>>,
+}
+
+impl RegexMemory {
+    /// Opens a bank sized to the caches `tables` may fill on `threads` transform threads of a worker with `memory`, and
+    /// charges each table's caches to an account on it.
+    pub(super) fn open(tables: &[&RegexTable], memory: usize, threads: usize) -> RegexMemory {
+        let reserve = |t: &RegexTable| t.cache_most().min(REGEX_RESERVE_PER_THREAD).max(t.cache_least()) * threads;
+        let caches: usize = tables.iter().map(|t| t.cache_most() * threads).sum();
+        let reserves: Vec<usize> = tables.iter().map(|t| reserve(t)).collect();
+        let capacity = caches.min(memory / REGEX_BANK_PART).max(reserves.iter().sum());
+        let bank = MemoryBank::new(capacity);
+        let accounts = (tables.iter().zip(reserves))
+            .map(|(table, reserve)| {
+                let account = bank.open(reserve);
+                table.charge_to(&account);
+                account
+            })
+            .collect();
+        RegexMemory {
+            compiled: tables.iter().map(|t| t.compiled).sum(),
+            bank: capacity,
+            accounts,
+        }
+    }
+
+    /// The most the tables may hold: what a worker sets aside for them before [`fit`] divides the rest.
+    pub(super) fn most(&self) -> usize {
+        self.compiled + self.bank
+    }
+
+    /// What the tables hold now.
+    pub(super) fn held(&self) -> usize {
+        self.compiled + self.accounts.iter().map(|a| a.held()).sum::<usize>()
+    }
+}
+
 /// Sizes `topology` to `memory`, the bytes its worker may use, and gives what to run it under.
 ///
 /// The parts held whatever the traffic are set aside first:
@@ -306,8 +361,8 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// queues nor table maintenance waits on memory the other holds. Otherwise its reserve is on the egress bank, and a
 /// checkpoint that needs more borrows there.
 ///
-/// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure. A regex table's
-/// cache (`lookup::REGEX_CACHE_BYTES`) is left out too, though the kernel cannot drop it.
+/// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure. What regex
+/// tables hold besides is taken out of `memory` first ([`RegexMemory`]).
 pub(super) fn fit(
     topology: &mut TopologyConfig,
     delivered: &[DestId],
@@ -612,6 +667,61 @@ mod tests {
 
     /// The worker's two processes, and the reserve of the captures it serves.
     const FIXED: usize = 2 * BASELINE_BYTES + CAPTURE_RESERVE;
+
+    #[test]
+    fn regex_tables_have_a_bank_scaled_to_them() {
+        const THREADS: usize = 8;
+        let open = |compiled: &[usize], memory| {
+            let tables: Vec<RegexTable> = compiled
+                .iter()
+                .map(|&bytes| RegexTable::new(regex::RegexSet::empty(), bytes))
+                .collect();
+            RegexMemory::open(&tables.iter().collect::<Vec<_>>(), memory, THREADS)
+        };
+        assert_eq!(open(&[], 4096 * MIB).most(), 0, "no regex table sets nothing aside");
+
+        let small = open(&[MIB / 8], 4096 * MIB);
+        assert_eq!(small.most(), MIB / 8 + THREADS * MIB);
+        assert_eq!(
+            small.accounts[0].reserve(),
+            THREADS * MIB,
+            "a small table borrows nothing"
+        );
+
+        // A small table stays in its reserve, so the large one may borrow all the rest.
+        let both = open(&[MIB / 8, 2 * MIB], 4096 * MIB);
+        assert_eq!(both.bank, THREADS * (MIB + 16 * MIB));
+        let _small = both.accounts[0].try_take(THREADS * MIB).unwrap().expect("its reserve");
+        assert_eq!(both.accounts[1].most(), THREADS * 16 * MIB);
+
+        let largest = open(&[100 * MIB], 4096 * MIB);
+        assert_eq!(largest.bank, THREADS * 32 * MIB, "at most 32 MiB a thread");
+        assert_eq!(
+            open(&[100 * MIB], 1024 * MIB).bank,
+            128 * MIB,
+            "an eighth of the memory"
+        );
+        assert_eq!(
+            open(&[100 * MIB; 5], 1024 * MIB).bank,
+            5 * THREADS * REGEX_RESERVE_PER_THREAD,
+            "the reserves, where they are more than an eighth"
+        );
+
+        let patterns = (0..200).map(|i| format!(r"\w+ user{i} \S+ .*from"));
+        let patterns = regex::RegexSetBuilder::new(patterns)
+            .size_limit(100 * MIB)
+            .dfa_size_limit(100 * MIB)
+            .build();
+        let table = RegexTable::new(patterns.unwrap(), 100 * MIB);
+        let first_key = table.cache_least();
+        assert!(first_key > REGEX_RESERVE_PER_THREAD, "{first_key} bytes");
+        let regex = RegexMemory::open(&[&table], 256 * MIB, THREADS);
+        assert_eq!(
+            regex.accounts[0].reserve(),
+            THREADS * first_key,
+            "every thread has room for its first key"
+        );
+    }
 
     #[test]
     fn a_prometheus_destination_holds_the_senders_it_starts_with() {

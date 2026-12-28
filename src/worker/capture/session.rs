@@ -381,7 +381,7 @@ pub struct Captures {
     /// changes it. Kept apart so a capture of one kind costs the other kind's threads nothing.
     reading: AtomicUsize,
     at_destinations: AtomicUsize,
-    /// How many of the sessions reading a source read it as sent. What a receiver's tap asks on every read.
+    /// How many of the sessions reading a source read it as sent. What a receiver's tap asks first on every read.
     reading_raw: AtomicUsize,
     /// The names in what this worker's deployment runs. Its sources decide whether a capture is served by tapping
     /// what is already flowing or by opening a consumer of its own, and a capture of a metrics source labels by it.
@@ -1012,7 +1012,13 @@ pub(crate) struct RawCapture {
 
 impl crate::io::raw::RawTap for RawCapture {
     fn watching(&self) -> bool {
-        self.captures.reading_raw.load(Ordering::Relaxed) > 0
+        let captures = &self.captures;
+        captures.reading_raw.load(Ordering::Relaxed) > 0
+            && captures
+                .sessions
+                .lock()
+                .values_mut()
+                .any(|s| self.at.takes(s) && s.open())
     }
 
     fn offer(&self, read: crate::io::raw::RawRead<'_>) {
@@ -1075,6 +1081,35 @@ pub(crate) mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(rows(&reports[0].batches), 2, "the third was past the bound");
         assert_eq!(reports[0].finished, Some(CaptureEnd::Matches));
+    }
+
+    /// A receiver's tap stops watching once the last capture of it is full, though its report is still to be sent, so a
+    /// blocked receiver reads on only while a capture still takes records.
+    #[test]
+    fn a_tap_stops_watching_once_every_capture_of_it_is_full() {
+        use crate::io::raw::RawRead;
+        use crate::io::settings::Transport;
+
+        let captures = Arc::new(with_room());
+        for (session, most) in [("s1", 1), ("s2", 2)] {
+            let mut inv = invitation(session, most, 1_000_000, 60);
+            inv.source = Some(syslog_receiver(1514));
+            inv.raw = true;
+            captures.admit(&[inv]);
+        }
+        let tap = captures.raw_tap("sys");
+        let mut watching = Vec::new();
+        for _ in 0..2 {
+            tap.offer(RawRead {
+                remote: "192.0.2.7",
+                transport: Transport::Tcp,
+                tls: false,
+                bytes: b"<34>hi\n",
+                closed: None,
+            });
+            watching.push(tap.watching());
+        }
+        assert_eq!(watching, [true, false], "the second capture was full after two reads");
     }
 
     /// What `raws` cost a capture with no bound but its count: its batch's names once, and each row.
@@ -1243,6 +1278,7 @@ pub(crate) mod tests {
         );
         let tap = captures.raw_tap("sys");
         assert!(tap.watching());
+        assert!(!captures.raw_tap("other").watching(), "another receiver would read on");
 
         tap.offer(RawRead {
             remote: "192.0.2.7",

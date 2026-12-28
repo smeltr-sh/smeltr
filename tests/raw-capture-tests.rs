@@ -18,6 +18,7 @@ use smeltr::io::settings::{
 
 use crate::certs::Authority;
 use crate::harness::port::free_loopback;
+use crate::harness::receiver::{client_config, poll_until};
 
 /// One thing a tap was offered, owned.
 #[derive(Clone, Debug)]
@@ -29,17 +30,20 @@ struct Offered {
     closed: Option<String>,
 }
 
-/// A tap that is always watching and keeps everything it is offered.
+/// A tap that keeps what it is offered, and watches until it has kept `most`, or always when it names none.
 #[derive(Default)]
-struct Kept(Mutex<Vec<Offered>>);
+struct Kept {
+    offered: Mutex<Vec<Offered>>,
+    most: Option<usize>,
+}
 
 impl RawTap for Kept {
     fn watching(&self) -> bool {
-        true
+        self.most.is_none_or(|most| self.offered.lock().len() < most)
     }
 
     fn offer(&self, read: RawRead<'_>) {
-        self.0.lock().push(Offered {
+        self.offered.lock().push(Offered {
             remote: read.remote.to_string(),
             transport: read.transport,
             tls: read.tls,
@@ -53,10 +57,10 @@ impl Kept {
     /// What it was offered once `done` holds of it, waiting up to ten seconds.
     fn until(&self, done: impl Fn(&[Offered]) -> bool) -> Vec<Offered> {
         crate::harness::wait_for("the awaited bytes to be offered", Duration::from_secs(10), || {
-            let offered = self.0.lock().clone();
+            let offered = self.offered.lock().clone();
             done(&offered).then_some(offered)
         })
-        .unwrap_or_else(|late| panic!("{late}: {:?}", self.0.lock()))
+        .unwrap_or_else(|late| panic!("{late}: {:?}", self.offered.lock()))
     }
 
     /// Every byte it was offered, in order.
@@ -295,4 +299,71 @@ fn a_port_a_capture_left_opens_again() {
         drop(source);
         assert_eq!(sender.read(&mut [0; 1]).unwrap(), 0, "the worker closes first");
     }
+}
+
+/// A blocked `source` offers its tap each log `sender` still sends, and delivers every one once released.
+fn offers_what_arrives_while_blocked((mut source, kept): (Box<dyn Source>, Arc<Kept>), mut sender: impl Write) {
+    source.block().unwrap();
+    let logs: Vec<String> = (0..5).map(|i| format!("<13>log {i}")).collect();
+    let mut sent = Vec::new();
+    for log in &logs {
+        let line = format!("{log}\n");
+        sender.write_all(line.as_bytes()).unwrap();
+        sender.flush().unwrap();
+        sent.extend(line.into_bytes());
+        kept.until(|o| Kept::bytes(o) == sent);
+    }
+    let supplied = crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::ZERO).unwrap();
+    assert!(supplied.is_empty(), "a blocked source supplies nothing");
+    source.release().unwrap();
+    let delivered = poll_until(&mut source, logs.len()).records;
+    let delivered: Vec<_> = delivered.iter().map(|r| r.bytes().unwrap()).collect();
+    assert_eq!(delivered, logs.iter().map(String::as_bytes).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_blocked_receiver_offers_what_arrives_over_tcp() {
+    let at = free_loopback();
+    let source = tapped(syslog(at, Transport::Tcp, &[], None), &HeldSecrets::default());
+    offers_what_arrives_while_blocked(source, TcpStream::connect(at).unwrap());
+}
+
+#[test]
+fn a_blocked_receiver_offers_what_arrives_over_tls() {
+    let at = free_loopback();
+    let authority = Authority::new("raw capture tests");
+    let (tls, secrets) = served_by(&authority);
+    let source = tapped(syslog(at, Transport::Tcp, &[], Some(tls)), &secrets);
+    let client = Arc::new(client_config(&authority.pem, None));
+    let connection = rustls::ClientConnection::new(client, "localhost".try_into().unwrap()).unwrap();
+    let sender = rustls::StreamOwned::new(connection, TcpStream::connect(at).unwrap());
+    offers_what_arrives_while_blocked(source, sender);
+}
+
+/// How long a blocked receiver is watched for reading on, longer than it takes to look for a capture.
+const READS_NO_MORE: Duration = Duration::from_millis(1500);
+
+/// A blocked receiver stops reading once its capture is full, so what it holds is bounded by what the capture takes.
+/// The read that fills the capture is offered before it is admitted, so it waits with its connection.
+#[test]
+fn a_blocked_receiver_stops_reading_once_its_capture_is_full() {
+    let at = free_loopback();
+    let config = syslog(at, Transport::Tcp, &[], None);
+    let mut source = deployed(&config, &HeldSecrets::default()).expect("opens");
+    let kept = Arc::new(Kept {
+        most: Some(1),
+        ..Default::default()
+    });
+    source.tap_raw(kept.clone());
+    source.block().unwrap();
+    let mut sender = TcpStream::connect(at).unwrap();
+    sender.write_all(b"<13>first\n").unwrap();
+    kept.until(|o| !o.is_empty());
+    std::thread::sleep(READS_NO_MORE);
+    let held = source.held_bytes();
+    sender.write_all(&b"<13>later\n".repeat(100)).unwrap();
+    std::thread::sleep(READS_NO_MORE);
+    assert_eq!(source.held_bytes(), held, "it read on");
+    source.release().unwrap();
+    assert_eq!(poll_until(&mut source, 101).len(), 101, "nothing sent is lost");
 }

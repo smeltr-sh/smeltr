@@ -767,6 +767,10 @@
           {
             "text": "Check the routes that Add route made for sources that read files, such as Amazon S3 and Azure Blob sources. CloudTrail and VPC flow logs in one bucket were both listed as `AWSLogs/`, so such a route took both. The Map now names a stream by all of its directories, with `*` for each one that has a digit in its name, such as `AWSLogs/*/CloudTrail/`. For up to an hour after the upgrade, the Map can still list the old name too. Do not add a route from it.",
             "prs": [2089]
+          },
+          {
+            "text": "To see what still arrives over TCP at a blocked syslog, socket or S2S receiver, capture it as sent. Before, such a capture showed little or nothing.",
+            "prs": [2173]
           }
         ]
       },

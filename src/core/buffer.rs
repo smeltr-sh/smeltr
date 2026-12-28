@@ -219,9 +219,8 @@ pub(crate) fn allocated_bytes() -> usize {
     sum.max(0) as usize
 }
 
-/// What this thread allocated less what it freed. The tests that measure what one thing holds read it, because other
-/// threads, the test harness's among them, allocate while they run.
-#[cfg(test)]
+/// What this thread allocated less what it freed, column buffers left out. The difference over one stretch of one thread
+/// is what that stretch left held, whatever other threads allocate meanwhile.
 pub(crate) fn thread_allocated_bytes() -> isize {
     LIVE.get()
 }
