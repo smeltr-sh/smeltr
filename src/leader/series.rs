@@ -2654,6 +2654,37 @@ mod tests {
         let _ = std::fs::remove_file(&kept[0]);
     }
 
+    /// One damaged page of points in a file that otherwise reads is found as the store opens.
+    #[test]
+    fn a_damaged_page_of_points_is_found_at_the_start() {
+        let path = temp_path("damaged-page");
+        {
+            let store = RegistryStore::open(&path).unwrap();
+            for bucket in 0..2_000 {
+                store.record_delta("rows", "k", bucket * 10_000, 1.0).unwrap();
+            }
+            store.maintain(2_000 * 10_000).unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        let (root, page): (u32, u32) = conn
+            .query_row(
+                "SELECT rootpage, (SELECT page_size FROM pragma_page_size) FROM sqlite_schema WHERE name = 'series_points'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        drop(conn);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[((root - 1) * page) as usize..(root * page) as usize].fill(0xA5);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (_, aside) = super::super::sqlite_store::open_or_set_aside(&path).unwrap();
+        let kept = aside.expect("the damaged file is set aside").kept;
+        assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+        cleanup(&path);
+        let _ = std::fs::remove_file(&kept);
+    }
+
     /// Step 2 drops the points a file kept under the text-keyed layout, and the file takes new ones in the new
     /// layout straight after.
     #[test]
