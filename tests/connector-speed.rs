@@ -3404,18 +3404,21 @@ mod sql {
 
     /// Reads the table by its primary key, over and over: the row after the last is the first, one `lap` on, so the
     /// position grows for as long as the source reads. Each poll is an index lookup, so the source, not the database,
-    /// sets the speed this benchmark row measures.
+    /// sets the speed this benchmark row measures. `lap` is a time because a source reading by an integer notes the
+    /// largest value and reads no further, so each lap would end in an empty poll and a wait.
     fn decl(kind: &str, host: String, port: u16, table: &str, laps: &Laps) -> Value {
         let last = laps.rows() - 1;
         json!({"id": "in", "type": kind, "host": host, "port": port, "database": "smeltr", "user": "smeltr_reader",
                "password": "SM_SQL_PW", "tls": "disable",
                "query": format!(
-                   "SELECT COALESCE(:last.lap, 0) + CASE WHEN :last.id = {last} THEN 1 ELSE 0 END AS lap, id, at, line \
+                   "SELECT CASE WHEN :last.id = {last} THEN :last.lap + INTERVAL '1' SECOND \
+                    ELSE COALESCE(:last.lap, TIMESTAMP '2026-10-01 00:00:00') END AS lap, id, at, line \
                     FROM {table} WHERE id > CASE WHEN :last.id < {last} THEN :last.id ELSE -1 END"
                ),
-               "mode": {"type": "incrementing", "position": ["lap", "id"], "start": "beginning"},
+               "mode": {"type": "incrementing", "position": ["lap", "id"], "start": "beginning",
+                        "settleSecs": 0},
                // `at` follows from `id`, a millisecond apart from the first of October.
-               "fields": [{"name": "lap", "type": "i64"}, {"name": "id", "type": "i64"},
+               "fields": [{"name": "lap", "type": "datetime"}, {"name": "id", "type": "i64"},
                           {"name": "at", "type": "datetime"}, {"name": "line", "type": "str"}],
                "batch": laps.batch, "pollIntervalSecs": 1})
     }
@@ -3521,13 +3524,13 @@ mod sql {
             let Some(kept) = delivered(case, 2 * checked, |run| seed(run, &laps)) else {
                 continue;
             };
-            let mut read: Vec<u64> = (kept.iter())
-                .map(|row| row["lap"].as_u64().unwrap() * laps.rows() + row["id"].as_u64().unwrap())
-                .filter(|&row| row < checked)
+            let mut read: Vec<(&str, u64)> = (kept.iter())
+                .map(|row| (row["lap"].as_str().unwrap(), row["id"].as_u64().unwrap()))
                 .collect();
             read.sort_unstable();
+            read.truncate(checked as usize);
             assert!(
-                read.into_iter().eq(0..checked),
+                (read.into_iter().map(|(_, id)| id)).eq((0..checked).map(|row| row % laps.rows())),
                 "{}: a lap skipped or repeated rows",
                 case.name
             );

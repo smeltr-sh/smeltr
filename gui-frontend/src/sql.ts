@@ -39,7 +39,7 @@ export const MODES: { type: ModeType; name: string; what: string; cost: string; 
     },
   ];
 
-/** How long a time position waits for late commits when it names no wait (`io::sql_source`). */
+/** How long a position waits for late commits when it names no wait (`io::sql_source`). */
 export const DEFAULT_SETTLE_SECS = 30;
 
 const isTime = (c: SqlColumn) => c.suggested === 'datetime';
@@ -72,9 +72,8 @@ export function positionFor(columns: SqlColumn[], column: string): string[] {
   return tie ? [column, tie] : [column];
 }
 
-/** Sets `mode`'s position to `column`, with the column that tells its rows apart. Only a time waits for late
- * commits, so a column that is not one drops the wait; a start value written for a time does not fit an integer,
- * nor one for an integer a time, so a column of the other kind starts from now. */
+/** Sets `mode`'s position to `column`, with the column that tells its rows apart. A start value written for a time
+ * does not fit an integer, nor one for an integer a time, so a column of the other kind starts from now. */
 export function setPosition(
   mode: Extract<SqlMode, { position: string[] }>,
   columns: SqlColumn[],
@@ -87,7 +86,6 @@ export function setPosition(
   const was = kind(mode.position[0]);
   const now = kind(column);
   mode.position = positionFor(columns, column);
-  if (now === false) delete mode.settleSecs;
   if (was !== undefined && now !== undefined && was !== now && mode.start === 'from') {
     delete mode.start;
     delete mode.startFrom;
@@ -161,10 +159,11 @@ export function roleOf(mode: SqlMode, column: string): string | undefined {
   return undefined;
 }
 
-/** What fills each placeholder of `statement`: the column's value in `last`, the last row sent, or the value the
- * source starts from. */
+/** What fills each placeholder of `statement`, a poll by `mode`: the column's value in `last`, the last row sent, the
+ * value the source starts from, or the value the poll noted. */
 export function bindNotes(
   statement: SqlStatement,
+  mode: SqlMode,
   last?: Record<string, unknown>,
   start?: string,
   kind: SqlKind = 'postgres',
@@ -172,8 +171,14 @@ export function bindNotes(
   return statement.binds.map((bind, i) => {
     // MySQL's placeholders are each a bare `?`, so a note counts them.
     const at = kind === 'mysql' ? `?${i + 1}` : `$${i + 1}`;
-    if (bind === 'start') return `${at} = ${start ?? 'where the source starts'} (start from)`;
-    if (last && bind.last in last) return `${at} = ${shown(last[bind.last])} (${bind.last})`;
+    if (bind === 'noted' && 'position' in mode) {
+      const wait = mode.settleSecs ?? DEFAULT_SETTLE_SECS;
+      return `${at} = the highest ${mode.position[0]}, noted ${wait} second${wait === 1 ? '' : 's'} ago`;
+    }
+    if (typeof bind === 'string')
+      return `${at} = ${start ?? 'where the source starts'} (start from)`;
+    if (last && bind.last in last)
+      return `${at} = ${shown(last[bind.last])} (${bind.last} in the last row sent)`;
     return `${at} = ${bind.last} in the last row sent`;
   });
 }
