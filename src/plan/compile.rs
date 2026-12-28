@@ -253,6 +253,10 @@ pub enum Op {
 /// the next trip's `read_slot` and holding the row's final value.
 type Accumulator = (Option<SlotId>, SlotId);
 
+/// A loop's accumulators: the name of each, and, in the same order, its slot before the loop (where it had one) and its
+/// slot after a trip.
+type Accumulators = (Vec<String>, Vec<Accumulator>);
+
 #[derive(Clone, Debug)]
 pub struct Loop {
     /// The array a `for` walks and its element's slot. A `while` has none: its body leaves at its condition.
@@ -481,8 +485,8 @@ struct Compiler<'p> {
     /// Where each open `catch` variable stands among the open locals (`local_index`). A name whose own local is one is
     /// a caught exception; a local opened inside the `catch` with its name is another binding.
     catch_scopes: Vec<usize>,
-    /// Each slot `open_path` split ahead of a loop, with the depth of the outermost loop it runs ahead of: the record's
-    /// before that loop, not an accumulator of it or of any loop inside it.
+    /// Each slot `open_path` split ahead of a loop still being compiled, with the depth of the outermost loop it runs
+    /// ahead of: the record's before that loop, not an accumulator of it or of any loop inside it.
     hoisted: HashMap<SlotId, usize>,
     pass: Pass,
     /// How many `try` bodies are being compiled: an `unroll` inside one would renumber the rows its exceptions are on.
@@ -1571,20 +1575,16 @@ impl Compiler<'_> {
         self.emit(Op::Eval { ir }, out, DataType::Variant, id);
     }
 
-    /// What a loop body at `depth` assigned, as the loop's accumulators, each with its name: every place bound to a
-    /// slot made since `first`, outside the loop variable `var` and less what `open_path` split ahead of the loop.
-    fn accumulators(
-        &self,
-        before: &HashMap<Place, SlotId>,
-        first: SlotId,
-        depth: usize,
-        var: Option<&str>,
-    ) -> (Vec<String>, Vec<(Option<SlotId>, SlotId)>) {
+    /// What the body of the innermost open loop assigned, as the loop's accumulators, each with its name: every place
+    /// bound to a slot made since the loop began, other than the loop variable `var` and the slots `open_path` split
+    /// ahead of a loop. `before` is what each place was bound to when the loop began.
+    fn accumulators(&self, before: &HashMap<Place, SlotId>, var: Option<&str>) -> Accumulators {
+        let first = *self.loop_firsts.last().expect("a loop is open");
         self.syms
             .rebound_since(before, first)
             .into_iter()
             .filter(|(place, _, _)| var.is_none_or(|v| tree::head(place.name()) != v))
-            .filter(|(_, _, now)| !matches!(self.hoisted.get(now), Some(&d) if d <= depth))
+            .filter(|(_, _, now)| !self.hoisted.contains_key(now))
             .map(|(place, then, now)| (place.to_string(), (then, now)))
             .unzip()
     }
@@ -3960,11 +3960,9 @@ impl Compiler<'_> {
         let Here { id, .. } = here;
         self.unshare_assigned(body, None, id);
         self.unshare_assigned(next, None, id);
-        let before = self.syms.bindings();
-        let first = self.syms.next_slot();
         let mut stay = None;
-        let body_instrs = self.loop_body(|c| stay = c.trip(Some((cond, next)), body, id));
-        let (acc_names, accumulators) = self.accumulators(&before, first, self.outer.len(), None);
+        let (body_instrs, (acc_names, accumulators)) =
+            self.loop_body(None, |c| stay = c.trip(Some((cond, next)), body, id));
         let mut computed = Vec::new();
         assigned(next, &mut computed);
         if acc_names.iter().all(|n| computed.contains(n)) {
@@ -4055,17 +4053,13 @@ impl Compiler<'_> {
                 // Every place the body binds outside the loop variable is an accumulator. Each trip reads the
                 // element's leaves from it first.
                 self.unshare_assigned(body, Some(var), id);
-                let before = self.syms.bindings();
-                let first = self.syms.next_slot();
                 let mut stay = None;
-                let body_instrs = self.loop_body(|c| {
+                let (body_instrs, (acc_names, accumulators)) = self.loop_body(Some(var), |c| {
                     for (slot, ir) in &leaves {
                         c.emit(Op::Eval { ir: ir.clone() }, *slot, ir.ty.clone(), id);
                     }
                     stay = c.trip(None, body, id);
                 });
-                let (acc_names, accumulators) = self.accumulators(&before, first, self.outer.len(), Some(var));
-
                 self.syms.close_scope(&scope);
 
                 let compiled = Loop {
@@ -4273,24 +4267,31 @@ impl Compiler<'_> {
         self.syms.read_unwritten.truncate(reads);
         self.loop_firsts.pop();
         let saved = self.outer.pop().expect("pushed above");
+        // What was split ahead of this loop is now an ordinary slot of the code around it.
+        let open = self.outer.len();
+        self.hoisted.retain(|_, depth| *depth < open);
         std::mem::replace(&mut self.instrs, saved)
     }
 
-    /// Compile a loop's body, `f`. A trip reads what earlier trips wrote, so during a trip an object may have keys that
-    /// it did not have before the loop, and a name that was null may hold a value. If the body writes such a key or
-    /// value, it is compiled again, this time assuming that the object may have keys besides its fields, or that the
-    /// name may hold a value.
-    fn loop_body(&mut self, mut f: impl FnMut(&mut Self)) -> Vec<Instr> {
+    /// Compile a loop's body, `f`, and return its accumulators (see `accumulators`, which takes `var`). A trip reads
+    /// what earlier trips wrote, so during a trip an object may have keys that it did not have before the loop, and a
+    /// name that was null may hold a value. If the body writes such a key or value, it is compiled again, this time
+    /// assuming that the object may have keys besides its fields, or that the name may hold a value.
+    fn loop_body(&mut self, var: Option<&str>, mut f: impl FnMut(&mut Self)) -> (Vec<Instr>, Accumulators) {
         loop {
             let saved = self.snapshot();
             let mut written = self.syms.bindings();
-            let body = self.compile_isolated(&mut f);
+            let mut accumulators = Accumulators::default();
+            let body = self.compile_isolated(|c| {
+                f(c);
+                accumulators = c.accumulators(&written, var);
+            });
             let after = self.syms.bindings();
             written.retain(|place, slot| {
                 saved.0.syms.is_null(*slot) && after.get(place).is_some_and(|now| !self.syms.is_null(*now))
             });
             if written.is_empty() {
-                return body;
+                return (body, accumulators);
             }
             self.restore(saved);
             for slot in written.values() {
