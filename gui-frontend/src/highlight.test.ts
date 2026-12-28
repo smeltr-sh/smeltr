@@ -76,6 +76,8 @@ describe('tokenize', () => {
   it('a slash after a value divides; elsewhere it starts a regex', () => {
     expect(kinds('a / 2')).toEqual(['number:2']);
     expect(kinds('test(p, /^a\\//)')).toEqual(['function:test', 'regex:/^a\\//']);
+    // One still being typed runs to the end of its line.
+    expect(kinds('test(p, /^a\nb')).toEqual(['function:test', 'regex:/^a']);
   });
 });
 
