@@ -771,6 +771,10 @@
           {
             "text": "To see what still arrives over TCP at a blocked syslog, socket or S2S receiver, capture it as sent. Before, such a capture showed little or nothing.",
             "prs": [2173]
+          },
+          {
+            "text": "On workers with little memory, a large batch no longer becomes hundreds of tiny Parquet, Iceberg or Delta files, and is no longer refused as too large.",
+            "prs": [2185]
           }
         ]
       },
