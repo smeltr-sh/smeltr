@@ -623,7 +623,7 @@ const describer = (m: Model) => flat(m.editing).findLast((s) => runs(s) && descr
 
 const describeField: Move = {
   name: 'describe-field',
-  // A description that a step at the top gives can be changed beside its field. An opened record shows it if no step
+  // A description that a step at the top gives can be changed beside its field. Record 0 shows it if no step
   // drops the record or takes the field away.
   weight: (m) => {
     const step = describer(m);
@@ -639,6 +639,10 @@ const describeField: Move = {
     const { page, rng, model } = j;
     const step = describer(model);
     const text = step && rng.chance(3) ? '' : `about ${model.made++}`;
+    // The editor opens the first record that failed, or else record 0, and draws only the rows near the screen.
+    await page.getByRole('table').evaluate((table) => table.scrollIntoView());
+    const expander = page.getByRole('button', { name: 'row 0', exact: true });
+    if ((await expander.getAttribute('aria-expanded')) !== 'true') await expander.click();
     // The record shows what the last preview found.
     const record = page.getByRole('row', { name: 'record 0' });
     const shown = step?.type === 'eval' ? JSON.parse(step.expr) : 'describe _raw';

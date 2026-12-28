@@ -1255,10 +1255,10 @@
     );
   }
 
-  // Run as the steps settle, as the whole pipeline's preview is.
+  // Run after each run of the whole pipeline, so the records follow every edit, and when ◎ moves.
   $effect(() => {
-    const [p, sample] = [pause, lastSample];
-    const timer = setTimeout(() => void loadPause(p, sample), RECOMPUTE_MS);
+    void [result, pauseChoice];
+    const timer = setTimeout(() => void loadPause(pause, lastSample), RECOMPUTE_MS);
     return () => clearTimeout(timer);
   });
 
