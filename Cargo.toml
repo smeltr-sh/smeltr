@@ -23,8 +23,9 @@ crc32fast = "1.5.1"
 encoding_rs = "0.8.35"
 # Grok patterns and the expression language's regex literals.
 regex = "1"
-# `regex`'s own parser and engine, named directly: grok reads a pattern's structure to split it at its captures, and
-# matches each part from where the last one ended, which the `regex` crate has no call for.
+# `regex`'s own parser and engine, named directly: Grok reads a pattern's structure to split it at its captures, and
+# matches each part from where the last one ended, which the `regex` crate has no call for. Keep `regex-automata`'s
+# default features off: they would also build a full DFA for each small regex that Smeltr compiles, which takes memory.
 regex-syntax = "0.8"
 regex-automata = { version = "0.4", default-features = false, features = ["meta"] }
 # The config file's DTOs. The hot-path JSON parser for `_raw` is hand-rolled.
