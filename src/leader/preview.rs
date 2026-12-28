@@ -2472,6 +2472,57 @@ mod tests {
         assert_eq!(row["event"], serde_json::json!({"category": "network"}));
     }
 
+    /// A key of the data replaces a source's column of its name, converted to the column's type. One that does not
+    /// convert keeps the column's value and raises an exception. The parse counts as declared only what its step
+    /// declares, including a field that no record had.
+    #[test]
+    fn a_parse_over_a_sources_columns_replaces_them_and_counts_what_its_step_declares() {
+        let docs = [r#"{"id": 7}"#, r#"{"id": "a-17"}"#, r#"{"q": 1}"#];
+        let captured = crate::heartbeat::CaptureBatch {
+            columns: [("id", "i64"), ("doc", "str")]
+                .map(|(name, ty)| crate::heartbeat::CaptureColumn {
+                    name: name.into(),
+                    ty: ty.into(),
+                })
+                .to_vec(),
+            rows: docs
+                .map(|doc| crate::heartbeat::CapturedRow {
+                    values: vec![1.into(), doc.into()],
+                    ..Default::default()
+                })
+                .to_vec(),
+        };
+        let config = r#"{"version":1,"pipelines":[{"id":"p","name":"P","steps":[
+            {"id":"j","type":"parser","input":"doc","kind":{"type":"json"},
+             "declared":[{"name":"missing","type":"str"}]}]}]}"#;
+        let previewed = run_preview(
+            PreviewRequest {
+                config: config.into(),
+                pipeline: Some("p".into()),
+                sample: None,
+                show_internal: false,
+                filter: None,
+                attribution: false,
+                stops_early: false,
+                as_sample: None,
+                dictionary: false,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &captured,
+        );
+        let read: Vec<_> = (previewed.body.rows.iter())
+            .map(|r| (r.json.as_ref().unwrap()["id"].clone(), r.exceptions.len()))
+            .collect();
+        assert_eq!(read, [(7.into(), 0), (1.into(), 1), (1.into(), 0)]);
+        let declared: Vec<_> = (previewed.body.parsers[0].fields.iter())
+            .filter(|f| f.declared)
+            .map(|f| (f.name.as_str(), f.present, f.rows))
+            .collect();
+        assert_eq!(declared, [("missing", 0, 3)]);
+    }
+
     fn after(text: &str, at: DotAt) -> Completions {
         let config = match at {
             DotAt::Destination(_) => compiling(),

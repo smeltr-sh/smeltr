@@ -764,9 +764,7 @@ impl<'d> Spread<'d> {
                 let kind = ExceptionKind::UnparsableField { to: pinned.clone() };
                 ctx.raise_at(row, slot, kind).read = vec![Read::new(Some((input, name.clone())), value)];
             }
-            if counts.present > 0
-                && let Some(tally) = ctx.fields.as_deref_mut()
-            {
+            if let Some(tally) = ctx.fields.as_deref_mut() {
                 tally.saw(FieldSeen {
                     name,
                     declared: true,
