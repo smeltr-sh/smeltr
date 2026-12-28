@@ -24,8 +24,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           for n in base neoverse-n1 neoverse-n2; do
             f=""; [ $n = base ] || f="-C target-cpu=$n"
-            RUSTFLAGS="$f" cargo test --profile optimized --example bench_pipelines --no-run 2>&1 | tee build.log | tail -3
-            cp "$(grep -o '[^ (]*target/optimized[^)]*' build.log | tail -1)" "$RUNNER_TEMP/bin/$n"
+            RUSTFLAGS="$f" cargo test --profile optimized --example bench_pipelines --no-run > build.log 2>&1 \
+              || { grep -nE -B12 -A3 'rror:|Error [0-9]|\*\*\*' build.log | cut -c1-400 | tail -150; exit 1; }
+            cp "$(sed -n 's/.*Executable.*(\(.*\))$/\1/p' build.log | tail -1)" "$RUNNER_TEMP/bin/$n"
             df -h . | tail -1
           done
       - name: Time
