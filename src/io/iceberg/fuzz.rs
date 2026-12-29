@@ -956,6 +956,7 @@ fn delivered(record: &DataType, leaves: &[(String, &str)], rows: &[Option<BTreeM
                 chunk: chunk.clone(),
                 row: row as u32,
             }),
+            record_of: Some(RecordOf::Route(0)),
             ..Default::default()
         })
         .collect()
@@ -1150,28 +1151,47 @@ fn writer(
         committer(config, d, secrets, record, store, runtime)?,
         config,
         d,
+        secrets,
         record,
         store,
         runtime,
     )
 }
 
-/// The [`writer`] that commits with `committer`.
+/// The [`writer`] that commits with `first`, until it closes the table and opens it again.
 fn writer_with(
-    committer: IcebergCommitter,
+    first: IcebergCommitter,
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
+    secrets: &HeldSecrets,
     record: &DataType,
     store: &Arc<InMemory>,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
     let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
-    let (table, _) = assemble(config, record, committer, store.clone())?;
+    let (first, _) = assemble(config, record, first, store.clone())?;
+    let open = {
+        let (config, d, secrets, record) = (config.clone(), d.clone(), secrets.clone(), record.clone());
+        let (first, store, runtime) = (Mutex::new(Some(first)), store.clone(), runtime.clone());
+        move |_: &str, _: &WrittenRecord, _: &ListedColumns, _: Option<String>| {
+            if let Some(first) = first.lock().take() {
+                return Ok(first);
+            }
+            let committer = committer(&config, &d, &secrets, &record, &store, &runtime)?;
+            Ok(assemble(&config, &record, committer, store.clone())?.0)
+        }
+    };
+    let tables = Tables {
+        default: config.table.name.clone(),
+        sort_order: Vec::new(),
+        records: Records::from([(RecordOf::Route(0), record.clone().into())]),
+        open: Box::new(open),
+    };
     Ok(FileDestination::new(
         "iceberg",
         "d",
         FileConfig::new(d, config.file_interval, config.in_flight),
-        Writes::One(table),
+        Writes::Tables(tables),
         runtime.clone(),
         account,
     ))
@@ -1395,8 +1415,8 @@ fn comments_given(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
                 reached.push("comments kept".into());
             }
         }
-        let mut dest =
-            writer_with(committer, &config, w.d, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+        let mut dest = writer_with(committer, &config, w.d, w.secrets, w.record, &store, w.runtime)
+            .map_err(|e| format!("{e:?}"))?;
         send_rows(&mut dest, rng, w, opening, &mut taken)?;
         drop(dest);
         let mut fake = fake.lock();
@@ -1545,8 +1565,8 @@ fn workers_compact_apart(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) 
     };
     let mut taken = Vec::new();
     for batch in 0..4 {
-        let mut dest =
-            writer_with(open(batch % 2)?, &config, w.d, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+        let mut dest = writer_with(open(batch % 2)?, &config, w.d, w.secrets, w.record, &store, w.runtime)
+            .map_err(|e| format!("{e:?}"))?;
         send_rows(&mut dest, rng, &w, batch as u64 + 1, &mut taken)?;
     }
     // The stopped worker's file has the rows of one of the others, so the table has those twice.
@@ -1830,7 +1850,7 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
         }
     }
     drop(dest);
-    other.reload()?;
+    other.reload().map_err(|e| e.to_string())?;
     // The ids of each live data file's rows, by position.
     let data_ids = |other: &IcebergCommitter| -> Result<Vec<(String, Vec<i64>)>, String> {
         let live = super::tests::live_files(other);
@@ -2102,7 +2122,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
         }
     }
     drop(dest);
-    other.reload()?;
+    other.reload().map_err(|e| e.to_string())?;
     other.fit.objects.store = aged.clone();
     // After compaction, only older snapshots reference the files it replaced.
     if rng.chance(2) {
@@ -2846,7 +2866,6 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 row.table_description = Some(rng.pick(&["", "Rows of one kind", "Rows of another"]).to_string());
             }
             row.placement = name;
-            row.record_of = Some(RecordOf::Route(0));
         }
         // The first batch opens every table, so one whose rows named no order in it has the destination's.
         for table in taken.keys().filter(|_| !default_order.is_empty() && !refuses_default) {

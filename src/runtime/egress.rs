@@ -611,21 +611,15 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
             destination.finish();
         }
         give_up_borrowed(queue, name, &mut again);
-        let (mut failed_sends, waits) = {
+        let failed_sends = {
             let mut ledger = queue.ledger.lock();
             if ledger.pacer.is_none()
                 && let Some(&floor) = queue.paced.get()
             {
                 ledger.pacer = Some(Pacer::new(floor, queue, metrics, id));
             }
-            (std::mem::take(&mut ledger.failed), std::mem::take(&mut ledger.waits))
+            std::mem::take(&mut ledger.failed)
         };
-        for delivery_unit in waits {
-            match destination.prepare(&delivery_unit.rows) {
-                Ok(()) => hand_over(queue, &**destination, delivery_unit),
-                Err(e) => failed_sends.push((delivery_unit, e)),
-            }
-        }
         // A hand-over that failed is this thread's to answer for.
         if !failed_sends.is_empty() {
             for (delivery_unit, e) in failed_sends {
@@ -796,7 +790,19 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                 holding = None;
             }
         }
+        let mut waits = std::mem::take(&mut ledger.waits).into_iter();
         drop(ledger);
+        for delivery_unit in &mut waits {
+            match destination.prepare(&delivery_unit.rows) {
+                Ok(()) => hand_over(queue, &**destination, delivery_unit),
+                Err(e) => {
+                    queue.ledger.lock().failed.push((delivery_unit, e));
+                    break;
+                }
+            }
+        }
+        // Each failure may have taken long, so the destination is polled before the next delivery unit is prepared.
+        queue.ledger.lock().waits.extend(waits);
         // Until a delivery unit is next due to be handed over again, or a hand-over leaves work here.
         let due = again
             .iter()

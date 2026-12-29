@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 use super::log::{Log, Metadata, Snapshot, line};
 use super::schema::{self, StructField, StructType};
+use crate::io::IoError;
 use crate::io::files::{CommitError, Refused, Retry};
 use crate::io::parquet::{Columns, Computed};
 
@@ -250,33 +251,41 @@ impl Sequences {
 
     /// Sets a value of column `i` aside for a row. Err is `Refused::Waits` when none is left until `prepare` has
     /// reserved a block. It is `Refused::Row` when the column has no value left in a long's range, and
-    /// `Refused::Unfit` when `prepare` could not reserve a block.
+    /// `Refused::Unfit` when another writer changed the table's identity columns.
     fn claim(&self, i: usize) -> Result<(), Refused> {
         let reserve = &mut self.reserves.lock()[i];
         if reserve.free == 0 {
-            return Err(reserve.ended.clone().unwrap_or(Refused::Waits));
+            return Err(reserve
+                .ended
+                .clone()
+                .unwrap_or_else(|| Refused::Waits("no identity value is reserved for the row yet".to_string())));
         }
         reserve.free -= 1;
         Ok(())
     }
 
     /// Reserves a block when a column has no value left for `claim`. When another writer changed the table's identity
-    /// columns, or no block could be reserved within `stallAfterSecs`, `claim` refuses a row with the reason once no
-    /// value is free.
-    fn prepare(&self) {
+    /// columns, `claim` refuses a row with that once no value is free. Err when no block could be reserved within
+    /// `stallAfterSecs`.
+    fn prepare(&self) -> Result<(), IoError> {
         let waits = |reserve: &Reserve| reserve.free == 0 && reserve.ended.is_none();
         if !self.reserves.lock().iter().any(waits) {
-            return;
+            return Ok(());
         }
-        if let Err(why) = self.reserve() {
+        let reserved = self.reserve();
+        if let Err(changed) = &reserved
+            && changed.is_rejection()
+        {
             for reserve in self.reserves.lock().iter_mut().filter(|r| waits(r)) {
-                reserve.ended = Some(Refused::Unfit(why.clone()));
+                reserve.ended = Some(Refused::Unfit(changed.to_string()));
             }
+            return Ok(());
         }
+        reserved
     }
 
     /// Reserves a block for each column low on values, in a commit of its own on the table as the log has it now.
-    fn reserve(&self) -> Result<(), String> {
+    fn reserve(&self) -> Result<(), IoError> {
         let reserved = Retry::run(self.log.stall_after(), || {
             // Rare enough to read the log whole, from its last checkpoint.
             let snapshot = (Snapshot::load(&self.log, "").map_err(CommitError::Transient)?)
@@ -286,7 +295,7 @@ impl Sequences {
                 None => Ok(()),
             }
         });
-        Ok(reserved.map_err(|e| e.prefixed("no identity values could be reserved"))?)
+        reserved.map_err(|e| e.prefixed("no identity values could be reserved"))
     }
 
     fn commit(&self, snapshot: &Snapshot, raised: Raised) -> Result<(), CommitError> {
@@ -343,8 +352,8 @@ impl Computed for Generated {
         self.sequences.claim(self.column)
     }
 
-    fn prepare(&self) {
-        self.sequences.prepare();
+    fn prepare(&self) -> Result<(), IoError> {
+        self.sequences.prepare()
     }
 
     fn fill(&self, batch: &RecordBatch) -> ArrayRef {

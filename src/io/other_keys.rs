@@ -25,9 +25,9 @@ use std::time::{Duration, Instant};
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded, Value};
 use crate::format::row_value::RowValue;
-use crate::io::OwnedRecord;
 use crate::io::files::{FileRow, Partition, Refused, admit_line};
 use crate::io::parquet::{OTHER_KEYS, at};
+use crate::io::{IoError, OwnedRecord};
 use crate::plan::config::{OtherKeys, Payload};
 use crate::sync::Mutex;
 
@@ -176,15 +176,10 @@ impl<T> Widening<T> {
         }
         let schema = match build(&widened(&self.record, &seen)) {
             Ok(schema) => Arc::new(schema),
-            Err(Refused::Waits) => return Err(Refused::Waits),
+            Err(waits @ Refused::Waits(_)) => return Err(waits),
             Err(why) => {
-                // `Unfit` is about the table, so it applies to every new key.
-                let keys = match why {
-                    Refused::Unfit(_) => Vec::new(),
-                    _ => new,
-                };
                 self.refused.push(Refusal {
-                    keys,
+                    keys: new,
                     why: why.clone(),
                     until: now + RETRY_REFUSED,
                 });
@@ -289,22 +284,32 @@ impl<T> Parts<T> {
         Ok((*part, schema))
     }
 
+    /// The part a row of record type `record` is written to, and its schema, as `place` gives them once no key of
+    /// `keys` is new. Err is `Refused::Waits` when one is.
+    pub(crate) fn current(&self, record: usize, keys: &[(String, String)]) -> Result<(usize, Arc<T>), Refused> {
+        let waits = "there is no column yet for a key of the row";
+        self.place(record, keys, |_| Err(Refused::Waits(waits.to_string())))
+    }
+
     /// Widens record type `record` by `keys`, so that `place` takes a row with them, or says why it cannot. `build`
-    /// may wait on the network: rows are placed meanwhile. Only one call at a time.
+    /// may wait on the network: rows are placed meanwhile. Only one call at a time. Err is what `build` still waits
+    /// for.
     pub(crate) fn widen(
         &self,
         record: usize,
         keys: &[(String, String)],
         build: impl FnOnce(&DataType) -> Result<T, Refused>,
-    ) {
+    ) -> Result<(), IoError> {
         let mut wider = None;
         let _ = self.place(record, keys, |widened| {
             wider = Some(widened.clone());
-            Err(Refused::Waits)
+            Err(Refused::Waits(String::new()))
         });
-        if let Some(wider) = wider {
-            let built = build(&wider);
-            let _ = self.place(record, keys, |_| built);
+        let Some(wider) = wider else { return Ok(()) };
+        let built = build(&wider);
+        match self.place(record, keys, |_| built) {
+            Err(Refused::Waits(why)) => Err(IoError::transient(why)),
+            _ => Ok(()),
         }
     }
 }

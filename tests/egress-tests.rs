@@ -662,6 +662,69 @@ fn the_requests_a_destination_has_open_are_reported_and_only_when_it_opens_its_o
     assert_eq!(gauge(&quiet), None, "no loop, no series");
 }
 
+/// While an outage makes each `prepare` wait and fail, the destination is still polled before the next one.
+#[test]
+fn a_destination_is_polled_between_the_batches_it_cannot_prepare() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Call {
+        Prepare,
+        Poll,
+    }
+
+    struct Down {
+        calls: Arc<smeltr::sync::Mutex<Vec<Call>>>,
+        /// The first `prepare` waits for it, so the other batches wait behind it.
+        go: smeltr::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Destination for Down {
+        fn send(&self, _: u64, _: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
+            Err(smeltr::io::Unsent::Waits)
+        }
+        fn prepare(&self, _: &[OwnedRecord]) -> Result<(), IoError> {
+            let first = !self.calls.lock().contains(&Call::Prepare);
+            self.calls.lock().push(Call::Prepare);
+            if first {
+                self.go.lock().recv_timeout(timeout()).unwrap();
+            }
+            Err(IoError::transient("the catalog is away"))
+        }
+        fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+            self.calls.lock().push(Call::Poll);
+            Ok(Vec::new())
+        }
+    }
+
+    const BATCHES: usize = 4;
+    let calls = Arc::new(smeltr::sync::Mutex::new(Vec::new()));
+    let (go, wait) = std::sync::mpsc::channel();
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(Down {
+            calls: calls.clone(),
+            go: smeltr::sync::Mutex::new(wait),
+        }),
+        timeout(),
+        BUDGET,
+        crate::harness::account(BUDGET),
+        metrics(),
+    );
+    let mut h = Handle::of(&egress);
+    for batch in 0..BATCHES {
+        hand(&mut h, batch as u64, &[OutgoingRecord::new(b"row")]);
+    }
+    go.send(()).unwrap();
+    wait_until("each batch to be prepared", timeout(), || {
+        calls.lock().iter().filter(|c| **c == Call::Prepare).count() >= BATCHES
+    });
+    let calls = calls.lock().clone();
+    assert!(
+        !calls.windows(2).any(|pair| pair == [Call::Prepare, Call::Prepare]),
+        "{calls:?}"
+    );
+}
+
 /// The egress thread owns the client, so it is the one writer of the
 /// destination's health gauge: unhealthy while it will not take rows,
 /// healthy again once a send lands.

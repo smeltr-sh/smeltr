@@ -22,7 +22,7 @@ use parquet::file::metadata::ParquetMetaData;
 use smeltr::core::column::DataType;
 use smeltr::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat, FileRow, Layout, Opener,
-    ParquetFormat, Partition, Partitioner, Refused, Reopen, TAKE_BYTES, Tables, Target, Unpartitioned, Writes,
+    ParquetFormat, Partition, Partitioner, Refused, TAKE_BYTES, Tables, Target, Unpartitioned, Writes,
 };
 use smeltr::io::parquet::{Chunk, Columns, RowGroups, Schema};
 use smeltr::io::settings::{Compression, RecordOf};
@@ -68,6 +68,7 @@ fn rows_of(schema: &Schema, field: &str, texts: &[&str]) -> Vec<OwnedRecord> {
                 chunk: chunk.clone(),
                 row: row as u32,
             }),
+            record_of: Some(RecordOf::Route(0)),
             ..OwnedRecord::default()
         })
         .collect()
@@ -166,7 +167,7 @@ type Record = Arc<Mutex<Recorded>>;
 /// Names files `data/<partition>/<id>.parquet`, records each commit and answers it from the script, repeating the
 /// script's last answer once it runs out; `Ok` for an empty script.
 struct Recording {
-    answers: VecDeque<Answer>,
+    answers: Arc<Mutex<VecDeque<Answer>>>,
     record: Record,
 }
 
@@ -192,10 +193,11 @@ impl Committer for Recording {
 
     fn commit(&mut self, files: &[DataFile]) -> Result<(), CommitError> {
         self.record.lock().commits.push(files.to_vec());
-        let answer = match self.answers.len() {
+        let mut answers = self.answers.lock();
+        let answer = match answers.len() {
             0 => Answer::Ok,
-            1 => self.answers[0],
-            _ => self.answers.pop_front().expect("some"),
+            1 => answers[0],
+            _ => answers.pop_front().expect("some"),
         };
         match answer {
             Answer::Ok => Ok(()),
@@ -300,6 +302,9 @@ struct Table {
 /// The record type of each route, by its index, that a destination writing tables writes.
 const ROUTE_RECORDS: [DataType; 3] = [DataType::Str, DataType::I64, DataType::F64];
 
+/// How rows become files of a table that is opened again.
+type Again = Box<dyn Fn() -> Result<Layout, IoError> + Send + Sync>;
+
 /// A test destination's settings: the file writer's, its default table's, and what opens the other tables rows name,
 /// if they may name any.
 struct Config {
@@ -308,7 +313,8 @@ struct Config {
     /// The sort order of a table opened for rows that name none.
     sort_order: Vec<String>,
     layout: Layout,
-    reopen: Option<Reopen>,
+    /// What opens the default table once it was closed, if a test closes it.
+    again: Option<Again>,
     max_file_bytes: usize,
 }
 
@@ -342,7 +348,7 @@ fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> Config {
             format: Arc::new(ParquetFormat::new(vec![schema.clone()], Compression::None.into())),
             partitioner,
         },
-        reopen: None,
+        again: None,
         max_file_bytes: 64 * 1024 * 1024,
     }
 }
@@ -360,37 +366,47 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
     let store = Arc::new(Unsteady::default());
     let runtime = smeltr::io::objects::runtime().unwrap();
     let record: Record = Arc::default();
-    let committer = Box::new(Recording {
-        answers: answers.iter().copied().collect(),
-        record: record.clone(),
-    });
+    let answers = Arc::new(Mutex::new(answers.iter().copied().collect()));
     let Config {
         files,
         others,
         sort_order,
         layout,
-        reopen,
+        again,
         max_file_bytes,
     } = config;
-    let default = Target::new(layout, reopen, store.clone(), committer, max_file_bytes);
-    let writes = match others {
-        None => Writes::One(default),
-        // The default table, `main`, opens once: it stays open.
-        Some(others) => {
-            let main = Mutex::new(Some(default));
-            Writes::Tables(Tables {
-                sort_order,
-                default: "main".into(),
-                records: (0..)
-                    .zip(ROUTE_RECORDS)
-                    .map(|(r, t)| (RecordOf::Route(r), t.into()))
-                    .collect(),
-                open: Box::new(move |name, record, listed, comment| match name {
-                    "main" => Ok(main.lock().take().expect("main opens once")),
-                    _ => others(name, record, listed, comment),
-                }),
-            })
+    let default = {
+        let (store, record) = (store.clone(), record.clone());
+        move |layout| {
+            let committer = Box::new(Recording {
+                answers: answers.clone(),
+                record: record.clone(),
+            });
+            Target::new(layout, store.clone(), committer, max_file_bytes)
         }
+    };
+    let writes = if others.is_none() && again.is_none() {
+        Writes::One(default(layout))
+    } else {
+        let first = Mutex::new(Some(layout));
+        Writes::Tables(Tables {
+            sort_order,
+            default: "main".into(),
+            records: (0..)
+                .zip(ROUTE_RECORDS)
+                .map(|(r, t)| (RecordOf::Route(r), t.into()))
+                .collect(),
+            open: Box::new(move |name, record, listed, comment| {
+                if name != "main" {
+                    return others.as_ref().expect("rows name no other table")(name, record, listed, comment);
+                }
+                let first = first.lock().take();
+                Ok(default(match first {
+                    Some(layout) => layout,
+                    None => again.as_ref().expect("main opens once")()?,
+                }))
+            }),
+        })
     };
     let account = MemoryBank::new(share).open(share);
     let d = FileDestination::new("table", "d", files, writes, runtime.clone(), account.clone());
@@ -911,11 +927,11 @@ fn a_commit_transient_past_stall_after_fails_the_destination_and_leaves_no_finis
 }
 
 #[test]
-fn files_unfit_for_the_table_fail_the_destination_at_once_and_the_rows_again_are_written_as_reopening_gives() {
+fn files_unfit_for_the_table_fail_the_destination_at_once_and_the_rows_open_it_again() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     let format = c.layout.format.clone();
-    c.reopen = Some(Box::new(move || {
+    c.again = Some(Box::new(move || {
         let partitioner: Arc<dyn Partitioner> = Arc::new(ByFirstChar);
         Ok(Layout {
             format: format.clone(),
@@ -944,11 +960,11 @@ fn files_unfit_for_the_table_fail_the_destination_at_once_and_the_rows_again_are
 }
 
 #[test]
-fn a_batch_the_table_no_longer_fits_is_refused_nothing_and_sent_again_in_the_layout_reading_it_again_gives() {
+fn a_batch_the_table_no_longer_fits_is_refused_nothing_and_sent_again_in_the_layout_opening_it_again_gives() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.layout.format = Arc::new(UnfitLines);
-    c.reopen = Some(Box::new(|| {
+    c.again = Some(Box::new(|| {
         Ok(Layout {
             format: Arc::new(Lines),
             partitioner: Arc::new(Unpartitioned),
@@ -972,14 +988,13 @@ fn a_batch_the_table_no_longer_fits_is_refused_nothing_and_sent_again_in_the_lay
 }
 
 #[test]
-fn after_a_failed_read_of_the_table_each_batch_fails_without_a_file_until_a_read_succeeds() {
+fn a_closed_table_that_cannot_be_read_holds_its_rows_until_it_can() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    let reads = Arc::new(AtomicUsize::new(0));
-    let counted = reads.clone();
+    let opens = AtomicUsize::new(0);
     let format = c.layout.format.clone();
-    c.reopen = Some(Box::new(move || match counted.fetch_add(1, Ordering::Relaxed) {
-        0 | 1 => Err("the table cannot be read".to_string()),
+    c.again = Some(Box::new(move || match opens.fetch_add(1, Ordering::Relaxed) {
+        0 => Err(IoError::transient("the table cannot be read")),
         _ => Ok(Layout {
             format: format.clone(),
             partitioner: Arc::new(Unpartitioned),
@@ -991,19 +1006,14 @@ fn after_a_failed_read_of_the_table_each_batch_fails_without_a_file_until_a_read
     t.error_within(DEADLINE)
         .expect("the unfit commit fails the destination");
 
-    assert!(t.deliver(2, &rows).is_empty());
-    let error = t
-        .error_within(DEADLINE)
-        .expect("the second failed read fails the batch");
-    assert!(error.message.contains("could not be read again"), "{}", error.message);
+    let error = t.d.prepare(&rows).unwrap_err();
+    assert!(!error.is_rejection(), "{}", error.message);
+    assert!(error.message.contains("cannot be read"), "{}", error.message);
+    assert!(matches!(t.d.send(2, &rows), Err(Unsent::Waits)));
     assert_eq!(t.objects(), Vec::<String>::new(), "no file is written meanwhile");
-    assert_eq!(reads.load(Ordering::Relaxed), 2);
 
-    assert!(t.deliver(3, &rows).is_empty());
-    t.error_within(DEADLINE)
-        .expect("a batch prepared before the read is sent again");
-    assert!(t.deliver(4, &rows).is_empty());
-    assert_eq!(t.completed(1), [4]);
+    assert!(t.deliver(2, &rows).is_empty());
+    assert_eq!(t.completed(1), [2]);
     assert_eq!(t.commits().len(), 2);
 }
 
@@ -1012,10 +1022,10 @@ fn a_batch_handed_over_after_one_its_generation_failed_on_is_not_written() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.layout.format = Arc::new(Lines);
-    let reads = Arc::new(AtomicUsize::new(0));
-    let counted = reads.clone();
-    // Read again, the table takes no row the first time, and every row the second.
-    c.reopen = Some(Box::new(move || {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let counted = opens.clone();
+    // Opened again, the table takes no row the first time, and every row the second.
+    c.again = Some(Box::new(move || {
         let format: Arc<dyn FileFormat> = match counted.fetch_add(1, Ordering::Relaxed) {
             0 => Arc::new(UnfitLines),
             _ => Arc::new(Lines),
@@ -1032,8 +1042,9 @@ fn a_batch_handed_over_after_one_its_generation_failed_on_is_not_written() {
         .expect("the unfit commit fails the destination");
 
     assert!(t.deliver(2, &rows).is_empty());
-    crate::harness::wait_for("the table to be read again", DEADLINE, || {
-        (reads.load(Ordering::Relaxed) == 2).then_some(())
+    crate::harness::wait_for("batch 2 to close the table", DEADLINE, || {
+        t.d.prepare(&rows).unwrap();
+        (opens.load(Ordering::Relaxed) == 2).then_some(())
     })
     .unwrap();
     assert!(t.deliver(3, &rows).is_empty());
@@ -1044,13 +1055,13 @@ fn a_batch_handed_over_after_one_its_generation_failed_on_is_not_written() {
 }
 
 #[test]
-fn rows_an_encoder_still_holds_when_the_table_is_read_again_open_no_file_in_its_new_layout() {
+fn rows_an_encoder_still_holds_when_the_table_is_closed_open_no_file_in_its_new_layout() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
     c.layout.format = Arc::new(SlowUnlessUnfit);
     let opened = Arc::new(AtomicBool::new(false));
     let watched = opened.clone();
-    c.reopen = Some(Box::new(move || {
+    c.again = Some(Box::new(move || {
         Ok(Layout {
             format: Arc::new(Watched(watched.clone())),
             partitioner: Arc::new(ByFirstChar),
@@ -1085,7 +1096,7 @@ impl Partitioner for Gated {
 }
 
 #[test]
-fn rows_admitted_before_the_table_is_reopened_are_not_written_in_its_new_layout() {
+fn rows_admitted_before_the_table_is_closed_are_not_written_in_its_new_layout() {
     let schema = raw_schema();
     let (go, open) = std::sync::mpsc::channel();
     let gated = Arc::new(Gated {
@@ -1094,7 +1105,7 @@ fn rows_admitted_before_the_table_is_reopened_are_not_written_in_its_new_layout(
     });
     let mut c = config(&schema, gated.clone());
     let format = c.layout.format.clone();
-    c.reopen = Some(Box::new(move || {
+    c.again = Some(Box::new(move || {
         let partitioner: Arc<dyn Partitioner> = Arc::new(ByFirstChar);
         Ok(Layout {
             format: format.clone(),
@@ -1102,11 +1113,16 @@ fn rows_admitted_before_the_table_is_reopened_are_not_written_in_its_new_layout(
         })
     }));
     let t = table(c, &[Answer::Unfit, Answer::Ok]);
-    assert!(t.d.send(1, &partitioned_rows(&schema, &["apple"])).unwrap().is_empty());
+    let send = |batch, text| {
+        let rows = partitioned_rows(&schema, &[text]);
+        t.d.prepare(&rows).unwrap();
+        t.d.send(batch, &rows).unwrap()
+    };
+    assert!(send(1, "apple").is_empty());
     gated.armed.store(true, Ordering::Relaxed);
 
     std::thread::scope(|scope| {
-        // Admitted in the old layout, and handed over only after the failure that reopened the table was polled.
+        // Admitted in the old layout, and handed over only after the failure that closed the table was polled.
         let late = scope.spawn(|| t.d.send(2, &partitioned_rows(&schema, &["avocado"])));
         crate::harness::wait_for("the unfit commit to fail the destination", DEADLINE, || {
             t.d.poll_completions().err()
@@ -1121,12 +1137,8 @@ fn rows_admitted_before_the_table_is_reopened_are_not_written_in_its_new_layout(
         t.d.poll_completions().err()
     })
     .unwrap();
-    assert!(error.message.contains("read again"), "{}", error.message);
-    assert!(
-        t.d.send(3, &partitioned_rows(&schema, &["avocado"]))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(error.message.contains("the table was closed"), "{}", error.message);
+    assert!(send(3, "avocado").is_empty());
     crate::harness::wait_for("the batch sent again to commit", DEADLINE, || {
         (t.commits().len() == 2).then_some(())
     })
@@ -1951,13 +1963,13 @@ fn many_of(
             partitioner: Arc::new(Unpartitioned),
         };
         let committer = Box::new(Recording {
-            answers: answers.into(),
+            answers: Arc::new(Mutex::new(answers.into())),
             record,
         });
         let store = Arc::new(InMemory::new());
         asked.stores.lock().insert(name.to_string(), store.clone());
         Ok(
-            Target::new(layout, None, store, committer, 64 * 1024 * 1024).asking(Box::new({
+            Target::new(layout, store, committer, 64 * 1024 * 1024).asking(Box::new({
                 let (added, name) = (asked.listed.clone(), name.to_string());
                 move |listed, format| {
                     added.lock().push((name.clone(), listed.clone()));

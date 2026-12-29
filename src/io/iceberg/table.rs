@@ -57,7 +57,7 @@ use crate::core::column::DataType;
 use crate::io::compact::longest_name;
 use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, ParquetFormat, Partition, Refused,
-    Reopen, Retry, Tables, Target, Writes, wait_each,
+    Retry, Tables, Target, Writes, wait_each,
 };
 use crate::io::gzip::{Inflating, Wrap};
 use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
@@ -231,13 +231,6 @@ fn assemble(
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
     let settings = WriteSettings::of(&committer.fit.metadata.properties, config);
     let committer = Arc::new(Mutex::new(committer));
-    let reopen: Reopen = Box::new({
-        let (table, record, config) = (committer.clone(), record.clone(), config.clone());
-        move || {
-            table.lock().reopen()?;
-            layout(&table, &record, &config)
-        }
-    });
     let layout = layout(&committer, record, config).map_err(refused)?;
     let ask: Ask = Box::new({
         let (table, config) = (committer.clone(), config.clone());
@@ -249,7 +242,7 @@ fn assemble(
         }
     });
     let files = Box::new(committer.clone());
-    let target = Target::new(layout, Some(reopen), store, files, settings.file_bytes).asking(ask);
+    let target = Target::new(layout, store, files, settings.file_bytes).asking(ask);
     Ok((target, committer))
 }
 
@@ -644,6 +637,8 @@ pub(super) fn column_id(fields: &[NestedField], path: &[String]) -> Option<i32> 
 }
 
 const RESPECIFIED: &str = "another writer changed the table's partition spec";
+const DROPPED: &str = "the table was dropped";
+const REPLACED: &str = "the table was replaced by another table with the same name; the destination is restarting";
 
 /// Adds the record's new columns to the table, and gives its `unknown` columns the record's types, so every file is
 /// written with ids that the table has. Returns what `build` makes of the table and its schema for the record. Before
@@ -1192,8 +1187,8 @@ impl IcebergCommitter {
 
     /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table has a
     /// column for each key. Err with `Refused::Row` when the table cannot take a key's column, or its catalog refuses to
-    /// add it. Err with `Refused::Unfit` when the table cannot be read, is gone, replaced, or no longer fits (`fits`),
-    /// when its catalog cannot be reached, or when another writer changed its partition spec.
+    /// add it. Err with `Refused::Unfit` when the table is gone, replaced, or no longer fits (`fits`), or when another
+    /// writer changed its partition spec. Err with `Refused::Waits` when the table cannot be read or changed yet.
     fn widen(
         &mut self,
         config: &IcebergDestinationConfig,
@@ -1201,7 +1196,10 @@ impl IcebergCommitter {
         widened: &DataType,
     ) -> Result<parquet::Schema, Refused> {
         let schema = parquet::Schema::route(record)?.with_keys(widened)?;
-        let loaded = self.load().map_err(|e| Refused::Unfit(e.to_string()))?;
+        let loaded = self.load().map_err(|e| match e {
+            CommitError::Unfit(why) => Refused::Unfit(why),
+            e => Refused::Waits(e.to_string()),
+        })?;
         if loaded.metadata.default_spec_id != self.fit.spec.spec_id {
             return Err(Refused::Unfit(RESPECIFIED.into()));
         }
@@ -1211,6 +1209,10 @@ impl IcebergCommitter {
             Ok((loaded, table))
         };
         let (loaded, table) = evolve(&mut self.catalog, &self.subject, config, widened, loaded, build)?;
+        // The files open now have the ids of the table this one replaced.
+        if loaded.metadata.table_uuid != fit.metadata.table_uuid {
+            return Err(Refused::Unfit(REPLACED.into()));
+        }
         fit.metadata = loaded.metadata;
         fit.metadata_location = loaded.metadata_location;
         fit.metrics = Metrics::of(&fit.metadata.properties, &table, &self.config.table.name);
@@ -1361,11 +1363,11 @@ impl IcebergCommitter {
     /// Commits `added`, whose data files are `files`, on the table's newest snapshot, unless an earlier try did.
     fn commit_added(&mut self, added: &Added, files: &[DataFile]) -> Result<(), CommitError> {
         // Judged before the table is read again: a table holds files of its earlier specs, so files of a spec that was
-        // just replaced still commit. Rows written after the table is reopened go by its current default spec.
+        // just replaced still commit. Rows written after the table is opened again go by its current default spec.
         let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
         // Other writers may have committed since the table was last read, and a commit lands only on its newest
         // snapshot.
-        self.reload().map_err(|e| CommitError::Transient(e.to_string()))?;
+        self.reload()?;
         if self.landed(added) {
             tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.config.table.name, "a commit whose answer was lost had landed");
             return Ok(());
@@ -1403,35 +1405,26 @@ impl IcebergCommitter {
         (self.fit.metadata.snapshots.iter()).any(|s| s.snapshot_id == added.snapshot_id)
     }
 
-    /// Returns the table as it is now. Err when the table is gone, replaced, or no longer fits (`fits`). No commit gets
-    /// past any of these.
-    fn load(&mut self) -> Result<Loaded, IoError> {
-        let loaded = load(&mut self.catalog, &self.config.table)?;
+    /// Returns the table as it is now. Err with `CommitError::Unfit` when the table is gone, replaced, or no longer
+    /// fits (`fits`). No commit gets past any of these. A refusal to read the table may pass, as while its catalog
+    /// is starting.
+    fn load(&mut self) -> Result<Loaded, CommitError> {
+        let table = &self.config.table;
+        let loaded = (self.catalog.load_table(&table.namespace, &table.name))
+            .map_err(|e| CommitError::Transient(e.to_string()))?
+            .ok_or_else(|| CommitError::Unfit(DROPPED.into()))?;
         if loaded.metadata.table_uuid != self.fit.metadata.table_uuid {
-            return Err(IoError::rejected(
-                "the table was replaced by another table with the same name; the destination is restarting",
-            ));
+            return Err(CommitError::Unfit(REPLACED.into()));
         }
-        fits(&loaded.metadata, &self.config).map_err(IoError::rejected)?;
+        fits(&loaded.metadata, &self.config).map_err(CommitError::Unfit)?;
         Ok(loaded)
     }
 
     /// Reads the table again (`load`).
-    fn reload(&mut self) -> Result<(), IoError> {
+    fn reload(&mut self) -> Result<(), CommitError> {
         let loaded = self.load()?;
         self.fit.metadata = loaded.metadata;
         self.fit.metadata_location = loaded.metadata_location;
-        Ok(())
-    }
-
-    /// Reads the table as it is now, and partitions and sorts the files written from now on by its default spec and sort
-    /// order, with its metrics settings.
-    fn reopen(&mut self) -> Result<(), String> {
-        self.reload()?;
-        let fit = &mut self.fit;
-        fit.spec = default_spec(&fit.metadata, &fit.schema)?;
-        fit.metrics = Metrics::of(&fit.metadata.properties, &fit.schema, &self.config.table.name);
-        self.take_order();
         Ok(())
     }
 }
@@ -2056,7 +2049,7 @@ impl Fit {
 
 /// `table`, as its catalog has it now. Err when it is gone.
 pub(super) fn load(catalog: &mut Catalog, table: &IcebergTable) -> Result<Loaded, IoError> {
-    (catalog.load_table(&table.namespace, &table.name))?.ok_or_else(|| IoError::rejected("the table was dropped"))
+    (catalog.load_table(&table.namespace, &table.name))?.ok_or_else(|| IoError::rejected(DROPPED))
 }
 
 /// How old a file nothing reaches must be before orphan-file removal deletes it: Iceberg's default, as a younger one
@@ -2133,7 +2126,12 @@ mod tests {
         Moved,
         /// The answer is a 409: the table was dropped first.
         Gone,
+        /// The answer is a 409: the table was dropped first, and created again under its name.
+        Replaced,
     }
+
+    /// The uuid of a table created in place of the first.
+    const OTHER_UUID: &str = "00000000-0000-4000-8000-000000000002";
 
     #[derive(Default)]
     pub(super) struct Fake {
@@ -2349,6 +2347,10 @@ mod tests {
                         return (429, json!({}));
                     }
                     Some(Fault::Refused) => return (409, json!({"error": {"message": "another commit came first"}})),
+                    Some(Fault::Replaced) => {
+                        fake.table.as_mut().unwrap().table_uuid = OTHER_UUID.into();
+                        return (409, json!({"error": {"message": "another commit came first"}}));
+                    }
                     Some(Fault::Gone) => {
                         fake.table = None;
                         return (409, json!({"error": {"message": "another commit came first"}}));
@@ -2687,6 +2689,18 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    impl IcebergCommitter {
+        /// Opens the table again for files of the same schema.
+        pub(super) fn reopen(&mut self) -> Result<(), String> {
+            let loaded = load(&mut self.catalog, &self.config.table)?;
+            fits(&loaded.metadata, &self.config)?;
+            let (catalog, d) = (self.catalog.another(), destination(&self.config));
+            let (schema, objects) = (self.fit.schema.clone(), self.fit.objects.clone());
+            *self = IcebergCommitter::new(catalog, &d, &self.config.clone(), loaded, schema, objects)?;
+            Ok(())
+        }
     }
 
     fn file(committer: &IcebergCommitter, values: &[(&str, &str)], rows: u64) -> DataFile {
@@ -3756,22 +3770,125 @@ mod tests {
         committer.catalog = Catalog::new(url, None, Auth::None, agent, Duration::from_secs(1));
         fake.lock().faults = vec![Fault::Dropped; 10_000];
         let refused = committer.widen(&config, &route, &widened).unwrap_err();
-        assert!(matches!(&refused, Refused::Unfit(_)), "{refused:?}");
+        assert!(matches!(&refused, Refused::Waits(_)), "{refused:?}");
         fake.lock().faults.clear();
         let table = fake.lock().table.clone();
         fake.lock().faults.push(Fault::Gone);
-        for dropped in ["while its column is added", "before that"] {
-            let refused = committer.widen(&config, &route, &widened).unwrap_err();
-            assert!(
-                matches!(&refused, Refused::Unfit(why) if why.contains("the table was dropped")),
-                "{dropped}: {refused:?}"
-            );
-        }
+        let refused = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(
+            matches!(&refused, Refused::Waits(why) if why.contains(DROPPED)),
+            "dropped while its column is added, the row waits, and the next try finds it gone: {refused:?}"
+        );
+        let refused = committer.widen(&config, &route, &widened).unwrap_err();
+        assert_eq!(refused, Refused::Unfit(DROPPED.into()));
 
         fake.lock().table = table;
         fake.lock().faults.push(Fault::Down);
         committer.widen(&config, &route, &widened).unwrap();
         assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 2);
+    }
+
+    /// Files open for the table replaced have its field ids, which name other columns of the new table.
+    #[test]
+    fn a_committer_does_not_take_on_a_table_that_replaced_its_own_while_a_column_is_added() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&url, &[])
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        fake.lock().faults.push(Fault::Replaced);
+        for replaced in ["while its column is added", "before that"] {
+            let refused = committer.widen(&config, &route, &widened).unwrap_err();
+            assert!(
+                matches!(&refused, Refused::Unfit(why) if why == REPLACED),
+                "{replaced}: {refused:?}"
+            );
+        }
+        let refused = committer.commit(&[file(&committer, &[], 1)]).unwrap_err();
+        assert!(
+            matches!(&refused, CommitError::Unfit(why) if why == REPLACED),
+            "{refused:?}"
+        );
+        assert!(fake.lock().table.as_ref().unwrap().snapshots.is_empty());
+    }
+
+    /// The new table has the record's column under another id. The destination opens it without a restart, and writes
+    /// each row once.
+    #[test]
+    fn a_table_dropped_or_replaced_while_a_destination_writes_to_it_is_opened_again() {
+        use crate::io::{OwnedRecord, RecordOf};
+        let record = st(&[("a", DataType::Str)]);
+        for replaced in [true, false] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let config = config(&url, &[]);
+            let (store, opened) = (Arc::new(InMemory::new()), Arc::new(Mutex::new(0)));
+            let open = {
+                let (url, config, record) = (url.clone(), config.clone(), record.clone());
+                let (store, opened) = (store.clone(), opened.clone());
+                move |_: &str, _: &WrittenRecord, _: &ListedColumns, _: Option<String>| {
+                    *opened.lock() += 1;
+                    let committer = committer(&url, &config, &record, &store);
+                    Ok(assemble(&config, &record, committer, store.clone())?.0)
+                }
+            };
+            let tables = Tables {
+                default: config.table.name.clone(),
+                records: Records::from([(RecordOf::Route(0), record.clone().into())]),
+                sort_order: Vec::new(),
+                open: Box::new(open),
+            };
+            let dest = FileDestination::new(
+                "iceberg",
+                "d",
+                FileConfig::new(&destination(&config), Duration::from_millis(100), 1),
+                Writes::Tables(tables),
+                objects::runtime().unwrap(),
+                crate::memory_bank::ample(),
+            );
+            let schema = parquet::Schema::route(&record).unwrap();
+            let text = Arc::new(arrow_array::StringArray::from(vec!["x"]));
+            let batch = arrow_array::RecordBatch::try_new(schema.arrow().clone(), vec![text]).unwrap();
+            let chunk = Arc::new(parquet::Chunk::new(batch, None, Vec::new()));
+            let row = [OwnedRecord {
+                record_of: Some(RecordOf::Route(0)),
+                columns: Some(parquet::Columns { chunk, row: 0 }),
+                ..Default::default()
+            }];
+            crate::fake::hand_over(&dest, 1, &row).unwrap();
+            crate::fake::answered(&dest, 1).unwrap();
+
+            fake.lock().table = None;
+            if replaced {
+                let record = st(&[("first", DataType::Str), ("a", DataType::Str)]);
+                super::tests::open(&mut client(&url), "d", &config, &record).unwrap();
+                fake.lock().table.as_mut().unwrap().table_uuid = OTHER_UUID.into();
+            }
+            // The commit finds the table gone, so the batch is handed over again, as the egress thread does.
+            crate::fake::hand_over(&dest, 2, &row).unwrap();
+            let why = crate::fake::answered(&dest, 1).unwrap_err();
+            assert!(why.message.contains(if replaced { REPLACED } else { DROPPED }), "{why}");
+            crate::fake::hand_over(&dest, 3, &row).unwrap();
+            crate::fake::answered(&dest, 1).unwrap();
+            assert_eq!(*opened.lock(), 2);
+
+            let table = committer(&url, &config, &record, &store);
+            let files = live_files(&table);
+            assert_eq!(files.iter().map(|f| f.record_count).sum::<i64>(), 1);
+            let a = table.fit.schema.fields.iter().find(|f| f.name == "a").unwrap().id;
+            assert_eq!(a, if replaced { 2 } else { 1 });
+            let bytes = (table.fit)
+                .get(&files[0].file_path, &mut table.fit.objects.memory.grant())
+                .unwrap();
+            let bytes = tokio_util::bytes::Bytes::from(bytes);
+            let written = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+            let column = written.parquet_schema().column(0);
+            assert_eq!(column.self_type().get_basic_info().id(), a);
+        }
     }
 
     #[test]
@@ -5467,9 +5584,9 @@ mod tests {
     }
 
     /// Files of the spec the destination opened with are refused as unfit once another writer gives the table a new
-    /// default spec, and the files written after the table is reopened go by the new one.
+    /// default spec, and the files written after the table is opened again go by the new one.
     #[test]
-    fn a_spec_another_writer_gives_the_table_is_written_by_once_it_is_reopened() {
+    fn a_spec_another_writer_gives_the_table_is_written_by_once_it_is_opened_again() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let store = Arc::new(InMemory::new());
