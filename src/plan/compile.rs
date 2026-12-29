@@ -504,6 +504,9 @@ struct Compiler<'p> {
     folding: Vec<Folding>,
     /// What `type_at` asks: the type of an expression where a step begins.
     probe: Option<std::rc::Rc<Probe>>,
+    /// Each version a block writes that has, on the rows the block does not take, the version it replaced: the block's
+    /// mask and that version.
+    kept: HashMap<SlotId, (SlotId, SlotId)>,
     /// What the Parser step being compiled gives its parse. Empty where code calls one.
     parser: ParserStep<'p>,
     /// Each name a write of a `ColumnList` lists, with the step that writes it.
@@ -621,6 +624,7 @@ impl<'p> Compiler<'p> {
             exits: Vec::new(),
             stops: Vec::new(),
             probe,
+            kept: HashMap::new(),
             parser: ParserStep::default(),
         }
     }
@@ -1588,6 +1592,12 @@ impl Compiler<'_> {
             let Some(((theirs, ty, free), ours)) = self.versions_at(&place, &mut tree) else {
                 continue;
             };
+            if let (IrKind::Field(theirs), IrKind::Field(ours), false) = (&theirs.kind, &ours.kind, free)
+                && self.keeps(*theirs, *ours, rows)
+            {
+                self.syms.put_place(&place, *theirs);
+                continue;
+            }
             let null = [&theirs, &ours].iter().all(|ir| self.is_null_ir(ir));
             let rows = Ir::new(DataType::Bool, Span::default(), IrKind::Field(rows));
             let Some(ir) = self.blended(blend(Some(rows), theirs, ours)) else {
@@ -1598,6 +1608,13 @@ impl Compiler<'_> {
                 self.syms.note_null(slot);
             }
         }
+    }
+
+    /// Whether `version`, a path's, is already `before` on the rows of every other path: each write that led from one to
+    /// the other keeps what it replaced there, and is the path's own, made after `rows`, the path's mask.
+    fn keeps(&self, version: SlotId, before: SlotId, rows: SlotId) -> bool {
+        let made = std::iter::successors(Some(version), |s| self.kept.get(s).map(|&(_, before)| before));
+        (made.take_while(|&s| s > rows)).any(|s| self.kept.get(&s).is_some_and(|&(_, replaced)| replaced == before))
     }
 
     /// The versions of `place` in `tree` and in the name tree, where they differ, with the type they meet as and whether
@@ -2722,12 +2739,23 @@ impl Compiler<'_> {
             r => self.resolved_ir(r),
         };
         let null = self.is_null_ir(&ir);
+        // The version a write in a block replaces, which the write keeps on the rows of every other path. A second
+        // write in the block keeps the one before the block.
+        let before = (held.filter(|&s| matches!(place, Place::Leaf(_)) && *self.syms.type_of(s) == ir.ty)).map(|s| {
+            self.kept
+                .get(&s)
+                .filter(|(rows, _)| Some(*rows) == guard)
+                .map_or(s, |&(_, before)| before)
+        });
         // What runs, runs only on the rows of its path, so no other row takes an exception from it.
         let ir = match guard {
-            Some(rows) if !matches!(ir.kind, IrKind::Literal(_) | IrKind::Field(_)) => {
+            Some(rows) if before.is_some() || !matches!(ir.kind, IrKind::Literal(_) | IrKind::Field(_)) => {
                 let rows = Ir::new(DataType::Bool, ir.span, IrKind::Field(rows));
-                let none = Ir::new(DataType::Null, ir.span, IrKind::Literal(Value::Null));
-                let Some(ir) = self.blended(blend(Some(rows), ir, none)) else {
+                let other = match before {
+                    Some(s) => Ir::new(ir.ty.clone(), ir.span, IrKind::Field(s)),
+                    None => Ir::new(DataType::Null, ir.span, IrKind::Literal(Value::Null)),
+                };
+                let Some(ir) = self.blended(blend(Some(rows), ir, other)) else {
                     return;
                 };
                 ir
@@ -2741,6 +2769,9 @@ impl Compiler<'_> {
         let out = self.syms.bind_place(place, ty.clone(), Origin::Function(id));
         if null {
             self.syms.note_null(out);
+        }
+        if let (Some(rows), Some(before)) = (guard, before) {
+            self.kept.insert(out, (rows, before));
         }
         self.emit(Op::Eval { ir }, out, ty, id);
     }

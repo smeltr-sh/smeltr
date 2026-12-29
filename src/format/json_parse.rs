@@ -40,10 +40,6 @@ impl<'d> Sink<'d> for RowSink<'_, 'd> {
         self.spread.whole_scalar(tag, self.pool);
     }
 
-    fn nothing(&mut self) {
-        self.spread.nothing(self.pool);
-    }
-
     fn repeated(&mut self, path: &[Cow<'d, str>]) {
         self.spread.repeated(path);
     }

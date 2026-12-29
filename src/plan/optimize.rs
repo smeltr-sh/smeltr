@@ -15,7 +15,6 @@ use crate::plan::tree::{self, Node, Object};
 
 pub(super) fn optimize(plan: &mut Plan) {
     parse_into_columns(plan);
-    write_where_paths_meet(plan);
 }
 
 /// How many times each slot is read, the record's own reads included.
@@ -288,97 +287,6 @@ fn read_on_every_row<'i>(ir: &'i mut Ir, guard: Option<SlotId>, object: SlotId, 
         {
             find(then)
         }
-        _ => None,
-    }
-}
-
-/// Makes a value a path computes, `x1 = path ? e : null`, and the version it meets, `x2 = path ? x1 : x0`, one write,
-/// `x2 = path ? e : x0`, where nothing else reads `x1` and no row leaves the path between the two.
-fn write_where_paths_meet(plan: &mut Plan) {
-    let reads = read_counts(plan);
-    write_once(&mut plan.instrs, &reads, &mut plan.provenance, false);
-}
-
-/// `write_where_paths_meet` for `instrs` and the loops in them: `reads` is how many times each slot is read, `in_try`
-/// whether a `try` is open around them.
-fn write_once(
-    instrs: &mut Vec<Instr>,
-    reads: &HashMap<SlotId, usize>,
-    provenance: &mut Slots<SlotOrigin>,
-    in_try: bool,
-) {
-    // Where each slot is written, and the first instruction since which no row has left a region.
-    let (mut written, mut settled) = (HashMap::<SlotId, usize>::new(), 0);
-    // Whether each region open here is a `try`, after which an exception may take a row out of any of them.
-    let mut tries = vec![in_try];
-    let mut merged = Vec::new();
-    for at in 0..instrs.len() {
-        let in_try = tries.contains(&true);
-        match &mut instrs[at].op {
-            Op::Begin { region, .. } => tries.push(matches!(region, Region::Try { .. })),
-            Op::End { .. } => drop(tries.pop()),
-            Op::Eval { .. } => {}
-            Op::Call { outputs, .. } => written.extend(outputs.iter().map(|o| (o.slot, at))),
-            op => {
-                settled = at + 1;
-                if let Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) = op {
-                    write_once(body, reads, provenance, in_try);
-                }
-            }
-        }
-        if tries.contains(&true) {
-            settled = at + 1;
-        }
-        let instr = &instrs[at];
-        if let Some((path, value, before)) = met(instr)
-            && reads.get(&value) == Some(&1)
-            && let Some(&from) = written.get(&value)
-            && from >= settled
-            && is_written_before(before, from, &written)
-            && instrs[from].guard.is_none()
-            && let Op::Eval { ir } = &instrs[from].op
-            && ir.ty == instr.out_ty
-            && let IrKind::Ternary { cond, else_, .. } = &ir.kind
-            && matches!(cond.kind, IrKind::Field(rows) if rows == path)
-            && matches!(else_.kind, IrKind::Literal(Value::Null))
-        {
-            let (out, before) = (instr.out, before.clone());
-            let write = &mut instrs[from];
-            write.out = out;
-            if let Op::Eval { ir } = &mut write.op
-                && let IrKind::Ternary { else_, .. } = &mut ir.kind
-            {
-                **else_ = before;
-            }
-            provenance[out] = provenance[value].clone();
-            written.insert(out, from);
-            merged.push(at);
-            continue;
-        }
-        written.insert(instr.out, at);
-    }
-    let mut at = 0..;
-    let mut merged = merged.into_iter().peekable();
-    instrs.retain(|_| merged.next_if_eq(&at.next().expect("unbounded")).is_none());
-}
-
-/// Whether the instruction at `from` can read `ir`, a literal or a slot. A slot in no `written` was there before.
-fn is_written_before(ir: &Ir, from: usize, written: &HashMap<SlotId, usize>) -> bool {
-    match ir.kind {
-        IrKind::Literal(_) => true,
-        IrKind::Field(slot) => written.get(&slot).is_none_or(|&at| at < from),
-        _ => false,
-    }
-}
-
-/// The path, the version it brings and the other one, where `instr` is where the two meet: `path ? value : before`.
-fn met(instr: &Instr) -> Option<(SlotId, SlotId, &Ir)> {
-    let Op::Eval { ir } = &instr.op else { return None };
-    let IrKind::Ternary { cond, then, else_ } = &ir.kind else {
-        return None;
-    };
-    match (&cond.kind, &then.kind) {
-        (IrKind::Field(path), IrKind::Field(value)) if instr.guard.is_none() => Some((*path, *value, else_)),
         _ => None,
     }
 }

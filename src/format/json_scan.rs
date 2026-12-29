@@ -39,10 +39,6 @@ pub trait Sink<'d> {
     fn scalar(&mut self, tag: &Tag<'_>) {
         self.leaf().scalar(tag);
     }
-    /// The `Step::Whole` value just written had nothing in it.
-    fn nothing(&mut self) {
-        self.leaf().null();
-    }
     /// The buffer a `Step::Copy` value is encoded into, its key's depth, and whether a key under it splits at its dots.
     fn copy(&mut self) -> (&mut Vec<u8>, usize, bool);
     /// The copied value is complete.
@@ -239,7 +235,7 @@ fn scan_object<'d>(
                 let start = s.i;
                 let (out, level, split) = sink.copy();
                 let mut copy = Copier::new(&mut scratch.keys, split);
-                let kept = copy.value(s, &mut Bytes::new(out), depth + 1, At::Key(level), None);
+                let kept = copy.value(s, &mut Bytes::new(out), depth + 1, Some(level), None);
                 let repeats = copy.repeats;
                 match kept {
                     Ok(kept) => {
@@ -261,16 +257,10 @@ fn scan_object<'d>(
                 // A container taken whole is written straight to its leaf; a skipped one, nowhere.
                 let mut copy = Copier::new(&mut scratch.keys, false);
                 if step == Step::Whole {
-                    let kept = copy
-                        .value(s, &mut sink.leaf(), depth + 1, At::Leaf, None)
-                        .map_err(|_| ())?;
-                    if !kept {
-                        sink.nothing();
-                    }
+                    copy.value(s, &mut sink.leaf(), depth + 1, None, None).map_err(|_| ())?;
                     copy.repeats.iter().for_each(|path| sink.repeated(path));
                 } else {
-                    copy.value(s, &mut Slot::Skip, depth + 1, At::Leaf, None)
-                        .map_err(|_| ())?;
+                    copy.value(s, &mut Slot::Skip, depth + 1, None, None).map_err(|_| ())?;
                 }
             }
             sink.leave();
@@ -299,17 +289,6 @@ enum Fail {
     Enter,
 }
 
-/// Where a copied value is.
-#[derive(Clone, Copy, PartialEq)]
-enum At {
-    /// Among the unclaimed fields, where an object has its keys this many keys deep.
-    Key(usize),
-    /// In a declared leaf, which takes it whole.
-    Leaf,
-    /// In an array, or read alone: an object with no keys is a value there.
-    Place,
-}
-
 /// The keys from the copied value down to the object being copied, innermost first.
 struct Up<'p, 'd> {
     key: &'p Cow<'d, str>,
@@ -334,7 +313,8 @@ impl<'c, 'd> Copier<'c, 'd> {
         }
     }
 
-    /// Write the value `s` is at to `out`. Under `self.split` a key of an unclaimed value splits at its dots, which only a
+    /// Write the value `s` is at to `out`. `level` is how many keys deep an object it holds has its keys, `None` inside
+    /// an array or a value taken whole; under `self.split` a key outside an array splits at its dots, which only a
     /// walk key by key does. `Ok(false)` where there is nothing to keep: no value, or an object under a key holding nothing,
     /// which the caller takes back. An array keeps an empty object and a null element, which hold their places.
     // Inlined into its callers: the walk's inner loop, measured about 3% faster on copied containers.
@@ -344,11 +324,11 @@ impl<'c, 'd> Copier<'c, 'd> {
         s: &mut Scanner<'d>,
         out: &mut O,
         depth: u32,
-        at: At,
+        level: Option<usize>,
         up: Option<&Up<'_, 'd>>,
     ) -> Result<bool, Fail> {
         match s.peek() {
-            Some(b'{') => self.object(s, out, depth, at, up),
+            Some(b'{') => self.object(s, out, depth, level, up),
             Some(b'[') => self.array(s, out, depth, up).map(|()| true),
             _ => match scan_scalar(s).map_err(|()| Fail::Bad)? {
                 Some(tag) => {
@@ -366,14 +346,14 @@ impl<'c, 'd> Copier<'c, 'd> {
         s: &mut Scanner<'d>,
         out: &mut O,
         depth: u32,
-        at: At,
+        level: Option<usize>,
         up: Option<&Up<'_, 'd>>,
     ) -> Result<bool, Fail> {
         if depth >= MAX_DEPTH {
             return Err(Fail::Bad);
         }
         // Past the nesting bound the rest of a name is one key, which only a walk key by key spells.
-        if matches!(at, At::Key(level) if level + 1 >= MAX_NESTING) {
+        if level.is_some_and(|l| l + 1 >= MAX_NESTING) {
             return Err(Fail::Enter);
         }
         s.bump(); // '{'
@@ -394,18 +374,14 @@ impl<'c, 'd> Copier<'c, 'd> {
                     return Err(Fail::Bad);
                 }
                 let key = scan_string(s).map_err(|()| Fail::Bad)?;
-                if self.split && matches!(at, At::Key(_)) && key.contains('.') {
+                if self.split && level.is_some() && key.contains('.') {
                     return Err(Fail::Enter);
                 }
                 s.skip_ws();
                 s.expect(b':').map_err(|()| Fail::Bad)?;
                 s.skip_ws();
                 let link = Up { key: &key, up };
-                let under = match at {
-                    At::Key(level) => At::Key(level + 1),
-                    _ => at,
-                };
-                let kept = self.value(s, &mut out.field(&key), depth + 1, under, Some(&link))?;
+                let kept = self.value(s, &mut out.field(&key), depth + 1, level.map(|l| l + 1), Some(&link))?;
                 check();
                 if kept {
                     if self.keys[d].find(&key).is_some() {
@@ -432,7 +408,7 @@ impl<'c, 'd> Copier<'c, 'd> {
         }
         let count = self.keys[d].len();
         out.end_object(count, repeats);
-        Ok(count > 0 || at == At::Place)
+        Ok(count > 0 || level.is_none())
     }
 
     /// Note a repeat of the key `at` names, by its path from the copied value.
@@ -468,7 +444,7 @@ impl<'c, 'd> Copier<'c, 'd> {
             loop {
                 s.skip_ws();
                 let mut element = out.element();
-                if !self.value(s, &mut element, depth + 1, At::Place, up)? {
+                if !self.value(s, &mut element, depth + 1, None, up)? {
                     element.null();
                 }
                 check();
@@ -841,8 +817,8 @@ impl<'d> Reader<'d> {
         (self.s.lost.non_finite, self.s.lost.replaced) = (false, false);
         let mut keys = Vec::new();
         let mut copy = Copier::new(&mut keys, false);
-        let kept = (copy.value(&mut self.s, &mut Bytes::new(&mut *out), self.depth, At::Place, None))
-            .map_err(|_| Malformed)?;
+        let kept =
+            (copy.value(&mut self.s, &mut Bytes::new(&mut *out), self.depth, None, None)).map_err(|_| Malformed)?;
         if self.s.lost.non_finite || self.s.lost.replaced {
             return Err(Malformed);
         }
