@@ -673,7 +673,8 @@ fn evolve<T>(
                     config.table.name
                 );
                 retry.again(error).map_err(|e| e.prefixed(&changing))?;
-                read = load(catalog, &config.table).map_err(CommitError::from);
+                // A refusal of this read is about the table, not about the record.
+                read = load(catalog, &config.table).map_err(|e| CommitError::Transient(e.to_string()));
                 continue;
             }
         };
@@ -2130,6 +2131,8 @@ mod tests {
         Ignored,
         /// The answer is a 409: another writer moved the table to Google Cloud Storage first.
         Moved,
+        /// The answer is a 409: the table was dropped first.
+        Gone,
     }
 
     #[derive(Default)]
@@ -2346,6 +2349,10 @@ mod tests {
                         return (429, json!({}));
                     }
                     Some(Fault::Refused) => return (409, json!({"error": {"message": "another commit came first"}})),
+                    Some(Fault::Gone) => {
+                        fake.table = None;
+                        return (409, json!({"error": {"message": "another commit came first"}}));
+                    }
                     Some(Fault::Moved) => {
                         fake.table.as_mut().unwrap().location = "gs://bucket/moved".into();
                         return (409, json!({"error": {"message": "another commit came first"}}));
@@ -3751,9 +3758,15 @@ mod tests {
         let refused = committer.widen(&config, &route, &widened).unwrap_err();
         assert!(matches!(&refused, Refused::Unfit(_)), "{refused:?}");
         fake.lock().faults.clear();
-        let table = fake.lock().table.take();
-        let refused = committer.widen(&config, &route, &widened).unwrap_err();
-        assert!(matches!(&refused, Refused::Unfit(_)), "{refused:?}");
+        let table = fake.lock().table.clone();
+        fake.lock().faults.push(Fault::Gone);
+        for dropped in ["while its column is added", "before that"] {
+            let refused = committer.widen(&config, &route, &widened).unwrap_err();
+            assert!(
+                matches!(&refused, Refused::Unfit(why) if why.contains("the table was dropped")),
+                "{dropped}: {refused:?}"
+            );
+        }
 
         fake.lock().table = table;
         fake.lock().faults.push(Fault::Down);
