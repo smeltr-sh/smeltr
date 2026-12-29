@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use crate::core::column::DataType;
 use crate::core::id::SlotId;
 use crate::expr::ast::{Expr, ExprKind, Span, Value};
-use crate::plan::resolve::{ResourceBuilder, SymbolTable, fits, source_ir};
+use crate::plan::resolve::{ResourceBuilder, SymbolTable, source_ir};
 use crate::plan::tree::{self, Node, Object, Place};
 
 /// What a slot of an assignment's value takes.
@@ -268,10 +268,6 @@ impl<'e> Draft<'e> {
                     Part::Object(beneath)
                 }
                 (Some(Part::Leaf(beneath)), Part::Leaf(top)) => {
-                    let (from, to) = (top.ty(syms, res)?, beneath.ty(syms, res)?);
-                    if from != DataType::Null && to != DataType::Null && !fits(&from, &to) {
-                        return Err(unmet(&key, &from.spell(), &to.spell()));
-                    }
                     Part::Leaf(Source::Over(Box::new(top), Box::new(beneath)))
                 }
                 (None, Part::Leaf(top)) => {

@@ -1165,7 +1165,7 @@ fn opened(ty: &DataType) -> DataType {
 
 /// Whether a value of type `from` may be written where the type is `to`, without a conversion. Two objects fit where
 /// each key they both have fits: `to` may lack a key of `from`, and a key that `from` lacks is null.
-pub(crate) fn fits(from: &DataType, to: &DataType) -> bool {
+fn fits(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     match (from, to) {
         (Null, _) | (_, Variant) | (I64, F64) => true,
@@ -2096,22 +2096,24 @@ mod tests {
     use crate::ops::stdfuncs::{Arg, ROWS, StdFunc};
     use crate::ops::testing::rows_of;
 
-    /// A field that `to`, an open object, has no name for fits only as one that joins its unclaimed fields; a field it
-    /// names fits by its type either way, and a closed object takes no field it has no name for.
+    /// Two objects fit where each key they both have fits, at any depth. Neither an extra key nor a missing one matters,
+    /// and neither does whether either object is open.
     #[test]
-    fn an_unnamed_field_fits_an_open_object_only_where_it_joins_the_unclaimed_fields() {
+    fn two_objects_fit_where_each_key_they_both_have_fits() {
         let object = |fields: &[(&str, DataType)], open| {
             DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
         };
-        let from = object(&[("a", DataType::I64), ("b", DataType::Str)], false);
-        let open = object(&[("a", DataType::F64)], true);
-        let closed = object(&[("a", DataType::F64)], false);
-        assert!(!fits(&from, &open));
-        assert!(fits(&from, &open));
-        assert!(!fits(&from, &closed));
-        let wrong = object(&[("a", DataType::Bool)], true);
-        assert!(!fits(&object(&[("a", DataType::I64)], false), &wrong));
-        assert!(fits(&DataType::Array(Box::new(from)), &DataType::Array(Box::new(open))));
+        let array = |element: &DataType| DataType::Array(Box::new(element.clone()));
+        for (from_open, to_open) in [(false, false), (false, true), (true, false), (true, true)] {
+            let from = object(&[("a", DataType::I64), ("b", DataType::Str)], from_open);
+            let widens = object(&[("a", DataType::F64), ("c", DataType::Bool)], to_open);
+            let misfit = object(&[("a", DataType::Bool)], to_open);
+            assert!(fits(&from, &widens));
+            assert!(!fits(&from, &misfit));
+            assert!(fits(&array(&from), &array(&widens)));
+            assert!(!fits(&array(&from), &array(&misfit)));
+            assert!(fits(&object(&[], from_open), &widens));
+        }
     }
 
     fn table() -> SymbolTable {
