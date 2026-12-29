@@ -85,7 +85,7 @@ pub(crate) const RESERVED_PREFIXES: [&str; 2] = ["__inl", LOCAL_PREFIX];
 /// The new name carries the user's name, which every message gives.
 const LOCAL_PREFIX: &str = "__loc";
 
-/// The prefix of a local that holds what a parse inside an expression gives, named for its function. `lexical` counts
+/// The prefix of a local that has what a parse inside an expression gives, named for its function. `lexical` counts
 /// from 1.
 const PARSE_PREFIX: &str = "__loc0";
 
@@ -351,7 +351,7 @@ pub(crate) fn is_temporary(name: &str) -> bool {
     name.starts_with("__inl")
 }
 
-/// Whether `name` is a local that holds what a parse inside an expression gives.
+/// Whether `name` is a local that has what a parse inside an expression gives.
 pub(crate) fn is_parsed(name: &str) -> bool {
     name.starts_with(PARSE_PREFIX)
 }

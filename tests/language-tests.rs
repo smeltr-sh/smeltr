@@ -1751,7 +1751,7 @@ fn a_value_over_an_object_is_refused() {
     }
 }
 
-/// After an `if` a name has the value of the records' own path, where a record leaves the path after the write and where
+/// After an `if` a name has the value from the path each record took, where a record leaves the path after the write and where
 /// a write reads another.
 #[test]
 fn a_name_written_in_an_if_has_its_own_paths_value() {
@@ -1871,7 +1871,7 @@ fn an_empty_object_a_parse_reads_is_null() {
     );
 }
 
-/// Two objects at one key of a record join, and a scalar there takes the other's place, whatever type the key has and
+/// Two objects at one key of a record join, and a later scalar there replaces the object, whatever type the key has and
 /// whether a type names it.
 #[test]
 fn a_key_a_record_has_twice_reads_the_same_with_a_type() {

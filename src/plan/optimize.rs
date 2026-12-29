@@ -180,7 +180,7 @@ impl Columns<'_> {
 
     /// The column for `key`, which code reads from `object`, a slot the parse at `at` writes. Its type is the one the
     /// code converts the key to, where it does that once and on every row the parse took: the exception the parse
-    /// raises is then the one the conversion would.
+    /// raises is then the one the conversion would raise.
     fn column(&mut self, instrs: &mut Vec<Instr>, at: usize, object: SlotId, key: &str) -> Output {
         let Op::Call {
             guard,

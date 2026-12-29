@@ -2296,8 +2296,6 @@ impl Writer<'_> {
                             self.p.bindings[id].ty.spell()
                         ));
                     }
-                } else if !p.kind.dynamic() {
-                    self.declare(p.declared.iter().copied(), out);
                 }
                 // What a parse reads in a format is declared before it, so that the parse writes it typed. The
                 // record may hold it as a key, so the declaration converts that.
@@ -2314,6 +2312,9 @@ impl Writer<'_> {
                     .iter()
                     .map(|&(id, _)| p.key(&self.name(id)).to_string())
                     .collect();
+                let timed = p.timed.iter().map(|t| t.field);
+                let fields = (p.declared.iter().map(|&(id, _)| id).chain(timed))
+                    .map(|id| (id, p.key(&self.name(id)).to_string()));
                 let input = self.name(p.input);
                 let mut headers: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
                 if p.skip {
@@ -2333,8 +2334,9 @@ impl Writer<'_> {
                     Parser::Grok => format!("grok({input}, [\"{}\"], {{{dots}}})", grok_pattern(&names)),
                 };
                 out.push_str(&format!(
-                    "Object.assign({}, {call}); ",
-                    p.into.as_deref().unwrap_or("$")
+                    "Object.assign({}, {call} as {}); ",
+                    p.into.as_deref().unwrap_or("$"),
+                    self.shape(fields)
                 ));
                 // What `plan::lower` writes after a parse that rebuilds its input and skips something.
                 match (p.rebuild && p.skip, p.kind) {
@@ -2346,12 +2348,11 @@ impl Writer<'_> {
                     )),
                     _ => {}
                 }
-                if p.kind.dynamic() && !p.into_closed {
+                if !p.into_closed {
                     self.declare(p.declared.iter().copied(), out);
                 }
             }
             S::Lookup(l) => {
-                self.declare([(l.out, l.fresh)], out);
                 let pick = match l.multiplicity {
                     Multiplicity::Best => "",
                     Multiplicity::First => "first: true, ",
@@ -2363,21 +2364,46 @@ impl Writer<'_> {
                     None => ("$".to_string(), self.name(l.out)),
                 };
                 out.push_str(&format!(
-                    "Object.assign({into}, lookup(\"{}\", {}, {{match: \"exact\", column: \"code\", {pick}fields: {{{key}: [\"message\", {default}]}}}})); ",
+                    "Object.assign({into}, lookup(\"{}\", {}, {{match: \"exact\", column: \"code\", {pick}fields: {{{key}: [\"message\", {default}]}}}}) as {}); ",
                     TABLE.0,
                     self.name(l.input),
+                    self.shape([(l.out, key.clone())]),
                 ));
+                self.declare([(l.out, l.fresh)], out);
             }
         }
     }
 
-    /// `name: type = name;` for each field a step writes first: after `HEAD`'s parse the name may be a key of the
-    /// record, which this converts. A dynamic parse converts after it lays its keys, any other step before it writes.
+    /// The open object type of `fields`, each with its name there: what a step gives its parse as its shape.
+    fn shape(&self, fields: impl IntoIterator<Item = (usize, String)>) -> String {
+        fn nest(shape: &mut DataType, name: &str, ty: DataType) {
+            let DataType::Struct(fields, _) = shape else {
+                unreachable!("a field is no object of fields")
+            };
+            let Some((key, rest)) = name.split_once('.') else {
+                return fields.push((name.to_string(), ty));
+            };
+            let at = fields.iter().position(|(k, _)| k == key).unwrap_or_else(|| {
+                fields.push((key.to_string(), DataType::Struct(Vec::new(), true)));
+                fields.len() - 1
+            });
+            nest(&mut fields[at].1, rest, ty);
+        }
+        let mut shape = DataType::Struct(Vec::new(), true);
+        for (id, name) in fields {
+            nest(&mut shape, &name, self.p.bindings[id].ty.clone());
+        }
+        shape.spell()
+    }
+
+    /// `name: type = name as variant;` for each field a step writes first: after `HEAD`'s parse the name may be a key of
+    /// the record, which this converts.
     fn declare(&self, fields: impl IntoIterator<Item = (usize, bool)>, out: &mut String) {
         for (id, fresh) in fields {
             if fresh {
                 let name = self.name(id);
-                out.push_str(&format!("{name}: {} = {name}; ", self.p.bindings[id].ty.spell()));
+                let ty = self.p.bindings[id].ty.spell();
+                out.push_str(&format!("{name}: {ty} = {name} as variant; "));
             }
         }
     }

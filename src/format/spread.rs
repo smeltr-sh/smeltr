@@ -794,7 +794,7 @@ impl<'d> Spread<'d> {
                 let path: Vec<_> = tree::segments(name).collect();
                 self.out.clear();
                 if self.leaves.write_at(&path, &self.arena, &mut self.out) {
-                    // SAFETY: every string and key a stage holds was written from a `&str`, or from an `Encoded`.
+                    // SAFETY: every string and key a stage has was written from a `&str`, or from an `Encoded`.
                     let written = unsafe { Encoded::unchecked(&self.out) };
                     tag::emit(written, &mut Slot::new(builder, self.row, pool));
                 }
@@ -804,7 +804,7 @@ impl<'d> Spread<'d> {
         for o in &mut self.objects {
             self.out.clear();
             if o.stage.write(&self.arena, &mut self.out) > 0 {
-                // SAFETY: every string and key a stage holds was written from a `&str`, or from an `Encoded`.
+                // SAFETY: every string and key a stage has was written from a `&str`, or from an `Encoded`.
                 let written = unsafe { Encoded::unchecked(&self.out) };
                 o.builder.push_encoded(pool, written);
             } else {
@@ -1015,7 +1015,7 @@ enum Held<'d> {
 }
 
 impl Held<'_> {
-    /// Append it. Whether it holds anything.
+    /// Append it. Returns whether it has anything in it.
     fn write(&self, arena: &[u8], out: &mut Vec<u8>) -> bool {
         match self {
             Held::Value(range) => {

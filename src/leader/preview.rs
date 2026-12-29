@@ -2294,7 +2294,7 @@ mod tests {
     }
 
     /// A Parser step's JSON or key-value parse converts a key a produced schema types as it lays it: a value that does not
-    /// fit is null, and an exception on its row. A key no schema types keeps what it arrived as, and so does every key of
+    /// fit is null, and its row carries an exception. A key no schema types keeps what it arrived as, and so does every key of
     /// a parse in code.
     #[test]
     fn a_dynamic_parse_converts_the_keys_a_produced_schema_types() {

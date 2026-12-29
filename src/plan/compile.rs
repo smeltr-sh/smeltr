@@ -177,7 +177,7 @@ pub struct Output {
     /// `Some` only for a declared `datetime`: how its text reads.
     pub(crate) time_source: Option<TimeSource>,
     /// Whether it is a key of the parse's unclaimed fields that code reads (`optimize::parse_into_columns`), whose
-    /// value is what they would have, converted.
+    /// value is the one the unclaimed fields would have, converted.
     pub(crate) unclaimed: bool,
 }
 
