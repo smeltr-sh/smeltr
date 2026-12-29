@@ -397,6 +397,9 @@ cases! {
     a_typed_read_never_rounds: "Object.assign($, json(_raw)) x: i64 = $.v;",
         [r#"{"v": 2.0}"#, r#"{"v": 2.5}"#, r#"{"v": "2.5"}"#],
         Rows(&[(r#"{"v": 2.0, "x": 2}"#, None), (r#"{"v": 2.5}"#, Some("2.5, which could not convert to i64 in x")), (r#"{"v": "2.5"}"#, Some(r#""2.5", which could not convert to i64 in x"#))]);
+    a_duration_never_rounds: r#"Object.assign($, json(_raw)) x = $.v as duration;"#,
+        [r#"{"v": " 2.5e6 "}"#, r#"{"v": "1.5"}"#, r#"{"v": 1.5}"#],
+        Rows(&[(r#"{"v": " 2.5e6 ", "x": 2500000}"#, None), (r#"{"v": "1.5"}"#, Some(r#""1.5", which could not convert to duration in x"#)), (r#"{"v": 1.5}"#, Some("1.5, which could not convert to duration in x"))]);
     as_never_rounds: "Object.assign($, json(_raw)) x = $.v as i64;",
         [r#"{"v": 2.0}"#, r#"{"v": 2.5}"#],
         Rows(&[(r#"{"v": 2.0, "x": 2}"#, None), (r#"{"v": 2.5}"#, Some("2.5, which could not convert to i64 in x"))]);

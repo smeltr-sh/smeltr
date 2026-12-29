@@ -17,7 +17,6 @@ use crate::core::variant::{self, Encoded};
 use crate::format::bytes_text::BytesForm;
 use crate::format::tag::{self, Bytes, Emit, Tag};
 use crate::ops::convert::{parse_bool, parse_f64, parse_i64, read_time, whole_i64};
-use crate::ops::datetime::parse_duration_text;
 use crate::ops::timeparse::parse_epoch_digits;
 use crate::plan::config::TimeSource;
 
@@ -780,16 +779,12 @@ pub(crate) fn time_of(cell: Cell<'_, '_>, format: Option<&str>, hint: &mut usize
     }
 }
 
-/// A number is a count of microseconds. `None` for text that is no duration, a number outside `i64`, and a value of any
-/// other type.
+/// A count of microseconds, read as an `i64` is.
 #[inline(always)]
 pub(crate) fn duration_of(cell: Cell<'_, '_>) -> Option<i64> {
     match cell {
-        Cell::Text { text, .. } => parse_duration_text(text),
-        Cell::Tag(Tag::Str(s)) => parse_duration_text(s),
-        Cell::Tag(Tag::Duration(x) | Tag::I64(x)) => Some(*x),
-        Cell::Tag(Tag::F64(x)) => whole_i64(*x),
-        _ => None,
+        Cell::Tag(Tag::Duration(x)) => Some(*x),
+        _ => i64_of(cell),
     }
 }
 

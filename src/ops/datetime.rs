@@ -13,20 +13,9 @@ use crate::core::ctx::Ctx;
 use crate::core::error::ExceptionKind;
 
 /// A span as the writer and `toString` render it: its count of microseconds, the unit it is held in, so every span
-/// is written exactly and `parse_duration_text` reads it back.
+/// is written exactly and `parse_i64` reads it back.
 pub(crate) fn write_duration_micros_bare(micros: i64, out: &mut Vec<u8>) {
     write!(out, "{micros}").unwrap();
-}
-
-/// A span from its text: the count of microseconds `write_duration_micros_bare` writes, whole or as a finite decimal
-/// rounded to the microsecond. Surrounding whitespace is ignored. `None` for anything else.
-pub(crate) fn parse_duration_text(text: &str) -> Option<i64> {
-    let s = text.trim();
-    if let Ok(n) = s.parse::<i64>() {
-        return Some(n);
-    }
-    let f = s.parse::<f64>().ok()?.round();
-    super::convert::in_i64_range(f).then_some(f as i64)
 }
 
 /// Epoch microseconds → `YYYY-MM-DDTHH:MM:SS.ffffffZ`, unquoted.
@@ -249,6 +238,7 @@ pub(crate) fn format_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 mod tests {
     use super::*;
     use crate::ops::civil::days_from_civil;
+    use crate::ops::convert::parse_i64;
 
     fn iso(micros: i64) -> String {
         let mut out = Vec::new();
@@ -267,12 +257,9 @@ mod tests {
     fn a_span_writes_its_microsecond_count_and_reads_it_back() {
         for (n, text) in [(0, "0"), (1, "1"), (90_000_000, "90000000"), (-90_000_000, "-90000000")] {
             assert_eq!(micros(n), text);
-            assert_eq!(parse_duration_text(text), Some(n));
+            assert_eq!(parse_i64(text), Some(n));
         }
         assert_eq!(micros(i64::MAX), "9223372036854775807");
-        assert_eq!(parse_duration_text(" 2.5e6 "), Some(2_500_000));
-        assert_eq!(parse_duration_text("soon"), None);
-        assert_eq!(parse_duration_text("1e30"), None);
     }
 
     /// The one text form of an instant: `toString`, a template hole, `join` and the JSON writer all render through
