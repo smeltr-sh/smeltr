@@ -265,17 +265,6 @@ pub enum Region {
 /// takes every kind), and its body.
 pub(crate) type Catch = (Option<(String, Span)>, Vec<usize>, Vec<Stmt>);
 
-/// Which names an assignment gives a new type.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Retypes {
-    /// None: `name = value`.
-    Nothing,
-    /// The name, as `move(from, name)` does. A name above it is written under as `name = value` writes under it.
-    Name,
-    /// The name and each name above it: `name := value` and `name: type = value`.
-    Path,
-}
-
 /// A statement in a `Code` block. Structural restrictions (where `return`, `break` and `target[index] = v` may appear)
 /// are checked by `expr::inline` and `plan::compile`, not by the parser. A statement that names something carries
 /// where that name is written, so an error about the name points at it.
@@ -285,7 +274,9 @@ pub(crate) enum Stmt {
         target: String,
         target_span: Span,
         value: Expr,
-        retypes: Retypes,
+        /// Whether it gives its name the type of `value`, and makes each name above it an object: `name := value` and
+        /// `name: type = value`.
+        retypes: bool,
     },
     /// A block-scoped local, never a field.
     Let {
@@ -344,12 +335,6 @@ pub(crate) enum Stmt {
         function: Function,
     },
     Return(Expr),
-    /// `delete(a, b.c)`: each name leaves the records the statement runs on.
-    Delete {
-        /// Each name, with where it is written.
-        names: Vec<(String, Span)>,
-        span: Span,
-    },
     /// `drop()`: the rows it runs on are dead.
     Drop(Span),
     /// `unroll(field, keep)`: one row per element of `field`, which becomes the element. The one row barrier.
@@ -389,7 +374,7 @@ impl Stmt {
             target,
             target_span: value.span,
             value,
-            retypes: Retypes::Nothing,
+            retypes: false,
         }
     }
 
@@ -400,7 +385,17 @@ impl Stmt {
             target,
             target_span: value.span,
             value,
-            retypes: Retypes::Path,
+            retypes: true,
+        }
+    }
+
+    /// `delete(name)`: `name := null`.
+    pub(crate) fn delete(name: String, span: Span) -> Stmt {
+        Stmt::Assign {
+            target: name,
+            target_span: span,
+            value: Expr::new(span, ExprKind::Literal(Value::Null)),
+            retypes: true,
         }
     }
 
@@ -420,7 +415,6 @@ impl Stmt {
             | Stmt::Leave { .. }
             | Stmt::Body(_)
             | Stmt::Function { .. }
-            | Stmt::Delete { .. }
             | Stmt::Drop(_)
             | Stmt::Unroll { .. }
             | Stmt::Try { .. } => Vec::new(),
@@ -443,7 +437,6 @@ impl Stmt {
             | Stmt::Leave { .. }
             | Stmt::Body(_)
             | Stmt::Function { .. }
-            | Stmt::Delete { .. }
             | Stmt::Drop(_)
             | Stmt::Unroll { .. }
             | Stmt::Try { .. } => Vec::new(),
@@ -462,7 +455,6 @@ impl Stmt {
             | Stmt::Function { name_span: s, .. }
             | Stmt::Leave { span: s, .. }
             | Stmt::Unroll { span: s, .. }
-            | Stmt::Delete { span: s, .. }
             | Stmt::Drop(s) => Some(*s),
             Stmt::Expr(e)
             | Stmt::Return(e)
@@ -474,7 +466,7 @@ impl Stmt {
     }
 
     /// The spans this statement carries itself, outside its expressions and its blocks: where its names are written,
-    /// and where a `delete`, `drop`, `unroll`, `break`, `continue` or inlined `return` is.
+    /// and where a `drop`, `unroll`, `break`, `continue` or inlined `return` is.
     pub(crate) fn spans_mut(&mut self) -> Vec<&mut Span> {
         match self {
             Stmt::Assign { target_span: s, .. }
@@ -490,7 +482,6 @@ impl Stmt {
             } => std::iter::once(name_span)
                 .chain(function.params.iter_mut().map(|p| &mut p.span))
                 .collect(),
-            Stmt::Delete { names, span, .. } => std::iter::once(span).chain(names.iter_mut().map(|(_, s)| s)).collect(),
             Stmt::Try { catches, .. } => catches
                 .iter_mut()
                 .filter_map(|c| c.0.as_mut().map(|(_, s)| s))

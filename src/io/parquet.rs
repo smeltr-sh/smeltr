@@ -2474,7 +2474,12 @@ impl Cut<'_> {
         let mut children: Vec<ArrayRef> = Vec::with_capacity(s.fields.len() + 1);
         for (name, node) in &s.fields {
             let path = at(path, name);
-            let below = || own_object.iter().map(|v| o.member(*v, name)).collect::<Vec<_>>();
+            let below = || {
+                own_object
+                    .iter()
+                    .map(|v| v.and_then(|own| variant::member(own, name)))
+                    .collect::<Vec<_>>()
+            };
             children.push(match (o.field(name), &node.kind) {
                 (Some(record::Field::Leaf(col, _)), _) => self.leaf(col, node, &path, pool),
                 (Some(record::Field::Object(child)), Kind::Struct(cs)) => {
@@ -2749,7 +2754,9 @@ fn object_tag<'v>(o: &'v record::Object<'_>, inherited: Option<Encoded<'v>>, row
     for (key, field) in &o.fields {
         let value = match field {
             record::Field::Leaf(col, _) => tag::row_tag(col, row),
-            record::Field::Object(child) => object_tag(child, o.member(own_object, &key.raw), row),
+            record::Field::Object(child) => {
+                object_tag(child, own_object.and_then(|own| variant::member(own, &key.raw)), row)
+            }
         };
         fields.extend(value.map(|v| (Cow::Borrowed(key.raw.as_str()), v)));
     }

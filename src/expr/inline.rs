@@ -342,7 +342,6 @@ fn writes(body: &[Stmt], name: &str) -> bool {
                 tree::head(target) == name
             }
             Stmt::Let { name: n, .. } | Stmt::For { var: n, .. } => n == name,
-            Stmt::Delete { names, .. } => names.iter().any(|(n, _)| tree::head(n) == name),
             _ => false,
         };
         written || arrow_in(s, name)
@@ -418,7 +417,6 @@ fn reserved_name(stmts: &[Stmt]) -> Option<(String, Span)> {
                 name_span,
                 function,
             } => std::iter::once((name, *name_span)).chain(params(function)).collect(),
-            Stmt::Delete { names, .. } => names.iter().map(|(n, s)| (n, *s)).collect(),
             Stmt::Unroll { field, span, .. } => vec![(field, *span)],
             Stmt::Try { catches, .. } => catches
                 .iter()
@@ -1621,7 +1619,6 @@ fn rename(
             Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Declare { name: target, .. } => {
                 vec![target]
             }
-            Stmt::Delete { names, .. } => names.iter_mut().map(|(n, _)| n).collect(),
             Stmt::Unroll { field, .. } => vec![field],
             // A `catch` variable is a local of its `catch` block, as a loop's variable is of its body.
             Stmt::Try { body, catches, finally } => {

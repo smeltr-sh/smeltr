@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use crate::core::column::DataType;
-use crate::expr::ast::{Expr, ExprKind, Retypes, Span, Stmt, Value};
+use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
 use crate::expr::parse::{declared, move_stmts, parse_type, read_as};
 use crate::plan::binding::is_under;
 use crate::plan::config::{
@@ -114,10 +114,7 @@ pub(crate) fn assignment(target: &str, value: Expr) -> Result<Stmt, String> {
     };
     // An empty span, which no part of the expression has: an error at it is the target's.
     Ok(Stmt::Assign {
-        retypes: match ty {
-            Some(_) => Retypes::Path,
-            None => Retypes::Nothing,
-        },
+        retypes: ty.is_some(),
         value: declared(&target, ty, value),
         target,
         target_span: Span::default(),
@@ -128,30 +125,16 @@ pub(crate) fn assignment(target: &str, value: Expr) -> Result<Stmt, String> {
 pub(crate) fn rename(pairs: &[(String, String)]) -> Vec<Stmt> {
     pairs
         .iter()
-        .filter(|(from, to)| from != to)
-        .enumerate()
-        .flat_map(|(n, (from, to))| move_stmts(from, to, n + 1, Span::default()))
+        .flat_map(|(from, to)| move_stmts(from, to, Span::default()))
         .collect()
 }
 
-/// `delete(fields)`, clearing them on the rows a filter selects as a Rename does. A blank name removes nothing. A name
-/// listed twice, or under an object also listed, goes with the first or the object: deleting it again would find no
-/// field.
+/// `delete(fields)`. A blank name removes nothing.
 pub(crate) fn remove(fields: &[String]) -> Vec<Stmt> {
-    let listed: std::collections::HashSet<&str> = fields.iter().map(String::as_str).collect();
-    let mut seen = std::collections::HashSet::new();
-    let names: Vec<String> = (fields.iter())
-        .filter(|f| !f.trim().is_empty() && seen.insert(f.as_str()))
-        .filter(|f| !crate::plan::tree::ancestors(f).any(|a| listed.contains(a)))
-        .cloned()
-        .collect();
-    if names.is_empty() {
-        return Vec::new();
-    }
-    vec![Stmt::Delete {
-        names: names.into_iter().map(|n| (n, Span::default())).collect(),
-        span: Span::default(),
-    }]
+    (fields.iter())
+        .filter(|f| !f.trim().is_empty())
+        .map(|f| Stmt::delete(f.clone(), Span::default()))
+        .collect()
 }
 
 /// `if (cond) drop()`. A blank condition drops nothing.

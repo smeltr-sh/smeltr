@@ -54,9 +54,6 @@ pub struct Object {
     /// (`DataType::Struct`'s second field): a read reaches them, each value a variant, and a write by key puts one
     /// there. One that has none is closed.
     pub unclaimed: Option<SlotId>,
-    /// Keys of `unclaimed` that are gone, though its column still holds them: a step claimed each, and a rename then
-    /// took the name away. Every reader of the column leaves them out, so the rename moves no data.
-    pub(crate) removed: Vec<String>,
 }
 
 /// The root object's name in a pipeline: `$`, as in `$["@timestamp"]`. The tree's own name for it is `""`.

@@ -341,7 +341,7 @@ fn run<'r>(p: &Program<'r>, inherited: Option<Encoded<'r>>, row: usize, stack: &
                     (Some(_), Some(_)) if !*unclaimed || !object.inherits() => None,
                     (Some(key), Some(parent)) => {
                         let own = parent.own.filter(|v| variant::is_object(*v));
-                        parent.object.member(own, &key.raw)
+                        own.and_then(|own| variant::member(own, &key.raw))
                     }
                     _ => inherited,
                 };
@@ -1455,20 +1455,17 @@ mod tests {
         rest.reclaim(&mut pool);
     }
 
-    /// `text` leaves out a key a rename took away, as the document does (rule 6).
+    /// `text` leaves out a key that a null field has, as the document does.
     #[test]
-    fn text_leaves_out_a_key_a_rename_took_away() {
+    fn text_leaves_out_a_key_a_null_field_has() {
         let mut pool = BufferPool::new();
         let rest = objects(&mut pool, &[&[("id", 5), ("k", 1)]]);
-        let tree = tree::Object {
-            unclaimed: Some(SlotId::new(0)),
-            removed: vec!["id".into()],
-            ..Default::default()
-        };
-        let s = RecordView::new(&tree, |_| &rest);
+        let null = str_col(&mut pool, &[None, None]);
+        let s = over_tree(&[("id", &null)], Some(("", &rest)), false);
         assert_eq!(s.text("id", 0), None);
         assert_eq!(s.text("k", 0).as_deref(), Some("1"));
         assert_eq!(s.row(0), br#"{"k":1}"#);
+        null.reclaim(&mut pool);
         rest.reclaim(&mut pool);
     }
 

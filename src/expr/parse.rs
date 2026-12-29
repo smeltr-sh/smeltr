@@ -2,9 +2,7 @@
 //! right` is left-associative, `left > right` right-associative.
 
 use crate::core::column::DataType;
-use crate::expr::ast::{
-    Catch, Expr, ExprKind, Function, Parameter, PatternSrc, Region, Retypes, Site, Span, Stmt, Value,
-};
+use crate::expr::ast::{Catch, Expr, ExprKind, Function, Parameter, PatternSrc, Region, Site, Span, Stmt, Value};
 use crate::expr::lex::{Keyword, Lexer, Punct, Spanned, TemplatePart, Token};
 use crate::ops::{BinOp, UnOp};
 use crate::plan::config::TimeSource;
@@ -90,10 +88,6 @@ impl Depth {
     }
 }
 
-/// The head of the name of the temporary `move(from, to)` desugars through: `let #move1 = from; delete(from);
-/// to = #move1;`. Code cannot spell it.
-pub(crate) const MOVE_TEMP: &str = "#move";
-
 /// The calls that are statements where they stand alone.
 pub const STATEMENT_CALLS: [&str; 4] = ["delete", "drop", "unroll", "move"];
 
@@ -130,7 +124,7 @@ impl AssignTarget {
                 target,
                 target_span,
                 value,
-                retypes: Retypes::Nothing,
+                retypes: false,
             },
             AssignTarget::Index { target, index } => Stmt::IndexAssign {
                 target,
@@ -245,7 +239,7 @@ struct Parser<'s> {
     depth: Depth,
     /// How deep the deepest node of the expression read so far stands.
     reached: Depth,
-    /// How many temporaries this parser has made: the `n` of the next one's name, `#move{n}` or `#switch{n}`.
+    /// How many temporaries this parser has made: the `n` of the next one's name, `#switch{n}`.
     temps: usize,
     /// Expression statements that end a block or a branch, with a `}` or an `else` straight after them: the value of a
     /// function where `tail_returns` finds one, a statement anywhere else. Each holds the error it is where no function
@@ -313,23 +307,20 @@ pub(crate) fn parse_type(src: &str) -> Result<DataType, ParseError> {
     Ok(ty)
 }
 
-/// `move(from, to)`: `let #move{n} = from; delete(from); to = #move{n};`, where `to` takes the type of `from`. `n` is
-/// unique in its block.
-pub(crate) fn move_stmts(from: &str, to: &str, n: usize, span: Span) -> [Stmt; 3] {
-    let tmp = format!("{MOVE_TEMP}{n}");
-    [
-        Stmt::local(tmp.clone(), Expr::new(span, ExprKind::Field(from.to_string()))),
-        Stmt::Delete {
-            names: vec![(from.to_string(), span)],
-            span,
-        },
-        Stmt::Assign {
-            target: to.to_string(),
-            target_span: span,
-            value: Expr::new(span, ExprKind::Field(tmp)),
-            retypes: Retypes::Name,
-        },
-    ]
+/// `move(from, to)`: `to = from; from := null;`. A name moved under itself, or over an object it is in, is one write.
+pub(crate) fn move_stmts(from: &str, to: &str, span: Span) -> Vec<Stmt> {
+    let value = Expr::new(span, ExprKind::Field(from.to_string()));
+    let holds = |object: &str, name| tree::ancestors(name).any(|above| above == object);
+    if from == to {
+        Vec::new()
+    } else if holds(from, to) {
+        let under = vec![(Some(tree::key_under(from, to).to_string()), value)];
+        vec![Stmt::typed(from.to_string(), Expr::new(span, ExprKind::Object(under)))]
+    } else if holds(to, from) {
+        vec![Stmt::typed(to.to_string(), value)]
+    } else {
+        vec![Stmt::write(to.to_string(), value), Stmt::delete(from.to_string(), span)]
+    }
 }
 
 /// `value` declared as `ty` for `name` where there is an exception: checked, and converted only from a variant.
@@ -718,7 +709,7 @@ impl<'s> Parser<'s> {
                     value: declared(&name, ty, self.deeper_by(1, |p| p.expr_bp(0))?),
                     target: name,
                     target_span: e.span,
-                    retypes: Retypes::Path,
+                    retypes: true,
                 },
             });
         }
@@ -779,8 +770,7 @@ impl<'s> Parser<'s> {
     }
 
     /// `delete(a, b.c)`, `drop()`, `unroll(field, keep)` and `move(from, to)`: statements spelled as calls, whose
-    /// arguments are names, not values. `move` is `let t = from; delete(from); to = t;`, `t` a local no code can
-    /// spell.
+    /// arguments are names, not values.
     fn call_stmt(&mut self, e: Expr, out: &mut Vec<Stmt>) -> Result<(), ParseError> {
         let span = e.span;
         let ExprKind::Call { name, args } = e.kind else {
@@ -794,11 +784,9 @@ impl<'s> Parser<'s> {
                         "`delete` takes one or more names: `delete(a, b.c)`",
                     ));
                 }
-                let names = args
-                    .iter()
-                    .map(|a| Ok((self.name_arg(a, "delete")?, a.span)))
-                    .collect::<Result<_, ParseError>>()?;
-                out.push(Stmt::Delete { names, span });
+                for arg in &args {
+                    out.push(Stmt::delete(self.name_arg(arg, "delete")?, arg.span));
+                }
             }
             "drop" => {
                 if let Some(a) = args.first() {
@@ -844,8 +832,7 @@ impl<'s> Parser<'s> {
                     return Err(ParseError::new(span, "`move` takes two names: `move(from, to)`"));
                 };
                 let (from_name, to_name) = (self.name_arg(from, "move")?, self.name_arg(to, "move")?);
-                self.temps += 1;
-                out.extend(move_stmts(&from_name, &to_name, self.temps, span));
+                out.extend(move_stmts(&from_name, &to_name, span));
             }
             _ => unreachable!("`expr_stmt` passes only these four"),
         }
@@ -2340,13 +2327,11 @@ mod tests {
             let pad = "  ".repeat(indent);
             for s in stmts {
                 let line = match s {
-                    Stmt::Assign { target, value, .. } => format!("{target} = {}", sexp(value)),
+                    Stmt::Assign {
+                        target, value, retypes, ..
+                    } => format!("{target} {} {}", if *retypes { ":=" } else { "=" }, sexp(value)),
                     Stmt::Let { name, value, .. } => format!("let {name} = {}", sexp(value)),
                     Stmt::Expr(e) => sexp(e),
-                    Stmt::Delete { names, .. } => format!(
-                        "delete({})",
-                        names.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
-                    ),
                     Stmt::Drop(_) => "drop()".into(),
                     Stmt::Unroll { field, keep, .. } => format!("unroll({field}, {keep})"),
                     Stmt::Throw(e) => format!("throw {}", sexp(e)),
@@ -2421,7 +2406,10 @@ mod tests {
 
     #[test]
     fn delete_takes_one_or_more_names() {
-        assert_eq!(block(r#"delete(a, b.c, $["x.y"]);"#), "delete(a, b.c, [\"x.y\"])\n");
+        assert_eq!(
+            block(r#"delete(a, b.c, $["x.y"]);"#),
+            "a := null\nb.c := null\n[\"x.y\"] := null\n"
+        );
         let src = "delete(a, f(b))";
         let e = parse_block(src).unwrap_err();
         assert!(e.message.contains("`f(b)` is not one"), "{}", e.message);
@@ -2451,16 +2439,21 @@ mod tests {
         assert!(block_err("unroll(a, true, 1)").contains("takes a name"));
     }
 
-    /// `move(from, to)` is three statements, wherever a statement goes; each `move` has its own temporary.
+    /// `move(from, to)` is `to = from; from := null;`, wherever a statement goes. Where one name is under the other, it
+    /// is one write, and where they are the same it is none.
     #[test]
-    fn move_is_a_let_a_delete_and_a_write() {
+    fn move_is_a_write_and_a_delete() {
         assert_eq!(
             block("move(a.b, a.d); move(x, y)"),
-            "let #move1 = a.b\ndelete(a.b)\na.d = #move1\nlet #move2 = x\ndelete(x)\ny = #move2\n"
+            "a.d = a.b\na.b := null\ny = x\nx := null\n"
         );
         assert_eq!(
             block("if (c) move(a, b); else x = 1;"),
-            "if c\n  let #move1 = a\n  delete(a)\n  b = #move1\nelse\n  x = 1\n"
+            "if c\n  b = a\n  a := null\nelse\n  x = 1\n"
+        );
+        assert_eq!(
+            block("move(a, a.b.c); move(a.b, a); move(a, a);"),
+            "a := {b.c: a}\na := a.b\n"
         );
         assert!(block_err("move(a)").contains("two names"));
         assert!(block_err("move(a, b, c)").contains("two names"));

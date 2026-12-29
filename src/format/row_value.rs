@@ -286,7 +286,7 @@ impl<'r> RowValue<'r> {
                     Field::Leaf(col, _) => !RowValue::Cell { col, row }.is_null(),
                     Field::Object(child) => !RowValue::Object {
                         object: child,
-                        inherited: object.member(own_object, &key.raw),
+                        inherited: own_object.and_then(|own| variant::member(own, &key.raw)),
                         leaves,
                         row,
                     }
@@ -334,7 +334,7 @@ fn read_object<'r>(
             Field::Leaf(col, _) => RowValue::Cell { col, row },
             Field::Object(child) => RowValue::Object {
                 object: child,
-                inherited: object.member(own_object, &key.raw),
+                inherited: own_object.and_then(|own| variant::member(own, &key.raw)),
                 leaves,
                 row,
             },

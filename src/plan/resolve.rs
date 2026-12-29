@@ -73,8 +73,6 @@ pub struct SymbolTable {
     pub(crate) warnings: Vec<CompileError>,
     /// The slots bound to a local, rather than to the record's field.
     pub(crate) local_slots: HashSet<SlotId>,
-    /// The slots `delete` took out of the record.
-    pub(crate) deleted_slots: HashSet<SlotId>,
     /// Each copy that shares a slot rather than fill one: the slot, the name it was put at, how many slots there
     /// were then, so a later write of that name is told from an earlier one, and the step that made the copy.
     pub(crate) aliases: Vec<(SlotId, String, usize, FunctionId)>,
@@ -373,7 +371,7 @@ impl SymbolTable {
     }
 
     /// Set the slot of the object `name`'s unclaimed fields, making the object where it is not one yet. `None` takes
-    /// them away. The new column has no key removed.
+    /// them away.
     pub(crate) fn set_unclaimed(&mut self, name: &str, slot: Option<SlotId>) {
         if self.root.object(name).is_none() {
             if slot.is_none() {
@@ -383,28 +381,6 @@ impl SymbolTable {
         }
         let o = self.root.object_mut(name).expect("made above");
         o.unclaimed = slot;
-        o.removed.clear();
-    }
-
-    /// Take `key` out of the object `name`'s unclaimed fields, where it has some, without touching their column.
-    pub(crate) fn remove_key(&mut self, name: &str, key: &str) {
-        if let Some(o) = self.root.object_mut(name)
-            && o.unclaimed.is_some()
-            && !o.removed.iter().any(|k| k == key)
-        {
-            o.removed.push(key.to_string());
-        }
-    }
-
-    /// The keys taken out of the object `name`'s unclaimed fields (`tree::Object::removed`).
-    pub(crate) fn removed(&self, name: &str) -> &[String] {
-        self.root.object(name).map_or(&[], |o| &o.removed)
-    }
-
-    /// Give the object `name` the unclaimed fields `slot` less `removed`: a copy, which moves no data.
-    pub(crate) fn put_unclaimed(&mut self, name: &str, slot: SlotId, removed: &[String]) {
-        self.set_unclaimed(name, Some(slot));
-        self.root.object_mut(name).expect("made above").removed = removed.to_vec();
     }
 
     /// A fresh slot of type `ty`, named `name` in provenance and bound to nothing: what an instruction writes before
@@ -1416,7 +1392,7 @@ fn part_ir(
     // Unclaimed fields known to hold no key leave the type closed: its keys are all known.
     let (unclaimed, open) = match binding::layered(draft.unclaimed) {
         Some(source) => {
-            let open = !matches!(source, Source::Unclaimed(u, _) if syms.is_null(u));
+            let open = !matches!(source, Source::Unclaimed(u) if syms.is_null(u));
             (Some(Box::new(source_ir(&source, syms, res)?)), open)
         }
         None => (None, false),
@@ -1434,8 +1410,7 @@ pub(crate) fn source_ir(
     let span = Span::default();
     Ok(match source {
         Source::Expr(e) => resolve(e, syms, res)?,
-        Source::Slot(s) => field_ir(*s, span, syms),
-        Source::Unclaimed(s, removed) => unclaimed_ir(*s, removed, span),
+        Source::Slot(s) | Source::Unclaimed(s) => field_ir(*s, span, syms),
         // A key nothing names that is laid over a field takes the field's type, as a key a parse finds does.
         Source::Over(top, beneath) => {
             let (mut laid, held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
@@ -1444,13 +1419,10 @@ pub(crate) fn source_ir(
             }
             lay_ir(laid, held)?
         }
-        // Taking keys out of the unclaimed fields changes no other key, so the column is read as it is.
-        Source::Member(value, member) if let Source::Unclaimed(slot, removed) = &**value => {
-            match removed.contains(member) || syms.is_null(*slot) {
-                true => Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)),
-                false => get_ir(field_ir(*slot, span, syms), str_ir(member, span), span),
-            }
-        }
+        Source::Member(value, member) if let Source::Unclaimed(slot) = &**value => match syms.is_null(*slot) {
+            true => Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)),
+            false => get_ir(field_ir(*slot, span, syms), str_ir(member, span), span),
+        },
         Source::Member(value, member) => {
             let Some(base) = keys_ir(value, syms, res)? else {
                 return Ok(Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)));
@@ -1515,16 +1487,7 @@ fn is_null_ir(operand: Ir, operand_expr: &Expr, span: Span, syms: &SymbolTable) 
         let tests: Vec<Ir> = o
             .places()
             .into_iter()
-            .map(|(place, slot)| {
-                let value = match &place {
-                    Place::Leaf(_) => field_ir(slot, span, syms),
-                    Place::Unclaimed(n) => {
-                        let removed = o.object(n).map_or(&[][..], |u| &u.removed);
-                        unclaimed_ir(slot, removed, span)
-                    }
-                };
-                null_test(value, span)
-            })
+            .map(|(_, slot)| null_test(field_ir(slot, span, syms), span))
             .collect();
         return match tests.len() {
             1 => tests.into_iter().next().expect("one test"),
@@ -1572,8 +1535,7 @@ fn tree_read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut Resour
 }
 
 /// `name` read through the deepest object on its way to it, where that object is open and has no field of the next
-/// key: the key's value in its unclaimed fields, a variant, and on down the path from there; null where a step took
-/// the key out, and for a field of `__destination` the code has not written (`tree::is_destination`). `None` where that
+/// key: the key's value in its unclaimed fields, a variant, and on down the path from there; null for a field of `__destination` the code has not written (`tree::is_destination`). `None` where that
 /// object holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
 fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
     let (o, at, rest) = syms.root().deepest(name);
@@ -1585,11 +1547,8 @@ fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<I
     if o.fields.contains_key(key.as_ref()) {
         return Ok(None);
     }
-    // Taking keys out of the unclaimed fields changes no other key, so the column is read as it is.
     let ir = match o.unclaimed {
-        Some(u) if !tree::is_destination(name) && !o.removed.iter().any(|k| *k == *key) => {
-            get_ir(field_ir(u, span, syms), str_ir(&key, span), span)
-        }
+        Some(u) if !tree::is_destination(name) => get_ir(field_ir(u, span, syms), str_ir(&key, span), span),
         _ => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),
     };
     path_under(ir, &tree::child(at, &key), keys, span).map(Some)
@@ -1699,11 +1658,6 @@ fn object_ir(
     res: &mut ResourceBuilder,
 ) -> Result<Ir, CompileError> {
     part_ir(Part::Object(binding::copied(o)), name, span, syms, res)
-}
-
-/// The unclaimed fields in `slot`, less the keys `removed` takes out of them (`tree::Object::removed`).
-pub(crate) fn unclaimed_ir(slot: SlotId, removed: &[String], span: Span) -> Ir {
-    unclaimed_less(Ir::new(DataType::Variant, span, IrKind::Field(slot)), removed, span)
 }
 
 /// Unclaimed fields `unclaimed` with each of `keys` laid over them as null, which takes it out.

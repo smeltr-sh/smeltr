@@ -18,8 +18,8 @@ pub(crate) enum Source<'e> {
     Expr(Cow<'e, Expr>),
     /// The value a slot already holds: a copy.
     Slot(SlotId),
-    /// An object's unclaimed fields: the slot, less the keys taken out of it (`tree::Object::removed`).
-    Unclaimed(SlotId, Vec<String>),
+    /// An object's unclaimed fields.
+    Unclaimed(SlotId),
     /// The first where it holds a value, the second elsewhere: a spread's key laid over the leaf already there.
     Over(Box<Source<'e>>, Box<Source<'e>>),
     /// The key of its name in what the source holds on each row, where that is an object: a member of a variant or of
@@ -209,11 +209,7 @@ pub(crate) fn copied<'e>(o: &Object) -> Draft<'e> {
                 (key.clone(), part)
             })
             .collect(),
-        unclaimed: o
-            .unclaimed
-            .map(|u| Source::Unclaimed(u, o.removed.clone()))
-            .into_iter()
-            .collect(),
+        unclaimed: o.unclaimed.map(Source::Unclaimed).into_iter().collect(),
         built: false,
         record: false,
     }
@@ -326,7 +322,7 @@ impl<'e> Draft<'e> {
     /// value. The unclaimed fields always take the whole value, so one that is no object raises one exception, there.
     fn lay_keys(&mut self, value: Source<'e>, named: &[String], syms: &SymbolTable) {
         // Unclaimed fields with no key say only that the object is open.
-        let has_none = |layer: &Source| matches!(layer, Source::Unclaimed(u, _) if syms.is_null(*u));
+        let has_none = |layer: &Source| matches!(layer, Source::Unclaimed(u) if syms.is_null(*u));
         if has_none(&value) && !self.unclaimed.is_empty() {
             return;
         }

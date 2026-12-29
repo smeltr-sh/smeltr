@@ -24,8 +24,6 @@ pub struct RecordView<'a> {
 pub(crate) struct Object<'a> {
     pub(crate) fields: Vec<(Key, Field<'a>)>,
     unclaimed: Unclaimed<'a>,
-    /// Keys of the unclaimed fields that are gone, though their column still holds them (`plan::tree::Object::removed`).
-    pub(crate) removed: Vec<String>,
     /// Whether this is the record's own object, whose `__` keys are the engine's and never written.
     hide_internal: bool,
     /// The fields' keys, made at the first `claims`.
@@ -88,7 +86,6 @@ impl<'a> Object<'a> {
         Object {
             fields: Vec::new(),
             unclaimed,
-            removed: Vec::new(),
             hide_internal: false,
             keys: std::cell::OnceCell::new(),
         }
@@ -121,23 +118,16 @@ impl<'a> Object<'a> {
         self.fields.iter().find(|(k, _)| k.raw == key).map(|(_, f)| f)
     }
 
-    /// Whether a field of this object has `key`, or `key` was taken out of the unclaimed fields: their own key there is
-    /// not written. The record's own `__` keys are the engine's, wherever they came from.
+    /// Whether a field of this object has `key`, a null one included: the unclaimed fields' own key there is not
+    /// written. The record's own `__` keys are the engine's, wherever they came from.
     pub(crate) fn claims(&self, key: &str) -> bool {
-        if self.removed.iter().any(|k| k == key) || (self.hide_internal && tree::is_internal(key)) {
+        if self.hide_internal && tree::is_internal(key) {
             return true;
         }
         let keys = self
             .keys
             .get_or_init(|| self.fields.iter().map(|(k, _)| (k.raw.clone(), ())).collect());
         keys.find(key).is_some()
-    }
-
-    /// What `own`, this object's unclaimed fields on a row, hold at `key`: the value the object under `key` inherits.
-    /// None where a rename took the key away.
-    pub(crate) fn member<'r>(&self, own: Option<Encoded<'r>>, key: &str) -> Option<Encoded<'r>> {
-        own.filter(|_| !self.removed.iter().any(|k| k == key))
-            .and_then(|v| variant::member(v, key))
     }
 
     /// The unclaimed fields' value on `row`, where `inherited` is what the parent's hold at this object's key.
@@ -248,7 +238,6 @@ impl<'a> RecordView<'a> {
                 _ => Unclaimed::None,
             };
             let mut out = Object::new(unclaimed);
-            out.removed = o.removed.clone();
             out.hide_internal = hide_internal;
             for (key, node) in &o.fields {
                 if hide_internal && tree::is_internal(key) {
@@ -291,10 +280,9 @@ impl<'a> RecordView<'a> {
             match at.field(seg) {
                 Some(Field::Leaf(col, _)) => return (i + 1 == segs.len()).then_some(At::Leaf(col)),
                 Some(Field::Object(o)) => {
-                    inherited = at.member(own, seg);
+                    inherited = own.and_then(|own| variant::member(own, seg));
                     at = o;
                 }
-                // A key a rename took away is gone, though the column still holds it.
                 None if at.claims(seg) => return None,
                 None => {
                     let mut value = own?;

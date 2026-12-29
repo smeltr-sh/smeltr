@@ -14,7 +14,7 @@ use crate::core::batch::SLOT_LIVE;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
-use crate::expr::ast::{Catch, Expr, ExprKind, Region, Retypes, Span, Stmt, Value};
+use crate::expr::ast::{Catch, Expr, ExprKind, Region, Span, Stmt, Value};
 use crate::expr::inline::{PRELUDE_FUNCTIONS, is_parsed, is_reserved, reserved, typed_null};
 use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::parse_block_shaped;
@@ -32,8 +32,7 @@ use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
     Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, Unnamed, bind_element, binop_result, blend, coerce_ir,
     coercible, describe_expr, field_ir, fits_with, holds_null, is_builtin, is_condition, lay_key, member_ir,
-    object_key, path_under, refuse_variant, resolve, source_ir, split_struct, unclaimed_ir, undeclared_use,
-    variant_use, widen_to,
+    object_key, path_under, refuse_variant, resolve, source_ir, split_struct, undeclared_use, variant_use, widen_to,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 
@@ -559,8 +558,6 @@ struct LookupSpec<'s> {
 #[derive(Clone)]
 enum Resolved {
     Slot(SlotId),
-    /// An object's unclaimed fields: the slot, less the keys taken out of it (`tree::Object::removed`).
-    Unclaimed(SlotId, Vec<String>),
     Ir(Ir),
 }
 
@@ -766,13 +763,7 @@ pub(crate) fn compile_steps(
             .clone()
     });
     plan.instrs = instrs;
-    let unread = unread_writes(
-        &plan,
-        &c.syms.local_slots,
-        &c.syms.deleted_slots,
-        &c.syms.nulls,
-        &plan.aliases,
-    );
+    let unread = unread_writes(&plan, &c.syms.local_slots, &c.syms.nulls, &plan.aliases);
     plan.warnings.extend(unread);
     // A function's code is compiled at each call, which repeats a warning about it.
     let mut seen = HashSet::new();
@@ -906,7 +897,6 @@ fn same(a: &Ir, b: &Ir) -> bool {
 fn unread_writes(
     plan: &Plan,
     locals: &HashSet<SlotId>,
-    deleted: &HashSet<SlotId>,
     nulls: &HashSet<SlotId>,
     aliases: &[(SlotId, String, usize, FunctionId)],
 ) -> Vec<CompileError> {
@@ -961,8 +951,6 @@ fn unread_writes(
             format!("`{name}` is written again before anything reads it")
         } else if locals.contains(&slot) {
             format!("the local `{last}` is never read")
-        } else if deleted.contains(&slot) {
-            format!("`{last}` is deleted before anything reads it")
         } else {
             continue;
         };
@@ -1144,7 +1132,7 @@ fn independent<'a>(body: &'a [Stmt], var: &'a str, syms: &SymbolTable) -> Option
                 Stmt::Assign {
                     target,
                     value,
-                    retypes: Retypes::Nothing,
+                    retypes: false,
                     ..
                 } if !nested => {
                     read(fold_shape(target, value)?.1, w);
@@ -1540,15 +1528,8 @@ impl Compiler<'_> {
         }
     }
 
-    /// Give `place` a copy of its slot where another place shares the slot, and unclaimed fields a column of their
-    /// own where keys were taken out of them: an accumulator's first value is the column.
+    /// Give `place` a copy of its slot where another place shares the slot.
     fn unshare(&mut self, place: &Place, id: FunctionId) {
-        if let Place::Unclaimed(name) = place
-            && !self.syms.removed(name).is_empty()
-        {
-            self.settle_unclaimed(name, id);
-            return;
-        }
         let Some(slot) = self.syms.slot_of(place) else {
             return;
         };
@@ -1564,20 +1545,6 @@ impl Compiler<'_> {
         let ir = Ir::new(ty.clone(), Span::default(), IrKind::Field(slot));
         self.emit(Op::Eval { ir }, copy, ty, id);
         self.syms.put_place(place, copy);
-    }
-
-    /// Give the object `name`'s unclaimed fields a column of their own without the keys taken out of them, where any
-    /// were: what a step that reads them as a column, and not through `unclaimed_ir`, needs first.
-    fn settle_unclaimed(&mut self, name: &str, id: FunctionId) {
-        let Some(u) = self.syms.object(name).and_then(|o| o.unclaimed) else {
-            return;
-        };
-        if self.syms.removed(name).is_empty() {
-            return;
-        }
-        let ir = unclaimed_ir(u, self.syms.removed(name), Span::default());
-        let out = self.syms.bind_unclaimed(name, Origin::Function(id));
-        self.emit(Op::Eval { ir }, out, DataType::Variant, id);
     }
 
     /// The rows on each of `paths` go on together: where the versions they bring of a name differ, a new one takes each
@@ -1646,7 +1613,7 @@ impl Compiler<'_> {
     /// The versions of `place` in `tree` and in the name tree, where they differ, with the type they meet as and whether
     /// that is free (`SymbolTable::free`).
     fn versions_at(&mut self, place: &Place, tree: &mut Object) -> Option<((Ir, DataType, bool), Ir)> {
-        let bound = |o: &Object| (o.slot(place), o.object(place.name()).map(|o| o.removed.clone()));
+        let bound = |o: &Object| (o.slot(place), o.object(place.name()).is_some());
         if bound(&self.syms.root) == bound(tree) {
             return None;
         }
@@ -1670,7 +1637,7 @@ impl Compiler<'_> {
         let null = Ir::new(DataType::Null, span, IrKind::Literal(Value::Null));
         match (self.syms.slot_of(place), place) {
             (Some(slot), Place::Leaf(_)) => (field_ir(slot, span, &self.syms), self.syms.free.contains(&slot)),
-            (Some(slot), Place::Unclaimed(name)) => (unclaimed_ir(slot, self.syms.removed(name), span), false),
+            (Some(slot), Place::Unclaimed(_)) => (field_ir(slot, span, &self.syms), false),
             (None, Place::Leaf(name)) => {
                 let key = self.record_key(name, span).map(|(_, key)| key);
                 let member = || member_ir(name, span, &self.syms).ok().flatten();
@@ -1804,7 +1771,6 @@ fn assigned(body: &[Stmt], out: &mut Vec<String>) {
             Stmt::Assign { target: name, .. } | Stmt::IndexAssign { target: name, .. } | Stmt::Declare { name, .. } => {
                 out.push(name.clone())
             }
-            Stmt::Delete { names, .. } => out.extend(names.iter().map(|(n, _)| n.clone())),
             _ => {}
         }
         None
@@ -1887,7 +1853,6 @@ impl Compiler<'_> {
     /// and the member of them at the rest of `name`. `None` where there is none. A row a guard leaves keeps it.
     fn record_key(&self, name: &str, span: Span) -> Option<(SlotId, Ir)> {
         let (object, at, rest) = self.syms.deepest(name);
-        let key = tree::segments(rest).next().unwrap_or_default();
         let u = object.unclaimed.filter(|u| !self.syms.is_null(*u))?;
         // A local's own object holds keys; the record's unclaimed fields hold none of a local's.
         let local = self.syms.is_local(name);
@@ -1896,7 +1861,7 @@ impl Compiler<'_> {
         } else {
             !tree::is_internal(name)
         };
-        let held = keyed && self.syms.leaf_above(name).is_none() && !object.removed.iter().any(|k| *k == key);
+        let held = keyed && self.syms.leaf_above(name).is_none();
         held.then(|| (u, member(u, rest, span)))
     }
 
@@ -1954,7 +1919,7 @@ impl Compiler<'_> {
                 (_, "", _) => {
                     // Nothing holds the name yet: it is null, of its type, until a value is assigned.
                     let null = typed_null(to, Span::default());
-                    self.assign(name, &null, false, Retypes::Path, Here { guard: None, id });
+                    self.assign(name, &null, false, true, Here { guard: None, id });
                     return;
                 }
                 // `o.b: str` under `o: {a: i64}` names `o: {a: i64, b: str}`.
@@ -2116,7 +2081,7 @@ impl Compiler<'_> {
     /// Bind `target` to `value`: every `let`, assignment and `Eval` step lands here, and binds the places
     /// `plan::binding::writes` gives. Every place resolves before anything binds, so a place may read what the same
     /// assignment replaces.
-    fn assign(&mut self, target: &str, value: &Expr, declares: bool, retypes: Retypes, here: Here) {
+    fn assign(&mut self, target: &str, value: &Expr, declares: bool, retypes: bool, here: Here) {
         // Every parse is the whole value of a local (`inline::PARSE_PREFIX`).
         if let Some((call, shape)) = ParseCall::shaped(value) {
             let open = DataType::Struct(Vec::new(), true);
@@ -2133,14 +2098,14 @@ impl Compiler<'_> {
         let Some(writes) = self.resolve_writes(target, value, here) else {
             return;
         };
-        let writes = match retypes {
-            Retypes::Name | Retypes::Path => writes,
-            Retypes::Nothing => match self.keep_types(target, writes, value, here) {
+        let writes = match declares || retypes {
+            true => writes,
+            false => match self.keep_types(target, writes, value, here) {
                 Some(writes) => writes,
                 None => return,
             },
         };
-        if retypes == Retypes::Path {
+        if retypes {
             self.open_path(target, Refusal::Dropped, here);
         }
         self.bind_writes(target, writes, declares, here);
@@ -2148,7 +2113,7 @@ impl Compiler<'_> {
 
     /// `$ = value`: `value` replaces the record. The engine's own `__` fields and the locals stay. Under a guard or in a
     /// loop it replaces the record on the rows it runs on, as any write does.
-    fn assign_root(&mut self, value: &Expr, retypes: Retypes, here: Here) {
+    fn assign_root(&mut self, value: &Expr, retypes: bool, here: Here) {
         let Some(mut writes) = self.resolve_writes("", value, here) else {
             return;
         };
@@ -2162,7 +2127,7 @@ impl Compiler<'_> {
                 format!("`$` is the record, an object, and `{e}` is {ty}; write `r: {{...}} = {e}; $ = r;`"),
             );
         }
-        if retypes == Retypes::Nothing {
+        if !retypes {
             writes = match self.keep_types(tree::ROOT, writes, value, here) {
                 Some(writes) => writes,
                 None => return,
@@ -2208,6 +2173,18 @@ impl Compiler<'_> {
                 }
             }
             _ => writes = self.split_objects(writes, here),
+        }
+        // `null` over an object nulls its leaves and unclaimed fields, and the name stays the object it was, each leaf
+        // at its type, so a later read of the whole object still has one.
+        let nulled =
+            matches!(writes.as_slice(), [(Place::Leaf(n), r)] if n == target && self.resolved_ty(r) == DataType::Null);
+        if let (true, Some(Node::Object(o))) = (nulled, self.syms.node(target)) {
+            let null = |ty: &DataType| Resolved::Ir(Ir::new(ty.clone(), Span::default(), IrKind::Literal(Value::Null)));
+            return Some(
+                (o.places().into_iter())
+                    .map(|(p, slot)| (p.under(target), null(self.syms.type_of(slot))))
+                    .collect(),
+            );
         }
         if let Some((name, held)) = self.may_retype(&writes) {
             let shown = describe_expr(value);
@@ -2295,7 +2272,6 @@ impl Compiler<'_> {
     fn resolved_ir(&self, r: Resolved) -> Ir {
         match r {
             Resolved::Slot(s) => field_ir(s, Span::default(), &self.syms),
-            Resolved::Unclaimed(s, removed) => unclaimed_ir(s, &removed, Span::default()),
             Resolved::Ir(ir) => ir,
         }
     }
@@ -2407,9 +2383,7 @@ impl Compiler<'_> {
     /// computes. `None` means an error was recorded.
     fn resolve_source(&mut self, source: &Source, id: FunctionId) -> Option<Resolved> {
         Some(match source {
-            Source::Slot(s) => Resolved::Slot(*s),
-            Source::Unclaimed(s, removed) if removed.is_empty() => Resolved::Slot(*s),
-            Source::Unclaimed(s, removed) => Resolved::Unclaimed(*s, removed.clone()),
+            Source::Slot(s) | Source::Unclaimed(s) => Resolved::Slot(*s),
             _ => match source_ir(source, &mut self.syms, &mut self.res) {
                 Ok(ir) => Resolved::Ir(flatten(ir)),
                 Err(mut e) => {
@@ -2424,7 +2398,6 @@ impl Compiler<'_> {
     fn resolved_ty(&self, r: &Resolved) -> DataType {
         match r {
             Resolved::Slot(s) => self.syms.type_of(*s).clone(),
-            Resolved::Unclaimed(..) => DataType::Variant,
             Resolved::Ir(ir) => ir.ty.clone(),
         }
     }
@@ -2435,16 +2408,6 @@ impl Compiler<'_> {
     fn bind_writes(&mut self, target: &str, writes: Vec<(Place, Resolved)>, declares: bool, here: Here) {
         let Here { id, .. } = here;
         let mut writes = self.split_objects(writes, here);
-        // `null` over an object nulls its leaves and unclaimed fields, and the name stays the object it was, each leaf
-        // at its type, so a later read of the whole object still has one.
-        let nulled = !declares
-            && matches!(writes.as_slice(), [(Place::Leaf(n), r)] if n == target && self.resolved_ty(r) == DataType::Null);
-        if let (true, Some(Node::Object(o))) = (nulled, self.syms.node(target)) {
-            let null = |ty: &DataType| Resolved::Ir(Ir::new(ty.clone(), Span::default(), IrKind::Literal(Value::Null)));
-            writes = (o.places().into_iter())
-                .map(|(p, slot)| (p.under(target), null(self.syms.type_of(slot))))
-                .collect();
-        }
         for (place, value) in &writes {
             // A merge writes each field it leaves alone with the slot that field already has, so there is nothing of the
             // author's to check.
@@ -2543,7 +2506,6 @@ impl Compiler<'_> {
                 }
                 Resolved::Slot(s) => split_struct(name, &Ir::new(ty, Span::default(), IrKind::Field(s))),
                 Resolved::Ir(ir) if matches!(ir.kind, IrKind::Field(_)) => split_struct(name, &ir),
-                Resolved::Unclaimed(..) => unreachable!("unclaimed fields are a variant, matched above"),
                 Resolved::Ir(ir) => {
                     // The pieces the value itself makes: what it is built from says whether it carries unclaimed
                     // fields.
@@ -2572,7 +2534,6 @@ impl Compiler<'_> {
         match value {
             Resolved::Slot(s) => name(*s),
             Resolved::Ir(ir) => walk_slots(ir, &mut name),
-            Resolved::Unclaimed(..) => {}
         }
     }
 
@@ -2607,15 +2568,10 @@ impl Compiler<'_> {
         let ir = match r {
             // A spread lays a name's own value back: nothing to write.
             Resolved::Slot(s) if held == Some(s) => return,
-            Resolved::Unclaimed(s, removed) if held == Some(s) && self.syms.removed(place.name()) == removed => return,
             Resolved::Slot(s) if shares(s) => {
                 self.syms.put_place(place, s);
                 let made = self.syms.origins.len();
                 self.syms.aliases.push((s, place.to_string(), made, id));
-                return;
-            }
-            Resolved::Unclaimed(s, removed) if shares(s) && matches!(place, Place::Unclaimed(_)) => {
-                self.syms.put_unclaimed(place.name(), s, &removed);
                 return;
             }
             r => self.resolved_ir(r),
@@ -3085,56 +3041,6 @@ impl Compiler<'_> {
         (Some(stay), around)
     }
 
-    /// `delete(name)`: the reverse of a declaration (Language). The name leaves the tree of the path being
-    /// compiled, and its key leaves the unclaimed fields of the object it is in.
-    fn delete(&mut self, name: &str, here: Here) {
-        let id = here.id;
-        if name == tree::ROOT {
-            return self.err(
-                Some(id),
-                "`$` is the record and cannot be deleted; write `$ = {}`".to_string(),
-            );
-        }
-        if let Some(e) = self.syms.write_refused(name) {
-            return self.err(Some(id), e.message);
-        }
-        let bound = self.syms.node(name).is_some();
-        let held = bound || self.version(&Place::Leaf(name.to_string())).0.ty != DataType::Null;
-        if !held {
-            return self.err(Some(id), format!("`{name}` is not a field"));
-        }
-        // A local is no key of the record.
-        if self.syms.is_local_itself(name) {
-            self.syms.unbind(name);
-            return self.note_written(name, here);
-        }
-        // Taking a key out of a variant changes it only where it holds an object.
-        let (above, _) = tree::parent(name);
-        if self.syms.object(above).is_none() {
-            let kind = lower::call("typeOf", vec![lower::field(above)]);
-            let is_object = Expr::binary(Span::default(), BinOp::Eq, kind, lower::string("object"));
-            let Some(cond) = self.expr_ast(&is_object, id) else {
-                return;
-            };
-            self.branches(here.guard, cond, [true, false], id, |c, _, mask| {
-                let here = Here { guard: Some(mask), id };
-                c.open_path(name, Refusal::Dropped, here);
-                c.delete(name, here);
-            });
-            return;
-        }
-        let gone: Vec<SlotId> = self
-            .places_at(name)
-            .iter()
-            .filter_map(|p| self.syms.slot_of(p))
-            .collect();
-        self.syms.deleted_slots.extend(gone);
-        self.syms.unbind(name);
-        let (parent, key) = tree::parent(name);
-        self.syms.remove_key(parent, &key);
-        self.note_written(parent, here);
-    }
-
     /// Binds `local`, which every parse has (`inline::PARSE_PREFIX`), to the object of type `ty` that the parse function
     /// `call` gives.
     fn parse_call(&mut self, call: &ParseCall, local: &str, ty: &DataType, here: Here) {
@@ -3539,7 +3445,6 @@ impl Compiler<'_> {
             Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Unroll { field: target, .. } => {
                 vec![target]
             }
-            Stmt::Delete { names, .. } => names.iter().map(|(n, _)| n).collect(),
             _ => Vec::new(),
         };
         let caught = |n: &&String| (self.syms.local_index(n)).is_some_and(|i| self.catch_scopes.contains(&i));
@@ -3570,7 +3475,7 @@ impl Compiler<'_> {
                 }
                 // A `let` puts the name's own binding from before it out of reach, whatever its value binds. The scope
                 // puts it back when the block ends.
-                Stmt::Let { name, value, .. } => self.assign(name, value, true, Retypes::Name, here),
+                Stmt::Let { name, value, .. } => self.assign(name, value, true, false, here),
                 Stmt::Assign { target, value, .. } if self.folding.last().is_some_and(|f| f.accs.contains(target)) => {
                     self.fold_write(target, value, here)
                 }
@@ -3594,14 +3499,9 @@ impl Compiler<'_> {
                             index: Box::new(index.clone()),
                             value: Box::new(value.clone()),
                         };
-                        self.assign(target, &Expr::new(value.span, write), false, Retypes::Nothing, here);
+                        self.assign(target, &Expr::new(value.span, write), false, false, here);
                     } else {
                         self.keyed_write(target, index, value, here);
-                    }
-                }
-                Stmt::Delete { names, .. } => {
-                    for (name, _) in names {
-                        self.delete(name, here);
                     }
                 }
                 Stmt::Drop(_) => {
@@ -4007,8 +3907,7 @@ impl Compiler<'_> {
                         && c.syms.free.contains(s) == free
                         && (!c.syms.is_null(*s) || c.is_null_ir(&now))
                 });
-                let whole = start.object(place.name()).is_none_or(|o| o.removed.is_empty());
-                let Some(held) = held.filter(|_| whole) else {
+                let Some(held) = held else {
                     c.late.push((place, ty, free));
                     continue;
                 };
