@@ -170,8 +170,8 @@ fn keeps_ledger(kind: &SourceKind) -> bool {
 /// 5.2 MiB writing a transaction (`a_table_destination_s_senders_hold_no_more_than_they_are_counted_at`).
 pub const SENDER_BYTES: usize = 6 * 1024 * 1024;
 
-/// What the senders a destination starts with hold, whatever the traffic. Each it spawns past them takes its own share
-/// of its queue's account (`io::http::HttpDestinationBuilder::with_senders_from`).
+/// What the senders a destination starts with hold, whatever the traffic. Each it spawns past them takes its own memory
+/// from the account of the extra senders (`io::http::HttpDestinationBuilder::with_senders_from`).
 pub(super) fn starting_senders_bytes(destination: &DestinationConfig) -> usize {
     starting_senders(&destination.kind).map_or(0, |start| start * SENDER_BYTES)
 }
