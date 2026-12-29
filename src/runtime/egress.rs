@@ -301,9 +301,9 @@ impl Queue {
         let largest = account.largest();
         let borrowable = largest - account.reserve();
         let beside = account.most_beside_senders();
-        // Several rows are split until they fit beside the extra senders or a claim can make room for them.
+        // Several rows are split until they fit the share, and either the reserve or a claim can take them.
         let most = if rows.len() > 1 {
-            beside.max(borrowable.min(account.most()))
+            account.most().min(borrowable.max(account.reserve()))
         } else {
             largest
         };
@@ -1232,7 +1232,7 @@ const QUEUE_SAMPLE_FLOOR: Duration = Duration::from_millis(25);
 /// summed over a window is not a number anything means.
 ///
 /// Read at most once per [`QUEUE_SAMPLE_FLOOR`], and written only where it moved since the last write -- so an idle
-/// destination costs one lock every floor and no write at all. `last` is what went out, so the floor delays a
+/// destination costs one read every floor and no write at all. `last` is what went out, so the floor delays a
 /// change by at most its own length and never drops one.
 fn note_queue(metrics: &MetricsHandle, id: DestId, queue: &Queue, last: &mut Option<usize>, at: &mut Instant) {
     if at.elapsed() < QUEUE_SAMPLE_FLOOR {
@@ -1732,9 +1732,9 @@ mod tests {
             queue.try_take(&rows(3), &mut None).map(|g| g.is_some()),
             Err(TooLarge {
                 bytes: 6 * ROW,
-                most: 5 * ROW
+                most: 4 * ROW
             }),
-            "its 3 rows and the 3 that sending them holds are more than the account's 5"
+            "its 3 rows and the 3 that sending them holds are more than the reserve of 4"
         );
         queued(&queue, 2);
         assert_eq!(bank.borrowed(), 0, "its 2 and their sending's 2, of the reserve");
@@ -1767,25 +1767,32 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_larger_than_its_account_could_ever_hold_is_too_large() {
+    fn a_row_larger_than_its_account_could_ever_hold_is_too_large() {
         let bank = bank(4 + 6);
         let queue = queue(100, &bank, 4);
-        assert_eq!(
-            queue.try_take(&rows(11), &mut None).map(|g| g.is_some()),
-            Err(TooLarge {
-                bytes: 11 * ROW,
-                most: 10 * ROW
-            }),
-            "more than its reserve and all it may borrow"
-        );
+        let too_large = || match queue.try_take(&large_row(11), &mut None) {
+            Err(TooLarge { most, .. }) => most == 10 * ROW,
+            Ok(_) => false,
+        };
+        assert!(too_large(), "more than its reserve and all it may borrow");
         queued(&queue, 5);
+        assert!(too_large(), "too large whatever is held");
+    }
+
+    /// Rows that need the reserve and what may be borrowed make no claim, so several of them go in parts that the reserve
+    /// or a claim can take.
+    #[test]
+    fn rows_that_need_the_reserve_and_what_may_be_borrowed_go_in_parts() {
+        let bank = bank(4 + 6);
+        let (queue, neighbor) = (queue(100, &bank, 4), queue(100, &bank, 0));
+        queued(&neighbor, 1);
         assert_eq!(
-            queue.try_take(&rows(11), &mut None).map(|g| g.is_some()),
+            queue.try_take(&rows(7), &mut None).map(|g| g.is_some()),
             Err(TooLarge {
-                bytes: 11 * ROW,
-                most: 10 * ROW
+                bytes: 7 * ROW,
+                most: 6 * ROW
             }),
-            "too large whatever is held"
+            "its reserve and share are 7"
         );
     }
 
@@ -2146,8 +2153,8 @@ mod tests {
     fn rows_kept_of_a_delivery_unit_keep_its_reserve() {
         let bank = bank(4 + 20);
         let (keeping, waiting) = (queue(100, &bank, 4), queue(100, &bank, 0));
-        let mut unit = delivery_unit(&keeping, 24);
-        assert!(waiting.try_take(&rows(4), &mut None).unwrap().is_none());
+        let mut unit = delivery_unit(&keeping, 20);
+        assert!(waiting.try_take(&rows(5), &mut None).unwrap().is_none());
         keeping.account.went_down_long_ago();
         assert!(keeping.account.wanted(true));
         keeping.release(&mut unit, &rows(4));
