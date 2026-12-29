@@ -1545,28 +1545,36 @@ pub(crate) mod tests {
     fn a_large_checkpoint_fits_in_the_reserve() {
         const WIDTH: usize = 90;
         const ADDED: usize = 9_000;
-        let (store, log) = table();
-        let mut rng = crate::fuzz::Rng::seeded(1);
-        let mut added = |file: usize| {
-            let mut values = || {
-                let of = |c| format!(r#""column_{c}":"host-{:016x}""#, rng.next_u64());
-                (0..WIDTH).map(of).collect::<Vec<_>>().join(",")
+        let field = |c| json!({"name": format!("column_{c}"), "type": "string", "nullable": true, "metadata": {}});
+        let schema = json!({"type": "struct", "fields": (0..WIDTH).map(field).collect::<Vec<_>>()}).to_string();
+        for typed in ["false", "true"] {
+            let (store, log) = table();
+            let mut rng = crate::fuzz::Rng::seeded(1);
+            let mut added = |file: usize| {
+                let mut values = || {
+                    let of = |c| format!(r#""column_{c}":"host-{:016x}""#, rng.next_u64());
+                    (0..WIDTH).map(of).collect::<Vec<_>>().join(",")
+                };
+                let (least, most) = (values(), values());
+                let mut added = add(&format!("part-{file}"));
+                added["add"]["stats"] = json!(format!(
+                    r#"{{"numRecords":1,"minValues":{{{least}}},"maxValues":{{{most}}}}}"#
+                ));
+                added
             };
-            let (least, most) = (values(), values());
-            let mut added = add(&format!("part-{file}"));
-            added["add"]["stats"] = json!(format!(
-                r#"{{"numRecords":1,"minValues":{{{least}}},"maxValues":{{{most}}}}}"#
-            ));
-            added
-        };
-        let mut lines = vec![protocol(), json!({"metaData": metadata_json(&[])}), txn(ME, 0)];
-        lines.extend((0..ADDED).map(&mut added));
-        commit(&log, 0, &lines);
-        write(&log, &load(&log)).unwrap();
-        commit(&log, 1, &[added(ADDED)]);
-        let memory = crate::memory_bank::MemoryBank::new(crate::worker::memory::CHECKPOINT_RESERVE).open(0);
+            let mut metadata = metadata_json(&[("delta.checkpoint.writeStatsAsStruct", typed)]);
+            metadata["schemaString"] = json!(schema);
+            let mut lines = vec![protocol(), json!({"metaData": metadata}), txn(ME, 0)];
+            lines.extend((0..ADDED).map(&mut added));
+            commit(&log, 0, &lines);
+            super::write(&log, &load(&log), Compression::Zstd(3)).unwrap();
+            commit(&log, 1, &[added(ADDED)]);
+            let memory = crate::memory_bank::MemoryBank::new(crate::worker::memory::CHECKPOINT_RESERVE).open(0);
 
-        write(&on(&store, memory), &load(&log)).unwrap();
+            let written = super::write(&on(&store, memory), &load(&log), Compression::Zstd(3));
+
+            assert!(written.is_ok(), "typed {typed}: {written:?}");
+        }
     }
 
     #[test]

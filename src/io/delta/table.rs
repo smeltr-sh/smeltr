@@ -2104,7 +2104,7 @@ mod tests {
         let meta = action(&actions, "metaData");
         assert_eq!(meta["format"]["provider"], "parquet");
         assert_eq!(meta["partitionColumns"], json!(["host"]));
-        assert_eq!(meta["configuration"], json!({}));
+        assert_eq!(meta["configuration"], json!({"delta.checkpoint.writeStatsAsStruct": "true"}));
 
         let schema = StructType::parse(meta["schemaString"].as_str().unwrap()).unwrap();
         assert_eq!(
