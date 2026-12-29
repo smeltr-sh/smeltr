@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
 use crate::expr::parse::{declared, move_stmts, parse_type, read_as};
+use crate::plan::binding::is_under;
 use crate::plan::config::{
     DeclaredField, FunctionKind, LookupOutput, LookupStep, MatchKind, Multiplicity, ParserKind, TimeSource,
 };
@@ -68,12 +69,15 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
             // Each names a field, and a blank one names none.
             *input = tree::parse_name(input)?;
             *into = tree::parse_name(into)?;
-            for d in declared {
+            for d in declared.iter_mut() {
                 // A csv column is a header, the key the parser reads: its name is that key's.
                 d.name = match kind {
                     ParserKind::Csv(c) => tree::name_of(&d.name, c.split_dots).into_owned(),
                     _ => name(&d.name)?,
                 };
+            }
+            if let Some(message) = declares_both(declared) {
+                return Err(message);
             }
         }
         FunctionKind::Lookup(step) => {
@@ -87,6 +91,16 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
         | FunctionKind::Eval { .. } => {}
     }
     Ok(kind)
+}
+
+/// Why `declared` cannot stand, where it has both a name and a field under it: a name is a value or an object.
+pub(crate) fn declares_both(declared: &[DeclaredField]) -> Option<String> {
+    let under = |d: &&DeclaredField| declared.iter().find(|e| is_under(&e.name, &d.name));
+    let (name, field) = declared.iter().find_map(|d| Some((&d.name, &under(&d)?.name)))?;
+    Some(format!(
+        "`{name}` and `{field}` are both declared, and a name is a value or an object, not both: \
+         declare `{name}` as an object type, or only the fields under it"
+    ))
 }
 
 /// `target = value;`, or `name: type = value;` where `target` is `name: type`. A colon and a space begin a type, so
@@ -149,8 +163,7 @@ pub(crate) fn drop(cond: Option<Expr>) -> Vec<Stmt> {
     .collect()
 }
 
-/// `Object.assign(into, json(input))`, and the call each other kind makes, after a declaration of each of `fields`
-/// under `into`.
+/// `Object.assign(into, json(input) as T)`, and the call each other kind makes, `T` an object of `fields`.
 pub(crate) fn parser(
     input: &str,
     into: &str,
@@ -204,7 +217,7 @@ pub(crate) fn parser(
     let typed = fields
         .iter()
         .map(|d| (d.name.as_str(), d.ty.clone(), d.time_source.as_ref()));
-    let mut lowered = declare_around(into, typed, parse, kind.is_dynamic(), held);
+    let mut lowered = assign(into, typed, parse, held);
     lowered.body.extend(rebuild(input, kind));
     lowered
 }
@@ -246,8 +259,7 @@ fn rebuild(input: &str, kind: &ParserKind) -> Option<Stmt> {
     Some(Stmt::write(input.to_string(), value))
 }
 
-/// `Object.assign(into, lookup(table, input, {…}))`, after a declaration of each output under `into`. `outputs` are
-/// `step`'s, each at its type.
+/// `Object.assign(into, lookup(table, input, {…}) as T)`, `T` an object of `outputs`, `step`'s, each at its type.
 pub(crate) fn lookup(step: &LookupStep, outputs: &[LookupOutput], held: impl Fn(&str) -> Held) -> Lowered {
     let LookupStep {
         input,
@@ -290,105 +302,62 @@ pub(crate) fn lookup(step: &LookupStep, outputs: &[LookupOutput], held: impl Fn(
         };
         (o.field.as_str(), ty, o.time_source.as_ref())
     });
-    declare_around(into, typed, parse, false, held)
+    assign(into, typed, parse, held)
 }
 
-/// `Object.assign(into, parse)`, each field declared under `into` before it where the name does not hold its type,
-/// and a formatted `datetime` read by the parse's `formats`. Fields under an object nothing holds yet declare it once,
-/// open, with all of them; so does an `into` nothing holds. Below a name something holds, where a declaration is
-/// refused, each is written null at its type instead, as an assignment there may be. A key the record may hold converts
-/// after a `dynamic` parse, which lays it as it finds it, and before any other, whose fields are typed by what the name
-/// holds; a formatted one is read as text and converted after.
-fn declare_around<'f>(
+/// `Object.assign(into, parse as T)`, or `into := parse as T` where nothing holds `into`: `T` is an open object of
+/// `fields`, and the parse's `formats` reads each formatted `datetime`. A field the record may hold already is converted
+/// after it, so it has its type on every row. One an object above it holds no key for is made first, null.
+fn assign<'f>(
     into: &str,
     fields: impl Iterator<Item = (&'f str, DataType, Option<&'f TimeSource>)>,
     parse: Expr,
-    dynamic: bool,
     held: impl Fn(&str) -> Held,
 ) -> Lowered {
     let mut lowered = Lowered::default();
-    let mut objects: Vec<(&str, Vec<(String, DataType)>)> = Vec::new();
+    let mut shape = DataType::Struct(Vec::new(), true);
     let mut formats = Vec::new();
-    let open = || DataType::Struct(Vec::new(), true);
-    let declare =
-        |name: &str, ty: DataType| match tree::ancestors(name).any(|above| matches!(held(above), Held::Bound(_))) {
-            true => Stmt::typed(name.to_string(), declared(name, Some(ty), null())),
-            false => Stmt::Declare {
-                name: name.to_string(),
-                name_span: Span::default(),
-                ty,
-            },
-        };
-    // `Object.assign` merges into an object a name holds, so `into` is made one first. Its own entry comes before the
-    // fields under it, which `nest` lays inside it.
-    match held(into) {
-        Held::Bound(_) => {}
-        Held::Free => match tree::ancestors(into).find(|above| matches!(held(above), Held::Free)) {
-            Some(top) => objects.push((top, vec![(tree::key_under(top, into).to_string(), open())])),
-            None => objects.push((into, Vec::new())),
-        },
-        Held::Key => lowered
-            .body
-            .push(Stmt::typed(into.to_string(), declared(into, Some(open()), field(into)))),
-    }
-    let names: Vec<_> = fields
-        .map(|(key, ty, time)| (key, tree::join(into, key), ty, time))
-        .collect();
-    for (key, name, ty, time) in &names {
-        let (name, ty) = (name.as_str(), ty.clone());
-        match held(name) {
-            // Converted already, by the step that bound it.
+    for (key, ty, time) in fields {
+        let name = tree::join(into, key);
+        match held(&name) {
             Held::Bound(t) if t == ty => {}
+            // Refused: the name has another type.
             Held::Bound(_) => lowered.body.push(Stmt::Declare {
-                name: name.to_string(),
+                name,
                 name_span: Span::default(),
                 ty: ty.clone(),
             }),
-            Held::Free => {
-                let top = tree::ancestors(name).find(|above| matches!(held(above), Held::Free));
-                match top {
-                    Some(top) => {
-                        let below = tree::key_under(top, name).to_string();
-                        match objects.iter_mut().find(|(o, _)| *o == top) {
-                            Some((_, fields)) => fields.push((below, ty.clone())),
-                            None => objects.push((top, vec![(below, ty.clone())])),
-                        }
-                    }
-                    None => lowered.body.push(declare(name, ty.clone())),
-                }
+            Held::Free if tree::ancestors(&name).any(|above| matches!(held(above), Held::Bound(_))) => {
+                let null = declared(&name, Some(ty.clone()), null());
+                lowered.body.push(Stmt::typed(name, null));
             }
-            // `name: T = name`: the record's key, converted. A dynamic parse writes the key itself, so the
-            // conversion runs after it. Any other parse reads its own text in the declared format, through
-            // `formats`, so the key is converted before it.
+            Held::Free => {}
             Held::Key => {
-                let convert = Stmt::typed(name.to_string(), read_as(name, ty, time.cloned(), field(name)));
-                match dynamic {
-                    true => {
-                        lowered.after.push(convert);
-                        continue;
-                    }
-                    false => lowered.body.push(convert),
-                }
+                // Whole, as a variant, so an object converts with every field in it.
+                let (to, value) = (DataType::Variant, Box::new(field(&name)));
+                let value = Expr::new(Span::default(), ExprKind::Coerce { ty: to, value });
+                let convert = read_as(&name, ty.clone(), time.cloned(), value);
+                lowered.after.push(Stmt::typed(name, convert));
             }
         }
-        // The parse's own key, not the name it lands at.
         if let Some(format) = time.and_then(time_expr) {
-            formats.push((*key, format));
+            formats.push((key, format));
         }
+        nest(&mut shape, key, ty);
     }
     let parse = with_option(parse, "formats", formats);
-    let objects = objects.into_iter().map(|(name, fields)| {
-        let mut ty = open();
-        for (path, leaf) in fields {
-            nest(&mut ty, &path, leaf);
-        }
-        declare(name, ty)
-    });
-    lowered.body.splice(0..0, objects);
-    lowered.body.push(Stmt::write(
-        into.to_string(),
-        call("Object.assign", vec![field(into), parse]),
-    ));
+    let value = Box::new(parse);
+    let parse = Expr::new(Span::default(), ExprKind::Coerce { ty: shape, value });
+    if let Held::Free = held(into) {
+        lowered.body.push(Stmt::typed(into.to_string(), parse));
+        return lowered;
+    }
+    if let Held::Key = held(into) {
+        let open = declared(into, Some(DataType::Struct(Vec::new(), true)), field(into));
+        lowered.body.push(Stmt::typed(into.to_string(), open));
+    }
+    let merged = call("Object.assign", vec![field(into), parse]);
+    lowered.body.push(Stmt::write(into.to_string(), merged));
     lowered
 }
 

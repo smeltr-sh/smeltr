@@ -316,15 +316,17 @@ of a key a closed object lacks is a compile error, wherever it appears.
 
 ## What a parser and a lookup write
 
-A parse is a function of text: `json`, `kv`, `cef`, `xml`, `csv`, `grok` and `lookup` are
-written where a statement writes them. Each takes its text, then what its
-kernel needs, then an options literal for what has a default; everything but
-the text is a literal the compiler reads.
+`json`, `kv`, `cef`, `xml`, `csv`, `grok` and `lookup` are functions of text,
+called wherever a code block calls any other function. Each takes its text, then
+what its kernel needs, then an options literal for what has a default;
+everything but the text is a literal the compiler reads.
 
 ```ts
 Object.assign($, json(_raw))                       // into the record
 $ := json(_raw)                                    // replaces the record
 app: {msg: str, ...} = json(log);                  // into a name, typed
+port = json(log).port;                             // inside an expression
+json(text) as {n: i64, ...}                        // its shape
 json(text, {splitDots: true})                      // a dotted key is a path
 kv(text, {pairSep: " ", kvSep: "=", quote: "\"", escapes: true})
 kv(text, {skip: ["devid", "tz"]})                  // keys that make no field
@@ -336,28 +338,40 @@ grok(text, ["%{INT:status}"], {patterns: {NAME: "regex"}, formats: {ts: "%d/%m/%
 lookup("geo", ip, {match: "cidr", column: "net", first: true, fields: {city: "city_name", cc: ["country", "?"]}})
 ```
 
-`Object.assign($, f(…))` merges into the record, as it merges any object
-([below](#a-name-is-a-leaf-or-an-object)). `$ := f(…)` replaces the
-record with what the parse gives. Each bound field is a declared field
-of the parse, converted to its type, and a key no field claims goes to the
-unclaimed fields. `x = f(…)` makes `x` the object the parse gives, and binds a
-name nothing binds; `x: T = f(…)` binds it afresh at `T`. A parse is a value like
-any other, and a write of one follows the rule of every write.
+A parse gives an object, and the name it is written to changes nothing in it. A
+write of one, a merge and a declared type follow the rules of any other value, so
+`$ := json(_raw)` takes `:=`.
 
-A field a parse writes, where nothing types it or it is a variant, takes the
-type the schemas the pipeline produces give it, where they name it, agree, and
-give a type a parse can read from text (`str`, `i64`, `f64`, `bool` or
-`datetime`). Otherwise a CSV header is `str`, and a grok capture takes its
-pattern's type: `INT` and `POSINT` give `i64`, `NUMBER` and `BASE10NUM` give
-`f64`, and `HTTPDATE`, `SYSLOGTIMESTAMP` and `TIMESTAMP_ISO8601` give a
-`datetime`, read as the pattern writes it. A pattern's `datetime` keeps its
-format where the schemas also say `datetime`. Any other capture is `str`, and
-so is one that two of a step's patterns type differently. A `json`, `kv`, `cef`
-or `xml` parse finds its keys only on the record, so it converts each key the
-schemas type as it lays it into the unclaimed fields: a value that does not
-convert becomes null and raises an exception on its record. A key no schema
-types keeps what it arrived as. Every such key stays a variant to the steps
-after the parse, so a step that reads one by name declares it.
+`as` gives a parse its shape. `json(text) as {n: i64, ...}` fills a column of
+`i64` with `n` as it reads the text, and a value that does not convert is null
+and raises its exception there. `x: {n: i64, ...} = json(text)` gives the parse
+the same shape.
+
+What a parse gives a key that no shape names depends on who names the key:
+
+| Parse | Its keys | The type of a key |
+|---|---|---|
+| `csv` | the call's | `str` |
+| `grok` | the patterns' | its pattern's, else `str` |
+| `lookup` | the call's | its column's in the table, else `variant` |
+| `json`, `kv`, `cef`, `xml` | the record's | none: it is an unclaimed field, read as a variant |
+
+`INT` and `POSINT` give `i64`, `NUMBER` and `BASE10NUM` give `f64`, and
+`HTTPDATE`, `SYSLOGTIMESTAMP` and `TIMESTAMP_ISO8601` give a `datetime`, read as
+the pattern writes it. A capture that two of a call's patterns type differently
+is `str`.
+
+So `n: i64; Object.assign($, grok(…))` is a compile error where the pattern makes
+`n` a `str`, and `grok(…) as {n: i64, ...}` is the fix.
+
+A Parser step is `Object.assign(into, f(…) as {…})`, its fields the shape. It also
+gives its parse the types of the schemas the pipeline produces, for each key the
+step does not type: where the schemas that name the key agree, on `str`, `i64`,
+`f64`, `bool` or `datetime`. A CSV column or a grok capture has that type. A key
+only the record names is converted as it is laid into the unclaimed fields, and
+stays a variant to the steps after the parse, so a step that reads one by name
+declares it. A pattern's `datetime` keeps its format where the schemas also say
+`datetime`.
 
 `grok`'s built-in patterns include whole lines, a syslog line or a web access
 log line, and each of those names its own fields as the Elastic Common Schema
@@ -423,10 +437,9 @@ number that does not parse does. `formats` is a compile error when it names a
 field that is not a `datetime` the call writes, or gives a field a value not
 shaped as the field is.
 
-A parser or lookup step is this code. It declares each of its fields where
-the name does not hold that type yet, so two filtered parsers may name one
-field, and a field the name holds at another type is a compile error on the
-step. A `datetime` field with a format is read in it through `formats`, so two
+A Lookup step is `Object.assign(into, lookup(…) as {…})`, as a Parser step is.
+Two filtered parsers may name one field, and a field the name holds at another
+type is a compile error on the step. A `datetime` field with a format is read in it through `formats`, so two
 filtered parsers may read one field in two formats. A key the record may hold
 that no step has typed yet is converted to the field's declared type, its
 datetimes read in their formats, at any depth.
@@ -436,8 +449,8 @@ default, and an object there holds outputs under its key: `fields: {geo:
 {city: "city"}}` writes `geo.city`. `first: true` takes table order, `all:
 true` an array of every match, and the longest match otherwise. A lookup
 output is a declared field of one value, or of an array of them under `all:
-true`: a scalar, a `datetime` or a `variant`. Its type is the one declared
-under its name, else the one its table gives the column, else `variant`. A
+true`: a scalar, a `datetime` or a `variant`. Its type is the one its
+shape gives it, else the one its table gives the column, else `variant`. A
 miss writes the call's default or null and is never an exception. A key that
 is a number or a bool matches the cell that holds its text, so `404` finds
 `"404"` with no cast. A row table is read whole before a worker runs, so a

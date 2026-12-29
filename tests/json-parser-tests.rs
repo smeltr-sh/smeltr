@@ -1043,7 +1043,7 @@ fn a_parser_declaring_a_name_and_a_path_under_it_is_a_compile_error() {
     let e = compile_err(vec![func(0, parser)]);
     assert!(
         e.iter()
-            .any(|x| x.function == Some(FunctionId::new(0)) && x.message.contains("`a` is already")),
+            .any(|x| x.function == Some(FunctionId::new(0)) && x.message.contains("`a` and `a.b` are both declared")),
         "{e:?}"
     );
 }

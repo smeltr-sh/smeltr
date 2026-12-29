@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Value};
 use crate::format::grok_pattern::Holds;
 use crate::format::grok_scan::Matcher;
@@ -113,6 +114,16 @@ impl<'e> ParseCall<'e> {
             table,
             args,
         })
+    }
+
+    /// `e` as a parse function's call, with the object type an `as` gives it or without one.
+    pub(crate) fn shaped(e: &'e Expr) -> Option<(ParseCall<'e>, Option<&'e DataType>)> {
+        match &e.kind {
+            ExprKind::Coerce { ty, value } if matches!(ty, DataType::Struct(..)) => {
+                ParseCall::of(value).map(|call| (call, Some(ty)))
+            }
+            _ => ParseCall::of(e).map(|call| (call, None)),
+        }
     }
 
     /// The table and the options of a `lookup` call. `Err` says which argument is wrong.

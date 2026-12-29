@@ -2293,29 +2293,26 @@ mod tests {
         );
     }
 
-    /// A JSON or key-value parse converts a key a produced schema types as it lays it: a value that does not fit is
-    /// null, and an exception on its row. A key no schema types keeps what it arrived as.
+    /// A Parser step's JSON or key-value parse converts a key a produced schema types as it lays it: a value that does not
+    /// fit is null, and an exception on its row. A key no schema types keeps what it arrived as, and so does every key of
+    /// a parse in code.
     #[test]
     fn a_dynamic_parse_converts_the_keys_a_produced_schema_types() {
+        let json = [r#"{"time":"42","user":{"name":7},"other":"5"}"#, r#"{"time":"soon"}"#];
         for (body, raws) in [
+            (r#""kind":{"type":"json"}"#, json),
             (
-                "Object.assign($, json(_raw));",
-                [r#"{"time":"42","user":{"name":7},"other":"5"}"#, r#"{"time":"soon"}"#],
-            ),
-            (
-                "Object.assign($, kv(_raw));",
+                r#""kind":{"type":"keyValue","pairSep":" ","kvSep":"="}"#,
                 ["time=42 user.name=7 other=5", "time=soon"],
             ),
-            (
-                "$ := json(_raw);",
-                [r#"{"time":"42","user":{"name":7},"other":"5"}"#, r#"{"time":"soon"}"#],
-            ),
-            (
-                "if (length(_raw) > 1) { $ := json(_raw); }",
-                [r#"{"time":"42","user":{"name":7},"other":"5"}"#, r#"{"time":"soon"}"#],
-            ),
+            (r#""kind":{"type":"json"},"filter":"length(_raw) > 1""#, json),
+            (r#""body":"$ := json(_raw);""#, json),
         ] {
-            let step = format!(r#"{{"id":"s","type":"code","body":{}}}"#, serde_json::json!(body));
+            let parser = body.contains("kind");
+            let step = match parser {
+                true => format!(r#"{{"id":"s","type":"parser","input":"_raw",{body}}}"#),
+                false => format!(r#"{{"id":"s","type":"code",{body}}}"#),
+            };
             let config = producing(r#"["login"]"#).replace(r#"{"id":"s","type":"code","body":"x = 1;"}"#, &step);
             let records = raws
                 .map(|raw| serde_json::json!({ "_raw": raw }).as_object().unwrap().clone())
@@ -2346,13 +2343,18 @@ mod tests {
                     .unwrap()
                     .contains(r#"time is "soon", which could not parse as i64"#)
             });
-            assert!(refused, "{body}: {}", rows[1]["exceptions"]);
+            assert_eq!(refused, parser, "{body}: {}", rows[1]["exceptions"]);
             let sample = previewed.body.as_sample.unwrap();
             let first = |path: &str| cell(&sample, 0, path);
-            assert_eq!(first("time"), serde_json::json!(42), "{body}");
+            let time = if parser {
+                serde_json::json!(42)
+            } else {
+                serde_json::json!("42")
+            };
+            assert_eq!(first("time"), time, "{body}");
             assert_eq!(first("user.name"), serde_json::json!("7"), "{body}");
             assert_eq!(first("other"), serde_json::json!("5"), "{body}: no schema types it");
-            assert!(cell(&sample, 1, "time").is_null(), "{body}");
+            assert_eq!(cell(&sample, 1, "time").is_null(), parser, "{body}");
         }
     }
 

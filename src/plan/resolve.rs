@@ -926,13 +926,7 @@ fn resolve_call(
         return resolve_object_op(op, &arg_exprs, span, syms, res);
     }
     let Some(func) = StdFunc::by_name(method) else {
-        if PARSE_FNS.contains(&name) {
-            return Err(CompileError::new(
-                None,
-                format!("`{name}(…)` is the whole value of a write: write `x = {name}(…);`, then read `x`"),
-            ));
-        }
-        if PRELUDE_FUNCTIONS.contains(&method) {
+        if PRELUDE_FUNCTIONS.contains(&method) || PARSE_FNS.contains(&name) {
             return Err(CompileError::new(
                 None,
                 format!("`{method}` runs only in a code block, which expands the functions it calls"),

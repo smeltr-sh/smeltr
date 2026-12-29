@@ -401,9 +401,8 @@ fn a_typed_output_lands_as_its_type_and_a_miss_default_does_too() {
         vec![code(
             0,
             r#"app = __source.offset == 0 ? "ssl" : "nothing";
-            risk: i64; ok: bool; w: f64; seen: datetime; matched: str;
             Object.assign($, lookup("apps", app, {column: "name", first: true,
-                fields: {risk: ["risk", "0"], ok: "sanctioned", w: "weight", seen: "seen", matched: "name"}}));
+                fields: {risk: ["risk", "0"], ok: "sanctioned", w: "weight", seen: "seen", matched: "name"}}) as {risk: i64, ok: bool, w: f64, seen: datetime, matched: str, ...});
             next = risk + 1;"#,
         )],
         &[("apps", apps)],
@@ -427,7 +426,7 @@ fn every_match_under_all_is_typed() {
     let plan = compile_ok_with(
         vec![code(
             0,
-            r#"k = "a"; ns: array<i64>; Object.assign($, lookup("t", k, {column: "k", all: true, fields: {ns: "n"}}));"#,
+            r#"k = "a"; Object.assign($, lookup("t", k, {column: "k", all: true, fields: {ns: "n"}}) as {ns: array<i64>, ...});"#,
         )],
         &[("t", inline(&["k", "n"], &[&["a", "1"], &["a", "2"], &["b", "3"]]))],
     );
@@ -443,8 +442,7 @@ fn an_i64_output_rounds_a_decimal_as_it_was_checked() {
     let plan = compile_ok_with(
         vec![code(
             0,
-            r#"k = __source.offset == 2 ? "z" : __source.offset == 0 ? "a" : "b"; n: i64;
-            Object.assign($, lookup("t", k, {column: "k", first: true, fields: {n: ["n", "1.5"]}}));"#,
+            r#"k = __source.offset == 2 ? "z" : __source.offset == 0 ? "a" : "b"; Object.assign($, lookup("t", k, {column: "k", first: true, fields: {n: ["n", "1.5"]}}) as {n: i64, ...});"#,
         )],
         &[("t", inline(&["k", "n"], &[&["a", "2.0"], &["b", "2.5"]]))],
     );
@@ -458,7 +456,7 @@ fn an_i64_output_rounds_a_decimal_as_it_was_checked() {
     let plan = compile_ok_with(
         vec![code(
             0,
-            r#"ip = "10.1.5.5"; f: i64; Object.assign($, lookup("geo", ip, {match: "cidr", fields: {f: "f64"}}));"#,
+            r#"ip = "10.1.5.5"; Object.assign($, lookup("geo", ip, {match: "cidr", fields: {f: "f64"}}) as {f: i64, ...});"#,
         )],
         &[("geo", mmdb(path))],
     );
@@ -479,7 +477,7 @@ fn a_default_that_does_not_fit_the_type_is_a_compile_error() {
         )),
     );
     let refusal = |declared: &str, call: &str| {
-        let body = format!("k = \"z\"; n: {declared}; Object.assign($, {call});");
+        let body = format!("k = \"z\"; Object.assign($, {call} as {{n: {declared}, ...}});");
         let errs = compile_err_with(vec![code(0, &body)], &[row.clone(), geo.clone()]);
         errs[0].message.clone()
     };
@@ -515,7 +513,7 @@ fn a_default_that_does_not_fit_the_type_is_a_compile_error() {
 fn a_datetime_default_is_checked_by_its_format() {
     let body = |default: &str| {
         let call = format!(
-            r#"k = "z"; t: datetime; Object.assign($, lookup("t", k, {{column: "k", fields: {{t: ["t", "{default}"]}}, formats: {{t: "%d/%m/%Y"}}}}));"#
+            r#"k = "z"; Object.assign($, lookup("t", k, {{column: "k", fields: {{t: ["t", "{default}"]}}, formats: {{t: "%d/%m/%Y"}}}}) as {{t: datetime, ...}});"#
         );
         vec![code(0, &call)]
     };
@@ -534,7 +532,7 @@ fn a_row_table_cell_that_does_not_fit_the_type_is_a_compile_error() {
     let errs = compile_err_with(
         vec![code(
             0,
-            r#"app = "ssl"; risk: i64; Object.assign($, lookup("apps", app, {column: "name", first: true, fields: {risk: "risk"}}));"#,
+            r#"app = "ssl"; Object.assign($, lookup("apps", app, {column: "name", first: true, fields: {risk: "risk"}}) as {risk: i64, ...});"#,
         )],
         &[("apps", inline(&["name", "risk"], &[&["ssl", "4"], &["dns", "n/a"]]))],
     );
@@ -549,8 +547,7 @@ fn an_mmdb_value_that_does_not_fit_is_null_with_a_field_parse_failure() {
     let plan = compile_ok_with(
         vec![code(
             0,
-            r#"ip = "10.1.5.5"; i: i64; b: bool; f: f64; too_big: i64;
-            Object.assign($, lookup("geo", ip, {match: "cidr", fields: {i: "i", b: "bt", f: "f64", too_big: "u64"}}));"#,
+            r#"ip = "10.1.5.5"; Object.assign($, lookup("geo", ip, {match: "cidr", fields: {i: "i", b: "bt", f: "f64", too_big: "u64"}}) as {i: i64, b: bool, f: f64, too_big: i64, ...});"#,
         )],
         &[("geo", mmdb(path))],
     );
@@ -601,7 +598,7 @@ const PRIOR_AND_GUARD: &str =
     r#"k = "x"; y = "prior"; a = __source.offset == 0 ? true : (__source.offset == 1 ? false : null);"#;
 
 /// Looks `k` up in the table `found` (`found_table`), writing its `v` to `y`.
-const FOUND_INTO_Y: &str = r#"Object.assign($, lookup("found", k, {column: "k", fields: {y: "v"}}))"#;
+const FOUND_INTO_Y: &str = r#"Object.assign($, lookup("found", k, {column: "k", fields: {y: "v"}}) as {y: str, ...})"#;
 
 /// The table `FOUND_INTO_Y` names: "x" maps to "found".
 fn found_table() -> (&'static str, LookupSource) {
@@ -639,7 +636,7 @@ fn a_filtered_mmdb_lookup_marks_only_the_row_its_filter_takes() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lookup/test-data/every-type.mmdb");
     let body = format!(
         r#"{PRIOR_AND_GUARD} ip = "10.1.5.5"; too_big = 7;
-        if (a) {{ Object.assign($, lookup("geo", ip, {{match: "cidr", fields: {{too_big: "u64"}}}})) }}"#
+        if (a) {{ Object.assign($, lookup("geo", ip, {{match: "cidr", fields: {{too_big: "u64"}}}}) as {{too_big: i64, ...}}) }}"#
     );
     let plan = compile_ok_with(vec![code(0, &body)], &[("geo", mmdb(path))]);
     let (rows, env) = run_three(&plan);

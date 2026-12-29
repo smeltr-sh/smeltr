@@ -46,7 +46,7 @@ fn csv_step(id: u32, headers: &[&str], declared: &[(&str, DataType)]) -> Step {
 /// mostly numbers; a quoted number is text to the tally and a number to the column.
 #[test]
 fn the_tally_calls_unparsed_text_a_string() {
-    let plan = compile_ok(vec![code(0, r#"n: i64; Object.assign($, csv(_raw, ["n"]));"#)]);
+    let plan = compile_ok(vec![code(0, r#"Object.assign($, csv(_raw, ["n"]) as {n: i64, ...});"#)]);
     let mut env = Env::new();
     let mut b = Batch::new(&plan.slot_layout, 4, 0);
     seed_raw(&mut env, &mut b, &["42", "\"42\"", "abc", "  7 "]);
@@ -81,7 +81,7 @@ fn a_guarded_parser_leaves_a_masked_row_alone() {
         r#"kind = _raw.startsWith("traffic") ? "traffic" : "threat";
         amt = -1;
         if (kind == "traffic") {
-            Object.assign($, csv(_raw, ["kind", "amt"]));
+            Object.assign($, csv(_raw, ["kind", "amt"]) as {amt: i64, ...});
         }"#,
     )]);
     let mut env = Env::new();
@@ -191,7 +191,7 @@ fn two_guarded_parsers_on_the_same_field_compose() {
 fn headers_name_columns_positionally() {
     let plan = compile_ok(vec![code(
         0,
-        r#"id: i64; name: str; status: i64; Object.assign($, csv(_raw, ["id", "name", "status"]));"#,
+        r#"Object.assign($, csv(_raw, ["id", "name", "status"]) as {id: i64, name: str, status: i64, ...});"#,
     )]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &["1,alice,200"]);
@@ -205,7 +205,7 @@ fn headers_name_columns_positionally() {
 /// matter of naming it in the table.
 #[test]
 fn columns_beyond_the_table_are_dropped() {
-    let plan = compile_ok(vec![code(0, r#"a: i64; Object.assign($, csv(_raw, ["a"]));"#)]);
+    let plan = compile_ok(vec![code(0, r#"Object.assign($, csv(_raw, ["a"]) as {a: i64, ...});"#)]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &["1,2,3"]);
     assert_eq!(rows[0], parsed(br#"{"_raw":"1,2,3","a":1}"#));
@@ -217,7 +217,7 @@ fn columns_beyond_the_table_are_dropped() {
 fn a_skipped_column_holds_its_place_and_makes_no_field() {
     let plan = compile_ok(vec![code(
         0,
-        r#"status: i64; Object.assign($, csv(_raw, ["status", null, null]));"#,
+        r#"Object.assign($, csv(_raw, ["status", null, null]) as {status: i64, ...});"#,
     )]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &["200,true,web01"]);
@@ -242,7 +242,7 @@ fn a_quoted_field_can_contain_the_delimiter() {
 fn a_declared_field_that_does_not_coerce_fails_only_that_field() {
     let plan = compile_ok(vec![code(
         0,
-        r#"status: i64; Object.assign($, csv(_raw, ["status"]));"#,
+        r#"Object.assign($, csv(_raw, ["status"]) as {status: i64, ...});"#,
     )]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &["not-a-number"]);
@@ -296,7 +296,7 @@ fn an_unterminated_quote_keeps_what_it_read_and_is_a_parse_failure_for_that_row_
 fn tab_delimiter() {
     let plan = compile_ok(vec![code(
         0,
-        r#"a: i64; b: i64; Object.assign($, csv(_raw, ["a", "b"], {delimiter: "\t"}));"#,
+        r#"Object.assign($, csv(_raw, ["a", "b"], {delimiter: "\t"}) as {a: i64, b: i64, ...});"#,
     )]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &["1\t2"]);
@@ -309,7 +309,7 @@ fn tab_delimiter() {
 fn a_declared_numeric_field_tolerates_surrounding_whitespace() {
     let plan = compile_ok(vec![code(
         0,
-        r#"status: i64; name: str; Object.assign($, csv(_raw, ["status", "name"]));"#,
+        r#"Object.assign($, csv(_raw, ["status", "name"]) as {status: i64, name: str, ...});"#,
     )]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &["  200  , spaced  "]);
@@ -323,9 +323,9 @@ fn a_declared_numeric_field_tolerates_surrounding_whitespace() {
 /// form is the PAN-OS shape, which is also one auto-detect knows; the format pins it anyway.
 #[test]
 fn a_declared_datetime_column_becomes_a_real_datetime() {
-    let auto = r#"ts: datetime; Object.assign($, csv(_raw, ["ts"])); back = epochMillis(ts);"#;
-    let format = r#"ts: datetime;
-        Object.assign($, csv(_raw, ["ts"], {formats: {ts: "%Y/%m/%d %H:%M:%S"}}));
+    let auto = r#"Object.assign($, csv(_raw, ["ts"]) as {ts: datetime, ...}); back = epochMillis(ts);"#;
+    let format = r#"
+        Object.assign($, csv(_raw, ["ts"], {formats: {ts: "%Y/%m/%d %H:%M:%S"}}) as {ts: datetime, ...});
         back = epochMillis(ts);"#;
     for (body, text) in [
         (auto, "1700000000000"),
@@ -349,8 +349,7 @@ fn a_declared_datetime_column_becomes_a_real_datetime() {
 fn a_blank_cell_under_a_typed_column_is_null_and_clean() {
     let plan = compile_ok(vec![code(
         0,
-        r#"i: i64; f: f64; b: bool; ts: datetime; s: str;
-        Object.assign($, csv(_raw, ["i", "f", "b", "ts", "s"]));"#,
+        r#"Object.assign($, csv(_raw, ["i", "f", "b", "ts", "s"]) as {i: i64, f: f64, b: bool, ts: datetime, s: str, ...});"#,
     )]);
     let mut env = Env::new();
     let lines = [
@@ -379,7 +378,7 @@ fn a_blank_cell_under_a_typed_column_is_null_and_clean() {
 /// proposes as what it is, `present` short of `rows` and every present value an int.
 #[test]
 fn the_tally_does_not_count_a_blank_under_a_typed_column() {
-    let plan = compile_ok(vec![code(0, r#"n: i64; Object.assign($, csv(_raw, ["n"]));"#)]);
+    let plan = compile_ok(vec![code(0, r#"Object.assign($, csv(_raw, ["n"]) as {n: i64, ...});"#)]);
     let mut env = Env::new();
     let mut b = Batch::new(&plan.slot_layout, 4, 0);
     seed_raw(&mut env, &mut b, &["42", "", "7", "\"\""]);
@@ -405,7 +404,7 @@ fn the_tally_does_not_count_a_blank_under_a_typed_column() {
 fn a_declared_field_no_header_names_is_null() {
     let plan = compile_ok(vec![code(
         0,
-        r#"status: i64; hsot: str; Object.assign($, csv(_raw, ["status", "host"]));"#,
+        r#"Object.assign($, csv(_raw, ["status", "host"]) as {status: i64, hsot: str, ...});"#,
     )]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &["200,web01"]);

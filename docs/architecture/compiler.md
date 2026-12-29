@@ -32,10 +32,9 @@ step's guard. Two things follow:
 - Every compile error names the step the author wrote.
 
 ```text
-  parser   app.a.b: i64;  …one per declared field the name does not hold at that type;  Object.assign(app, json(_raw))
-           into $:  a.b: i64;  …;  Object.assign($, json(_raw))
-           rebuild: …;  Object.assign($, csv(_raw, …));  _raw = csvRebuild(_raw, …)
-  lookup   Object.assign($, lookup("geo", key, {…}))
+  parser   Object.assign($, json(_raw) as {a: {b: i64, ...}, ...})        its declared fields are the shape
+           rebuild: Object.assign($, csv(_raw, …) as {…});  _raw = csvRebuild(_raw, …)
+  lookup   Object.assign($, lookup("geo", key, {…}) as {…})
   rename   move(a.b, a.d)
   remove   delete(a, b.c)              under a filter, null on the records it takes, as a Rename's move clears
   drop     if (cond) drop()            a blank condition lowers to nothing

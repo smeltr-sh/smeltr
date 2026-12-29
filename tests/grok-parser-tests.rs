@@ -118,7 +118,7 @@ fn a_line_matching_no_candidate_pattern_is_a_parse_failure() {
 fn a_blank_capture_under_a_typed_field_is_null_and_clean() {
     let plan = compile_ok(vec![code(
         0,
-        r#"status: i64; Object.assign($, grok(_raw, ["status=%{DATA:status} end"]));"#,
+        r#"Object.assign($, grok(_raw, ["status=%{DATA:status} end"]) as {status: i64, ...});"#,
     )]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &["status= end", "status=200 end"]);
@@ -131,7 +131,7 @@ fn a_blank_capture_under_a_typed_field_is_null_and_clean() {
 fn a_declared_field_that_does_not_coerce_fails_only_that_field() {
     let plan = compile_ok(vec![code(
         0,
-        r#"status: i64; Object.assign($, grok(_raw, ["%{WORD:status}"]));"#,
+        r#"Object.assign($, grok(_raw, ["%{WORD:status}"]) as {status: i64, ...});"#,
     )]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &["oops"]);
@@ -257,10 +257,9 @@ fn a_dotted_capture_reads_back_by_its_whole_name() {
 fn a_syslog_header_captures_straight_into_ecs_names() {
     let plan = compile_ok(vec![code(
         0,
-        r#"log.syslog.priority: i64; syslog_time: str; observer.hostname: str; panos: str;
-        Object.assign($, grok(_raw, [
+        r#"Object.assign($, grok(_raw, [
             "<%{INT:log.syslog.priority}>%{SYSLOGTIMESTAMP:syslog_time} %{HOSTNAME:observer.hostname} %{GREEDYDATA:panos}"
-        ]));"#,
+        ]) as {log: {syslog: {priority: i64, ...}, ...}, syslog_time: str, observer: {hostname: str, ...}, panos: str, ...});"#,
     )]);
     let mut env = Env::new();
     let rows = env.run_raw(

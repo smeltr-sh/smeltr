@@ -20,6 +20,7 @@ use crate::expr::ast::{Expr, ExprKind, Function, Parameter, Region, Site, Span, 
 use crate::expr::parse::{self, Depth};
 use crate::expr::unpack;
 use crate::ops::{BinOp, UnOp};
+use crate::plan::parse_call::{PARSE_FNS, ParseCall};
 use crate::plan::{resolve, tree};
 
 /// The functions every pipeline has, written as a pipeline's own are.
@@ -83,6 +84,10 @@ pub(crate) const RESERVED_PREFIXES: [&str; 2] = ["__inl", LOCAL_PREFIX];
 /// The prefix of a user's local, renamed so that no call site captures it and no field shares its name (`lexical`).
 /// The new name carries the user's name, which every message gives.
 const LOCAL_PREFIX: &str = "__loc";
+
+/// The prefix of a local that holds what a parse inside an expression gives, named for its function. `lexical` counts
+/// from 1.
+const PARSE_PREFIX: &str = "__loc0";
 
 /// `text` with every local `lexical` renamed under the name the user wrote.
 pub(crate) fn user_names(text: &str) -> std::borrow::Cow<'_, str> {
@@ -346,25 +351,37 @@ pub(crate) fn is_temporary(name: &str) -> bool {
     name.starts_with("__inl")
 }
 
+/// Whether `name` is a local that holds what a parse inside an expression gives.
+pub(crate) fn is_parsed(name: &str) -> bool {
+    name.starts_with(PARSE_PREFIX)
+}
+
 /// Rejects any name under `RESERVED_PREFIXES`, before any rewrite runs.
 fn check_reserved_names(stmts: &[Stmt]) -> Result<(), InlineError> {
     let Some((name, span)) = reserved_name(stmts) else {
         return Ok(());
     };
-    Err(InlineError {
-        span,
-        message: format!(
-            "`{name}` uses a name prefix the compiler reserves for its own temporaries \
-             ({}) -- rename it. A leading `__` on its own is fine and means \
-             \"does not serialize\" (`__destination.topic`); only these prefixes are taken.",
-            RESERVED_PREFIXES.join("`, `")
-        ),
-    })
+    let message = reserved(&name);
+    Err(InlineError { span, message })
+}
+
+/// Whether `name` is under one of `RESERVED_PREFIXES`.
+pub(crate) fn is_reserved(name: &str) -> bool {
+    RESERVED_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Why `name`, under one of `RESERVED_PREFIXES`, cannot be written.
+pub(crate) fn reserved(name: &str) -> String {
+    format!(
+        "`{name}` uses a name prefix the compiler reserves for its own temporaries \
+         ({}) -- rename it. A leading `__` on its own is fine and means \
+         \"does not serialize\" (`__destination.topic`); only these prefixes are taken.",
+        RESERVED_PREFIXES.join("`, `")
+    )
 }
 
 /// The first name under `RESERVED_PREFIXES` in `stmts`, arrows' bodies included.
 fn reserved_name(stmts: &[Stmt]) -> Option<(String, Span)> {
-    let bad = |n: &str| RESERVED_PREFIXES.iter().any(|p| n.starts_with(p));
     Stmt::find_map(stmts, &|_| true, &mut |stmt| {
         let names: Vec<(&String, Span)> = match stmt {
             Stmt::Let { name, name_span, .. } | Stmt::Declare { name, name_span, .. } => vec![(name, *name_span)],
@@ -390,13 +407,13 @@ fn reserved_name(stmts: &[Stmt]) -> Option<(String, Span)> {
                 .collect(),
             _ => Vec::new(),
         };
-        if let Some((name, span)) = names.into_iter().find(|(n, _)| bad(n)) {
+        if let Some((name, span)) = names.into_iter().find(|(n, _)| is_reserved(n)) {
             return Some((name.clone(), span));
         }
         stmt.exprs().into_iter().find_map(|e| {
             e.find_map(&mut |e| match &e.kind {
-                ExprKind::Field(n) | ExprKind::Call { name: n, .. } if bad(n) => Some((n.clone(), e.span)),
-                ExprKind::Arrow(f) => match params(f).find(|(p, _)| bad(p)) {
+                ExprKind::Field(n) | ExprKind::Call { name: n, .. } if is_reserved(n) => Some((n.clone(), e.span)),
+                ExprKind::Arrow(f) => match params(f).find(|(p, _)| is_reserved(p)) {
                     Some((p, span)) => Some((p.clone(), span)),
                     None => reserved_name(&f.body),
                 },
@@ -668,8 +685,12 @@ impl Inliner {
     /// `stmt` with each expression and block in it expanded.
     fn each(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let mut stmt = stmt.clone();
+        let write = matches!(stmt, Stmt::Assign { .. } | Stmt::Let { .. });
         for e in stmt.exprs_mut() {
-            self.rewrite(e, out)?;
+            match write {
+                true => self.written(e, out)?,
+                false => self.rewrite(e, out)?,
+            }
         }
         for b in stmt.blocks_mut() {
             *b = self.block(b)?;
@@ -714,6 +735,24 @@ impl Inliner {
         self.deeper(e.span, 1, |i| i.rewrite_inner(e, out))
     }
 
+    /// Rewrites `e`, the whole value of a write: a parse stays there, since a write is what the compiler makes one from.
+    fn written(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
+        match &mut e.kind {
+            ExprKind::Check { value, .. } => self.written(value, out),
+            ExprKind::Coerce {
+                ty: DataType::Struct(..),
+                value,
+            } => self.written(value, out),
+            ExprKind::Call { name, args } if PARSE_FNS.contains(&name.as_str()) => {
+                args.iter_mut().try_for_each(|arg| self.rewrite(arg, out))
+            }
+            ExprKind::Call { name, args } if name == "Object.assign" => {
+                args.iter_mut().try_for_each(|source| self.written(source, out))
+            }
+            _ => self.rewrite(e, out),
+        }
+    }
+
     /// Runs `f`, whose value replaces the expression being rewritten, at that expression's own level.
     fn in_place<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let at = self.depth;
@@ -725,6 +764,15 @@ impl Inliner {
 
     fn rewrite_inner(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let span = e.span;
+        // A parse inside another expression is a local's value, read there.
+        if let Some((call, _)) = ParseCall::shaped(e) {
+            self.next_tmp += 1;
+            let local = format!("{PARSE_PREFIX}{}_{}", self.next_tmp, call.name);
+            let mut value = std::mem::replace(e, Expr::new(span, ExprKind::Field(local.clone())));
+            self.written(&mut value, out)?;
+            out.push(Stmt::local(local, value));
+            return Ok(());
+        }
         match &e.kind {
             ExprKind::Call { name, args } => {
                 if let Some((f, args)) = layout_call(name, args, span) {

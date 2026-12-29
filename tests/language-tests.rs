@@ -396,7 +396,7 @@ cases! {
         Rows(&[(r#"{"v": 5, "x": 5}"#, None), (r#"{"v": "5", "x": 5}"#, None), (r#"{"v": "five"}"#, Some(r#""five", which could not convert to i64 in x"#))]);
     a_declaration_before_a_text_parser_converts: "srcport: i64; Object.assign($, kv(_raw))",
         ["srcport=443"], Rows(&[(r#"{"srcport": 443}"#, None)]);
-    as_converts_a_value_of_a_known_type: r#"status: str; Object.assign($, grok(_raw, ["%{INT:status}"])) code: i64 = status as i64;"#,
+    as_converts_a_value_of_a_known_type: r#"Object.assign($, grok(_raw, ["%{INT:status}"]) as {status: str, ...}) code: i64 = status as i64;"#,
         ["200"], Rows(&[(r#"{"status": "200", "code": 200}"#, None)]);
 
     // -- every conversion is loud
@@ -803,8 +803,24 @@ cases! {
         [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "d": true}"#, Some(r#"s is "x", which could not convert to i64 in n"#))]);
     an_uncaught_failure_reaches_the_outer_catch_after_finally: r#"s: str; Object.assign($, json(_raw)) n: i64 = null; d: bool = false; m: str = null; try { try { n = parseInt(s); } finally { d = true; } m = "after"; } catch { m = "outer"; }"#,
         [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "d": true, "m": "outer"}"#, None)]);
-    a_parse_inside_an_expression_names_the_write: "s: str; Object.assign($, json(_raw)) x = json(s).a;",
-        [r#"{}"#], Error(&["`x = json(…);`"]);
+    a_parse_inside_an_expression_is_read_there: "s: str; Object.assign($, json(_raw)) x = json(s).a; y = {...json(s), b: 1}; z = length(entries(json(s)));",
+        [r#"{"s": "{\"a\": 5}"}"#],
+        Rows(&[(r#"{"s": "{\"a\": 5}", "x": 5, "y": {"a": 5, "b": 1}, "z": 1}"#, None)]);
+    a_parse_in_a_branch_not_taken_raises_no_exception: r#"f: bool; s: str; Object.assign($, json(_raw)) x = f ? json(s).a : 1; y = isNull(f) || json(s).a == null;"#,
+        [r#"{"f": true, "s": "{\"a\": 5}"}"#, r#"{"f": false, "s": "{}"}"#, r#"{"s": "nope"}"#],
+        Rows(&[(r#"{"f": true, "s": "{\"a\": 5}", "x": 5, "y": false}"#, None), (r#"{"f": false, "s": "{}", "x": 1, "y": true}"#, None), (r#"{"s": "nope", "x": 1, "y": true}"#, None)]);
+    as_gives_a_parse_its_shape: r#"o = json(_raw) as {n: i64, ...}; c = json(_raw) as {n: i64}; Object.assign($, json(_raw) as {n: i64, ...}); n = n + 1; t = json(_raw) as str;"#,
+        [r#"{"n": "5", "k": "x"}"#],
+        Rows(&[(r#"{"o": {"n": 5, "k": "x"}, "c": {"n": 5}, "n": 6, "k": "x", "t": "{\"n\":\"5\",\"k\":\"x\"}"}"#, None)]);
+    a_parse_gives_the_same_through_a_local: r#"a = json(_raw); let t = json(_raw); b = t; c = csv("7,x", ["n", "w"]); let u = csv("7,x", ["n", "w"]); d = u;"#,
+        [r#"{"n": "5"}"#],
+        Rows(&[(r#"{"a": {"n": "5"}, "b": {"n": "5"}, "c": {"n": "7", "w": "x"}, "d": {"n": "7", "w": "x"}}"#, None)]);
+    a_merge_refuses_a_parse_of_another_type: r#"n: i64; Object.assign($, grok(_raw, ["n=%{WORD:n}"]));"#,
+        ["n=5"], Error(&["`n` is i64, and this merges str into it"]);
+    a_type_that_drops_keys_of_a_parse_is_refused: r#"o: {n: i64} = json(_raw);"#,
+        ["{}"], Error(&["`json(_raw)` is {...}, not {n: i64}", "`o: {n: i64} = json(_raw) as {n: i64}`"]);
+    a_value_that_does_not_fit_the_shape_of_a_parse_is_an_exception: r#"o = grok(_raw, ["n=%{WORD:n}"]) as {n: i64, ...};"#,
+        ["n=x"], Rows(&[("{}", Some(r#"_raw.n is "x", which could not parse as i64 in o.n"#))]);
     a_spread_of_a_call_names_the_value_first: "Object.assign($, json(_raw)) x = {...undeclared($), b: 1};",
         [r#"{"a": 1}"#], Error(&["`let v = …; {...v}`"]);
     a_spread_takes_a_named_undeclared: "Object.assign($, json(_raw)) let r = undeclared($); x = {...r, b: 1}; $ = {x: x};",
@@ -1089,7 +1105,7 @@ cases! {
         ["1|x"], Rows(&[(r#"{"a": "1", "b": "x"}"#, None)]);
     a_null_header_skips_its_column: r#"Object.assign($, csv(_raw, [null, "b", null]))"#,
         ["1,x,2"], Rows(&[(r#"{"b": "x"}"#, None)]);
-    grok_takes_named_patterns: r#"n: i64; Object.assign($, grok(_raw, ["%{NUM:n}"], {patterns: {NUM: "[0-9]+"}}))"#,
+    grok_takes_named_patterns: r#"Object.assign($, grok(_raw, ["%{NUM:n}"], {patterns: {NUM: "[0-9]+"}}) as {n: i64, ...})"#,
         ["42"], Rows(&[(r#"{"n": 42}"#, None)]);
     a_type_declared_under_an_if_types_only_its_rows:
         r#"kind: str; Object.assign($, json(_raw)); if (kind == "a") { status: i64 = status; }"#,
@@ -1173,7 +1189,7 @@ cases! {
         [r#"{"a": "x", "b": {"c": "y"}}"#],
         Rows(&[(r#"{"o": {"a": "x"}, "p": {"a": "x"}, "c": "none"}"#, None)]);
     formats_reads_a_datetime_in_its_format:
-        r#"ts: datetime; Object.assign($, grok(_raw, ["%{GREEDYDATA:ts}"], {formats: {ts: "%d/%m/%Y %H:%M"}}))"#,
+        r#"Object.assign($, grok(_raw, ["%{GREEDYDATA:ts}"], {formats: {ts: "%d/%m/%Y %H:%M"}}) as {ts: datetime, ...})"#,
         ["15/03/2024 07:30"], Rows(&[(r#"{"ts": "2024-03-15T07:30:00.000000Z"}"#, None)]);
     a_declared_object_s_datetime_takes_a_format:
         r#"x: {ts: datetime, ...} = json(_raw, {formats: {ts: "%d/%m/%Y %H:%M"}});"#,
@@ -1184,7 +1200,7 @@ cases! {
         [r#"{"r": [{"at": "15/03/2024 07:30", "on": 1710487800}], "o": {"at": "15/03/2024 07:30"}}"#],
         Rows(&[(r#"{"x": {"r": [{"at": "2024-03-15T07:30:00.000000Z", "on": "2024-03-15T07:30:00.000000Z"}], "o": {"at": "2024-03-15T07:30:00.000000Z"}}}"#, None)]);
     a_format_reaches_a_field_a_pattern_writes_inside_an_object:
-        r#"o: {at: datetime, ...}; Object.assign($, grok(_raw, ["%{GREEDYDATA:o.at}"], {formats: {o: {at: "%d/%m/%Y %H:%M"}}}))"#,
+        r#"Object.assign($, grok(_raw, ["%{GREEDYDATA:o.at}"], {formats: {o: {at: "%d/%m/%Y %H:%M"}}}) as {o: {at: datetime, ...}, ...})"#,
         ["15/03/2024 07:30"], Rows(&[(r#"{"o": {"at": "2024-03-15T07:30:00.000000Z"}}"#, None)]);
     a_format_not_shaped_as_its_field_is_refused:
         r#"x: {r: array<{at: datetime}>, ...} = json(_raw, {formats: {r: {at: "%Y"}}});"#,
@@ -1208,7 +1224,7 @@ cases! {
         r#"x: {a: i64, ...} = {a: 5}; if (_raw != "") { x := json(_raw); }"#,
         [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"x": {"a": 1, "b": 2}}"#, None)]);
     a_parse_into_a_name_of_another_type_is_refused: r#"x: str = "s"; x = json(_raw);"#,
-        ["{}"], Error(&["`json(_raw)` is {...}, not str; to change the type of `x`, write `x := json(_raw)`"]);
+        ["{}"], Error(&["`json(_raw)` is {...}, not str; to convert the value, write `json(_raw) as str`; to change the type of `x`, write `x := json(_raw)`"]);
     a_spread_takes_a_key_only_the_record_knows: r#"Object.assign($, json(_raw)); t = {...v, k: 1};"#,
         [r#"{"v": {"a": 1}}"#, r#"{"b": 2}"#],
         Rows(&[(r#"{"v": {"a": 1}, "t": {"a": 1, "k": 1}}"#, None), (r#"{"b": 2, "t": {"k": 1}}"#, None)]);
@@ -1240,13 +1256,13 @@ cases! {
     a_lookup_spreads_its_outputs: r#"Object.assign($, json(_raw)) s: str = $.s; Object.assign($, lookup("codes", s, {column: "code", fields: {text: "message", shown: ["message", "?"]}}))"#,
         [r#"{"s": "200"}"#, r#"{"s": "999"}"#],
         Rows(&[(r#"{"s": "200", "text": "ok", "shown": "ok"}"#, None), (r#"{"s": "999", "shown": "?"}"#, None)]);
-    a_declaration_types_a_lookup_output: r#"n: i64; Object.assign($, json(_raw)) s: str = $.s; Object.assign($, lookup("codes", s, {column: "code", fields: {n: "code"}}))"#,
+    a_shape_types_a_lookup_output: r#"Object.assign($, json(_raw)) s: str = $.s; Object.assign($, lookup("codes", s, {column: "code", fields: {n: "code"}}) as {n: i64, ...})"#,
         [r#"{"s": "404"}"#], Rows(&[(r#"{"s": "404", "n": 404}"#, None)]);
     a_lookup_writes_an_object: r#"Object.assign($, json(_raw)) s: str = $.s; x = lookup("codes", s, {column: "code", fields: {text: "message"}});"#,
         [r#"{"s": "200"}"#], Rows(&[(r#"{"s": "200", "x": {"text": "ok"}}"#, None)]);
     a_lookup_into_its_own_input_reads_the_input_first: r#"Object.assign($, json(_raw)) q: str = $.q; q: {text: str} = lookup("codes", q, {column: "code", fields: {text: "message"}});"#,
         [r#"{"q": "200"}"#], Rows(&[(r#"{"q": {"text": "ok"}}"#, None)]);
-    a_parse_into_its_own_input_reads_the_input_first: r#"Object.assign($, json(_raw)) q: str = $.q; q: {text: str} = json(q);"#,
+    a_parse_into_its_own_input_reads_the_input_first: r#"Object.assign($, json(_raw)) q: str = $.q; q: {text: str} = json(q) as {text: str};"#,
         [r#"{"q": "{\"text\": \"ok\"}"}"#], Rows(&[(r#"{"q": {"text": "ok"}}"#, None)]);
     a_lookup_written_to_the_record_reads_its_input_first: r#"Object.assign($, json(_raw)) s: str = $.s; $ = lookup("codes", s, {column: "code", fields: {text: "message"}});"#,
         [r#"{"s": "200"}"#], Rows(&[(r#"{"text": "ok"}"#, None)]);
@@ -1277,7 +1293,7 @@ cases! {
         [r#"{"a": 1}"#], Rows(&[(r#"{"a": 1, "x": {"_raw": "{\"a\": 1}", "a": 1}}"#, None)]);
     the_record_takes_no_field_named_for_a_local: "Object.assign($, json(_raw)) let a = 1; $ = {a: 2, b: 3};",
         ["{}"], Error(&["`a`", "local"]);
-    a_closed_type_takes_only_its_fields_from_a_parse: r#"x: {a: i64, c: str} = csv(_raw, ["a", "b"]); y = x.c ?? "none";"#,
+    a_closed_type_takes_only_its_fields_from_a_parse: r#"x = csv(_raw, ["a", "b"]) as {a: i64, c: str}; y = x.c ?? "none";"#,
         ["1,2"], Rows(&[(r#"{"x": {"a": 1}, "y": "none"}"#, None)]);
     move_replaces_a_name_of_another_type: "Object.assign($, json(_raw)) a: i64 = $.a; c: str = $.c; move(a, c);",
         [r#"{"a": 1, "c": "x"}"#], Rows(&[(r#"{"c": 1}"#, None)]);
