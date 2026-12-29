@@ -239,7 +239,6 @@ fn layout(
     let options = table.lock().options();
     let format: Arc<dyn FileFormat> = match config.other_keys {
         OtherKeys::Each => {
-            table.lock().widen(record)?;
             let table = table.clone();
             let widen = move |_: usize, widened: &DataType| table.lock().widen(widened);
             Arc::new(ParquetFormat::widening(&[record], Box::new(widen), options.clone()))
@@ -2723,6 +2722,57 @@ mod tests {
         assert!(table.commit(2).is_none());
     }
 
+    /// Under `each`, opening a table reads its log a second time, for the schema of its files.
+    #[test]
+    fn a_log_that_is_away_or_moved_on_while_the_table_opens_refuses_no_row() {
+        let record = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let table = Table::new();
+        let log = Log::new(
+            objects::Objects {
+                stall_after: Duration::from_millis(100),
+                ..table.log().objects().clone()
+            },
+            "tbl",
+        );
+        let config = DeltaDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&[])
+        };
+        let root = Location::parse("s3://b/tbl").unwrap();
+        let committer = Arc::new(Mutex::new(DeltaCommitter::open(log, root, &record, &config).unwrap()));
+        let row = OwnedRecord {
+            columns: host_rows(&parquet::Schema::route(&record).unwrap(), 1).pop(),
+            ..Default::default()
+        };
+        let partition = Partition {
+            table: None,
+            part: 0,
+            path: Vec::new(),
+            values: Vec::new(),
+        };
+
+        // A commit that cannot be read, as while the store is away.
+        table.put(1, &[json!("unreadable")]);
+        let open = layout(&committer, &record, &config).unwrap();
+        let admit = |open: &Layout| open.format.admit(&row, &mut partition.clone()).map(|_| ());
+        assert!(matches!(admit(&open), Err(Refused::Waits(_))));
+        assert!(!open.format.prepare(&row, &partition, 1).unwrap_err().is_rejection());
+        let readable = json!({"commitInfo": {}}).to_string();
+        table.log().put(&commit_name(1), readable.into_bytes()).unwrap();
+        open.format.prepare(&row, &partition, 1).unwrap();
+        assert_eq!(admit(&open), Ok(()));
+
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        meta["partitionColumns"] = json!(["host"]);
+        table.put(2, &[json!({"metaData": meta})]);
+        let open = layout(&committer, &record, &config).unwrap();
+        let moved_on = admit(&open);
+        assert!(
+            matches!(&moved_on, Err(Refused::Unfit(why)) if why.contains("partitioning")),
+            "{moved_on:?}"
+        );
+    }
+
     #[test]
     fn a_batch_no_identity_value_could_be_reserved_for_is_sent_again_and_none_of_its_rows_refused() {
         let record = st(&[("host", DataType::Str)]);
@@ -3215,33 +3265,6 @@ mod tests {
             table.commit(2).is_none(),
             "neither the key's column nor the open files are committed"
         );
-    }
-
-    #[test]
-    fn a_layout_is_not_given_for_a_table_its_record_does_not_fit_until_it_is_read_again() {
-        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
-        let table = defaults_table(&route, &[], &[defaulted("n", "long", true, "1")]);
-        let committer = Arc::new(Mutex::new(table.open_with(&route, &[], &OtherKeys::Each).unwrap()));
-        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
-        let schema = meta["schemaString"]
-            .as_str()
-            .unwrap()
-            .replace("\"CURRENT_DEFAULT\":\"1\"", "\"CURRENT_DEFAULT\":\"2\"");
-        meta["schemaString"] = json!(schema);
-        table.put(1, &[json!({"metaData": meta})]);
-        let config = DeltaDestinationConfig {
-            other_keys: OtherKeys::Each,
-            ..config(&[])
-        };
-
-        let refused = layout(&committer, &route, &config).map(|_| ());
-
-        assert!(
-            matches!(&refused, Err(why) if why.contains("changed the default of a column")),
-            "{refused:?}"
-        );
-        committer.lock().reopen().unwrap();
-        assert!(layout(&committer, &route, &config).is_ok());
     }
 
     #[test]

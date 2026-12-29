@@ -2126,6 +2126,91 @@ fn a_down_destination_gives_back_what_another_waits_for() {
     );
 }
 
+/// A destination that is down gives back the memory of every batch it has not prepared, not only of the one it failed
+/// to prepare.
+#[test]
+fn a_down_destination_gives_back_what_batches_not_prepared_hold() {
+    const STALL_AFTER: Duration = Duration::from_millis(200);
+    /// Longer than the bank makes a down destination wait before the destination gives back its memory.
+    const WANTED: Duration = Duration::from_secs(11);
+    const ROW: usize = 1000;
+
+    /// Fails to prepare one batch each time the test says so.
+    struct Down {
+        begun: Arc<AtomicUsize>,
+        fails: smeltr::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Destination for Down {
+        fn send(&self, _: u64, _: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
+            Err(smeltr::io::Unsent::Waits)
+        }
+        fn prepare(&self, _: &[OwnedRecord]) -> Result<(), IoError> {
+            self.begun.fetch_add(1, Ordering::Relaxed);
+            let _ = self.fails.lock().recv_timeout(WANTED + GIVES_BACK * 2);
+            Err(IoError::transient("the catalog is away"))
+        }
+        fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let unit = smeltr::io::held_bytes(&[OwnedRecord::from(&OutgoingRecord::new(&[0; ROW]))]);
+    let bank = MemoryBank::new(unit * 6);
+    let start = |id, dest: Box<dyn Destination>| {
+        Egress::start(
+            DestId::new(id),
+            "d",
+            dest,
+            STALL_AFTER,
+            BUDGET,
+            bank.open(unit),
+            metrics(),
+        )
+    };
+    let begun = Arc::new(AtomicUsize::new(0));
+    let (fail, fails) = std::sync::mpsc::channel();
+    let down = Down {
+        begun: begun.clone(),
+        fails: smeltr::sync::Mutex::new(fails),
+    };
+    let (down_stage, up_stage) = (start(0, Box::new(down)), start(1, Box::new(FakeDestination::new())));
+    let mut to_down = Handle::of(&down_stage);
+    let to_up = Handle::of(&up_stage);
+    for batch in 0..5 {
+        hand(&mut to_down, batch, &[OutgoingRecord::new(&[0; ROW])]);
+    }
+    // Together, all that the down destination borrowed.
+    let wants = [3, 2].map(|rows| vec![OwnedRecord::from(&OutgoingRecord::new(&[1; ROW])); rows]);
+    let preparing = |nth| {
+        wait_until("the next batch to be prepared", timeout(), || {
+            begun.load(Ordering::Relaxed) >= nth
+        });
+    };
+    preparing(1);
+    fail.send(()).unwrap();
+    preparing(2);
+    std::thread::sleep(STALL_AFTER * 2);
+    // The second failure finds the destination down.
+    fail.send(()).unwrap();
+    preparing(3);
+    std::thread::sleep(WANTED);
+    assert!(to_up.try_take(&wants[0]).unwrap().is_none(), "the bank is lent");
+
+    fail.send(()).unwrap();
+
+    // Kept, so the second is room of its own.
+    let _room = wants.map(|rows| {
+        let mut room = None;
+        wait_until("the healthy destination to have room", GIVES_BACK, || {
+            room = to_up.try_take(&rows).unwrap();
+            room.is_some()
+        });
+        room
+    });
+    drop(fail);
+}
+
 /// A destination that answers everything with a throttle delivers nothing, so it is down after its stall threshold as
 /// one that fails is.
 #[test]

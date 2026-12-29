@@ -380,7 +380,7 @@ impl Catalog {
             .map_err(Unanswered::into_error)?;
         match reply.status {
             200 => self.keep_table_token(parse("the table", &reply)?).map(Some),
-            404 => Ok(None),
+            404 if error_of(&reply).is_object() => Ok(None),
             _ => Err(refused(&format!("loading the table {table:?}"), &reply)),
         }
     }
@@ -671,19 +671,27 @@ fn parse<T: serde::de::DeserializeOwned>(what: &str, reply: &Reply) -> Result<T,
         .map_err(|e| IoError::transient(format!("the catalog answered {what} unreadably: {e}")))
 }
 
-/// The catalog refused `what`: its status, and the reason its error model gives, or the start of its answer.
+/// The error model in `reply`, null when it has none.
+fn error_of(reply: &Reply) -> Value {
+    let mut answer: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
+    answer.get_mut("error").map(Value::take).unwrap_or_default()
+}
+
+/// The catalog refused `what`: its status, and the reason its error model gives, or the start of its answer. A 404
+/// without an error model is transient, so the caller tries again: a proxy can answer this way while the catalog behind
+/// it is down.
 fn refused(what: &str, reply: &Reply) -> IoError {
-    let answer: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
-    let error = &answer["error"];
+    let error = error_of(reply);
     let why = match (error["type"].as_str(), error["message"].as_str()) {
         (Some(kind), Some(message)) => format!("{kind}: {message}"),
         (None, Some(message)) => message.to_string(),
         _ => crate::io::http::said(&reply.body),
     };
-    IoError::of_status(
-        reply.status,
-        format!("the catalog refused {what} ({}): {why}", reply.status),
-    )
+    let message = format!("the catalog refused {what} ({}): {why}", reply.status);
+    if reply.status == 404 && !error.is_object() {
+        return IoError::transient(message);
+    }
+    IoError::of_status(reply.status, message)
 }
 
 /// The base `from` moves to when the catalog overrides its `uri` with `to`. Held to what a redirect is held to: a
@@ -1036,6 +1044,22 @@ mod tests {
             !format!("{loaded:?}").contains("SK"),
             "a credential's value is never shown"
         );
+    }
+
+    #[test]
+    fn only_a_404_with_the_catalogs_error_says_that_a_table_is_missing() {
+        let missing = json!({"error": {"message": "no", "type": "NoSuchTableException", "code": 404}}).to_string();
+        for not_the_catalogs in ["<html>404 Not Found</html>", "", r#"{"message": "Not Found"}"#, "[]"] {
+            let (url, _) = serve(vec![
+                config("p"),
+                (404, not_the_catalogs.into()),
+                (404, missing.clone()),
+            ]);
+            let mut catalog = catalog_of(&url);
+            let away = catalog.load_table(&ns(), "logs").unwrap_err();
+            assert!(!away.is_rejection(), "{away}");
+            assert!(catalog.load_table(&ns(), "logs").unwrap().is_none());
+        }
     }
 
     #[test]

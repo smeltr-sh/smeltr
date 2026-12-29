@@ -2275,7 +2275,10 @@ mod tests {
             ("GET", "/v1/namespaces/*/tables/*") if std::mem::take(&mut fake.unread) => (503, json!({})),
             ("GET", "/v1/namespaces/*/tables/*") => match &fake.table {
                 Some(table) => (200, loaded(fake.metadata_location(), table)),
-                None => (404, json!({})),
+                None => (
+                    404,
+                    json!({"error": {"message": "no such table", "type": "NoSuchTableException", "code": 404}}),
+                ),
             },
             ("POST", "/v1/namespaces/*/tables") => {
                 let schema: Schema = serde_json::from_value(body["schema"].clone()).unwrap();

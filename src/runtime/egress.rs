@@ -802,7 +802,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
             }
         }
         // Each failure may have taken long, so the destination is polled before the next delivery unit is prepared.
-        queue.ledger.lock().waits.extend(waits);
+        again.extend(waits.map(|delivery_unit| (Instant::now(), delivery_unit)));
         // Until a delivery unit is next due to be handed over again, or a hand-over leaves work here.
         let due = again
             .iter()

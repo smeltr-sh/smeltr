@@ -146,7 +146,7 @@ const CONFLICT_WAIT_MAX: Duration = Duration::from_secs(2);
 /// the commit interval.
 const COMMIT_ROOM: usize = 5 * 2 * crate::worker::deploy::TICK_MAX_BYTES;
 
-/// Tables are closed only once every file is committed (`Writer::next_interval`).
+/// A table is closed only once its files are committed (`Writer::next_interval`) or deleted (`Writer::fail`).
 const STAY_OPEN: &str = "a table stays open while it has files closed and not committed";
 
 /// How often the writer measures its open files when no batch comes.
@@ -328,7 +328,7 @@ pub trait FileFormat: Send + Sync + 'static {
     /// The format may move the row to another of its parts, as a widening does (`other_keys::Parts`).
     fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused>;
     /// Does the work that `admit` of `row` leaves to it, which may wait on the network. `rows` is the size of the row's
-    /// batch. `admit` then says whether it was done.
+    /// batch. Err when the work could not be done yet. Otherwise `admit` says how it went.
     fn prepare(&self, _row: &OwnedRecord, _partition: &Partition, _rows: u64) -> Result<(), IoError> {
         Ok(())
     }
@@ -427,7 +427,7 @@ impl ParquetFormat {
                 codec_bytes.fetch_max(super::parquet::codec_bytes(s, &options), Ordering::Relaxed);
             });
             at += 1;
-            built.map_err(String::from)
+            built
         });
         ParquetFormat {
             parts,
@@ -762,7 +762,7 @@ type Open = HashMap<Option<Arc<str>>, Result<Arc<Target>, String>>;
 struct Targets {
     open: RwLock<Open>,
     /// Held while `prepare` opens a batch's tables, which may take longer than a commit interval. No table is closed
-    /// meanwhile, so the first is still open when the last one opens.
+    /// for lack of rows meanwhile, so the first is still open when the last one opens.
     preparing: Mutex<()>,
 }
 
@@ -1444,7 +1444,7 @@ impl Writer {
         };
         self.shared.targets.open.write().retain(|table, target| {
             // A job still queued holds the target too, so its table stays open for the files it is yet to write. The
-            // default table, once open, stays open.
+            // default table is not closed for lack of rows.
             (table.is_none() && target.is_ok())
                 || target
                     .as_ref()
