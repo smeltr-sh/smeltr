@@ -565,6 +565,10 @@
             "prs": [2216]
           },
           {
+            "text": "A worker that runs in the same service as the leader now leaves the leader up to 2 GiB of memory, so the service is less likely to run out.",
+            "prs": [2217]
+          },
+          {
             "text": "A worker with too much to report no longer shows as silent until it restarts.",
             "prs": [1700]
           },

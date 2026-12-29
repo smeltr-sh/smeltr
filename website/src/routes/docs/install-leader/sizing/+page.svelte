@@ -36,9 +36,10 @@
   </p>
   <p>
     If you run the leader and a worker as one standalone service, give the service 2 GiB more than
-    <a href="/docs/enroll-worker/sizing">the worker needs</a>. Then set
-    <code>worker.runtime.memory</code> to what the worker needs. Without that setting, the worker defaults
-    to 90% of the service's memory.
+    you would give <a href="/docs/enroll-worker/sizing">the worker</a> alone. The worker leaves that
+    2 GiB to the leader, or less if the service has less than 5 GiB. If your leader needs more than
+    2 GiB, set <code>worker.runtime.memory</code> to what the worker needs, and give the service that
+    much plus what the leader needs.
   </p>
 
   <h2 id="disk">Disk</h2>
