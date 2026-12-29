@@ -46,6 +46,7 @@
     <li>
       Check that workers can reach your Iceberg REST catalog, such as
       <a href="https://polaris.apache.org/">Apache Polaris</a>,
+      <a href="https://docs.lakekeeper.io/">Lakekeeper</a>,
       <a href="https://docs.aws.amazon.com/glue/latest/dg/iceberg-rest-endpoint.html"
         >AWS Glue's Iceberg endpoint</a
       >, or
@@ -117,8 +118,9 @@
     </li>
     <li>
       <strong>OAuth client credentials.</strong> Set <code>clientId</code> and
-      <code>clientSecret</code>. Supply <code>tokenUrl</code> and <code>scope</code> if required. Smeltr
-      renews the token before expiry or if the catalog rejects it.
+      <code>clientSecret</code>. If your identity provider issues the tokens, set
+      <code>tokenUrl</code> to its token endpoint. Set <code>scope</code> if the token endpoint requires
+      one. Smeltr renews the token before expiry or if the catalog rejects it.
     </li>
     <li>
       <strong>AWS signatures.</strong> Set <code>signingName</code> to <code>glue</code> for Glue or
@@ -183,6 +185,41 @@
     by <code>user.id</code>. An existing table keeps its partition scheme.
   </p>
   <pre><code>{@html highlight(json(examples.icebergDestination))}</code></pre>
+  <h3 id="lakekeeper">Lakekeeper with OAuth</h3>
+  <p>
+    Upgrade to Lakekeeper 0.15.2 or later before you recompute a table's
+    <a href="#distinct-value-counts">statistics</a> with another tool.
+  </p>
+  <ol>
+    <li>
+      In the identity provider that Lakekeeper uses, create an OAuth client for Smeltr. Follow
+      Lakekeeper's
+      <a href="https://docs.lakekeeper.io/docs/latest/authentication/">authentication guide</a>.
+    </li>
+    <li>
+      In Lakekeeper, <a href="https://docs.lakekeeper.io/docs/latest/authorization/"
+        >grant that client</a
+      > permission to create, read and write tables in the namespace.
+    </li>
+    <li>
+      Turn on <a href="https://docs.lakekeeper.io/docs/latest/storage/">vended credentials</a> for
+      the warehouse. If your S3 storage does not support them, set <code>accessKeyId</code> and
+      <code>secretAccessKey</code> on the destination. Smeltr does not support remote signing.
+    </li>
+    <li>
+      In Smeltr, set <code>catalog</code> to your Lakekeeper address followed by
+      <code>/catalog</code>. Set <code>warehouse</code> to the warehouse's name.
+    </li>
+    <li>
+      Set <code>tokenUrl</code> to your identity provider's token endpoint. Set <code>scope</code> to
+      the scope that it requires for Lakekeeper.
+    </li>
+    <li>
+      Set <code>CATALOG_CLIENT_SECRET</code> on each worker host to the OAuth client secret.
+    </li>
+  </ol>
+  <p>This example signs in with Keycloak.</p>
+  <pre><code>{@html highlight(json(examples.icebergLakekeeperDestination))}</code></pre>
   <h3>AWS Glue with AWS signatures</h3>
   <p>
     Replace the example account ID in <code>warehouse</code> with your AWS account ID. Set
@@ -544,7 +581,7 @@
     <dd>
       For 401 or 403, check the token, OAuth credentials and scope, or AWS credentials and signing
       name. Confirm the catalog permissions. For 404, check <code>catalog</code>,
-      <code>warehouse</code> and the namespace.
+      <code>warehouse</code> and the namespace, and that the catalog identity can read the table.
     </dd>
     <dt><strong>Access denied writing to storage</strong></dt>
     <dd>
