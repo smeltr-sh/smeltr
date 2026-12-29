@@ -2,7 +2,7 @@
 # build needs. It sets it in this PowerShell, so a plain one can run cargo, and, in a GitHub job, for the steps after
 # this one. With `print`, it writes each variable as NAME=value, which is how the justfile takes them.
 $ErrorActionPreference = 'Stop'
-$names = 'PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'VSCMD_ARG_TGT_ARCH'
+$names = 'PATH', 'INCLUDE', 'EXTERNAL_INCLUDE', 'LIB', 'LIBPATH', 'VCINSTALLDIR', 'VSCMD_ARG_TGT_ARCH'
 # A shell this already ran in targets x64, and entering again would only lengthen PATH. A Developer PowerShell targets
 # x86 unless told otherwise, and ISA-L does not link there, so it is entered again for x64.
 if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
