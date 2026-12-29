@@ -331,7 +331,7 @@ check-tests filter: need-nextest stable (fresh-tmp "check-tests")
 [private]
 [env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
-breaking-steps: need-nextest
+breaking-steps: need-rust need-nextest
     cargo nextest run --workspace --lib --run-ignored only --cargo-quiet --show-progress none --status-level none --final-status-level none --success-output final -E "binary_id(=smeltr) & test(=releases::breaking_steps)"
 
 # One crate under `tools/`.
@@ -444,7 +444,7 @@ check-fuzz: fuzz-crate fuzz-gui fuzz-journey fuzz-pipeline fuzz-demo
 [env("TMPDIR", check_tmp / "fuzz-crate")]
 [env("TMP", check_tmp / "fuzz-crate")]
 [env("TEMP", check_tmp / "fuzz-crate")]
-fuzz-crate: need-nextest (fresh-tmp "fuzz-crate")
+fuzz-crate: need-rust need-nextest (fresh-tmp "fuzz-crate")
     cargo nextest run --workspace --no-fail-fast -j {{test_threads}} -E "test(/fuzz/)"
 
 # The GUI fuzzer, `tests/gui/specs/gui-fuzz.spec.ts`, over more seeds than
