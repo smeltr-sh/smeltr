@@ -101,9 +101,9 @@ build: need-rust frontends
 build-dev: need-rust (frontends "gui" "docs" "demo") fips-dll
     cargo build --bin smeltr --bin smeltr-demo
 
-# Windows loads the AWS-LC FIPS module from a DLL beside each binary, the test binaries in `deps` included
-# (`tools/fips-dll.ps1`), so what runs a debug binary copies it there first. The one crate builds it, and reuses the
-# build the tests make.
+# On Windows a binary started without Cargo, as the GUI tests start theirs, loads the AWS-LC FIPS module from DLLs
+# beside it, which `tools/fips-dll.ps1` copies there. `aws-lc-fips-sys` builds them, and this reuses the build the
+# tests make.
 [private]
 [windows]
 fips-dll: need-rust
@@ -323,7 +323,7 @@ fmt-check: need-rust
 [env("TMPDIR", check_tmp / "check-tests")]
 [env("TMP", check_tmp / "check-tests")]
 [env("TEMP", check_tmp / "check-tests")]
-check-tests filter: need-nextest stable fips-dll (fresh-tmp "check-tests")
+check-tests filter: need-nextest stable (fresh-tmp "check-tests")
     cargo nextest run --workspace -j {{test_threads}} --no-tests=pass -E "not test(/fuzz/) & ({{filter}})"
 
 # The store steps since the last release that stop an older build opening the store, printed last so a person sees them.
@@ -331,7 +331,7 @@ check-tests filter: need-nextest stable fips-dll (fresh-tmp "check-tests")
 [private]
 [env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
-breaking-steps: need-nextest fips-dll
+breaking-steps: need-nextest
     cargo nextest run --workspace --lib --run-ignored only --cargo-quiet --show-progress none --status-level none --final-status-level none --success-output final -E "binary_id(=smeltr) & test(=releases::breaking_steps)"
 
 # One crate under `tools/`.
@@ -424,7 +424,7 @@ clippy: stable
 [env("TMPDIR", check_tmp / "check-rust")]
 [env("TMP", check_tmp / "check-rust")]
 [env("TEMP", check_tmp / "check-rust")]
-check-rust: need-nextest stable fips-dll (fresh-tmp "check-rust")
+check-rust: need-nextest stable (fresh-tmp "check-rust")
     cargo fmt --all --check
     cargo nextest run --workspace -j {{test_threads}} -E "not test(/fuzz/)"
     -cargo test --test integration language_tests:: -- --ignored
@@ -444,7 +444,7 @@ check-fuzz: fuzz-crate fuzz-gui fuzz-journey fuzz-pipeline fuzz-demo
 [env("TMPDIR", check_tmp / "fuzz-crate")]
 [env("TMP", check_tmp / "fuzz-crate")]
 [env("TEMP", check_tmp / "fuzz-crate")]
-fuzz-crate: need-nextest fips-dll (fresh-tmp "fuzz-crate")
+fuzz-crate: need-nextest (fresh-tmp "fuzz-crate")
     cargo nextest run --workspace --no-fail-fast -j {{test_threads}} -E "test(/fuzz/)"
 
 # The GUI fuzzer, `tests/gui/specs/gui-fuzz.spec.ts`, over more seeds than
@@ -874,15 +874,7 @@ run-dev: build-dev
     cargo run --bin smeltr
 
 # Frontends, then an optimized binary, started.
-[unix]
 run: frontends
-    cargo run --profile optimized --bin smeltr
-
-# Windows loads the AWS-LC FIPS module from a DLL beside the binary (`tools/fips-dll.ps1`).
-[windows]
-run: frontends
-    cargo build --profile optimized --bin smeltr
-    powershell -NoProfile -ExecutionPolicy Bypass -File tools/fips-dll.ps1 "{{ env('CARGO_TARGET_DIR', 'target') }}/optimized"
     cargo run --profile optimized --bin smeltr
 
 # Each test starts its own leader and workers from empty data directories, so

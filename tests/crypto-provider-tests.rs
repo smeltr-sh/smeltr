@@ -15,6 +15,31 @@ fn the_linked_module_is_the_validated_one() {
     );
 }
 
+/// `cargo test` finds the module's DLLs with nothing copied beside the test binary: the build's own directory has
+/// them and is on `PATH`.
+#[cfg(windows)]
+#[test]
+fn cargo_puts_the_module_on_the_path() {
+    let built = std::path::Path::new(env!("OUT_DIR"));
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    assert!(
+        std::env::split_paths(&path).any(|dir| dir == built),
+        "{} is not on PATH",
+        built.display()
+    );
+    for library in ["_crypto.dll", "_ssl.dll"] {
+        assert!(
+            std::fs::read_dir(built).expect("read OUT_DIR").any(|entry| entry
+                .expect("read OUT_DIR")
+                .file_name()
+                .to_string_lossy()
+                .ends_with(library)),
+            "no {library} in {}",
+            built.display()
+        );
+    }
+}
+
 /// The provider rustls is given is AWS-LC's, and it is the one the process installs.
 ///
 /// `ureq` and `axum-server` are both built without a provider of their own and take whatever is installed, so an
