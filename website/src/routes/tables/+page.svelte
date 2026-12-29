@@ -20,10 +20,6 @@
       orders, writes Bloom filters and distinct-value statistics, and cleans up old snapshots — all
       from the same workers.
     </p>
-    <p class="preview-note">
-      Compaction, Hilbert sort order, Bloom filters, distinct-value statistics and reading tables as
-      sources ship in Smeltr 1.5.1.
-    </p>
     <div class="actions">
       <a class="btn large primary" href="/get">Get smeltr</a>
       <a class="btn large" href="/docs/destinations/iceberg">Iceberg docs</a>
@@ -263,7 +259,8 @@
       <article>
         <h3>Parquet Bloom filters</h3>
         <p>
-          Add Split Block Bloom Filters to high-cardinality columns such as <code>trace_id</code> or
+          On Iceberg tables, add Split Block Bloom Filters to high-cardinality columns such as
+          <code>trace_id</code> or
           <code>user_id</code> so point lookups skip row groups in O(1) even when min/max ranges overlap.
         </p>
       </article>
@@ -271,15 +268,15 @@
         <h3>Puffin distinct-value stats</h3>
         <p>
           For Iceberg tables, Smeltr unions compact Apache DataSketches Theta Sketches across
-          writers into standard <code>.puffin</code> statistics files so query planners get accurate Number
-          of Distinct Values (NDV) estimates.
+          writers into standard Puffin statistics files so query planners get accurate Number of
+          Distinct Values (NDV) estimates.
         </p>
       </article>
       <article>
         <h3>Snapshot, log &amp; orphan cleanup</h3>
         <p>
           Expires old Iceberg snapshots and Delta log entries, removes unreferenced orphan files,
-          and writes compacted Delta JSON commits and V2 Parquet checkpoints automatically.
+          and writes compacted Delta JSON commits and Parquet checkpoints automatically.
         </p>
       </article>
       <article>
