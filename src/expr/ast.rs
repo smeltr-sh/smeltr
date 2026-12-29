@@ -57,6 +57,8 @@ pub(crate) enum Site {
     Return(String),
     /// The typed declaration of `name`, `name: type = e` or `let name: type = e`. A variant converts here.
     Declaration(String),
+    /// A write to `name`, which has a type already.
+    Assignment(String),
 }
 
 impl std::fmt::Display for Site {
@@ -64,7 +66,7 @@ impl std::fmt::Display for Site {
         match self {
             Site::Argument { function, param } => write!(f, "argument `{param}` of `{function}`"),
             Site::Return(place) => f.write_str(place),
-            Site::Declaration(name) => write!(f, "`{name}`"),
+            Site::Declaration(name) | Site::Assignment(name) => write!(f, "`{name}`"),
         }
     }
 }

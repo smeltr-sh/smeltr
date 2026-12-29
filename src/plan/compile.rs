@@ -14,7 +14,7 @@ use crate::core::batch::SLOT_LIVE;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
-use crate::expr::ast::{Catch, Expr, ExprKind, Region, Span, Stmt, Value};
+use crate::expr::ast::{Catch, Expr, ExprKind, Region, Site, Span, Stmt, Value};
 use crate::expr::inline::{PRELUDE_FUNCTIONS, is_parsed, is_reserved, reserved, typed_null};
 use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::parse_block_shaped;
@@ -30,9 +30,9 @@ use crate::plan::lower;
 use crate::plan::optimize;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
-    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, bind_element, binop_result, blend,
-    coerce_ir, coercible, describe_expr, field_ir, holds_null, is_builtin, is_condition, lay_key, member_ir,
-    object_key, path_under, refuse_variant, resolve, source_ir, split_struct, undeclared_use, variant_use, widen_to,
+    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, bind_element, binop_result, blend, coerce_ir,
+    describe_expr, field_ir, holds_null, is_builtin, is_condition, lay_key, member_ir, object_key, path_under,
+    refuse_variant, resolve, source_ir, split_struct, type_kept, undeclared_use, variant_use, widen_to,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 
@@ -1295,53 +1295,10 @@ fn type_under<'t>(ty: &'t DataType, path: &str) -> Option<&'t DataType> {
     })
 }
 
-/// Why a write of `value`, of type `from`, to `target`, which keeps `to`, is refused: `as` converts the value where
-/// the coercion table has the pair, and `:=` changes the name's type.
-fn type_kept(target: &str, value: &Expr, from: &DataType, to: &DataType) -> String {
-    // `c[i] = e` names the element, not the array it rebuilds.
-    if let (ExprKind::SetElement { index, value, .. }, DataType::Array(f), DataType::Array(t)) = (&value.kind, from, to)
-    {
-        let (shown, index) = (describe_expr(value), describe_expr(index));
-        let (f, t) = (f.spell(), t.spell());
-        return format!("`{shown}` is {f}, not {t}; to convert the value, write `{target}[{index}] = {shown} as {t}`");
-    }
-    let shown = describe_expr(value);
-    let converts = match &value.kind {
-        ExprKind::Object(_) | ExprKind::Coerce { .. } => String::new(),
-        _ if coercible(from, to) => format!("to convert the value, write `{shown} as {}`; ", to.spell()),
-        _ => String::new(),
-    };
-    let (from, to) = (from.spell(), to.spell());
-    format!("`{shown}` is {from}, not {to}; {converts}to change the type of `{target}`, write `{target} := {shown}`")
-}
-
 /// Why `target = value` is refused where it makes `field`, a field of `target` that keeps `held`, `made`.
 fn field_type_kept(target: &str, value: &Expr, field: &str, made: String, held: &DataType) -> String {
     let (held, shown) = (held.spell(), describe_expr(value));
     format!("`{field}` is {held}, and this makes it {made}; to change its type, write `{target} := {shown}`")
-}
-
-/// `ir`, written by `value` to `target`, at `to`, the type the name keeps (Language). A variant keeps the keys that
-/// `to` does not name: only `as` drops keys. `Err` is the message.
-fn keep_ir(target: &str, value: &Expr, ir: Ir, to: &DataType) -> Result<Ir, String> {
-    let from = ir.ty.clone();
-    let to = match from {
-        DataType::Variant => &opened(to),
-        _ => to,
-    };
-    assign_ir(ir, to, None, value.span).ok_or_else(|| type_kept(target, value, &from, to))
-}
-
-/// `ty`, open at every depth where it is an object.
-fn opened(ty: &DataType) -> DataType {
-    match ty {
-        DataType::Struct(fields, _) => DataType::Struct(
-            fields.iter().map(|(name, ty)| (name.clone(), opened(ty))).collect(),
-            true,
-        ),
-        DataType::Array(element) => DataType::Array(Box::new(opened(element))),
-        _ => ty.clone(),
-    }
 }
 
 /// The places `laid`, an object `lay_key` built, writes under `name`, each with what fills it.
@@ -2199,6 +2156,7 @@ impl Compiler<'_> {
             self.err(Some(here.id), message);
             return None;
         }
+        let site = Site::Assignment(target.to_string());
         let mut kept = Vec::with_capacity(writes.len());
         for (place, r) in writes {
             let name = place.name();
@@ -2220,12 +2178,12 @@ impl Compiler<'_> {
                     if from == held || typeless || nulled || self.is_untyped(name, &held) {
                         None
                     } else {
-                        match keep_ir(target, value, self.resolved_ir(r.clone()), &held) {
+                        match assign_ir(self.resolved_ir(r.clone()), value, &held, &site, None, value.span) {
                             Ok(ir) => {
                                 kept.push((place, Resolved::Ir(ir)));
                                 continue;
                             }
-                            Err(message) if name == target => Some(message),
+                            Err(e) if name == target => Some(e.message),
                             Err(_) => Some(field_type_kept(target, value, name, from.spell(), &held)),
                         }
                     }
@@ -3764,9 +3722,10 @@ impl Compiler<'_> {
             Some(self.syms.type_of(seed).clone()).filter(|t| !matches!(t, DataType::Variant | DataType::Null));
         // An overwrite keeps the seed's type (rule 5): the value is coerced to it, as the general loop's write is.
         let ir = match (&seed_ty, op) {
-            (Some(st), FoldOp::Last) => match keep_ir(target, e, ir, st) {
+            (Some(st), FoldOp::Last) => match assign_ir(ir, e, st, &Site::Assignment(target.to_string()), None, e.span)
+            {
                 Ok(ir) => ir,
-                Err(message) => return self.err(Some(id), message),
+                Err(error) => return self.err(Some(id), error.message),
             },
             _ => ir,
         };

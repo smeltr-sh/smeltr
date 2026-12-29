@@ -472,7 +472,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
         ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, e.span)?,
 
         ExprKind::Check { ty, value, site, time } => {
-            check_ir(resolve(value, syms, res)?, value, ty, site, time.as_ref(), e.span)?
+            assign_ir(resolve(value, syms, res)?, value, ty, site, time.as_ref(), e.span)?
         }
 
         ExprKind::SetElement { array, index, value } => resolve_set_element(array, index, value, e.span, syms, res)?,
@@ -1086,10 +1086,22 @@ pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileE
     coerce_ir(ir, ty, span)
 }
 
-/// `ir` as a name of type `to` takes it, or none where only `as` or `:=` would do: a variant converts, and any other
-/// type must fit. Each side of a choice is taken on its own, as an `if` and its `else` would assign it. A variant's
-/// datetimes are read as `time` says.
-pub(crate) fn assign_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: Span) -> Option<Ir> {
+/// `ir`, the value of `e`, as `site` takes it, whose type is `to`: a variant converts, and any other type must fit. If
+/// neither, a compile error naming `site`. Each side of a choice is taken on its own, as an `if` and its `else` would
+/// assign it. A variant's datetimes are read as `time` says.
+pub(crate) fn assign_ir(
+    ir: Ir,
+    e: &Expr,
+    to: &DataType,
+    site: &Site,
+    time: Option<&TimeSource>,
+    span: Span,
+) -> Result<Ir, CompileError> {
+    let to = match (site, &ir.ty) {
+        // Only `as` drops keys, so a variant keeps the keys that the name's type does not name.
+        (Site::Assignment(_), DataType::Variant) => &opened(to),
+        _ => to,
+    };
     let mut sides = vec![&ir];
     while let Some(side) = sides.pop() {
         match &side.kind {
@@ -1107,28 +1119,48 @@ pub(crate) fn assign_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: 
                 ..
             } if !std::ptr::eq(side, &ir) => sides.push(value),
             _ if side.ty == DataType::Variant || fits(&side.ty, to) => {}
-            _ => return None,
+            _ => {
+                let message = match site {
+                    Site::Assignment(name) => type_kept(name, e, &ir.ty, to),
+                    _ => format!("{site} is {}, not {}", ir.ty.spell(), to.spell()),
+                };
+                return Err(CompileError::new(None, message));
+            }
         }
     }
-    coerce_read(ir, to, time, span).ok()
+    coerce_read(ir, to, time, span)
 }
 
-/// "ir as assign_ir gives it, or a compile error naming site."
-fn check_ir(
-    ir: Ir,
-    e: &Expr,
-    to: &DataType,
-    site: &Site,
-    time: Option<&TimeSource>,
-    span: Span,
-) -> Result<Ir, CompileError> {
-    let from = &ir.ty.clone();
-    if let Some(ir) = assign_ir(ir, to, time, span) {
-        return Ok(ir);
+/// Why a write of `value`, of type `from`, to `target`, which keeps `to`, is refused: `as` converts the value where
+/// the coercion table has the pair, and `:=` changes the name's type.
+pub(crate) fn type_kept(target: &str, value: &Expr, from: &DataType, to: &DataType) -> String {
+    // `c[i] = e` names the element, not the array it rebuilds.
+    if let (ExprKind::SetElement { index, value, .. }, DataType::Array(f), DataType::Array(t)) = (&value.kind, from, to)
+    {
+        let (shown, index) = (describe_expr(value), describe_expr(index));
+        let (f, t) = (f.spell(), t.spell());
+        return format!("`{shown}` is {f}, not {t}; to convert the value, write `{target}[{index}] = {shown} as {t}`");
     }
-    let (from_s, to_s) = (from.spell(), to.spell());
-    let message = format!("{site} is {from_s}, not {to_s}");
-    Err(CompileError::new(None, message))
+    let shown = describe_expr(value);
+    let converts = match &value.kind {
+        ExprKind::Object(_) | ExprKind::Coerce { .. } => String::new(),
+        _ if coercible(from, to) => format!("to convert the value, write `{shown} as {}`; ", to.spell()),
+        _ => String::new(),
+    };
+    let (from, to) = (from.spell(), to.spell());
+    format!("`{shown}` is {from}, not {to}; {converts}to change the type of `{target}`, write `{target} := {shown}`")
+}
+
+/// `ty`, open at every depth where it is an object.
+fn opened(ty: &DataType) -> DataType {
+    match ty {
+        DataType::Struct(fields, _) => DataType::Struct(
+            fields.iter().map(|(name, ty)| (name.clone(), opened(ty))).collect(),
+            true,
+        ),
+        DataType::Array(element) => DataType::Array(Box::new(opened(element))),
+        _ => ty.clone(),
+    }
 }
 
 /// Whether a value of type `from` may be written where the type is `to`, without a conversion. Two objects fit where
@@ -1138,12 +1170,14 @@ pub(crate) fn fits(from: &DataType, to: &DataType) -> bool {
     match (from, to) {
         (Null, _) | (_, Variant) | (I64, F64) => true,
         (Array(from), Array(to)) => fits(from, to),
-        (Struct(from_fields, _), Struct(to_fields, _)) => to_fields.iter().all(|(key, to_type)| {
-            match from_fields.iter().find(|(name, _)| name == key) {
-                Some((_, from_type)) => fits(from_type, to_type),
-                None => true,
-            }
-        }),
+        (Struct(from_fields, _), Struct(to_fields, _)) => {
+            to_fields.iter().all(
+                |(key, to_type)| match from_fields.iter().find(|(name, _)| name == key) {
+                    Some((_, from_type)) => fits(from_type, to_type),
+                    None => true,
+                },
+            )
+        }
         _ => from == to,
     }
 }
