@@ -580,15 +580,17 @@ fn a_table_with_two_columns_of_one_name_is_a_compile_error() {
 }
 
 #[test]
-fn an_output_type_that_is_not_one_value_is_a_compile_error() {
-    let errs = compile_err_with(
+fn an_output_converts_to_the_type_its_field_declares() {
+    let plan = compile_ok_with(
         vec![code(
             0,
             r#"k = "a"; v: bytes; Object.assign($, lookup("t", k, {column: "k", first: true, fields: {v: "v"}}));"#,
         )],
-        &[("t", inline(&["k", "v"], &[]))],
+        &[("t", inline(&["k", "v"], &[&["a", "aGk="]]))],
     );
-    assert!(errs[0].message.contains("`v` is bytes"), "{}", errs[0].message);
+    let mut env = Env::new();
+    assert_eq!(run_statuses(&mut env, &plan, &[0])[0]["v"], "aGk=");
+    assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
 }
 
 // -- under a guard -------------------------------------------------------------

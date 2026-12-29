@@ -6063,7 +6063,7 @@ fn a_function_that_moves_elements_takes_any_array() {
     }
 }
 
-/// A `variant` parameter or return takes a variant, and any other value as one.
+/// A `variant` parameter or return takes a variant, and any other value as one. One of another type converts a variant.
 #[test]
 fn a_function_takes_and_returns_a_variant() {
     for (f, call, want) in [
@@ -6072,15 +6072,24 @@ fn a_function_takes_and_returns_a_variant() {
         ("function f(x): variant { return x; }", "f($.v)", json!("text")),
         ("function f(x): variant { return 5; }", "f($.v)", json!(5)),
         ("function f(x: array<variant>) { return x; }", "f([5])", json!([5])),
+        ("function f(x: str) { return x + \"!\"; }", "f($.v)", json!("text!")),
+        ("function f(x): str { return $.v; }", "f(1) + \"!\"", json!("text!")),
+        (
+            "function f(o: {k: str}) { return o.k + \"!\"; }",
+            "f({k: $.v})",
+            json!("text!"),
+        ),
     ] {
         let plan = ok(vec![code(0, JSON), code(1, &format!("{f} out = {call};"))]);
         assert_eq!(run(&plan, &[r#"{"v":"text"}"#])[0]["out"], want, "{f} {call}");
     }
-    let e = err(vec![
+    let plan = ok(vec![
         code(0, JSON),
-        code(1, "function f(x: str) { return x; } out = f($.v);"),
+        code(1, "function f(x: i64) { return x; } out = f($.v);"),
     ]);
-    assert!(e.contains("is a variant"), "{e}");
+    let docs = [r#"{"v":"5"}"#, r#"{"v":"text"}"#];
+    assert_eq!(cols(&run(&plan, &docs), &["out"]), rows![[5], [null]]);
+    assert_eq!(run_scoped_on(&plan, &docs, None).error_rows(), [1]);
 }
 
 /// A function that reads an array's elements refuses an array of variants.
@@ -6146,22 +6155,28 @@ fn an_array_of_variants_takes_any_value() {
     assert_eq!(run(&plan, &[doc])[0]["out"], json!(["text", "text"]));
 }
 
-/// A variant put in an array of another type is refused where the name keeps that type.
+/// A variant put in an array of another type converts to that type.
 #[test]
-fn a_variant_put_in_a_typed_array_is_refused() {
-    for body in [
-        "a = push(a, $.v);",
-        "a = [$.v];",
-        "a = [\"s\", 1];",
-        "a = [\"s\"]; a[0] = $.v;",
-        "for (let x of [1, 2]) { a = push(a, $.v); }",
+fn a_variant_put_in_a_typed_array_converts() {
+    for (body, want) in [
+        ("a = push(a, $.v);", json!(["5"])),
+        ("a = [$.v];", json!(["5"])),
+        ("a = [\"s\"]; a[0] = $.v;", json!(["5"])),
+        ("for (let x of [1, 2]) { a = push(a, $.v); }", json!(["5", "5"])),
     ] {
-        let e = err(vec![
+        let plan = ok(vec![
             code(0, JSON),
             code(1, &format!("let a: array<str> = []; {body} out = a;")),
         ]);
-        assert!(e.contains("variant") && e.contains("str"), "{body}: {e}");
+        assert_eq!(run(&plan, &[r#"{"v":5}"#])[0]["out"], want, "{body}");
     }
+}
+
+/// An array of two known types is refused where the name keeps another type.
+#[test]
+fn two_known_types_in_a_typed_array_are_refused() {
+    let e = err(vec![code(0, "let a: array<str> = []; a = [\"s\", 1]; out = a;")]);
+    assert!(e.contains("variant") && e.contains("str"), "{e}");
 }
 
 /// `+` and `concat` join arrays of variants, of objects and of arrays, their elements met as one type.
