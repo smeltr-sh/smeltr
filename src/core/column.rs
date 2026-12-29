@@ -769,8 +769,13 @@ impl Column {
     }
 
     pub fn field(&self, name: &str) -> Option<&Column> {
+        self.fields()?.iter().find(|(n, _)| n == name).map(|(_, c)| c)
+    }
+
+    /// An object's fields, each with its column. `None` for any other column.
+    pub(crate) fn fields(&self) -> Option<&[(String, Column)]> {
         match &self.storage {
-            Storage::Struct(fields, _) => fields.iter().find(|(n, _)| n == name).map(|(_, c)| c),
+            Storage::Struct(fields, _) => Some(fields),
             _ => None,
         }
     }

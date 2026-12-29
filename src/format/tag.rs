@@ -306,8 +306,19 @@ pub fn to_variant(col: &Column, pool: &mut BufferPool) -> Column {
     if col.data_type() == DataType::Variant {
         return col.deep_copy(pool);
     }
-    let values: Vec<Option<Tag<'_>>> = (0..col.len()).map(|row| row_tag(col, row)).collect();
-    encode_column(&values, pool)
+    let mut b = StrBuilder::new(pool, VarType::Variant, col.len());
+    let mut buf = Vec::new();
+    for row in 0..col.len() {
+        buf.clear();
+        RowValue::Cell { col, row }.write_variant(&mut buf);
+        // SAFETY: `write_variant` writes one value, whose strings and keys are each a `str`.
+        let value = unsafe { Encoded::unchecked(&buf) };
+        match matches!(variant::read(value), Value::Null) {
+            true => b.push_null(),
+            false => b.push_encoded(pool, value),
+        }
+    }
+    b.finish()
 }
 
 /// A column of scalars, its type matched once, each row read as a tag. The value read from a null row is unspecified.

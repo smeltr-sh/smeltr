@@ -1449,7 +1449,12 @@ fn both_forms_of_a_merge_give_the_same() {
         "none",
         "five",
     ];
-    let places = ["MERGE", "if (n > 1) { MERGE }", "for (let i of [1, 2]) { MERGE }", "try { MERGE } catch (e) { c = 1; }"];
+    let places = [
+        "MERGE",
+        "if (n > 1) { MERGE }",
+        "for (let i of [1, 2]) { MERGE }",
+        "try { MERGE } catch (e) { c = 1; }",
+    ];
     let input = [
         r#"{"s":1,"o":{"p":"a"},"v":{"s":"7","o":{"p":"b"}},"m":"{\"s\":\"x\",\"o\":{\"r\":1}}"}"#,
         r#"{"s":"y","o":[1],"v":[1],"m":"{\"s\":3,\"z\":null}"}"#,
@@ -1457,7 +1462,9 @@ fn both_forms_of_a_merge_give_the_same() {
         "{}",
     ];
     let mut compiled = 0;
-    for (target, value, place) in (targets.iter()).flat_map(|t| values.iter().flat_map(move |v| places.map(|p| (t, v, p)))) {
+    for (target, value, place) in
+        (targets.iter()).flat_map(|t| values.iter().flat_map(move |v| places.map(|p| (t, v, p))))
+    {
         let with = |merge: &str| {
             let code = format!(
                 "n = length(_raw); $ = {{...$, ...json(_raw)}}; let v = $.v; let none = null; let five = 5; {target} {}",

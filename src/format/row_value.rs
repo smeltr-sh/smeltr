@@ -310,11 +310,8 @@ impl<'r> RowValue<'r> {
                 if !col.is_valid(row) {
                     return true;
                 }
-                match col.data_type() {
-                    DataType::Null => true,
-                    DataType::Struct(..) | DataType::Variant => matches!(read_cell(col, row), Read::Null),
-                    _ => false,
-                }
+                (col.fields().is_some() || matches!(col.data_type(), DataType::Null | DataType::Variant))
+                    && matches!(read_cell(col, row), Read::Null)
             }
             RowValue::Variant(v) => !variant::holds_a_value(v),
             RowValue::Scalar(Scalar::Variant(v)) => RowValue::Variant(v.get()).is_null(),
@@ -376,6 +373,24 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
     if !col.is_valid(row) {
         return Read::Null;
     }
+    // Read before the column's type is asked for, which copies every field's name.
+    if let Some(fields) = col.fields() {
+        let own = (col.unclaimed_fields().and_then(|u| u.variant().ok()))
+            .and_then(|v| v.validity.is_valid(row).then(|| v.get(row)));
+        let mut members: Vec<_> = (fields.iter())
+            .map(|(name, col)| (Cow::Borrowed(name.as_str()), RowValue::Cell { col, row }))
+            .filter(|(_, value)| !value.is_null())
+            .collect();
+        if let Some(Value::Object(entries)) = own.map(variant::read) {
+            let claimed: Keys<&str, ()> = fields.iter().map(|(name, _)| (name.as_str(), ())).collect();
+            for (key, value) in entries {
+                if claimed.find(key).is_none() && !RowValue::Variant(value).is_null() {
+                    members.push((Cow::Borrowed(key), RowValue::Variant(value)));
+                }
+            }
+        }
+        return read_members(members, own);
+    }
     match col.data_type() {
         DataType::Null => Read::Null,
         DataType::Bool => Read::Bool(bits::get_row(col.bool().expect("a bool column").values, row)),
@@ -397,28 +412,7 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
                     .collect(),
             )
         }
-        DataType::Struct(fields, _) => {
-            let own = (col.unclaimed_fields().and_then(|u| u.variant().ok()))
-                .and_then(|v| v.validity.is_valid(row).then(|| v.get(row)));
-            let mut members: Vec<(Cow<'_, str>, RowValue<'_>)> = (fields.iter())
-                .filter_map(|(name, _)| {
-                    let value = RowValue::Cell {
-                        col: col.field(name).expect("a struct's field"),
-                        row,
-                    };
-                    (!value.is_null()).then(|| (Cow::Owned(name.clone()), value))
-                })
-                .collect();
-            if let Some(Value::Object(entries)) = own.map(variant::read) {
-                let claimed: Keys<&str, ()> = fields.iter().map(|(name, _)| (name.as_str(), ())).collect();
-                for (key, value) in entries {
-                    if claimed.find(key).is_none() && !RowValue::Variant(value).is_null() {
-                        members.push((Cow::Borrowed(key), RowValue::Variant(value)));
-                    }
-                }
-            }
-            read_members(members, own)
-        }
+        DataType::Struct(..) => unreachable!("an object has fields, read above"),
         DataType::Variant => {
             let v = col.variant().expect("a variant column");
             read_variant(v.get(row))
