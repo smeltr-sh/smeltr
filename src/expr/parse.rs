@@ -738,29 +738,19 @@ impl<'s> Parser<'s> {
             let value = self.expr_bp(0)?;
             return Ok(target.assign(target_span, value));
         }
-        // `Object.assign(p, a, b)` is a write to `p`; the compiler gives it `p`'s type, which only it knows.
+        // `Object.assign(p, a, b)` is `p = {...p, ...a, ...b}`.
         if let ExprKind::Call { name, args } = &e.kind
             && name == "Object.assign"
         {
-            let (
-                Some(Expr {
-                    kind: ExprKind::Field(target),
-                    span: target_span,
-                }),
-                true,
-            ) = (args.first(), args.len() > 1)
-            else {
+            let (Some(ExprKind::Field(target)), true) = (args.first().map(|a| &a.kind), args.len() > 1) else {
                 return Err(ParseError::new(
                     e.span,
                     "`Object.assign` takes a name to assign into, then one or more sources",
                 ));
             };
-            return Ok(Stmt::Assign {
-                target: target.clone(),
-                target_span: *target_span,
-                value: e.clone(),
-                typed: false,
-            });
+            let layers = args.iter().map(|arg| (None, arg.clone())).collect();
+            let merged = Expr::new(e.span, ExprKind::Object(layers));
+            return Ok(Stmt::write(target.clone(), merged));
         }
         // Two expressions do nothing as statements, so only a function may take them, as its value. A bare name is a
         // read with no reader: `delete x;` lexes as the name `delete` and then the name `x`. `{...e}` alone reads as a

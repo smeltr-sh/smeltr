@@ -2119,12 +2119,6 @@ impl Compiler<'_> {
     /// assignment replaces.
     fn assign(&mut self, target: &str, value: &Expr, declares: bool, typed: bool, here: Here) {
         let Here { id, .. } = here;
-        if let ExprKind::Call { name, args } = &value.kind
-            && name == "Object.assign"
-            && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Field(p)) if p == target)
-        {
-            return self.object_assign(target, &args[1..], here);
-        }
         // A `let` and `name: type = e` are the writes that give a name a type of their own.
         let typed = declares || typed;
         let (stated, written) = match &value.kind {
@@ -2149,14 +2143,24 @@ impl Compiler<'_> {
                 path: &path,
                 ty: Some(&ty),
             };
-            return self.parsed(written, dest, here, |c, object| {
+            // An error names the parse, not the temporary that has its object.
+            let scope = self.syms.open_scope(OBJECT_TEMP);
+            self.parse_call(&call, dest, here);
+            if self.syms.node(OBJECT_TEMP).is_some() {
+                let before = self.recorded();
+                let object = Expr::new(written.span, ExprKind::Field(OBJECT_TEMP.to_string()));
                 let mut value = value.clone();
                 match &mut value.kind {
-                    ExprKind::Check { value, .. } if typed => **value = object.clone(),
-                    _ => value = object.clone(),
+                    ExprKind::Check { value, .. } if typed => **value = object,
+                    _ => value = object,
                 }
-                c.assign(target, &value, declares, typed, here);
-            });
+                self.assign(target, &value, declares, typed, here);
+                for e in self.since(before) {
+                    let temp = crate::expr::inline::user_names(OBJECT_TEMP);
+                    e.message = e.message.replace(&*temp, &describe_expr(written));
+                }
+            }
+            return self.syms.close_scope(&scope);
         }
         if target == tree::ROOT {
             return self.assign_root(value, typed, here);
@@ -2172,124 +2176,6 @@ impl Compiler<'_> {
             },
         };
         self.bind_writes(target, writes, declares, here);
-    }
-
-    /// `Object.assign(p, a, …)`, `p` a name or `$`: each source is merged into `p` in turn. A parse or a name is
-    /// first made into an object of its own, for `p` to take as it takes any object.
-    fn object_assign(&mut self, target: &str, sources: &[Expr], here: Here) {
-        for source in sources {
-            let (path, held) = match self.syms.named(target) {
-                (_, None) => return self.err(Some(here.id), format!("`{target}` is not a field")),
-                (path, Some(node)) => (path, node_type(&self.syms, &node)),
-            };
-            if !matches!(held, DataType::Struct(..) | DataType::Variant) {
-                return self.err(Some(here.id), format!("a spread takes an object, not {}", held.spell()));
-            }
-            let named = matches!((&source.kind, &held), (ExprKind::Field(_), DataType::Struct(..)));
-            let parse = ParseCall::shaped(source);
-            if named || parse.is_some() {
-                let ty = parse.and_then(|(_, shape)| shape);
-                let dest = Dest { path, ty };
-                self.parsed(source, dest, here, |c, object| c.merge(target, object, here));
-            } else {
-                self.merge(target, source, here);
-            }
-        }
-    }
-
-    /// Binds the object that `source`, a parse or a name, gives to a temporary of its own, for `write` to put
-    /// where it goes. An error names `source`, not the temporary.
-    fn parsed(&mut self, source: &Expr, dest: Dest, here: Here, write: impl FnOnce(&mut Self, &Expr)) {
-        let scope = self.syms.open_scope(OBJECT_TEMP);
-        match ParseCall::shaped(source) {
-            Some((call, _)) => self.parse_call(&call, dest, here),
-            None => {
-                if let Some(writes) = self.resolve_writes(OBJECT_TEMP, source, here.id) {
-                    self.bind_writes(OBJECT_TEMP, writes, true, here);
-                }
-                for held in self.parse_fields(dest.path, None, None, &[]) {
-                    self.read_objects(OBJECT_TEMP, &held.name, &held.ty, here);
-                }
-            }
-        }
-        if self.syms.node(OBJECT_TEMP).is_some() {
-            let before = self.recorded();
-            write(self, &Expr::new(source.span, ExprKind::Field(OBJECT_TEMP.to_string())));
-            for e in self.since(before) {
-                let temp = crate::expr::inline::user_names(OBJECT_TEMP);
-                e.message = e.message.replace(&*temp, &describe_expr(source));
-            }
-        }
-        self.syms.close_scope(&scope);
-    }
-
-    /// Makes an object of the variant at `at`, and of each variant in it that `ty` has an object for. `name` is what an
-    /// exception calls it. A value that cannot be one of these objects raises one exception, and that object is null.
-    fn read_objects(&mut self, at: &str, name: &str, ty: &DataType, here: Here) {
-        let DataType::Struct(fields, open) = ty else {
-            return;
-        };
-        let span = Span::default();
-        let held = Expr::new(span, ExprKind::Field(at.to_string()));
-        if let Ok(value) = resolve(&held, &mut self.syms, &mut self.res)
-            && value.ty == DataType::Variant
-        {
-            let object = |value: Ir, fields: Vec<(String, DataType)>, open: bool| {
-                coerce_ir(value, &DataType::Struct(fields, open), span).expect("a variant may hold any object")
-            };
-            // A closed object takes text only where it has a `#text` field. Its type names its fields so that it
-            // refuses text otherwise.
-            let value = match open {
-                true => value,
-                false => {
-                    let named = fields.iter().map(|(key, _)| (key.clone(), DataType::Variant));
-                    object(value, named.collect(), false)
-                }
-            };
-            let keys = IrKind::Unclaimed(Box::new(object(value, Vec::new(), true)));
-            let keys = Ir::new(DataType::Variant, span, keys);
-            // The slot is named `name`, which an exception then cites.
-            let slot = self.syms.alloc(name.to_string(), DataType::Variant, Origin::Temp);
-            self.computed(keys, slot, here);
-            self.bind_writes(
-                at,
-                vec![(Place::Unclaimed(at.to_string()), Resolved::Slot(slot))],
-                true,
-                here,
-            );
-        }
-        for (key, ty) in fields {
-            self.read_objects(&tree::child(at, key), &tree::child(name, key), ty, here);
-        }
-    }
-
-    /// `target = {...target, ...source}`, `target` a name or `$`.
-    fn merge(&mut self, target: &str, source: &Expr, here: Here) {
-        let field = |name: &str| Expr::new(source.span, ExprKind::Field(name.to_string()));
-        let mut layers = vec![(None, field(target)), (None, source.clone())];
-        // `$` leaves `__destination` out, so it is named here for the source to merge into.
-        if target == tree::ROOT && self.syms.node(tree::DESTINATION).is_some() {
-            layers.insert(1, (Some(tree::DESTINATION.to_string()), field(tree::DESTINATION)));
-        }
-        let merged = Expr::new(source.span, ExprKind::Object(layers));
-        // A name that holds a variant keeps that type.
-        if let Some(Node::Leaf(_)) = self.syms.node(target) {
-            let (ty, value) = (DataType::Variant, Box::new(merged));
-            let kept = Expr::new(source.span, ExprKind::Coerce { ty, value });
-            return self.assign(target, &kept, false, false, here);
-        }
-        let target = self.syms.named(target).0;
-        let Some(writes) = self.resolve_writes(target, &merged, here.id) else {
-            return;
-        };
-        // A closed object keeps only its fields.
-        let mut writes = self.split_objects(writes, here);
-        writes.retain(|(place, _)| !self.syms.is_closed_to(place));
-        // The author names no key of a merged parse or name, so a key that nothing reads is no mistake to warn of.
-        if self.syms.node(OBJECT_TEMP).is_some() {
-            writes = self.staged(writes, here);
-        }
-        self.assign_object(target, writes, here);
     }
 
     /// `$ = value`: `value` replaces the record. The engine's own `__` fields and the locals stay. Under a guard or in a

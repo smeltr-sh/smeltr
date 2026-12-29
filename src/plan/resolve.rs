@@ -186,17 +186,6 @@ impl SymbolTable {
         t
     }
 
-    /// Whether a merge leaves `place` out: it is new, under an object that is closed. The record is open.
-    pub(crate) fn is_closed_to(&self, place: &Place) -> bool {
-        let closed = |name: &str| !name.is_empty() && self.object(name).is_some_and(|o| o.unclaimed.is_none());
-        match place {
-            Place::Unclaimed(name) if self.node(name).is_some() => closed(name),
-            place => std::iter::once(place.name())
-                .chain(tree::ancestors(place.name()))
-                .any(|name| self.node(name).is_none() && closed(tree::parent(name).0)),
-        }
-    }
-
     /// The record: every name bound right now.
     pub(crate) fn root(&self) -> &Object {
         &self.root

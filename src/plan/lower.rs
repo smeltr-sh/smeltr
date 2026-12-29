@@ -356,7 +356,10 @@ fn assign<'f>(
         let open = declared(into, Some(DataType::Struct(Vec::new(), true)), field(into));
         lowered.body.push(Stmt::typed(into.to_string(), open));
     }
-    let merged = call("Object.assign", vec![field(into), parse]);
+    let merged = Expr::new(
+        Span::default(),
+        ExprKind::Object(vec![(None, field(into)), (None, parse)]),
+    );
     lowered.body.push(Stmt::write(into.to_string(), merged));
     lowered
 }
