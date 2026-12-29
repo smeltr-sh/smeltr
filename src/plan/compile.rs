@@ -1978,9 +1978,9 @@ impl Compiler<'_> {
             Ok(ir) => ir,
             Err(e) => return self.err(Some(id), e.message),
         };
-        // The value fits each field the key may name, as a declaration's does: coerced by the table, a row it does not
-        // fit refused. A field holding nothing takes the value's type. A value that is
-        // converted is once, on the rows that name the field, into a slot named for it.
+        // The value fits each field the key may name, as a declaration's does: coerced by the table, and a row it does
+        // not fit is refused. A field holding nothing takes the value's type. A value is converted once, on the rows
+        // that name the field, into a slot named for it.
         let mut fit = |path: &str, ty: &DataType, named: &Ir| {
             if value.ty == DataType::Null || *ty == DataType::Null {
                 return Ok(value.clone());
@@ -2303,7 +2303,7 @@ impl Compiler<'_> {
         if let Some((name, held)) = self.may_retype(&writes) {
             let shown = describe_expr(value);
             let message = format!(
-                "`{name}` is {}, and `{shown}` may hold a key of that name; to replace `{target}`, write `{target} := {shown}`",
+                "`{name}` is {}, and `{shown}` may have a key of that name; to replace `{target}`, write `{target} := {shown}`",
                 held.spell()
             );
             self.err(Some(here.id), message);
@@ -3099,8 +3099,8 @@ impl Compiler<'_> {
 
     /// A loop's body: where a row can leave it, at a `while`'s test, inside a `try` or by a `Leave`, it runs in a
     /// region for the loop and one for the trip inside it. A `while`'s `next` and test follow the trip, in the loop's
-    /// region. Returns the loop region's mask, where it has one: a row whose bit is clear is done. With it, the regions around the
-    /// loop that a row can leave from in it.
+    /// region. Returns the loop region's mask, where it has one: a row whose bit is clear is done. Also returns the regions around
+    /// the loop that a row can leave from inside the loop.
     fn trip(&mut self, test: Option<(&Expr, &[Stmt])>, body: &[Stmt], id: FunctionId) -> (Option<SlotId>, Vec<usize>) {
         let enter = |s: &Stmt| !matches!(s, Stmt::Function { .. });
         if test.is_none() && self.tries == 0 && !Stmt::any(body, &enter, &mut |s| matches!(s, Stmt::Leave { .. })) {
@@ -3144,9 +3144,8 @@ impl Compiler<'_> {
         (Some(stay), around)
     }
 
-    /// `delete(name)`: the reverse of a declaration (Language). At the top level the name leaves the tree,
-    /// and its key leaves the unclaimed fields of the object it is in. Inside an `if` or a loop it is
-    /// cleared on the rows selected.
+    /// `delete(name)`: the reverse of a declaration (Language). The name leaves the tree of the path being
+    /// compiled, and its key leaves the unclaimed fields of the object it is in.
     fn delete(&mut self, name: &str, here: Here) {
         let id = here.id;
         if name == tree::ROOT {

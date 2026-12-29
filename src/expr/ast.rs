@@ -334,8 +334,7 @@ pub(crate) enum Stmt {
         function: Function,
     },
     Return(Expr),
-    /// `delete(a, b.c)`: each name leaves the tree, as a declaration binds it. On rows an `if` selects, it
-    /// clears each name.
+    /// `delete(a, b.c)`: each name leaves the records the statement runs on.
     Delete {
         /// Each name, with where it is written.
         names: Vec<(String, Span)>,

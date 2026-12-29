@@ -241,20 +241,20 @@ is a compile error. Changing a type is written out:
 | `x = e`, a later write | kept | nothing |
 | `x := e` | the value's | nothing |
 | `x: T = e` | `T` | a variant |
-| `x = e as T` | kept, so `T` must fit it | the value, whatever it is |
+| `x = e as T` | kept, so `T` must fit that type | the value, whatever it is |
 
-The rule is one for a field, a local, an object and the record, `$`. An object
+One rule covers a field, a local, an object and the record, `$`. An object
 written over an object may gain fields and lose them, and each field that both
 have keeps its type: after `o = {a: 1}`, `o = {b: "x"}` compiles, `o = {a: "x"}`
 does not, and `o := {a: "x"}` does.
 
-A value may hold keys only the record knows: a parse, a `fromEntries`, a copy of
+A value may have keys only the record knows: a parse, a `fromEntries`, a copy of
 what the record arrived with. One of them may be a field the object has, so such a
 value written over an object with a typed field is written with `:=`, as in `o :=
 json(s)`. The record has `_raw`, a `str`, so `$ := json(_raw)` is written so too.
 
-`null` and `[]` are values with no type to keep, so a name that holds one takes
-the type of the next write that has one: `let out = []; for (let x of xs) { out =
+`null` and `[]` are values with no type to keep, so a name that has one takes the
+type of the next write that has a type: `let out = []; for (let x of xs) { out =
 push(out, x * 2); }` makes `out` an `array<i64>`.
 
 A copy takes the type of what it reads. After `x = v`, where `v` is what the
@@ -284,8 +284,8 @@ So a type given on some paths applies only on those paths. After `if (c) { n: i6
 `n: i64 = n;` gives it a type on every record. Where every path writes an `i64`,
 `n` is an `i64`. `let` binds the body's own names.
 
-A read that no write reaches, of a name the record can hold no key of, is a
-compile error wherever it is. In a loop, a write later in the body reaches it
+A read of a name is a compile error wherever it is, if no write reaches it and
+the record can hold no key of the name. In a loop, a write later in the body reaches it
 from the trip before, and it is null on the first trip.
 
 An object written on some paths, `if (c) o = {a: 1};`, is open, so a record no
@@ -629,9 +629,9 @@ variant or a scalar is a compile error: convert the variant to an object first,
 `p.key = value` would. Where both hold an object under a key, it does the same
 with that object's keys. `{...p, ...a}` makes a new object by the same rule.
 
-- No value of `a` converts a key of `p` that has no type: a record where the
-  value written is null keeps what it arrived with. The key is a variant, unless
-  no record can write null there.
+- A key of `p` that has no type takes the type of the value written where no
+  record can write null there. Otherwise it is a variant, and a record with a null
+  value keeps what it arrived with.
 - A value that does not fit its field's type is a compile error. So is a scalar
   or an array written over an object, or an object written over a scalar or an
   array. `n := …` gives `n` a new type.
