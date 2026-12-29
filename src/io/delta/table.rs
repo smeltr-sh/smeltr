@@ -439,7 +439,7 @@ impl Committer for DeltaCommitter {
         // Values are reserved ahead: those the files hold were reserved in an earlier commit.
         let raised = self
             .sequences
-            .raised(&self.snapshot.metadata)
+            .raised(&self.snapshot.metadata, identity::BLOCK)
             .map_err(CommitError::Transient)?;
         let mut lines = vec![
             line("commitInfo", &commit_info),
@@ -2629,7 +2629,7 @@ mod tests {
         let rows = host_rows(&schema, 3);
         assert_eq!(schema.admit(&rows[0]), Err(Refused::Waits));
         assert!(table.commit(1).is_none(), "admitting a row does not write the log");
-        schema.prepare();
+        schema.prepare(0);
         for row in &rows {
             schema.admit(row).unwrap();
         }
@@ -2678,13 +2678,28 @@ mod tests {
         for _ in 0..claims {
             schema.admit(&rows[0]).unwrap();
         }
-        schema.prepare();
+        schema.prepare(0);
         assert!(table.commit(3).is_none(), "values are left, so `prepare` reserves none");
         committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
         assert_eq!(
             identity_field(&table, 3).metadata["delta.identity.highWaterMark"],
             json!(mark + identity::BLOCK as i64 * 2)
         );
+    }
+
+    #[test]
+    fn a_batch_of_more_rows_than_a_block_finds_a_value_for_each() {
+        const ROWS: u64 = identity::BLOCK + 10;
+        let record = st(&[("host", DataType::Str)]);
+        let metadata = json!({"delta.identity.start": 1, "delta.identity.step": 1});
+        let table = identity_table(&record, &[], true, metadata);
+        let committer = table.open(&record, &[]).unwrap();
+        let schema = committer.file_schema().unwrap();
+        let row = host_rows(&schema, 1).pop().unwrap();
+        schema.prepare(ROWS);
+        for _ in 0..ROWS {
+            schema.admit(&row).unwrap();
+        }
     }
 
     #[test]
@@ -2698,7 +2713,7 @@ mod tests {
             .unwrap()
             .with_computed(committer.sequences.computed(&committer.schema));
         let rows = host_rows(&schema, 3);
-        schema.prepare();
+        schema.prepare(0);
         schema.admit(&rows[0]).unwrap();
         schema.admit(&rows[1]).unwrap();
         let refused = schema.admit(&rows[2]).unwrap_err();
@@ -2745,7 +2760,7 @@ mod tests {
             table.arm(Fault::Dropped);
         }
         assert_eq!(open.format.admit(&row, &mut partition).map(|_| ()), Err(Refused::Waits));
-        open.format.prepare(&row, &partition);
+        open.format.prepare(&row, &partition, 1);
         let down = open.format.admit(&row, &mut partition).map(|_| ());
         assert!(
             matches!(&down, Err(Refused::Unfit(why)) if why.contains("no identity values could be reserved")),
@@ -2754,7 +2769,7 @@ mod tests {
         table.store.faults.lock().clear();
         committer.lock().reopen().unwrap();
         let open = layout(&committer, &record, &config(&[])).unwrap();
-        open.format.prepare(&row, &partition);
+        open.format.prepare(&row, &partition, 1);
         assert!(open.format.admit(&row, &mut partition).is_ok(), "the store is back");
 
         // Another writer changes the column before a row needs a value.
@@ -2764,7 +2779,7 @@ mod tests {
         let schema = meta["schemaString"].as_str().unwrap();
         meta["schemaString"] = json!(schema.replace("\"delta.identity.step\":1", "\"delta.identity.step\":3"));
         table.put(2, &[json!({"metaData": meta})]);
-        open.format.prepare(&row, &partition);
+        open.format.prepare(&row, &partition, 1);
         let changed = open.format.admit(&row, &mut partition).map(|_| ());
         assert!(
             matches!(&changed, Err(Refused::Unfit(why)) if why.contains("changed the identity column id")),
@@ -2772,7 +2787,7 @@ mod tests {
         );
         committer.lock().reopen().unwrap();
         let open = layout(&committer, &record, &config(&[])).unwrap();
-        open.format.prepare(&row, &partition);
+        open.format.prepare(&row, &partition, 1);
         assert!(
             open.format.admit(&row, &mut partition).is_ok(),
             "the table is read again"

@@ -34,7 +34,7 @@ use super::schema::{self, StructField, StructType};
 use crate::io::files::{CommitError, Refused, Retry};
 use crate::io::parquet::{Columns, Computed};
 
-/// How many values a commit reserves for a column.
+/// How many values a commit reserves for a column, besides one for each row of a batch that waits for them.
 pub(crate) const BLOCK: u64 = 1 << 20;
 
 /// How few values left unclaimed make a commit reserve a block more: a data commit reserves before the rows run out.
@@ -190,9 +190,10 @@ impl Sequences {
             .collect()
     }
 
-    /// `metadata` with a block more reserved for each column with fewer than `LOW` values unclaimed. None when none
-    /// has, or every one that has is out of values. Err when the table's identity columns are no longer these.
-    pub(crate) fn raised(&self, metadata: &Metadata) -> Result<Option<Raised>, String> {
+    /// `metadata` with a block of `values` more reserved for each column with fewer than `LOW` values unclaimed. None
+    /// when none has, or every one that has is out of values. Err when the table's identity columns are no longer
+    /// these.
+    pub(crate) fn raised(&self, metadata: &Metadata, values: u64) -> Result<Option<Raised>, String> {
         let low: Vec<usize> = {
             let reserves = self.reserves.lock();
             (0..self.columns.len()).filter(|&i| reserves[i].free < LOW).collect()
@@ -211,7 +212,7 @@ impl Sequences {
             if Identity::of(field)?.as_ref() != Some(column) {
                 return Err(changed());
             }
-            match column.block(mark(field)?, BLOCK) {
+            match column.block(mark(field)?, values) {
                 Some(block) => {
                     let last = block.next + (block.left as i128 - 1) * column.step as i128;
                     field.metadata.insert(HIGH_WATER_MARK.into(), json!(last as i64));
@@ -260,28 +261,29 @@ impl Sequences {
         Ok(())
     }
 
-    /// Reserves a block when a column has no value left for `claim`. When another writer changed the table's identity
-    /// columns, or no block could be reserved within `stallAfterSecs`, `claim` refuses a row with the reason once no
-    /// value is free.
-    fn prepare(&self) {
+    /// Reserves a block when a column has no value left for `claim`, enough for a batch of `rows`. When another writer
+    /// changed the table's identity columns, or no block could be reserved within `stallAfterSecs`, `claim` refuses a
+    /// row with the reason once no value is free.
+    fn prepare(&self, rows: u64) {
         let waits = |reserve: &Reserve| reserve.free == 0 && reserve.ended.is_none();
         if !self.reserves.lock().iter().any(waits) {
             return;
         }
-        if let Err(why) = self.reserve() {
+        if let Err(why) = self.reserve(BLOCK + rows) {
             for reserve in self.reserves.lock().iter_mut().filter(|r| waits(r)) {
                 reserve.ended = Some(Refused::Unfit(why.clone()));
             }
         }
     }
 
-    /// Reserves a block for each column low on values, in a commit of its own on the table as the log has it now.
-    fn reserve(&self) -> Result<(), String> {
+    /// Reserves a block of `values` for each column that is low on values, in a commit of its own on the table as the
+    /// log has it now.
+    fn reserve(&self, values: u64) -> Result<(), String> {
         let reserved = Retry::run(self.log.stall_after(), || {
             // Rare enough to read the log whole, from its last checkpoint.
             let snapshot = (Snapshot::load(&self.log, "").map_err(CommitError::Transient)?)
                 .ok_or_else(|| CommitError::Transient("the table's log has no commit".to_string()))?;
-            match self.raised(&snapshot.metadata).map_err(CommitError::Unfit)? {
+            match self.raised(&snapshot.metadata, values).map_err(CommitError::Unfit)? {
                 Some(raised) => self.commit(&snapshot, raised),
                 None => Ok(()),
             }
@@ -343,8 +345,8 @@ impl Computed for Generated {
         self.sequences.claim(self.column)
     }
 
-    fn prepare(&self) {
-        self.sequences.prepare();
+    fn prepare(&self, rows: u64) {
+        self.sequences.prepare(rows);
     }
 
     fn fill(&self, batch: &RecordBatch) -> ArrayRef {

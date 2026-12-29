@@ -2971,7 +2971,7 @@ impl Run {
                 };
                 let mut admitted = 0;
                 for _ in 0..record_count {
-                    computed.iter().for_each(|c| c.prepare());
+                    computed.iter().for_each(|c| c.prepare(record_count));
                     match computed.iter().try_for_each(|c| c.admit(&any)) {
                         Ok(()) => admitted += 1,
                         Err(Refused::Row(why)) if why.contains("no value left in a long's range") => {
