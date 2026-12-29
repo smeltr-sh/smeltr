@@ -859,9 +859,14 @@ impl Source for KafkaSource {
     /// Pauses every partition this source owns, and each one the group assigns while blocked. The client keeps
     /// polling, so a block is not an eviction and a rebalance.
     fn block(&mut self) -> Result<(), IoError> {
+        self.client.routes.set_aside(&self.slot);
         let mut state = self.slot.lock();
         state.blocked = true;
         self.slot.sync(&self.consumer(), &state)
+    }
+
+    fn held(&mut self, max_rows: usize) -> Vec<SourceRecord> {
+        self.slot.held(max_rows)
     }
 
     /// Whether fills copy each record's headers from now on.
@@ -886,6 +891,7 @@ impl Source for KafkaSource {
     fn keep_membership(&mut self, timeout: Duration) -> Result<(), IoError> {
         self.settle_if_due()?;
         self.touch();
+        self.client.routes.set_aside(&self.slot);
         {
             let mut state = self.slot.lock();
             if !state.keeping {
@@ -4290,6 +4296,75 @@ mod tests {
             .unwrap_or_else(|| panic!("no sample with lag 5 while blocked; saw {seen:?}"));
         assert_eq!(sample.partition.topic.as_ref(), topic);
         assert_eq!(sample.partition.partition, 0);
+    }
+
+    /// A blocked source shows copies of the records it had fetched, and hands over each once and in order after its
+    /// release.
+    #[test]
+    fn a_blocked_source_shows_what_it_fetched_and_keeps_it() {
+        let topic = "held-topic";
+        let mock = mock_cluster_with_topic(topic);
+        let producer: BaseProducer = ClientConfig::new()
+            .set("bootstrap.servers", mock.bootstrap_servers())
+            .create()
+            .unwrap();
+        for _ in 0..5 {
+            let headers = rdkafka::message::OwnedHeaders::new().insert(rdkafka::message::Header {
+                key: "trace",
+                value: Some("abc"),
+            });
+            producer
+                .send(BaseRecord::<(), [u8]>::to(topic).payload(b"x").headers(headers))
+                .unwrap();
+        }
+        producer.flush(Duration::from_secs(10)).unwrap();
+        let config = KafkaSourceConfig {
+            service: crate::io::settings::KafkaService::Kafka,
+            fetch_bytes: 64 * 1024 * 1024,
+            brokers: mock.bootstrap_servers(),
+            topics: vec![topic.to_string()],
+            group_id: "held-group".to_string(),
+            start: StartPosition::Earliest,
+            stop: None,
+            deployed_at: 0,
+            member: None,
+            rack: None,
+            props: Default::default(),
+            avro: None,
+        };
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
+        let offsets = |records: &[SourceRecord]| -> Vec<i64> {
+            records.iter().map(|r| r.int("__source.offset").unwrap()).collect()
+        };
+        let poll = |source: &mut KafkaSource, rows: usize| {
+            offsets(
+                &crate::fake::poll(source, rows, 1_000_000, Duration::from_millis(300))
+                    .unwrap()
+                    .records,
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while poll(&mut source, 1).is_empty() {
+            assert!(Instant::now() < deadline, "no record came");
+        }
+        source.block().unwrap();
+        let mut held = Vec::new();
+        while held.len() < 4 {
+            assert!(Instant::now() < deadline, "it showed {held:?}");
+            assert!(poll(&mut source, 10).is_empty(), "a blocked source hands over nothing");
+            held = offsets(&source.held(10));
+        }
+        assert_eq!(held, [1, 2, 3, 4]);
+        let two = source.held(2);
+        assert_eq!(offsets(&two), [1, 2]);
+        assert!(two[0].variant("__source.headers").is_some(), "with their headers");
+        source.release().unwrap();
+        let mut read = Vec::new();
+        while read.len() < 4 {
+            assert!(Instant::now() < deadline, "it handed over {read:?}");
+            read.extend(poll(&mut source, 10));
+        }
+        assert_eq!(read, [1, 2, 3, 4]);
     }
 
     /// Dropping a source joins its sampler, so the consumer leaves the group when the source goes and the thread

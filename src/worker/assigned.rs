@@ -608,6 +608,10 @@ impl Source for DeployedSource {
         self.inner.as_mut().map_or(Ok(()), |s| s.block())
     }
 
+    fn held(&mut self, max_rows: usize) -> Vec<SourceRecord> {
+        (self.inner.as_mut()).map_or_else(Vec::new, |s| s.held(max_rows))
+    }
+
     fn release(&mut self) -> Result<(), IoError> {
         self.blocked = false;
         self.inner.as_mut().map_or(Ok(()), |s| s.release())

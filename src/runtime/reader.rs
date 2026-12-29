@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,8 @@ use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Report};
 
 use super::gate::Gate;
 use super::refusals::{RefusalRing, truncate};
-use super::{Filling, Lane, MEMBERSHIP_AFTER, Polled, Reader};
+use super::{Filling, Lane, MEMBERSHIP_AFTER, Polled, Reader, WAITING_MESSAGE};
+use crate::worker::capture::session::{Captures, HeldAt};
 
 impl Reader {
     /// The reader for one source, which polls it, tracks each batch and commits what is done.
@@ -42,6 +44,9 @@ impl Reader {
             wants_headers: Box::new(|| false),
             destination_down: Box::new(|| false),
             given_up: Vec::new(),
+            captures: None,
+            _hold: None,
+            shown: HashSet::new(),
             lane: None,
             gate: None,
         }
@@ -52,6 +57,31 @@ impl Reader {
     pub(crate) fn with_lane(mut self, lane: Arc<Lane>, batch_bytes: usize) -> Reader {
         self.lane = Some((lane, batch_bytes));
         self
+    }
+
+    /// Watch `captures` for sessions of this source.
+    pub(crate) fn with_captures(mut self, captures: Option<Arc<Captures>>) -> Reader {
+        self.captures = captures;
+        self
+    }
+
+    /// While the source is blocked, show each capture of it that has not been shown them the records it keeps and has
+    /// not handed over: up to one batch's rows, after what waits on its lane.
+    fn show_held(&mut self, max_rows: usize) {
+        let (Some(captures), Some((lane, _)), true) = (&self.captures, &self.lane, self.blocked) else {
+            return;
+        };
+        // Queued batches are parked only for a capture, because `smeltr_source_lane_bytes` counts the batches in the queue
+        // and not the parked ones.
+        let Some(name) = (lane.source.name.as_ref()).filter(|name| captures.watching(name)) else {
+            return;
+        };
+        let at = HeldAt::Source(name.clone());
+        lane.show_held(captures, &at, &mut self.pending);
+        let source = &mut self.source;
+        lane.source.show_held(captures, &at, &mut self.shown, || {
+            (source.held(max_rows), |_, _| Some(WAITING_MESSAGE.to_string()))
+        });
     }
 
     /// Hands the source's filler to the lane, once the source has one. From then on transform threads fill its
@@ -260,6 +290,7 @@ impl Reader {
             let answer = self.source.give_back()?;
             self.note_lost(answer);
         }
+        self.show_held(max_rows);
         // Before the wait below, so a reader parked at its depth reports the depth it is parked at.
         self.report_in_flight();
         self.hand_over_filler();
@@ -530,6 +561,9 @@ impl Reader {
         self.block_cause = Some(cause);
         if !self.blocked {
             self.blocked = true;
+            let name = (self.lane.as_ref()).and_then(|(lane, _)| lane.source.name.clone());
+            self._hold =
+                (self.captures.as_ref().zip(name)).map(|(captures, name)| captures.holding(HeldAt::Source(name)));
             if let Err(e) = self.source.block() {
                 tracing::warn!(
                     name: "source_block_failed", target: "pipelines",
@@ -554,6 +588,8 @@ impl Reader {
         self.block_cause = None;
         if self.blocked {
             self.blocked = false;
+            self._hold = None;
+            self.shown.clear();
             if let Err(e) = self.source.release() {
                 tracing::warn!(
                     name: "source_release_failed", target: "pipelines",

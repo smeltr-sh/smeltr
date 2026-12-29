@@ -223,6 +223,13 @@ pub struct Reader {
     destination_down: Box<dyn Fn() -> bool + Send>,
     /// Batches a destination gave up, with how many rows, until the source is asked to read them again.
     given_up: Vec<(BatchId, u64)>,
+    /// The captures that may ask for this source.
+    captures: Option<Arc<Captures>>,
+    /// While `blocked`: that this worker keeps records for a capture of the source. Never read: dropping it ends
+    /// that.
+    _hold: Option<Holding>,
+    /// The capture admissions already shown what the source itself keeps. Each is shown it once per block.
+    shown: HashSet<u64>,
     /// The lane transform threads fill this source's batches in, and the most bytes in one batch.
     lane: Option<(Arc<Lane>, usize)>,
     /// Where transform threads take room to fill this source's batches, when they fill them.
@@ -256,9 +263,6 @@ struct Undelivered {
     shown: HashSet<u64>,
     /// What its pipelines already made, while it waits only for room: handed over again without running them.
     processed: Option<Processed>,
-    /// While its source is blocked: that this worker holds records for a capture of the source, until the batch is gone.
-    /// Never read: dropping it ends the hold.
-    _hold: Option<Holding>,
 }
 
 impl Undelivered {
@@ -274,7 +278,6 @@ impl Undelivered {
             blocking: Vec::new(),
             shown: HashSet::new(),
             processed: None,
-            _hold: None,
         }
     }
 
@@ -354,11 +357,6 @@ pub(crate) struct SourceFacts {
 }
 
 impl SourceFacts {
-    /// Note that something here holds records of this source for a block, for as long as what it returns is kept.
-    fn holding(&self, captures: Option<&Arc<Captures>>) -> Option<Holding> {
-        Some(captures?.holding(HeldAt::Source(self.name.clone()?)))
-    }
-
     /// Show the records `blocking` gives to each capture that takes the source records a block keeps at `at`, of this
     /// source or at a destination that refused them, and whose admission is not in `shown`. It also gives
     /// why each record decoded from them blocked, by [`DecodedBatch::place`](crate::io::DecodedBatch::place). A record
@@ -475,7 +473,7 @@ impl Lane {
     /// Record that the reader has been told, if the oldest parked batch is still the one waiting on `dest` since
     /// `since`. A capture of the source opened from then on waits for the batch. A batch that went through and was parked
     /// again is a new wait, told anew.
-    fn note_hold_reported(&self, dest: DestId, since: std::time::Instant, captures: Option<&Arc<Captures>>) {
+    fn note_hold_reported(&self, dest: DestId, since: std::time::Instant) {
         let mut parked = self.parked.lock();
         if let Some(parked) = parked.retry.front_mut()
             && let Some(w) = &mut parked.waiting
@@ -483,7 +481,6 @@ impl Lane {
             && w.since == since
         {
             w.hold_reported = true;
-            parked._hold = self.source.holding(captures);
         }
     }
 
@@ -498,24 +495,24 @@ impl Lane {
     }
 
     /// Show what waits at this blocked source to each capture of it that has not been shown it: the records a held batch
-    /// blocked on, and every record of the other parked batches. Under the lock, so two threads serving this source
-    /// cannot show a capture the same records twice.
-    fn show_held(&self, captures: Option<&Arc<Captures>>) {
-        let (Some(captures), Some(name)) = (captures, &self.source.name) else {
-            return;
-        };
-        // Queued batches are parked only for a capture, because `smeltr_source_lane_bytes` counts the batches in the queue
-        // and not the parked ones.
-        if !captures.watching(name) {
+    /// blocked on, and every record of the other parked batches, of the queued ones and of `refused`, the batch the queue
+    /// had no room for. Nothing while no batch blocks the lane.
+    fn show_held(&self, captures: &Captures, at: &HeldAt, refused: &mut Option<Handed>) {
+        let mut parked = self.parked.lock();
+        let blocks = |front: &Undelivered| front.held || front.waiting.is_some_and(|w| w.hold_reported);
+        if !parked.retry.front().is_some_and(blocks) {
             return;
         }
-        let at = HeldAt::Source(name.clone());
-        let mut parked = self.parked.lock();
         while let Taken::Batch(queued) = self.batches.pop(Duration::ZERO) {
             parked.retry.push_back(Undelivered::new(queued.batch, queued.records));
         }
+        parked.retry.extend(
+            refused
+                .take()
+                .map(|queued| Undelivered::new(queued.batch, queued.records)),
+        );
         for parked in &mut parked.retry {
-            self.source.show_held(captures, &at, &mut parked.shown, || {
+            self.source.show_held(captures, at, &mut parked.shown, || {
                 let waiting = |i| (i, WAITING_MESSAGE.to_string());
                 let shown = match parked.held {
                     true => parked.blocking.clone(),
@@ -529,17 +526,10 @@ impl Lane {
 
     /// Kept until the config changes, with `blocking`, the records that blocked and why, for a capture of the source
     /// to be shown. No signal: nothing on this lane may run again under this config.
-    fn park_held(
-        &self,
-        batch: BatchId,
-        records: Vec<SourceRecord>,
-        blocking: Vec<(usize, String)>,
-        captures: Option<&Arc<Captures>>,
-    ) {
+    fn park_held(&self, batch: BatchId, records: Vec<SourceRecord>, blocking: Vec<(usize, String)>) {
         self.parked.lock().retry.push_front(Undelivered {
             held: true,
             blocking,
-            _hold: self.source.holding(captures),
             ..Undelivered::new(batch, records)
         });
     }
@@ -620,7 +610,8 @@ pub fn lane(
     ));
     let reader = Reader::new(id, source, max_in_flight, metrics)
         .with_byte_budget(byte_budget)
-        .with_lane(lane.clone(), depth.batch_bytes);
+        .with_lane(lane.clone(), depth.batch_bytes)
+        .with_captures(captures.cloned());
     let read = topology.reads(id, "__source.headers");
     let watching = captures.cloned().zip(name.map(str::to_string));
     let reader = reader.with_headers(move || read || watching.as_ref().is_some_and(|(c, name)| c.watching(name)));

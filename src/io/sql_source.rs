@@ -1139,7 +1139,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         }
         // A row over `max_bytes` still goes, alone: refusing it would stop the source there.
         let n = n.max(1);
-        let mut rows: Vec<Vec<Value>> = pending.rows.drain(..n).collect();
+        let rows: Vec<Vec<Value>> = pending.rows.drain(..n).collect();
         let rows_held = rows.iter().map(|row| held(row)).sum::<usize>();
         drop(self.held.split(rows_held));
         let added: Vec<LedgerEntry> = pending.entries.drain(..n.min(pending.entries.len())).collect();
@@ -1151,6 +1151,13 @@ impl<D: Driver + 'static> SqlSource<D> {
         if last {
             self.pending = None;
         }
+        let reached = Reached { cursor, added, removed };
+        self.reads.open_whole(batch, reached);
+        self.records(rows)
+    }
+
+    /// `rows` as the records of one chunk.
+    fn records(&self, mut rows: Vec<Vec<Value>>) -> Vec<SourceRecord> {
         let columns = self.columns.as_ref().expect("a poll matched the fields");
         // Taken out of the rows, so a column is built without copying every value.
         let columns = (columns.iter())
@@ -1162,8 +1169,6 @@ impl<D: Driver + 'static> SqlSource<D> {
             .collect();
         let chunk = chunk(&self.config.fields, columns);
         let chunk = Arc::new(chunk.with_constant("__source.database", Meta::Str(self.config.place.as_bytes())));
-        let reached = Reached { cursor, added, removed };
-        self.reads.open_whole(batch, reached);
         (0..rows.len() as u32)
             .map(|row| SourceRecord {
                 chunk: chunk.clone(),
@@ -1304,6 +1309,11 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
     fn block(&mut self) -> Result<(), IoError> {
         self.blocked = true;
         Ok(())
+    }
+
+    fn held(&mut self, max_rows: usize) -> Vec<SourceRecord> {
+        let rows = |pending: &Pending| pending.rows.iter().take(max_rows).cloned().collect();
+        (self.pending.as_ref()).map_or_else(Vec::new, |pending| self.records(rows(pending)))
     }
 
     fn release(&mut self) -> Result<(), IoError> {
@@ -1600,6 +1610,21 @@ mod tests {
             .iter()
             .map(|r| r.chunk.column(0).i64().unwrap().values[r.row as usize])
             .collect()
+    }
+
+    /// A blocked source shows copies of the rows it read and has not handed over, and still hands over each.
+    #[test]
+    fn a_blocked_source_shows_the_rows_it_holds_and_keeps_them() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, vec![row(1, "a"), row(2, "b"), row(3, "c")]);
+        let mut s = source(&driver, by_id(), 100);
+        assert!(s.held(10).is_empty(), "it has read nothing");
+        assert_eq!(ids(&poll(&mut s, 1).records), [1]);
+        s.block().unwrap();
+        assert_eq!(ids(&s.held(1)), [2]);
+        assert_eq!(ids(&s.held(10)), [2, 3]);
+        s.release().unwrap();
+        assert_eq!(ids(&poll(&mut s, 10).records), [2, 3]);
     }
 
     #[test]
