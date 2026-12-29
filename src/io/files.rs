@@ -1052,15 +1052,10 @@ impl Destination for FileDestination {
     fn prepare(&self, records: &[OwnedRecord]) -> Result<(), IoError> {
         let _preparing = self.shared.targets.preparing.lock();
         self.open_tables(records)?;
-        for row in records {
-            let opened = self
-                .shared
-                .targets
-                .open
-                .read()
-                .get(&self.table(row).map(Arc::from))
-                .cloned();
-            let Some(Ok(target)) = opened else { continue };
+        for row in records.iter().filter(|row| row.unfit.is_none()) {
+            let Some(target) = self.shared.target(&self.table(row).map(Arc::from)) else {
+                continue;
+            };
             let layout = target.layout();
             if let Ok(partition) = layout.partitioner.partition(row) {
                 layout.format.prepare(row, &partition);
@@ -2306,6 +2301,36 @@ mod tests {
         assert_eq!(admit("{}"), Ok(()));
     }
 
+    #[test]
+    fn a_refused_rows_new_key_adds_no_column() {
+        use crate::io::parquet::tests::{record_with_other_keys, row_with_other_keys};
+        let record = record_with_other_keys();
+        let route = Schema::route(&record).unwrap();
+        let (schema, asked) = (route.clone(), Arc::new(Mutex::new(Vec::new())));
+        let record_types = asked.clone();
+        let widen = move |_: usize, widened: &DataType| {
+            record_types.lock().push(format!("{widened:?}"));
+            Ok(schema.clone().with_keys(widened)?)
+        };
+        let format = ParquetFormat::widening(&[&record], Box::new(widen), Compression::None.into());
+        let share = 1 << 20;
+        let account = crate::memory_bank::MemoryBank::new(share).open(share);
+        let destination = every_ten_minutes(Arc::new(format), account);
+        let row = |others: &str, unfit: Option<&str>| OwnedRecord {
+            columns: Some(row_with_other_keys(&route, 2, others)),
+            unfit: unfit.map(str::to_string),
+            ..OwnedRecord::default()
+        };
+        let rows = [
+            row(r#"{"bad":1}"#, Some("it is not a record")),
+            row(r#"{"good":1}"#, None),
+        ];
+        destination.prepare(&rows).unwrap();
+        let asked = asked.lock();
+        assert!(asked.iter().any(|record| record.contains("good")), "{asked:?}");
+        assert!(!asked.iter().any(|record| record.contains("bad")), "{asked:?}");
+    }
+
     /// A destination starts encoders by the columns its files gained when shredded, not by the most they may gain.
     #[test]
     fn a_format_counts_the_columns_a_shredded_file_gained() {
@@ -2524,10 +2549,14 @@ mod tests {
 
     /// A destination that writes lines, with an interval too long to pass in a test. `account` is its egress queue's.
     fn lines_every_ten_minutes(account: Arc<MemoryAccount>) -> FileDestination {
-        let format = Arc::new(crate::io::lines::LineFormat::new(
+        let format = crate::io::lines::LineFormat::new(
             crate::io::settings::ObjectFormat::Ndjson,
             crate::io::settings::Compression::None,
-        ));
+        );
+        every_ten_minutes(Arc::new(format), account)
+    }
+
+    fn every_ten_minutes(format: Arc<dyn FileFormat>, account: Arc<MemoryAccount>) -> FileDestination {
         let layout = Layout {
             format,
             partitioner: Arc::new(Unpartitioned),
