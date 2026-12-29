@@ -738,25 +738,6 @@ pub(crate) mod tests {
     /// which had written nothing after 5 seconds in nightly run 50633496329.
     pub(crate) const RUNTIME_WRITES_WITHIN: Duration = Duration::from_secs(30);
 
-    /// Route the assignments until `file` records `frames` assignments frames, and answer them.
-    pub(crate) fn routed_until(
-        supervisor: &Supervisor,
-        handle: &mut child::RuntimeHandle,
-        file: &Path,
-        frames: usize,
-    ) -> Vec<String> {
-        let mut seen = Vec::new();
-        crate::wait::wait_for("the assignments to be sent", RUNTIME_WRITES_WITHIN, || {
-            assert!(!supervisor.route_assignments(Some(&mut *handle)));
-            seen = (std::fs::read_to_string(file).unwrap_or_default().lines())
-                .filter(|l| l.contains(r#""kind":"assignments""#))
-                .map(str::to_string)
-                .collect();
-            (seen.len() >= frames).then(|| seen.clone())
-        })
-        .unwrap_or_else(|late| panic!("{late}: {seen:?}"))
-    }
-
     pub(crate) fn commit(dir: &Path, message: &str) -> String {
         git_ok(&["add", "-A"], dir);
         git_ok(&["commit", "--quiet", "-m", message], dir);
