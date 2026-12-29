@@ -22,6 +22,7 @@ pub mod session;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use crate::config_file::KafkaSourceDto;
@@ -33,7 +34,7 @@ pub(crate) mod tests {
     use crate::plan::fields::SourceMeta;
 
     use super::rows::{noted_by_row, source_row};
-    use super::session::{Admitted, Captures, Filter};
+    use super::session::{Admitted, Captures, Filter, HeldAt};
     use crate::heartbeat::CapturedRow;
 
     /// Captures charged to a bank that always has room, for a test that is not about memory.
@@ -64,6 +65,15 @@ pub(crate) mod tests {
         })
     }
 
+    /// Shows `captures` the records a block keeps at the source `orders`, each with `why`.
+    pub(crate) fn tap_held(captures: &Captures, records: &[SourceRecord], text: &[&str], why: &str) {
+        let at = HeldAt::Source("orders".to_string());
+        let why = vec![Some(why.to_string()); records.len()];
+        decoded(records, text, |decoded| {
+            captures.tap_held(&at, &mut HashSet::new(), records, &SourceMeta::KAFKA, decoded, &why)
+        })
+    }
+
     pub(crate) fn kept(filter: &Filter, records: &[SourceRecord], text: &[&str]) -> Vec<bool> {
         decoded(records, text, |decoded| filter.keeps(decoded))
     }
@@ -75,7 +85,7 @@ pub(crate) mod tests {
         let decoded = meta.decode(records, None::<&[&str]>, Some(&writers), None, &mut pool);
         let row = source_row(
             meta,
-            &decoded.record(meta),
+            &decoded,
             0,
             &crate::io::SourceFields::new(),
             &noted_by_row(&decoded)[0],

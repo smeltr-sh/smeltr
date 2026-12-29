@@ -1446,132 +1446,8 @@ mod tests {
         assert!(waiting.join().unwrap() < Duration::from_secs(30));
     }
 
-    /// What a capture says of a record that waits at its blocked source.
-    const WAITING: &str = "waiting for its source to be unblocked";
-
-    /// A capture of a blocked source of a running deployment is shown what waits there, whatever blocked it: the record that
-    /// blocked, with why, and the records the source keeps, each once.
-    #[test]
-    fn a_capture_of_a_blocked_source_is_shown_what_waits_there_whatever_blocked_it() {
-        install_crypto_provider();
-        let refusing = elasticsearch_answering(serde_json::json!({"create": {
-            "status": 400, "error": {"type": "document_parsing_exception", "reason": "no"}
-        }}));
-        let elasticsearch = |url: &str| {
-            format!(r#"[{{"id":"d","type":"elasticsearch","url":"{url}","defaultIndex":"i","compression":"none"}}]"#)
-        };
-        let causes = [
-            (
-                "held",
-                elasticsearch(&refusing.0),
-                r#""condition":"_raw.startsWith('none')","#,
-            ),
-            ("refused", elasticsearch(&refusing.0), ""),
-            (
-                "waiting",
-                r#"[{"id":"d","type":"kafka","brokers":"127.0.0.1:1","defaultTopic":"t","stallAfterSecs":1}]"#
-                    .to_string(),
-                "",
-            ),
-        ];
-        std::thread::scope(|scope| {
-            for (cause, destinations, condition) in &causes {
-                scope.spawn(move || {
-                    let shown = shown_while_blocked(cause, destinations, condition);
-                    let raws: Vec<&str> = shown.iter().map(|(raw, _)| raw.as_str()).collect();
-                    let once: std::collections::HashSet<_> = raws.iter().collect();
-                    assert_eq!(once.len(), raws.len(), "{cause}: a record was shown twice");
-                    let waiting = (shown.iter()).filter(|(_, why)| why == WAITING);
-                    assert!(waiting.count() > 0, "{cause}: {:?}", shown.first());
-                    let held = shown.iter().filter(|(_, why)| why == "matched no route").count();
-                    assert_eq!(held > 0, *cause == "held", "{cause}: {:?}", shown.first());
-                });
-            }
-        });
-    }
-
-    /// What a capture opened on a TCP receiver blocked by `cause` is shown first, each record with why it waits. The
-    /// receiver is sent records until it blocks, over a route with `condition` to `destinations`.
-    fn shown_while_blocked(cause: &str, destinations: &str, condition: &str) -> Vec<(String, String)> {
-        let port = free_loopback().port();
-        let source = format!("blocked-by-{cause}");
-        let mut spec = unanswered(
-            &source,
-            &format!(
-                r#"[{{"id":"{source}","type":"socketReceiver","framing":"lines","port":{port},"allowFrom":["127.0.0.1"]}}]"#
-            ),
-            &format!(r#"[{{"id":"r","source":"{source}",{condition}"pipeline":"p","deliver":[{{"to":["d"]}}]}}]"#),
-        );
-        write(&spec.repo_dir, "groups/west/destinations.json", destinations);
-        spec.commit = commit(&spec.repo_dir, "a destination that blocks its source");
-        // The receiver saves what it still has under it as it closes.
-        let runtime = child::Runtime {
-            state: spec.state_dir.clone(),
-            ..Default::default()
-        };
-        let deployment = crate::worker::supervisor::start_deployment(&spec, &runtime).unwrap();
-        let blocked = || {
-            let report = deployment.readers[0].report.lock();
-            (report.held.iter().flat_map(|held| &held.labels)).any(|(name, value)| name == "cause" && value == cause)
-        };
-
-        let ended = std::sync::atomic::AtomicBool::new(false);
-        let reports = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                eventually("the receiver took no connection", &|| {
-                    std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
-                });
-                let mut to = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-                to.set_write_timeout(Some(Duration::from_millis(100))).unwrap();
-                let filler = "x".repeat(1000);
-                let mut lines = (0..).flat_map(|n: u64| format!("{n} {filler}\n").into_bytes());
-                let mut unsent: Vec<u8> = Vec::new();
-                let sending = Instant::now();
-                while !ended.load(std::sync::atomic::Ordering::Relaxed) && sending.elapsed() < Duration::from_secs(60) {
-                    if unsent.is_empty() {
-                        unsent = lines.by_ref().take(1 << 16).collect();
-                    }
-                    if let Ok(sent) = std::io::Write::write(&mut to, &unsent) {
-                        unsent.drain(..sent);
-                    }
-                }
-            });
-            eventually(&format!("the source was not blocked by {cause}"), &blocked);
-            let mut invitation = crate::worker::tests::capture_invitation("s");
-            invitation.source.as_mut().unwrap().id = source.clone();
-            invitation.max_matches = 100_000;
-            invitation.max_bytes = 1 << 30;
-            invitation.deadline_secs = 60;
-            runtime.captures.admit(&[invitation]);
-            let reports = Mutex::new(Vec::new());
-            eventually("the capture was shown nothing the source holds", &|| {
-                let shown: Vec<crate::heartbeat::CaptureReport> = runtime.captures.reports("w1");
-                let waits = format!("{shown:?}").contains(WAITING);
-                reports.lock().extend(shown);
-                waits
-            });
-            ended.store(true, std::sync::atomic::Ordering::Relaxed);
-            reports.into_inner()
-        });
-        stop_deployment(deployment);
-        let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
-        (reports.iter().flat_map(|r| &r.batches))
-            .flat_map(|b| {
-                let raw = b.column("_raw").unwrap();
-                let why = b.column(crate::worker::capture::rows::EXCEPTION_MESSAGE).unwrap();
-                b.rows.iter().map(move |r| (text(&r.values[raw]), text(&r.values[why])))
-            })
-            .collect()
-    }
-
     /// An Elasticsearch that takes every document, at the URL returned, and the bodies of the requests it was sent.
     fn elasticsearch() -> (String, Arc<Mutex<Vec<String>>>) {
-        elasticsearch_answering(serde_json::json!({"create": {"status": 201}}))
-    }
-
-    /// As [`elasticsearch`], answering each document with `item`.
-    fn elasticsearch_answering(item: serde_json::Value) -> (String, Arc<Mutex<Vec<String>>>) {
-        let refused = item["create"]["status"] != 201;
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let taken = bodies.clone();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1579,9 +1455,9 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
             let router = axum::Router::new().fallback(move |body: String| async move {
-                let items = vec![item; body.lines().count() / 2];
+                let items = vec![serde_json::json!({"create": {"status": 201}}); body.lines().count() / 2];
                 taken.lock().push(body);
-                axum::Json(serde_json::json!({"errors": refused, "items": items}))
+                axum::Json(serde_json::json!({"errors": false, "items": items}))
             });
             (tokio::runtime::Runtime::new().unwrap()).block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();

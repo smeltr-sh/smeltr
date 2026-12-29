@@ -30,12 +30,9 @@ Every capture takes a filter, read where it taps: the record as it arrived at a
 source, the record as its pipeline finished it at a destination. A capture of
 original records, or as sent, takes none.
 
-A capture of a blocked source is shown what waits there, once, each record with
-its reason: the records that blocked, those of the batches behind them, and up
-to one batch of those the source keeps in memory. The capture is shown copies:
-the source still delivers each record once the block clears. A capture of a
-blocked Kafka or Event Hubs source leaves out what the source keeps. To read
-those records, give the capture a start: it reads them from the broker.
+A capture of a blocked source shows each record that blocked it once, with its
+reason. Only a capture of the destination shows the records that destination
+refused.
 
 A capture at a destination is shown the records it refused and still has, once,
 each with its reason, whatever its filter. Instead of standard records, a

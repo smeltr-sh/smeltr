@@ -13,7 +13,7 @@
 //!
 //! The next page is fetched only once the last one is handed out, so a source holds at most one answer.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -399,9 +399,8 @@ struct Current {
     records: Body,
     /// What its answer holds until its last record is handed over to the reader.
     _held: MemoryGrant,
-    /// Records read of it and not handed out, which go first next time: one a batch had no room for, and those a capture
-    /// was shown.
-    held_back: VecDeque<Vec<u8>>,
+    /// A record a batch had no room for, handed out first next time.
+    held_back: Option<Vec<u8>>,
     next: Option<String>,
 }
 
@@ -557,7 +556,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             url: Arc::from(url.as_str()),
             records: page.records,
             _held: held.finished(),
-            held_back: VecDeque::new(),
+            held_back: None,
             next: page.next,
         });
     }
@@ -566,7 +565,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
     /// which ends the page.
     fn next_record(&mut self, batch: BatchId) -> Option<(Vec<u8>, Arc<str>)> {
         let current = self.current.as_mut()?;
-        match current.held_back.pop_front().or_else(|| current.records.next_payload()) {
+        match current.held_back.take().or_else(|| current.records.next_payload()) {
             Some(raw) => {
                 self.reads.hand_out(batch);
                 Some((raw, Arc::clone(&current.url)))
@@ -643,7 +642,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
             };
             if !out.is_empty() && bytes + raw.len() > max_bytes {
                 self.reads.hand_back();
-                self.current.as_mut().expect("a current page").held_back.push_front(raw);
+                self.current.as_mut().expect("a current page").held_back = Some(raw);
                 break;
             }
             bytes += raw.len();
@@ -663,21 +662,6 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
         Ok(())
     }
 
-    fn held(&mut self, max_rows: usize) -> Vec<SourceRecord> {
-        let mut out = RecordChunkBuilder::new(&[("__source.url", crate::core::column::DataType::Str)], 0);
-        if let Some(current) = &mut self.current {
-            while current.held_back.len() < max_rows
-                && let Some(raw) = current.records.next_payload()
-            {
-                current.held_back.push_back(raw);
-            }
-            for raw in current.held_back.iter().take(max_rows) {
-                out.push(&[raw], &[Meta::Str(current.url.as_bytes())]);
-            }
-        }
-        out.finish()
-    }
-
     fn release(&mut self) -> Result<(), IoError> {
         self.blocked = false;
         Ok(())
@@ -695,11 +679,12 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
         self.account.wanted(down)
     }
 
-    /// The page being handed out, which is kept whole until its last record goes, and the records it kept back.
+    /// The page being handed out, which is held whole until its last record goes, and the record it held back.
     fn held_bytes(&self) -> Option<u64> {
-        let held = self.current.as_ref().map_or(0, |c| {
-            c.records.held() + c.held_back.iter().map(Vec::len).sum::<usize>()
-        });
+        let held = self
+            .current
+            .as_ref()
+            .map_or(0, |c| c.records.held() + c.held_back.as_ref().map_or(0, Vec::len));
         Some(held as u64)
     }
 
@@ -1176,26 +1161,6 @@ mod tests {
             "the page, and the record it held back"
         );
         poll(&mut p);
-        assert_eq!(p.held_bytes(), Some(0));
-    }
-
-    /// A blocked poller shows copies of the records left of its page, and still hands over each, in order.
-    #[test]
-    fn a_blocked_poller_shows_what_it_holds_and_keeps_it() {
-        let (mut p, asked) = poller(vec![Ok(ok("aaaa\nbbbb\ncccc\ndddd"))]);
-        let raws = |records: &[SourceRecord]| -> Vec<String> {
-            (records.iter())
-                .map(|r| String::from_utf8(r.bytes().unwrap().to_vec()).unwrap())
-                .collect()
-        };
-        assert_eq!(raws(&poll_within(&mut p, 100, 6).records), ["aaaa"]);
-        p.block().unwrap();
-        assert_eq!(raws(&p.held(2)), ["bbbb", "cccc"]);
-        assert_eq!(raws(&p.held(100)), ["bbbb", "cccc", "dddd"]);
-        assert_eq!(asked.lock().len(), 1, "it asked for nothing more");
-        p.release().unwrap();
-        assert_eq!(raws(&poll_within(&mut p, 100, 9).records), ["bbbb", "cccc"]);
-        assert_eq!(raws(&poll(&mut p).records), ["dddd"]);
         assert_eq!(p.held_bytes(), Some(0));
     }
 

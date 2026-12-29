@@ -732,62 +732,20 @@ fn capturing_routes(
     routes: Vec<RouteConfig>,
     pipelines: Vec<PipelineConfig>,
 ) -> (Transform, Arc<Lane>, Target) {
-    capturing_to(async_target(DestId::new(0), dest), captures, routes, pipelines)
-}
-
-/// `capturing_routes`, to destination 0 as `target`.
-fn capturing_to(
-    target: Target,
-    captures: &Arc<smeltr::worker::capture::session::Captures>,
-    routes: Vec<RouteConfig>,
-    pipelines: Vec<PipelineConfig>,
-) -> (Transform, Arc<Lane>, Target) {
-    let (transform, lane, target, _) = read_from(FakeSource::default(), 1, target, captures, routes, pipelines);
-    (transform, lane, target)
-}
-
-/// `capturing_to`, whose source 0 is `source`, and a turn of its reader that reads up to the records it is given. The
-/// lane's queue has room for `queued` batches, and always for one.
-fn read_from(
-    source: FakeSource,
-    queued: usize,
-    mut target: Target,
-    captures: &Arc<smeltr::worker::capture::session::Captures>,
-    routes: Vec<RouteConfig>,
-    pipelines: Vec<PipelineConfig>,
-) -> (Transform, Arc<Lane>, Target, impl FnMut(usize) + use<>) {
     let topology = Arc::new(compile_topology(&routes, &pipelines).unwrap());
     let ready = Arc::new(Ready::new());
-    let of = smeltr::runtime::LaneSource {
-        id: SourceId::new(0),
-        name: Some("source-0"),
-        source: Box::new(source),
-        captures: Some(captures),
-        writers: None,
-    };
-    let depth = smeltr::runtime::Depth {
-        lane: queued,
-        batch_bytes: 8_000_000,
-        ack: 0,
-    };
-    let metrics = |thread: &str| MetricsHandle::new(Arc::new(Metrics::new()), thread);
-    let (mut reader, lane, acks) = smeltr::runtime::lane(&topology, of, ready.clone(), depth, metrics("reader-0"));
+    let (lane, _acks) = crate::harness::tick::lane(&topology, SourceId::new(0), Some("source-0"), ready.clone());
+    let mut target = async_target(DestId::new(0), dest);
     let transform = Transform::new(
         vec![lane.clone()],
         ready,
         topology,
         vec![target.handle()],
         MemoryBudget::unlimited(),
-        metrics("transform-0"),
+        MetricsHandle::new(Arc::new(Metrics::new()), "transform-0"),
     )
     .with_captures(captures.clone());
-    let batches = lane.clone();
-    let turn = move |rows| {
-        reader
-            .step(&batches.batches, &acks, rows, 1 << 20, Duration::ZERO)
-            .unwrap();
-    };
-    (transform, lane, target, turn)
+    (transform, lane, target)
 }
 
 fn at_destination(filter: Option<&str>) -> smeltr::heartbeat::CaptureInvitation {
@@ -1024,14 +982,7 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
         deliver: deliver_to(&[DestId::new(0)]),
         on_exception: smeltr::plan::config::OnException::every(Answer::Block),
     };
-    let (mut transform, lane, _dest, mut turn) = read_from(
-        FakeSource::default(),
-        1,
-        async_target(DestId::new(0), &dest),
-        &captures,
-        vec![route],
-        vec![pipeline(0, "n: i64; Object.assign($, json(_raw)); doubled = n * 2;")],
-    );
+    let (mut transform, lane, _dest) = capturing_route(&dest, &captures, route);
 
     push_each(&lane, 1, &[br#"{"n":1}"#, b"oops", br#"{"n":3}"#]);
     transform.step(Duration::ZERO).expect_err("the batch blocks");
@@ -1039,7 +990,6 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
     captures.admit(&[at_source()]);
     for _ in 0..3 {
         transform.step(Duration::ZERO).expect("a held batch is not run again");
-        turn(1);
     }
 
     let report = captures.reports("w1").remove(0);
@@ -1048,186 +998,6 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
     assert!(why[0].as_str().unwrap().contains("json"), "{why:?}");
     assert_eq!(held_column(&report, "_raw"), [serde_json::json!("oops")]);
     assert_eq!(held_column(&report, "__source.offset"), [serde_json::json!(1)]);
-}
-
-/// A capture opened on a source a block holds is also shown, once, every record of the batches queued behind the one that
-/// blocked, each saying that it waits.
-#[test]
-fn a_capture_of_a_blocked_source_is_shown_the_batches_waiting_behind_the_one_that_blocked() {
-    let dest = AsyncDestination::new();
-    let captures = crate::harness::captures();
-    let route = RouteConfig {
-        id: "orders".to_string(),
-        name: "orders".to_string(),
-        source: SourceId::new(0),
-        cond: Some(r#"!_raw.includes("9")"#.to_string()),
-        pipeline: 0,
-        deliver: deliver_to(&[DestId::new(0)]),
-        on_exception: Default::default(),
-    };
-    let (mut transform, lane, _dest, mut turn) = read_from(
-        FakeSource::default(),
-        1,
-        async_target(DestId::new(0), &dest),
-        &captures,
-        vec![route],
-        vec![pipeline(0, "n: i64; Object.assign($, json(_raw)); doubled = n * 2;")],
-    );
-
-    push_each(&lane, 1, &[br#"{"n":9}"#]);
-    transform.step(Duration::ZERO).expect_err("the batch blocks");
-    push_each(&lane, 2, &[br#"{"n":1}"#, br#"{"n":2}"#]);
-    push_each(&lane, 3, &[br#"{"n":3}"#]);
-
-    captures.admit(&[at_source()]);
-    for _ in 0..3 {
-        transform
-            .step(Duration::ZERO)
-            .expect("nothing runs behind a held batch");
-        turn(1);
-    }
-
-    let report = captures.reports("w1").remove(0);
-    let raws = [9, 1, 2, 3].map(|n| serde_json::json!(format!(r#"{{"n":{n}}}"#)));
-    assert_eq!(held_column(&report, "_raw"), raws, "{report:?}");
-    let waiting = "waiting for its source to be unblocked";
-    assert_eq!(
-        held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
-        ["matched no route", waiting, waiting, waiting].map(|why| serde_json::json!(why))
-    );
-    assert!(dest.units().is_empty(), "none of them was handed over");
-}
-
-/// While its source is blocked, a reader shows each capture of the source all that waits there, once and in order: the
-/// record that blocked, the batch its queue had no room for, and what the source keeps. Nothing is taken by showing it.
-#[test]
-fn a_blocked_reader_shows_each_capture_all_that_waits_at_its_source() {
-    let dest = AsyncDestination::new();
-    let captures = crate::harness::captures();
-    let route = RouteConfig {
-        id: "orders".to_string(),
-        name: "orders".to_string(),
-        source: SourceId::new(0),
-        cond: None,
-        pipeline: 0,
-        deliver: deliver_to(&[DestId::new(0)]),
-        on_exception: smeltr::plan::config::OnException::every(Answer::Block),
-    };
-    let steps = pipeline(0, "n: i64; Object.assign($, json(_raw)); doubled = n * 2;");
-    let raws = ["oops", r#"{"n":2}"#, r#"{"n":3}"#, r#"{"n":4}"#];
-    let source = FakeSource::new((0..).zip(raws).map(|(at, raw)| SourceRecord::of_topic(raw, "t", 0, at)));
-    let target = async_target(DestId::new(0), &dest);
-    let (mut transform, _lane, _dest, mut turn) =
-        read_from(source.clone(), 0, target, &captures, vec![route], vec![steps]);
-
-    captures.admit(&[smeltr::heartbeat::CaptureInvitation {
-        session: "before".to_string(),
-        ..at_source()
-    }]);
-    turn(1);
-    turn(1);
-    transform.step(Duration::ZERO).expect_err("the first batch blocks");
-    turn(10);
-    assert!(source.is_blocked());
-    captures.admit(&[at_source()]);
-    let later = captures.reports("w1");
-    assert!(
-        later.iter().all(|r| r.session == "before"),
-        "nothing before what waits: {later:?}"
-    );
-    turn(10);
-    let mut shown = later;
-    shown.extend(captures.reports("w1"));
-    turn(10);
-    let _ = transform.step(Duration::ZERO);
-    shown.extend(captures.reports("w1"));
-
-    for session in ["before", "s1"] {
-        let of_session = || shown.iter().filter(|r| r.session == session);
-        let column = |name| of_session().flat_map(|r| held_column(r, name)).collect::<Vec<_>>();
-        assert_eq!(column("_raw"), raws, "{session}: {shown:?}");
-        let why = column(smeltr::worker::capture::rows::EXCEPTION_MESSAGE);
-        assert_eq!(why.last().unwrap(), "waiting for its source to be unblocked", "{why:?}");
-    }
-    assert!(source.committed().is_empty());
-}
-
-/// A capture opened on a source that waits for a destination with no room is shown the batches that wait once the source
-/// counts as blocked, and once each. They stay in the queue until then, and go out in order when room returns.
-#[test]
-fn a_capture_of_a_source_waiting_for_a_full_destination_is_shown_the_batches_that_wait() {
-    let stall_after = Duration::from_millis(200);
-    let route = || RouteConfig {
-        id: "orders".to_string(),
-        name: "orders".to_string(),
-        source: SourceId::new(0),
-        cond: None,
-        pipeline: 0,
-        deliver: deliver_to(&[DestId::new(0)]),
-        on_exception: Default::default(),
-    };
-    let to = |dest: &AsyncDestination, room: usize, captures: &Arc<_>, registry: &Arc<Metrics>| {
-        let egress = Egress::start(
-            DestId::new(0),
-            "0",
-            Box::new(dest.clone()),
-            stall_after,
-            room,
-            crate::harness::account(room),
-            MetricsHandle::new(registry.clone(), "egress-0"),
-        );
-        let target = Target::of(DestId::new(0), egress);
-        let steps = vec![pipeline(0, "seen = true;")];
-        read_from(FakeSource::default(), 1, target, captures, vec![route()], steps)
-    };
-    let one_unit = {
-        let (dest, registry) = (AsyncDestination::new(), Arc::new(Metrics::new()));
-        let (mut transform, lane, _dest, _) = to(&dest, 16_000_000, &crate::harness::captures(), &registry);
-        push(&lane, 1, br#"{"n":1}"#);
-        until("the unit to reach its destination", || {
-            let _ = transform.step(Duration::ZERO);
-            !dest.units().is_empty()
-        });
-        crate::harness::tick::queue_bytes(&registry)
-    };
-
-    let (dest, captures) = (AsyncDestination::new(), crate::harness::captures());
-    let (mut transform, lane, _dest, mut turn) = to(&dest, one_unit, &captures, &Arc::new(Metrics::new()));
-    push(&lane, 1, br#"{"n":1}"#);
-    push(&lane, 2, br#"{"n":2}"#);
-    push(&lane, 3, br#"{"n":3}"#);
-    until("the first batch to go out alone", || {
-        let _ = transform.step(Duration::ZERO);
-        dest.outstanding().len() == 1
-    });
-    // The second batch is taken and parked by now. Past the threshold, the next step finds the source blocked, so a
-    // capture opened from then on waits for the batch.
-    let _ = transform.step(Duration::ZERO);
-    std::thread::sleep(stall_after);
-    let _ = transform.step(Duration::ZERO);
-    assert!(
-        !lane.batches.is_empty(),
-        "with no capture open, the queue keeps the last batch"
-    );
-    captures.admit(&[at_source()]);
-    turn(1);
-    let mut shown = captures.reports("w1");
-    for sent in 2..=3 {
-        dest.complete(dest.outstanding()[0]);
-        until("the next batch that waited to go out", || {
-            let _ = transform.step(Duration::ZERO);
-            dest.units().len() == sent
-        });
-    }
-    shown.extend(captures.reports("w1"));
-    let column = |name| shown.iter().flat_map(|r| held_column(r, name)).collect::<Vec<_>>();
-    let raws = [2, 3].map(|n| serde_json::json!(format!(r#"{{"n":{n}}}"#)));
-    assert_eq!(column("_raw"), raws, "{shown:?}");
-    let waiting = serde_json::json!("waiting for its source to be unblocked");
-    assert_eq!(
-        column(smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
-        [waiting.clone(), waiting]
-    );
 }
 
 /// A record no route took, under block, is shown saying so.
@@ -1244,16 +1014,12 @@ fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
         deliver: deliver_to(&[DestId::new(0)]),
         on_exception: Default::default(),
     };
-    let target = async_target(DestId::new(0), &dest);
-    let steps = pipeline(0, "seen = true;");
-    let (mut transform, lane, _dest, mut turn) =
-        read_from(FakeSource::default(), 1, target, &captures, vec![route], vec![steps]);
+    let (mut transform, lane, _dest) = capturing_route(&dest, &captures, route);
 
     push_each(&lane, 1, &[br#"{"n":1}"#, br#"{"n":2}"#]);
     transform.step(Duration::ZERO).expect_err("the batch blocks");
     captures.admit(&[at_source()]);
     transform.step(Duration::ZERO).expect("a held batch is not run again");
-    turn(1);
 
     let report = captures.reports("w1").remove(0);
     assert_eq!(

@@ -652,12 +652,6 @@ impl Source for ReceiverSource {
         Ok(())
     }
 
-    fn held(&mut self, max_rows: usize) -> Vec<SourceRecord> {
-        let inbox = self.shared.state.lock();
-        let rows = inbox.queued.iter().flat_map(|r| r.records.rest());
-        rows.take(max_rows).collect()
-    }
-
     fn release(&mut self) -> Result<(), IoError> {
         self.shared.state.lock().blocked = false;
         self.shared.woken(Duration::ZERO);
@@ -2628,33 +2622,6 @@ mod tests {
         assert!(matches!(admit(&shared, records(1)), Admitted::Busy));
         shared.state.lock().blocked = false;
         assert_eq!(shared.take(BATCH, 10, 1 << 20, Duration::ZERO).len(), 1);
-    }
-
-    /// A blocked receiver shows copies of the records it keeps, up to a batch's rows, and still hands over each.
-    #[test]
-    fn a_blocked_receiver_shows_what_it_holds_and_keeps_it() {
-        let shared = Arc::new(Shared::default());
-        let mut source = ReceiverSource {
-            shared: shared.clone(),
-            serving: None,
-            _port: None,
-        };
-        assert!(matches!(admit(&shared, records(3)), Admitted::Later(_)));
-        assert_eq!(shared.take(BATCH, 1, 1 << 20, Duration::ZERO).len(), 1);
-        assert!(matches!(admit(&shared, records(2)), Admitted::Later(_)));
-        source.block().unwrap();
-        let raws = |records: Vec<SourceRecord>| -> Vec<String> {
-            (records.iter())
-                .map(|r| String::from_utf8(r.bytes().unwrap().to_vec()).unwrap())
-                .collect()
-        };
-        assert_eq!(raws(source.held(10)), ["r1", "r2", "r0", "r1"]);
-        assert_eq!(raws(source.held(3)), ["r1", "r2", "r0"]);
-        source.release().unwrap();
-        assert_eq!(
-            raws(shared.take(BATCH, 10, 1 << 20, Duration::ZERO)),
-            ["r1", "r2", "r0", "r1"]
-        );
     }
 
     #[test]

@@ -1037,11 +1037,6 @@ impl Source for ObjectSource {
         Ok(())
     }
 
-    fn held(&mut self, max_rows: usize) -> Vec<SourceRecord> {
-        let rows = self.rows.iter().flat_map(|(_, rows)| rows.rest());
-        rows.take(max_rows).collect()
-    }
-
     fn release(&mut self) -> Result<(), IoError> {
         self.blocked = false;
         Ok(())
@@ -2303,31 +2298,6 @@ mod tests {
             source.commit(&batch.ids).unwrap();
         }
         read
-    }
-
-    /// A blocked source of a table's files, as a Delta or an Iceberg source is, shows copies of the rows it keeps, and
-    /// still hands over each.
-    #[test]
-    fn a_blocked_source_shows_the_rows_it_holds_and_keeps_them() {
-        let (mut source, _queue) = table_source(&[("a.parquet", table_rows(6, 0))], &["a.parquet"]);
-        assert!(source.held(10).is_empty(), "it has read nothing");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while crate::fake::poll(&mut source, 1, 1 << 20, Duration::from_millis(50))
-            .unwrap()
-            .is_empty()
-        {
-            assert!(Instant::now() < deadline, "no row came");
-        }
-        source.block().unwrap();
-        let held = source.held(10);
-        // Row 1 is deleted and row 2 not kept.
-        let ids: Vec<i64> = (held.iter())
-            .map(|r| r.chunk.column(0).i64().unwrap().values[r.row as usize])
-            .collect();
-        assert_eq!(ids, [3, 4, 5]);
-        source.release().unwrap();
-        let read = read_table(&mut source, 3);
-        assert_eq!(read.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [3, 4, 5]);
     }
 
     #[test]

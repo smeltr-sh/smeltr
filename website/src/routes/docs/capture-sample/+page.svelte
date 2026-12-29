@@ -108,11 +108,14 @@
   <h2 id="blocked">Capture a blocked source</h2>
   <p>
     Capture works on a blocked source or destination. Select it on the Map and choose
-    <strong>Capture</strong>. A blocked worker shows its waiting records first, each with the reason
-    in <code>__exception.message</code>. Other workers still show new records.
+    <strong>Capture</strong>. A blocked worker shows the records holding it up with
+    <code>__exception.message</code> first, and other workers still show new records.
   </p>
   <ul>
-    <li><strong>A blocked source</strong> shows the records waiting there.</li>
+    <li>
+      <strong>A blocked source</strong> shows the records that its routes or pipelines blocked on. To
+      see records that a destination refused, capture that destination.
+    </li>
     <li>
       <strong>A blocked destination</strong> shows the records it refused, as they left your
       pipeline. To see them as they arrived at their source, open <strong>Advanced</strong> and turn

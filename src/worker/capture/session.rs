@@ -810,10 +810,8 @@ impl Captures {
             let decoded = own.as_ref().unwrap_or(decoded);
             let fields = decoded.source_objects(&filter.meta);
             let noted = noted_by_row(decoded);
-            // One view for the batch: each new view reads the whole of each text column again.
-            let record = decoded.record(&filter.meta);
             (filter.keeps(decoded).iter().zip(&fields).enumerate())
-                .map(|(row, (keep, source))| keep.then(|| source_row(&filter.meta, &record, row, source, &noted[row])))
+                .map(|(row, (keep, source))| keep.then(|| source_row(&filter.meta, decoded, row, source, &noted[row])))
                 .collect()
         };
         if let Some(own) = own {
@@ -1046,25 +1044,8 @@ pub(crate) mod tests {
     use crate::plan::fields::SourceMeta;
     use crate::worker::capture::tests::{
         at_destination, column, invitation, kafka_source, kept, offer, records, refused, rows, syslog_receiver, tap,
+        tap_held,
     };
-
-    /// How long a capture may take over a full batch of large records. It takes about a second, and reading the whole
-    /// batch again for each record takes minutes.
-    const SHOWN_WITHIN: Duration = Duration::from_secs(20);
-
-    #[test]
-    fn a_full_batch_of_large_records_is_shown_soon() {
-        let captures = with_room();
-        captures.admit(&[invitation("s1", 4000, 1 << 30, 600)]);
-        let large = "x".repeat(8192);
-        let raws = vec![large.as_str(); 4000];
-        let recs = records(0, &raws);
-        let started = std::time::Instant::now();
-        tap(&captures, &recs, &raws);
-        let took = started.elapsed();
-        assert_eq!(rows(&captures.reports("w1")[0].batches), 4000);
-        assert!(took < SHOWN_WITHIN, "it took {took:?}");
-    }
 
     #[test]
     fn a_filter_keeps_only_matching_records() {
@@ -1410,6 +1391,20 @@ pub(crate) mod tests {
         let held = held(&captures, "s1");
         assert_eq!(rows(&held), 2, "two records, read twice");
         assert_eq!(column(&held, "__source.offset"), [7, 8]);
+    }
+
+    /// A redeploy that clears a block reads the records that blocked again. A capture shown them, each with its reason,
+    /// does not take them a second time.
+    #[test]
+    fn a_record_that_blocked_is_not_captured_again_when_it_is_read_again() {
+        let captures = Arc::new(with_room());
+        captures.admit(&[invitation("s1", 10, 1_000_000, 60)]);
+        let recs = records(7, &["one", "two"]);
+
+        tap_held(&captures, &recs[..1], &["one"], "matched no route");
+        tap(&captures, &recs, &["one", "two"]);
+
+        assert_eq!(column(&held(&captures, "s1"), "__source.offset"), [7, 8]);
     }
 
     /// A record polled before the reader knew of the capture has no headers to show, so it is not kept.

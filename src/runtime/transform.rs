@@ -149,7 +149,7 @@ impl Transform {
                 });
             }
             ParkedTake::Waiting(w) => {
-                if w.since.elapsed() >= w.stall_after && !w.hold_reported {
+                if !w.hold_reported && w.since.elapsed() >= w.stall_after {
                     self.lanes[i].note_hold_reported(w.dest, w.since);
                     self.lanes[i].reports.send(Report::Block(
                         BlockCause::Waiting,
@@ -163,7 +163,12 @@ impl Transform {
                 self.lanes[i].batches.wake().wait_for_room();
                 return None;
             }
-            ParkedTake::Held => return None,
+            ParkedTake::Held => {
+                if let Some(captures) = &self.captures {
+                    self.lanes[i].show_held(captures);
+                }
+                return None;
+            }
             ParkedTake::Nothing => {}
         }
         if let Taken::Batch(b) = self.lanes[i].batches.pop(Duration::ZERO) {
@@ -286,7 +291,12 @@ impl Transform {
                             rows = row_count,
                             "a pipeline blocked a batch, so it is held until a new config is deployed"
                         );
-                        lane.park_held(batch, turn.records, std::mem::take(&mut out.blocking));
+                        lane.park_held(
+                            batch,
+                            turn.records,
+                            std::mem::take(&mut out.blocking),
+                            self.captures.as_ref(),
+                        );
                         reports.send(Report::Block(BlockCause::Held, held.message.clone()));
                         return Err(held);
                     }
@@ -1404,7 +1414,7 @@ impl Transform {
             Answer::Block | Answer::Ignore | Answer::Tag => {
                 // Which record panicked is not known, so every one of them is shown.
                 let blocking = (0..rows).map(|i| (i, PANICKED.to_string())).collect();
-                lane.park_held(batch, turn.records, blocking);
+                lane.park_held(batch, turn.records, blocking, self.captures.as_ref());
                 lane.reports.send(Report::Block(
                     BlockCause::Held,
                     unprocessable_block_reason(rows, PANICKED),

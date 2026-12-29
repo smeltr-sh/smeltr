@@ -567,14 +567,6 @@ impl ChunkRows {
         (self.at..self.chunk.len()).map(|row| self.chunk.row_size(row)).sum()
     }
 
-    /// The rows not yet taken, which stay.
-    pub(crate) fn rest(&self) -> impl Iterator<Item = SourceRecord> + '_ {
-        (self.at..self.chunk.len()).map(|row| SourceRecord {
-            chunk: self.chunk.clone(),
-            row: row as u32,
-        })
-    }
-
     /// Takes the next row.
     pub(crate) fn take(&mut self) -> SourceRecord {
         let row = self.at as u32;

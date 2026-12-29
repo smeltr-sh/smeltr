@@ -150,11 +150,7 @@ impl Source for FakeSource {
         max_bytes: usize,
         _timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
-        let mut state = self.0.lock();
-        if state.blocked {
-            return Ok(Vec::new());
-        }
-        Ok(state.take(batch, max_rows, max_bytes))
+        Ok(self.0.lock().take(batch, max_rows, max_bytes))
     }
 
     fn filler(&self) -> Option<Arc<dyn super::io::Fill>> {
@@ -180,10 +176,6 @@ impl Source for FakeSource {
     fn keep_membership(&mut self, _timeout: Duration) -> Result<(), IoError> {
         self.0.lock().membership_kept += 1;
         Ok(())
-    }
-
-    fn held(&mut self, max_rows: usize) -> Vec<SourceRecord> {
-        self.0.lock().pending.iter().take(max_rows).cloned().collect()
     }
 
     fn release(&mut self) -> Result<(), IoError> {
