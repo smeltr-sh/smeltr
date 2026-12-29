@@ -518,6 +518,10 @@
           {
             "text": "A source no longer stays blocked until the next deploy when a destination refuses some records of a batch and fails to deliver others.",
             "prs": [2190]
+          },
+          {
+            "text": "A busy destination no longer hangs when it stops, as at a deployment.",
+            "prs": [2220]
           }
         ]
       },
