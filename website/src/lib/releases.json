@@ -492,7 +492,7 @@
             "prs": [1698]
           },
           {
-            "text": "A capture of a source now shows a record that is too large for its destination and blocks the source.",
+            "text": "A capture of a blocked source now shows a record too large for its destination.",
             "prs": [2221]
           },
           {
