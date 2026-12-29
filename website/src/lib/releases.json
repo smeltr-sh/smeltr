@@ -508,7 +508,7 @@
             "prs": [2183]
           },
           {
-            "text": "A busy destination no longer refuses a large record that it has the memory for.",
+            "text": "A busy destination no longer keeps another destination from sending.",
             "prs": [2199]
           },
           {
