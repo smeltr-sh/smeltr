@@ -481,7 +481,7 @@ macro_rules! round_f64_to_i64 {
 round_f64_to_i64!(floor_f64, floor);
 round_f64_to_i64!(ceil_f64, ceil);
 round_f64_to_i64!(trunc_f64, trunc);
-// Half away from zero, as `as i64` rounds.
+// Half away from zero.
 round_f64_to_i64!(round_f64, round);
 
 pub(crate) fn neg_f64(ctx: &mut Ctx, ins: &[&Column]) -> Column {

@@ -176,7 +176,7 @@ and the record carries an exception.
 ```text
   to \ from text                             i64     f64     bool    datetime  duration  bytes  array | object
   bool      true | false, trimmed            ·       ·       keep    ·         ·         ·      ·
-  i64       a number, trimmed, rounded       keep    round   ·       ·         ·         ·      ·
+  i64       a whole number, trimmed          keep    whole   ·       ·         ·         ·      ·
   f64       a finite decimal, trimmed        widen   keep    ·       ·         ·         ·      ·
   str       keep, untrimmed                  render  render  render  render    render    base64 JSON text
   datetime  a time, recognized or by format  epoch   epoch   ·       keep      ·         ·      ·
@@ -185,8 +185,9 @@ and the record carries an exception.
   array<T>  one                              one     one     one     one       one       one    an array: each element to T; an object: one
   struct    its `#text`                      ·       ·       ·       ·         ·         ·      each declared leaf; the rest kept if open, else dropped
 
-  ·  refused: null and an exception
-  one  an array of that one element, converted to T
+  ·      refused: null and an exception
+  whole  the number where it is whole, else refused
+  one    an array of that one element, converted to T
 ```
 
 If a field sometimes contains one value and sometimes a list, declare it as an
@@ -199,11 +200,10 @@ If a field can contain either text or an object, declare it as an object with a
 text under that name. A closed object rejects the text, so the field becomes
 null and Smeltr records an exception.
 
-An `f64` into `i64` rounds, half away from zero: `2.5` is `3` and `-2.5` is
-`-3`; nothing truncates, and a value out of `i64`'s range refuses. Text into
-`i64` reads the number, `"007"`, `"+5"` and `"2.5"` alike, then rounds the same
-way. An epoch's unit is read from its magnitude; a duration's count is micros.
-Bytes and text convert through base64, and text that is not base64 refuses. One
+An `f64` into `i64` must be whole: `2.0` is `2`, and `2.5` refuses, as does a
+value out of `i64`'s range. To round one, write `round(x)`. Text into `i64`
+reads the number, `"007"`, `"+5"` and `"2.0"` alike, by the same rule. An epoch's unit is read from its magnitude; a
+duration's count is micros. Bytes and text convert through base64, and text that is not base64 refuses. One
 element that refuses refuses the record's whole array; a leaf the object lacks
 is null, and a key an open object type does not name is kept as it arrived,
 among the object's unclaimed fields. A closed object type keeps its fields and

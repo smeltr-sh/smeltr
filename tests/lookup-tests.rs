@@ -435,21 +435,21 @@ fn every_match_under_all_is_typed() {
     assert_eq!(rows[0]["ns"], serde_json::json!([1, 2]), "{}", rows[0]);
 }
 
-/// An i64 output reads a cell, a default and an MMDB value as `lookup::fits` checked them: a decimal text or a float
-/// rounds, half away from zero.
+/// An i64 output reads a cell, a default and an MMDB value as `lookup::fits` checked them: a whole number fits
+/// however it is rendered, and a fraction does not.
 #[test]
-fn an_i64_output_rounds_a_decimal_as_it_was_checked() {
+fn an_i64_output_takes_a_whole_number_as_it_was_checked() {
     let plan = compile_ok_with(
         vec![code(
             0,
-            r#"k = __source.offset == 2 ? "z" : __source.offset == 0 ? "a" : "b"; Object.assign($, lookup("t", k, {column: "k", first: true, fields: {n: ["n", "1.5"]}}) as {n: i64, ...});"#,
+            r#"k = __source.offset == 2 ? "z" : __source.offset == 0 ? "a" : "b"; Object.assign($, lookup("t", k, {column: "k", first: true, fields: {n: ["n", "4.0"]}}) as {n: i64, ...});"#,
         )],
-        &[("t", inline(&["k", "n"], &[&["a", "2.0"], &["b", "2.5"]]))],
+        &[("t", inline(&["k", "n"], &[&["a", "2.0"], &["b", "3.0"]]))],
     );
     let mut env = Env::new();
     let rows = run_statuses(&mut env, &plan, &[0, 1, 2]);
     let ns: Vec<_> = rows.iter().map(|r| r["n"].clone()).collect();
-    assert_eq!(ns, [2, 3, 2], "{rows:?}");
+    assert_eq!(ns, [2, 3, 4], "{rows:?}");
     assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
 
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lookup/test-data/every-type.mmdb");
@@ -461,8 +461,8 @@ fn an_i64_output_rounds_a_decimal_as_it_was_checked() {
         &[("geo", mmdb(path))],
     );
     let rows = env.run_raw(&plan, &[""]);
-    assert_eq!(rows[0]["f"], -98, "{}", rows[0]);
-    assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
+    assert!(rows[0].get("f").is_none(), "-97.5 is no i64: {}", rows[0]);
+    assert_eq!(env.errors.error_rows(), [0], "{:?}", env.errors.entries());
 }
 
 /// Under `all` the default is an element of the array, so it is checked against the element's type.

@@ -607,30 +607,19 @@ fn a_declared_str_stringifies_a_scalar() {
     assert_eq!(got["c"], serde_json::json!("true"));
 }
 
-/// A declared `i64` takes a fraction by rounding it, half away from zero,
-/// quoted or not: nothing truncates.
+/// A fraction, and a number outside `i64`, do not fit: the field is null and
+/// the row records the failure, quoted or not.
 #[test]
-fn a_declared_i64_rounds_a_fraction_half_away_from_zero() {
-    for (raw, want) in [
-        (r#"{"v":1.9}"#, 2),
-        (r#"{"v":"1.9"}"#, 2),
-        (r#"{"v":2.5}"#, 3),
-        (r#"{"v":-2.5}"#, -3),
-        (r#"{"v":0.4}"#, 0),
+fn a_declared_i64_refuses_a_fraction_and_a_value_outside_its_range() {
+    for raw in [
+        r#"{"v":1.9}"#,
+        r#"{"v":"1.9"}"#,
+        r#"{"v":-2.5}"#,
+        r#"{"v":0.4}"#,
+        r#"{"v":1e300}"#,
+        r#"{"v":"1e300"}"#,
+        r#"{"v":-1e300}"#,
     ] {
-        let plan = compile_ok(vec![code(0, &json("v: i64;"))]);
-        let mut env = Env::new();
-        let rows = env.run_raw(&plan, &[raw]);
-        assert_eq!(rows[0]["v"], serde_json::json!(want), "{raw}");
-        assert!(env.errors.entries().is_empty(), "{raw}: {:?}", env.errors.entries());
-    }
-}
-
-/// A number outside `i64` has no rounding into it: the field is null and the
-/// row records the failure, quoted or not.
-#[test]
-fn a_declared_i64_refuses_a_value_outside_its_range() {
-    for raw in [r#"{"v":1e300}"#, r#"{"v":"1e300"}"#, r#"{"v":-1e300}"#] {
         let plan = compile_ok(vec![code(0, &json("v: i64;"))]);
         let mut env = Env::new();
         let rows = env.run_raw(&plan, &[raw]);
@@ -679,18 +668,18 @@ fn a_nested_value_under_a_declared_scalar_coerces_by_the_table() {
     );
 }
 
-/// A whole number fits `i64` however it is rendered, and a fraction rounds into it.
+/// A whole number fits `i64` however it is rendered.
 #[test]
 fn a_declared_i64_takes_a_number_however_rendered() {
     let plan = compile_ok(vec![code(0, &json("n: i64;"))]);
     let mut env = Env::new();
     let rows = env.run_raw(
         &plan,
-        &[r#"{"n":2.0}"#, r#"{"n":"2e3"}"#, r#"{"n":1.5}"#, r#"{"n":"5"}"#],
+        &[r#"{"n":2.0}"#, r#"{"n":"2e3"}"#, r#"{"n":"1.0"}"#, r#"{"n":"5"}"#],
     );
     assert_eq!(rows[0]["n"], 2);
     assert_eq!(rows[1]["n"], 2000);
-    assert_eq!(rows[2]["n"], 2, "1.5 rounds half away from zero");
+    assert_eq!(rows[2]["n"], 1);
     assert_eq!(rows[3]["n"], 5);
     assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
 }

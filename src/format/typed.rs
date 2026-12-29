@@ -16,7 +16,7 @@ use crate::core::tally::TagCounts;
 use crate::core::variant::{self, Encoded};
 use crate::format::bytes_text::BytesForm;
 use crate::format::tag::{self, Bytes, Emit, Tag};
-use crate::ops::convert::{parse_bool, parse_f64, parse_i64, read_time, round_i64};
+use crate::ops::convert::{parse_bool, parse_f64, parse_i64, read_time, whole_i64};
 use crate::ops::datetime::parse_duration_text;
 use crate::ops::timeparse::parse_epoch_digits;
 use crate::plan::config::TimeSource;
@@ -750,7 +750,7 @@ pub(crate) fn i64_of(cell: Cell<'_, '_>) -> Option<i64> {
         Cell::Text { text, .. } => parse_i64(text),
         Cell::Tag(Tag::Str(s)) => parse_i64(s),
         Cell::Tag(Tag::I64(x)) => Some(*x),
-        Cell::Tag(Tag::F64(x)) => round_i64(*x),
+        Cell::Tag(Tag::F64(x)) => whole_i64(*x),
         _ => None,
     }
 }
@@ -788,7 +788,7 @@ pub(crate) fn duration_of(cell: Cell<'_, '_>) -> Option<i64> {
         Cell::Text { text, .. } => parse_duration_text(text),
         Cell::Tag(Tag::Str(s)) => parse_duration_text(s),
         Cell::Tag(Tag::Duration(x) | Tag::I64(x)) => Some(*x),
-        Cell::Tag(Tag::F64(x)) => round_i64(*x),
+        Cell::Tag(Tag::F64(x)) => whole_i64(*x),
         _ => None,
     }
 }
@@ -1106,13 +1106,14 @@ mod tests {
     }
 
     #[test]
-    fn pinned_i64_rounds_an_f64_tag_and_refuses_one_out_of_range() {
-        let mut vb = Rows::new(2);
-        vb.set(0, Tag::F64(5.5));
-        vb.set(1, Tag::F64(1e300));
+    fn pinned_i64_takes_a_whole_f64_tag_and_refuses_any_other() {
+        let mut vb = Rows::new(3);
+        vb.set(0, Tag::F64(5.0));
+        vb.set(1, Tag::F64(5.5));
+        vb.set(2, Tag::F64(1e300));
         let (c, failed, mut pool) = built(vb, &DataType::I64);
-        assert_eq!(failed, vec![1]);
-        assert_eq!(c.i64().unwrap().values[0], 6);
+        assert_eq!(failed, vec![1, 2]);
+        assert_eq!(c.i64().unwrap().values[0], 5);
         c.reclaim(&mut pool);
     }
 

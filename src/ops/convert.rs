@@ -443,20 +443,19 @@ pub fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
-/// A number, however rendered, to the nearest `i64`: `2`, `+5`, `007`, `2.0`, `2e3`, and `2.5` is `3`. None where
-/// it is not a number or the result is outside `i64`.
+/// A whole number, however rendered: `2`, `+5`, `007`, `2.0`, `2e3`. None where it is not a number, not whole or
+/// outside `i64`.
 pub fn parse_i64(s: &str) -> Option<i64> {
     let s = s.trim();
     if let Ok(n) = s.parse::<i64>() {
         return Some(n);
     }
-    round_i64(s.parse::<f64>().ok()?)
+    whole_i64(s.parse::<f64>().ok()?)
 }
 
-/// `f` rounded to the nearest `i64`, half away from zero; none where the result is outside `i64`.
-pub(crate) fn round_i64(f: f64) -> Option<i64> {
-    let r = f.round();
-    in_i64_range(r).then_some(r as i64)
+/// `f` as an `i64`; none where it is not whole or is outside `i64`.
+pub(crate) fn whole_i64(f: f64) -> Option<i64> {
+    (in_i64_range(f) && f.fract() == 0.0).then_some(f as i64)
 }
 
 /// Whether `f` is finite and `f as i64` is exact: the half-open range, since `2^63` itself is the first value out.
@@ -614,8 +613,8 @@ mod tests {
     fn text_table_reads_padded_and_signed_numbers_and_only_true_or_false() {
         assert_eq!(parse_i64("+5"), Some(5));
         assert_eq!(parse_i64("007"), Some(7));
-        assert_eq!(parse_i64("2.5"), Some(3));
-        assert_eq!(parse_i64("-2.5"), Some(-3));
+        assert_eq!(parse_i64("2.0"), Some(2));
+        assert_eq!(parse_i64("-2.5"), None);
         assert_eq!(parse_i64("1e300"), None);
         assert_eq!(parse_i64("abc"), None);
         assert_eq!(parse_bool("yes"), None);
@@ -665,13 +664,13 @@ mod tests {
     }
 
     #[test]
-    fn f64_rounds_to_i64_half_away_from_zero_and_refuses_outside_the_range() {
+    fn f64_is_an_i64_only_where_it_is_whole_and_in_range() {
         use crate::core::buffer::BufferPool;
         use crate::core::error::ErrorSink;
 
         let mut pool = BufferPool::new();
         let mut errors = ErrorSink::new();
-        let input = [2.5, -2.5, 0.49, 1e300, f64::NAN];
+        let input = [2.0, -3.0, 2.5, -0.49, 1e300, f64::NAN];
         let mut col = Column::alloc(&mut pool, &DataType::F64, input.len());
         col.f64_mut().unwrap().values.copy_from_slice(&input);
         let out = {
@@ -682,9 +681,9 @@ mod tests {
         let got: Vec<Option<i64>> = (0..input.len())
             .map(|i| o.validity.is_valid(i).then_some(o.values[i]))
             .collect();
-        assert_eq!(got, [Some(3), Some(-3), Some(0), None, None]);
+        assert_eq!(got, [Some(2), Some(-3), None, None, None, None]);
         let refused: Vec<u32> = errors.entries().iter().map(|a| a.row).collect();
-        assert_eq!(refused, [3, 4]);
+        assert_eq!(refused, [2, 3, 4, 5]);
         assert!(
             errors
                 .entries()

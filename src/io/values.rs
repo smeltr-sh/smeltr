@@ -740,7 +740,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), values[0]);
     }
 
-    /// A source's values convert into a declared type as a parser's do: a float rounds to an integer, text that reads
+    /// A source's values convert into a declared type as a parser's do: a whole float is an integer, text that reads
     /// as a number is a number, text that reads as true or false is a bool, and a value that reads as none of these is
     /// refused.
     #[test]
@@ -755,8 +755,8 @@ mod tests {
         ];
         let (c, refused) = column(&mut pool, &DataType::I64, &ints).unwrap();
         let i = c.i64().unwrap();
-        assert_eq!([i.values[0], i.values[1], i.values[2], i.values[4]], [5, 6, 7, 2]);
-        assert_eq!(refused, [3]);
+        assert_eq!([i.values[0], i.values[1], i.values[2]], [5, 6, 7]);
+        assert_eq!(refused, [3, 4]);
         c.reclaim(&mut pool);
         let bools = [
             Value::Str("true".into()),

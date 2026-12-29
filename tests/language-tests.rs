@@ -394,6 +394,18 @@ cases! {
     a_typed_read_of_a_variant_converts_per_row: "Object.assign($, json(_raw)) x: i64 = $.v;",
         [r#"{"v": 5}"#, r#"{"v": "5"}"#, r#"{"v": "five"}"#],
         Rows(&[(r#"{"v": 5, "x": 5}"#, None), (r#"{"v": "5", "x": 5}"#, None), (r#"{"v": "five"}"#, Some(r#""five", which could not convert to i64 in x"#))]);
+    a_typed_read_never_rounds: "Object.assign($, json(_raw)) x: i64 = $.v;",
+        [r#"{"v": 2.0}"#, r#"{"v": 2.5}"#, r#"{"v": "2.5"}"#],
+        Rows(&[(r#"{"v": 2.0, "x": 2}"#, None), (r#"{"v": 2.5}"#, Some("2.5, which could not convert to i64 in x")), (r#"{"v": "2.5"}"#, Some(r#""2.5", which could not convert to i64 in x"#))]);
+    as_never_rounds: "Object.assign($, json(_raw)) x = $.v as i64;",
+        [r#"{"v": 2.0}"#, r#"{"v": 2.5}"#],
+        Rows(&[(r#"{"v": 2.0, "x": 2}"#, None), (r#"{"v": 2.5}"#, Some("2.5, which could not convert to i64 in x"))]);
+    a_parse_never_rounds: "Object.assign($, json(_raw) as {v: i64, ...});",
+        [r#"{"v": 2.0}"#, r#"{"v": 2.5}"#],
+        Rows(&[(r#"{"v": 2}"#, None), ("{}", Some("2.5, which could not convert to i64 in v"))]);
+    round_gives_an_i64: "Object.assign($, json(_raw)) x = round($.v as f64); y: i64 = x;",
+        [r#"{"v": 2.0}"#, r#"{"v": 2.5}"#],
+        Rows(&[(r#"{"v": 2.0, "x": 2, "y": 2}"#, None), (r#"{"v": 2.5, "x": 3, "y": 3}"#, None)]);
     a_declaration_before_a_text_parser_converts: "srcport: i64; Object.assign($, kv(_raw))",
         ["srcport=443"], Rows(&[(r#"{"srcport": 443}"#, None)]);
     as_converts_a_value_of_a_known_type: r#"Object.assign($, grok(_raw, ["%{INT:status}"]) as {status: str, ...}) code: i64 = status as i64;"#,
@@ -1387,8 +1399,8 @@ cases! {
         [r#"{"n": 3}"#], Rows(&[(r#"{"n": 3, "m": 4.5}"#, None)]);
     m2_an_i64_widens_into_an_f64: r#"n: i64; Object.assign($, json(_raw)) f: f64 = n;"#,
         [r#"{"n": 3}"#], Rows(&[(r#"{"n": 3, "f": 3.0}"#, None)]);
-    m3_an_f64_rounds_half_away_from_zero: r#"x: f64; Object.assign($, json(_raw)) n: i64 = x as i64;"#,
-        [r#"{"x": 2.5}"#, r#"{"x": -2.5}"#], Rows(&[(r#"{"x": 2.5, "n": 3}"#, None), (r#"{"x": -2.5, "n": -3}"#, None)]);
+    m3_a_whole_f64_is_an_i64: r#"x: f64; Object.assign($, json(_raw)) n: i64 = x as i64;"#,
+        [r#"{"x": -2.0}"#, r#"{"x": -2.5}"#], Rows(&[(r#"{"x": -2.0, "n": -2}"#, None), (r#"{"x": -2.5}"#, Some("x is -2.5, which could not convert to i64 in n"))]);
     m3b_a_declaration_does_not_narrow_an_f64: r#"x: f64; Object.assign($, json(_raw)) n: i64 = x;"#,
         [r#"{"x": 2.5}"#], Error(&["`n: i64 = x as i64`"]);
     m4_division_gives_an_f64: r#"n: i64; Object.assign($, json(_raw)) h = n / 2;"#,
@@ -1399,15 +1411,15 @@ cases! {
         [r#"{"n": 3}"#], Rows(&[(r#"{"n": 3, "e": true}"#, None)]);
     m7_a_plain_write_does_not_narrow: r#"x = 1; x = 2.5;"#,
         ["{}"], Error(&["`x`", "`2.5 as i64`"]);
-    r1_as_rounds_a_literal: r#"x = 1; x = 2.5 as i64;"#,
-        ["{}"], Rows(&[(r#"{"x": 3}"#, None)]);
-    r2_as_rounds_halves_away_from_zero: r#"x: f64; Object.assign($, json(_raw)) n = x as i64;"#,
+    r1_as_refuses_a_literal_fraction: r#"x = 1; x = 2.5 as i64;"#,
+        ["{}"], Rows(&[("{}", Some("2.5, which could not convert to i64 in x"))]);
+    r2_round_takes_halves_away_from_zero: r#"x: f64; Object.assign($, json(_raw)) n = round(x);"#,
         [r#"{"x": 0.5}"#, r#"{"x": 1.5}"#], Rows(&[(r#"{"x": 0.5, "n": 1}"#, None), (r#"{"x": 1.5, "n": 2}"#, None)]);
     r3_an_f64_out_of_range_refuses_the_row: r#"x: f64; Object.assign($, json(_raw)) n: i64 = x as i64;"#,
         [r#"{"x": 1e300}"#], Rows(&[(r#"{"x": 1e300}"#, Some(r#"x is 1e+300, which could not convert to i64 in n"#))]);
-    r4_a_string_reads_a_number_then_rounds: r#"s: str; Object.assign($, json(_raw)) n: i64 = s as i64;"#,
-        [r#"{"s": "2.5"}"#], Rows(&[(r#"{"s": "2.5", "n": 3}"#, None)]);
-    r5_as_rounds_an_f64_product: r#"n: i64; Object.assign($, json(_raw)) f: f64 = n; m: i64 = (f * 1.25) as i64;"#,
+    r4_a_string_reads_a_whole_number: r#"s: str; Object.assign($, json(_raw)) n: i64 = s as i64;"#,
+        [r#"{"s": "2.0"}"#, r#"{"s": "2.5"}"#], Rows(&[(r#"{"s": "2.0", "n": 2}"#, None), (r#"{"s": "2.5"}"#, Some(r#"s is "2.5", which could not convert to i64 in n"#))]);
+    r5_round_takes_an_f64_product: r#"n: i64; Object.assign($, json(_raw)) f: f64 = n; m: i64 = round(f * 1.25);"#,
         [r#"{"n": 2}"#], Rows(&[(r#"{"n": 2, "f": 2.0, "m": 3}"#, None)]);
 
     d1_integer_division_truncates_toward_zero: r#"n: i64; Object.assign($, json(_raw)) q = idiv(n, 2); r = n % 2;"#,
@@ -1424,7 +1436,7 @@ cases! {
     a_name_may_be_declared_variant: r#"f: bool; Object.assign($, json(_raw)) v: variant = null; v = f ? "a" : 1;"#,
         [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"f": true, "v": "a"}"#, None), (r#"{"f": false, "v": 1}"#, None)]);
     v4_mixed_numbers_are_a_variant: r#"v: variant; Object.assign($, json(_raw)) n: i64 = v;"#,
-        [r#"{"v": 1}"#, r#"{"v": 2.5}"#], Rows(&[(r#"{"v": 1, "n": 1}"#, None), (r#"{"v": 2.5, "n": 3}"#, None)]);
+        [r#"{"v": 1}"#, r#"{"v": 2.5}"#], Rows(&[(r#"{"v": 1, "n": 1}"#, None), (r#"{"v": 2.5}"#, Some("v is 2.5, which could not convert to i64 in n"))]);
 }
 
 /// `Object.assign(l, a)` gives what `l = {...l, ...a}` gives, whatever `l` and `a` are and wherever the merge runs.

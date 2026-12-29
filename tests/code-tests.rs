@@ -6533,7 +6533,7 @@ fn a_typed_assignment_converts_a_bound_variant() {
 
 /// `name: type = expr` converts nothing of known type: it widens `i64` to `f64` and takes null, and any other pair
 /// is a compile error naming `as`. `as` converts by the table: text to a number, a number to text, an epoch to a
-/// time, a float to an integer rounded half away from zero. What the table refuses is null and an error.
+/// time, a whole float to an integer. What the table refuses is null and an error.
 #[test]
 fn a_typed_assignment_takes_a_converted_value_and_converts_none() {
     let plan = ok(vec![
@@ -6550,7 +6550,7 @@ fn a_typed_assignment_takes_a_converted_value_and_converts_none() {
         cols(&rows, &["n", "f", "t", "w", "b", "k", "z"]),
         rows![
             [5, 2.0, "5", 2, null, "[1,2]", null],
-            [null, 2.0, "5", 2, true, "[1,2]", null]
+            [null, 2.0, "5", null, true, "[1,2]", null]
         ]
     );
     assert_eq!(rows[0]["d"], "2023-11-14T22:13:20.000000Z");
@@ -6644,7 +6644,7 @@ fn an_i64_beside_an_f64_widens_to_f64() {
         rows![[3.0, 1.5, 4, 4.5], [1.5, 1.5, 4, 4.5]]
     );
     assert_eq!(rows[0]["arr"], json!([3.0, 1.5]));
-    // An index names `i64`: an `f64` is refused, and `as i64` rounds it.
+    // An index names `i64`: an `f64` is refused, and `round` makes an `i64` of it.
     let e = err(vec![
         code(0, &json("h: f64;")),
         code(1, "parts = split(\"a,b,c\", \",\"); ath = parts[h + 1];"),
@@ -6654,7 +6654,7 @@ fn an_i64_beside_an_f64_widens_to_f64() {
         code(0, &json("i: i64; h: f64;")),
         code(
             1,
-            "parts = split(\"a,b,c\", \",\"); at1 = parts[i + 1]; ath = parts[(h + 1) as i64]; bits = (i + 4) & 6;",
+            "parts = split(\"a,b,c\", \",\"); at1 = parts[i + 1]; ath = parts[round(h + 1)]; bits = (i + 4) & 6;",
         ),
     ]);
     assert_eq!(
@@ -6917,10 +6917,10 @@ fn a_returned_object_is_checked_field_by_field() {
     }
 }
 
-/// `as i64` takes a float anywhere in the `i64` range, rounded half away from zero, and text however it spells the
-/// value: a decimal tail, an exponent, or both. Beyond the range it is refused.
+/// `as i64` takes a whole number anywhere in the `i64` range, and text however it spells one: a decimal tail, an
+/// exponent, or both. A fraction is refused, and so is a number beyond the range.
 #[test]
-fn a_float_in_the_i64_range_converts_to_i64_by_as() {
+fn a_whole_float_in_the_i64_range_converts_to_i64_by_as() {
     let plan = ok(vec![
         code(0, &json("s: str;")),
         code(1, "big = 1e18 as i64; n = s as i64;"),
@@ -6944,13 +6944,13 @@ fn a_float_in_the_i64_range_converts_to_i64_by_as() {
             [1000000000000000000i64, 15],
             [1000000000000000000i64, 2000],
             [1000000000000000000i64, null],
-            [1000000000000000000i64, 3],
-            [1000000000000000000i64, (-3)],
+            [1000000000000000000i64, null],
+            [1000000000000000000i64, null],
             [1000000000000000000i64, null]
         ]
     );
     let errors = run_scoped_on(&plan, &docs, None);
-    assert_eq!(errors.error_rows(), vec![4, 7], "{:?}", errors.entries());
+    assert_eq!(errors.error_rows(), vec![4, 5, 6, 7], "{:?}", errors.entries());
     let e = err(vec![code(0, "n: number;")]);
     assert!(e.contains("unknown type `number`"), "{e}");
 }
