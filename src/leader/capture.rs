@@ -45,7 +45,6 @@ pub(crate) const HELD_AT_MOST: Duration = Duration::from_secs(12 * 60 * 60);
 pub(crate) const REPORT_BODY_LIMIT: usize = 6 * MAX_BYTES_CEILING + 8 * 1024 * 1024;
 
 const DEFAULT_MAX_MATCHES: usize = 100;
-const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_DEADLINE_SECS: u64 = 30;
 
 /// What a caller asked for, before clamping. Exactly one of `source` and `destination` is set.
@@ -659,7 +658,7 @@ impl Captures {
                 .clamp(1, crate::config_file::MAX_SAMPLE_RECORDS),
             max_bytes: request
                 .max_bytes
-                .unwrap_or(DEFAULT_MAX_BYTES)
+                .unwrap_or(MAX_BYTES_CEILING)
                 .clamp(1, MAX_BYTES_CEILING),
             deadline_secs: request
                 .deadline_secs
@@ -2045,6 +2044,17 @@ mod tests {
         assert_eq!(invitation.max_matches, crate::config_file::MAX_SAMPLE_RECORDS);
         assert_eq!(invitation.max_bytes, MAX_BYTES_CEILING);
         assert_eq!(invitation.deadline_secs, MAX_DEADLINE_SECS);
+    }
+
+    /// A capture that names no byte limit gets the most one may hold, so that a large record fits in it.
+    #[test]
+    fn a_capture_with_no_byte_limit_gets_the_most() {
+        let request = CaptureRequest {
+            max_bytes: None,
+            ..request(None)
+        };
+        let invitation = open_by(&Captures::default(), "s1", "s1", request, &["w1"], &[]);
+        assert_eq!(invitation.max_bytes, MAX_BYTES_CEILING);
     }
 
     /// The latest is where a capture reads from with no start, so asking for it is asking for no start: the capture

@@ -9,12 +9,13 @@ use crate::harness::fake::{AsyncDestination, FakeDestination, FakeSource};
 use crate::harness::tick::{Built, Target, TickDriver};
 use smeltr::config_file::KafkaSourceDto;
 use smeltr::core::buffer::MemoryBudget;
+use smeltr::core::error::ExceptionKind;
 use smeltr::core::id::{ById, DestId, FunctionId, SourceId};
 use smeltr::io::{SourceRecord, TopicPartition};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
 use smeltr::runtime::egress::Egress;
-use smeltr::runtime::handoff::{Handed, Ready, Report};
+use smeltr::runtime::handoff::{BlockCause, Handed, Ready, Report};
 use smeltr::runtime::{Lane, Polled, Transform};
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
@@ -1027,6 +1028,77 @@ fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
         [serde_json::json!("matched no route")]
     );
     assert_eq!(held_column(&report, "__source.offset"), [serde_json::json!(1)]);
+}
+
+/// A record too large for its destination ever to hold, under block, is shown with why, whichever slice of the batch it
+/// was run in. The batch is held whole: it is not done, and what is behind it does not run.
+#[test]
+fn a_capture_of_a_source_blocked_on_a_record_too_large_for_its_destination_is_shown_it() {
+    const ROOM: usize = 64 * 1024;
+    let captures = crate::harness::captures();
+    let sent = FakeDestination::new();
+    let route = RouteConfig {
+        id: "orders".to_string(),
+        name: "orders".to_string(),
+        source: SourceId::new(0),
+        // The first record fills the first slice of the batch and goes nowhere.
+        cond: Some("__source.offset > 0".to_string()),
+        pipeline: 0,
+        deliver: deliver_to(&[DestId::new(0)]),
+        on_exception: Default::default(),
+    };
+    let mut topology = compile_topology(&[route], &[pipeline(0, "")]).unwrap();
+    topology.on_exception.answers[ExceptionKind::Unmatched.index()] = Answer::Drop;
+    let topology = Arc::new(topology);
+    let ready = Arc::new(Ready::new());
+    let (lane, acks) = crate::harness::tick::lane(&topology, SourceId::new(0), Some("source-0"), ready.clone());
+    let mut target = Target::of(
+        DestId::new(0),
+        Egress::start(
+            DestId::new(0),
+            "search",
+            Box::new(sent.clone()),
+            Duration::from_secs(5),
+            ROOM,
+            crate::harness::account(ROOM),
+            MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
+        ),
+    );
+    let mut transform = Transform::new(
+        vec![lane.clone()],
+        ready,
+        topology,
+        vec![target.handle()],
+        MemoryBudget::unlimited(),
+        MetricsHandle::new(Arc::new(Metrics::new()), "transform-0"),
+    )
+    .with_captures(captures.clone());
+
+    let filler = vec![b'f'; smeltr::worker::deploy::TICK_MAX_BYTES];
+    let large = [b"large ".as_slice(), &vec![b'x'; 2 * ROOM]].concat();
+    push_each(&lane, 1, &[&filler, b"small", &large, b"after"]);
+    push_each(&lane, 2, &[b"unused", b"behind"]);
+    transform.step(Duration::ZERO).expect("the batch blocks");
+    captures.admit(&[at_source()]);
+    for _ in 0..3 {
+        transform.step(Duration::ZERO).expect("a held batch is not run again");
+    }
+
+    let report = captures.reports("w1").remove(0);
+    let why = held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE);
+    assert_eq!(why.len(), 1, "the one record that blocked, once: {why:?}");
+    let why = why[0].as_str().unwrap();
+    assert!(why.contains("destination dest-0 cannot hold it"), "{why}");
+    assert_eq!(held_column(&report, "__source.offset"), [serde_json::json!(2)]);
+    let reports = acks.drain();
+    let held = |r: &Report| matches!(r, Report::Block(BlockCause::Held, _));
+    assert_eq!(reports.iter().filter(|r| held(r)).count(), 1, "the source is told once");
+    let finished = reports.iter().any(|r| matches!(r, Report::Finished { .. }));
+    assert!(!finished, "neither batch is done, so nothing commits past the record");
+    assert!(
+        sent.sent().iter().all(|r| r.value != b"behind"),
+        "the next batch does not run"
+    );
 }
 
 /// What `registry` reads of destination `id`'s metric `name`, a gauge or a counter.

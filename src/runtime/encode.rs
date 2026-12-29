@@ -151,6 +151,8 @@ pub(crate) struct Senders<'a> {
 pub(crate) struct Arrived<'a> {
     pub(crate) meta: &'a SourceMeta,
     pub(crate) records: &'a [SourceRecord],
+    /// Where `records` begin in the batch.
+    pub(crate) first: usize,
     pub(crate) decoded: Option<&'a DecodedBatch>,
 }
 

@@ -66,7 +66,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  The capture ends when it has `maxMatches` records, when `deadlineSecs` have \
                  passed, or when every worker has stopped. A worker stops when the records it \
                  sent reach `maxBytes`. `maxMatches` is 100 records by default and 1000 at \
-                 most. `maxBytes` is 8 MiB by default and 64 MiB at most. `deadlineSecs` is 30 \
+                 most. `maxBytes` is 64 MiB by default, which is also its maximum. `deadlineSecs` is 30 \
                  seconds by default and 300 at most. If you send a higher value, the leader \
                  uses the maximum, and the answer says which limits apply.\n\n\
                  Poll `GET /api/captures/{session}` until `done` is true. Your account has one \
