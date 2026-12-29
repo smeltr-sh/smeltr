@@ -36,8 +36,9 @@
     <li><strong>Source.</strong> Read application logs from Kafka.</li>
     <li><strong>Pipeline.</strong> Drop routine health checks and standardize field names.</li>
     <li>
-      <strong>Destinations.</strong> Send the remaining logs to Elasticsearch for search and Amazon S3
-      for archiving.
+      <strong>Destinations.</strong> Send the remaining logs to Elasticsearch for search and to
+      <a href="/tables">Apache Iceberg or Delta Lake tables</a> (compacted and maintained by Smeltr)
+      or Amazon S3 for long-term analytics and archiving.
     </li>
   </ol>
 

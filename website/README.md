@@ -243,7 +243,7 @@ The type scale is a reader's, not the app's dense one.
 
 ## Website workflow and the guided example
 
-The marketing routes are `/`, `/siem-costs`, `/one-schema`, `/how-it-works`, `/demo`,
+The marketing routes are `/`, `/tables`, `/siem-costs`, `/one-schema`, `/feed-health`, `/how-it-works`, `/demo`,
 `/docs`, and `/docs/code-reference`. `/build`, `/review` and `/operate` redirect to
 `/how-it-works`, `/build#test-heading` to `/docs/steps#verify` and `/build#filtering`
 to `/siem-costs#drop-heading`.

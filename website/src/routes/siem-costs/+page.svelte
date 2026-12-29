@@ -36,7 +36,12 @@
     <SiemCutExample />
   </section>
   <section aria-labelledby="copy-heading">
-    <h2 id="copy-heading">Trim it for the SIEM.<br />Keep it whole in object storage.</h2>
+    <h2 id="copy-heading">Trim it for the SIEM.<br />Keep it whole in open tables or object storage.</h2>
+    <p>
+      Send raw copies to object storage, or write the full stream into
+      <a href="/tables">Apache Iceberg or Delta Lake tables</a> — compacted, sorted and ready to query
+      from Databricks, Snowflake, Trino or Athena without paying SIEM ingest.
+    </p>
     <ProductScreenshot
       source="siem-routes"
       height={2800}
@@ -45,11 +50,12 @@
       caption="One source, two routes. Every route whose condition matches runs, so Splunk gets the trimmed lines and S3 keeps each line as it was sent."
     />
     <p>
+      <a href="/tables">Iceberg &amp; Delta tables →</a> ·
+      <a href="/docs/destinations/iceberg">Apache Iceberg</a> ·
+      <a href="/docs/destinations/delta">Delta Lake</a> ·
       <a href="/docs/destinations/s3">Amazon S3</a> ·
       <a href="/docs/destinations/gcs">Google Cloud Storage</a> ·
-      <a href="/docs/destinations/azure-blob">Azure Blob Storage</a> ·
-      <a href="/docs/destinations/iceberg">Apache Iceberg</a> ·
-      <a href="/docs/destinations/delta">Delta Lake</a>
+      <a href="/docs/destinations/azure-blob">Azure Blob Storage</a>
     </p>
   </section>
   <section aria-labelledby="fit-heading">
