@@ -1501,9 +1501,7 @@ pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
 /// has no keys.
 fn keys_ir(source: &Source, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Option<Ir>, CompileError> {
     let ir = source_ir(source, syms, res)?;
-    let empty = matches!(source, Source::Unclaimed(u, _) if syms.is_null(*u));
-    let object = !empty && may_be_object(&ir);
-    object
+    may_be_object(&ir)
         .then(|| coerce_ir(ir, &DataType::Variant, Span::default()))
         .transpose()
 }

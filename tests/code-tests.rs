@@ -5213,7 +5213,7 @@ fn a_path_written_under_a_records_scalar_raises_and_makes_an_object() {
     let refused = rows[0].as_object_mut().unwrap().remove("smeltr").unwrap();
     assert_eq!(
         refused["exception"]["exceptions"][0]["message"],
-        "5, which could not convert to {...} in o"
+        "o is 5, which could not convert to {...} in o"
     );
     assert_eq!(
         fields(&rows[0]),

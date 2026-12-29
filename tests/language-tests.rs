@@ -1078,11 +1078,11 @@ cases! {
     a_delete_under_a_variant_leaves_what_is_no_object: "Object.assign($, json(_raw)); delete(q.z);",
         [r#"{"q": [1]}"#, r#"{"q": {"z": 1}}"#, r#"{"q": "bob"}"#, r#"{"q": null}"#],
         Rows(&[(r#"{"q": [1]}"#, None), ("{}", None), (r#"{"q": "bob"}"#, None), ("{}", None)]);
-    a_keyed_write_opens_a_closed_object: "Object.assign($, json(_raw)); let k: str = $.k; t: {z: i64, in: {x: i64}} = {z: 0, in: {x: 1}}; t[k] = 5; t.in[k] = 6; delete($.k);",
+    a_keyed_write_opens_a_closed_object: "Object.assign($, json(_raw)); let k: str = $.k; t: {z: i64, in: {x: i64}} = {z: 0, in: {x: 1}}; t[k] = 5; t.in[k] = 6;",
         [r#"{"k": "z"}"#, r#"{"k": "new"}"#],
         Rows(&[
-            (r#"{"t": {"z": 5, "in": {"x": 1, "z": 6}}}"#, None),
-            (r#"{"t": {"z": 0, "new": 5, "in": {"x": 1, "new": 6}}}"#, None),
+            (r#"{"k": "z", "t": {"z": 5, "in": {"x": 1, "z": 6}}}"#, None),
+            (r#"{"k": "new", "t": {"z": 0, "new": 5, "in": {"x": 1, "new": 6}}}"#, None),
         ]);
     a_loop_makes_the_records_unclaimed_fields_once: r#"for (let x of [1, 2]) { try { Object.assign($, json(_raw)) } catch (e) { c = 1; } }"#,
         [r#"{"b": 5}"#, "{"], Rows(&[(r#"{"b": 5}"#, None), (r#"{"c": 1}"#, None)]);

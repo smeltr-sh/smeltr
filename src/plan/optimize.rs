@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use crate::core::column::DataType;
 use crate::core::id::SlotId;
 use crate::expr::ast::Value;
-use crate::expr::ir::{Ir, IrKind, map_children};
+use crate::expr::ir::{Ir, IrKind, Layer, map_children};
 use crate::ops::BinOp;
 use crate::ops::objectops::ObjectOp;
 use crate::plan::binding::at_or_under;
 use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, auto_time, every_read};
 use crate::plan::resolve::{Origin, SlotOrigin};
-use crate::plan::tree::{self, Node};
+use crate::plan::tree;
 
 pub(super) fn optimize(plan: &mut Plan) {
     parse_into_columns(plan);
@@ -66,8 +66,31 @@ fn every_ir(instrs: &mut [Instr], f: &mut impl FnMut(Ir) -> Ir) {
     }
 }
 
-/// Gives a parse an output for each key that code reads by its name from the parse's unclaimed fields, where nothing
-/// reads those fields whole. The parse then drops the unclaimed fields, unless the record has them.
+/// What reads the unclaimed fields in a slot, other than by one key.
+#[derive(Default)]
+struct WholeReads {
+    /// The slots of unclaimed fields that take every key of it, on some rows or on all.
+    into: Vec<SlotId>,
+    /// The record's objects that have it.
+    objects: Vec<String>,
+}
+
+/// Every slot of unclaimed fields that `ir` gives whole.
+fn gives_whole(ir: &Ir, f: &mut impl FnMut(SlotId)) {
+    match &ir.kind {
+        IrKind::Field(slot) => f(*slot),
+        IrKind::Ternary { then, else_, .. } => [then, else_].into_iter().for_each(|ir| gives_whole(ir, f)),
+        IrKind::Merge(layers) => (layers.iter()).for_each(|layer| match layer {
+            Layer::Spread(ir) => gives_whole(ir, f),
+            Layer::Key(..) => {}
+        }),
+        _ => {}
+    }
+}
+
+/// Gives a parse an output for each key that code reads by its name from the parse's unclaimed fields, where each object
+/// that takes those fields whole has a field of its own at the key. The parse then leaves the key out of them, and drops
+/// them where nothing takes them.
 fn parse_into_columns(plan: &mut Plan) {
     let mut keys: HashMap<SlotId, Vec<String>> = HashMap::new();
     every_ir(&mut plan.instrs, &mut |ir| {
@@ -76,19 +99,39 @@ fn parse_into_columns(plan: &mut Plan) {
         }
         ir
     });
-    // The record may read the unclaimed fields too, as long as it has a field of its own at each of those keys.
-    let unclaimed = plan.tree.unclaimed_slots();
-    let hides = |object: &str, key: &String| {
-        let object = plan.tree.object(object).expect("the tree names it");
-        matches!(object.fields.get(key), Some(Node::Leaf(_)))
-    };
-    let reads = read_counts(plan);
-    keys.retain(|slot, keys| {
-        let mut kept = unclaimed.iter().filter(|(_, s)| s == slot);
-        reads[slot] == keys.len() + kept.clone().count()
-            && kept.all(|(object, _)| keys.iter().all(|key| hides(object, key)))
+    let mut whole: HashMap<SlotId, WholeReads> = HashMap::new();
+    every_eval(&plan.instrs, &mut |ir, out| {
+        gives_whole(ir, &mut |slot| whole.entry(slot).or_default().into.push(out))
     });
-    let in_record = |slot| unclaimed.iter().any(|&(_, s)| s == slot);
+    for (object, slot) in plan.tree.unclaimed_slots() {
+        whole.entry(slot).or_default().objects.push(object);
+    }
+    let reads = read_counts(plan);
+    // Whether no reader of `slot` finds `key` there, but those that read it by its name.
+    let unseen = |slot: SlotId, key: &str| {
+        let mut slots = vec![slot];
+        let mut at = 0;
+        while let Some(&slot) = slots.get(at) {
+            let named = keys.get(&slot).map_or(&[][..], Vec::as_slice);
+            let (into, objects) = whole.get(&slot).map_or((&[][..], &[][..]), |w| (&w.into, &w.objects));
+            let known = reads.get(&slot).copied().unwrap_or_default() == named.len() + into.len() + objects.len();
+            let hidden = |object: &String| plan.tree.object(object).is_some_and(|o| o.fields.contains_key(key));
+            if !known || !objects.iter().all(hidden) || at > 0 && named.iter().any(|n| n == key) {
+                return false;
+            }
+            for &taker in into {
+                if !slots.contains(&taker) {
+                    slots.push(taker);
+                }
+            }
+            at += 1;
+        }
+        true
+    };
+    let mut own: HashMap<SlotId, Vec<String>> = (keys.iter())
+        .map(|(&slot, keys)| (slot, keys.iter().filter(|key| unseen(slot, key)).cloned().collect()))
+        .collect();
+    let taken_whole = |slot| whole.contains_key(&slot);
 
     let mut columns: HashMap<(SlotId, String), SlotId> = HashMap::new();
     every_parse(&mut plan.instrs, &mut |instrs, at| {
@@ -106,14 +149,14 @@ fn parse_into_columns(plan: &mut Plan) {
             .cloned()
             .collect();
         for object in objects.iter_mut().filter(|o| !o.closed && o.schema.is_none()) {
-            let mut read = keys.remove(&object.out).unwrap_or_default();
+            let mut read = own.remove(&object.out).unwrap_or_default();
             read.sort();
             read.dedup();
             let named: Vec<String> = read.iter().map(|key| tree::child(&object.name, key)).collect();
             if read.is_empty() || names.iter().any(|n| named.iter().any(|key| at_or_under(n, key))) {
                 continue;
             }
-            object.closed = !in_record(object.out);
+            object.closed = !taken_whole(object.out);
             for (key, name) in read.into_iter().zip(named) {
                 let ty = DataType::Variant;
                 let slot = plan.slot_layout.push(ty.clone());
@@ -144,6 +187,17 @@ fn parse_into_columns(plan: &mut Plan) {
     });
 }
 
+/// Calls `f` for each expression that `instrs` compute, inside loops too, with the slot it fills.
+fn every_eval(instrs: &[Instr], f: &mut impl FnMut(&Ir, SlotId)) {
+    for instr in instrs {
+        match &instr.op {
+            Op::Eval { ir } => f(ir, instr.out),
+            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_eval(body, f),
+            _ => {}
+        }
+    }
+}
+
 /// Gives each output of `parse_into_columns` the type code converts it to, where one conversion is all that reads it
 /// and runs on every row the parse read. The parse then raises the exception the conversion would have.
 fn parse_into_types(plan: &mut Plan) {
@@ -166,7 +220,7 @@ fn parse_into_types(plan: &mut Plan) {
                     _ => break,
                 }
             };
-            if instr.function != parse.function || instr.guard.is_some() {
+            if instr.function != parse.function || instr.guard != *guard {
                 break;
             }
             for output in outputs
@@ -225,6 +279,8 @@ fn conversion_on_every_row(ir: &mut Ir, guard: Option<SlotId>, column: SlotId) -
         IrKind::Coerce { value, .. } => find(value),
         IrKind::Call { args, .. } => args.iter_mut().find_map(find),
         IrKind::ConcatN(parts) => parts.iter_mut().find_map(find),
+        // The rest of a coalesce runs only on the rows where its first is null.
+        IrKind::CoalesceN(parts) => parts.first_mut().and_then(find),
         IrKind::Ternary { cond, then, .. } if matches!(cond.kind, IrKind::Field(c) if Some(c) == guard) => find(then),
         _ => None,
     }

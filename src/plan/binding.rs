@@ -185,7 +185,7 @@ fn spread<'e>(
         }
         Part::Leaf(over) => match over.ty(syms, res)? {
             DataType::Variant => {
-                draft.lay_keys(over, &[]);
+                draft.lay_keys(over, &[], syms);
                 Ok(())
             }
             // Nothing to lay.
@@ -266,7 +266,7 @@ impl<'e> Draft<'e> {
                 (Some(Part::Object(mut beneath)), Part::Leaf(top)) => {
                     match top.ty(syms, res)? {
                         DataType::Null => {}
-                        DataType::Variant | DataType::Struct(..) => beneath.lay_keys(top, &[]),
+                        DataType::Variant | DataType::Struct(..) => beneath.lay_keys(top, &[], syms),
                         t => return Err(unmet(&key, &t.spell(), "an object")),
                     }
                     Part::Object(beneath)
@@ -301,7 +301,7 @@ impl<'e> Draft<'e> {
         // The unclaimed fields laid over may hold a key that this object has as a field. On the rows that have it,
         // that key replaces the field.
         for keys in over.unclaimed {
-            self.lay_keys(keys, &named);
+            self.lay_keys(keys, &named, syms);
         }
         Ok(())
     }
@@ -324,10 +324,16 @@ impl<'e> Draft<'e> {
     /// Lay `value`, a variant, over this object: each field takes the value's key of its name on the rows the value
     /// holds one, and the value's keys are laid over the unclaimed fields. A key in `named` is not taken from the
     /// value. The unclaimed fields always take the whole value, so one that is no object raises one exception, there.
-    fn lay_keys(&mut self, value: Source<'e>, named: &[String]) {
+    fn lay_keys(&mut self, value: Source<'e>, named: &[String], syms: &SymbolTable) {
+        // Unclaimed fields with no key say only that the object is open.
+        let has_none = |layer: &Source| matches!(layer, Source::Unclaimed(u, _) if syms.is_null(*u));
+        if has_none(&value) && !self.unclaimed.is_empty() {
+            return;
+        }
+        self.unclaimed.retain(|layer| !has_none(layer));
         for (key, part) in &mut self.fields {
             if !named.contains(key) && takes(self.record, key) {
-                part.lay(Source::Member(Box::new(value.clone()), key.clone()));
+                part.lay(Source::Member(Box::new(value.clone()), key.clone()), syms);
             }
         }
         self.unclaimed.push(value);
@@ -336,13 +342,13 @@ impl<'e> Draft<'e> {
 
 impl<'e> Part<'e> {
     /// Lay `value`, a variant, over this part: a leaf takes it where it holds a value, and an object its keys.
-    fn lay(&mut self, value: Source<'e>) {
+    fn lay(&mut self, value: Source<'e>, syms: &SymbolTable) {
         match self {
             Part::Leaf(beneath) => {
                 let under = std::mem::replace(beneath, Source::Slot(crate::core::batch::SLOT_LIVE));
                 *beneath = Source::Over(Box::new(value), Box::new(under));
             }
-            Part::Object(draft) => draft.lay_keys(value, &[]),
+            Part::Object(draft) => draft.lay_keys(value, &[], syms),
         }
     }
 }

@@ -444,29 +444,6 @@ impl Plan {
     }
 }
 
-/// The name of an object that a parse gives, before its number, until it is written where it goes. It is a local's name
-/// (`inline::lexical`), so the record leaves it out. Code cannot spell it.
-const OBJECT_TEMP: &str = "__loc0___inl_object";
-
-/// Where the object that a parse or a lookup makes goes: to the name `temp` first. `path` is the name the author writes it
-/// to, `""` for the record: the pipeline's schemas type its fields by that name, and an exception cites them by it. `ty`
-/// is the object's type.
-#[derive(Clone, Copy)]
-struct Dest<'a> {
-    path: &'a str,
-    ty: &'a DataType,
-    temp: &'a str,
-}
-
-/// The parses in `value`, what a write takes. The inliner leaves one there only where the write's target takes the object
-/// it gives: every other parse is a local's value (`Inliner::written`).
-fn parses_in<'e>(value: &'e mut Expr, out: &mut Vec<&'e mut Expr>) {
-    match ParseCall::shaped(value).is_some() {
-        true => out.push(value),
-        false => (value.children_mut().into_iter()).for_each(|child| parses_in(child, out)),
-    }
-}
-
 /// What becomes of the exception a write under a name raises, where the name's value cannot be an object.
 #[derive(Clone, Copy, PartialEq)]
 enum Refusal {
@@ -534,11 +511,12 @@ struct Compiler<'p> {
     column_descriptions: BTreeMap<String, (FunctionId, String)>,
 }
 
-/// What a Parser step gives its parse beside the call.
+/// What a Parser step gives its parse beside the call. `into` is where the step writes, by which the schemas name a key.
 #[derive(Clone, Default)]
 struct ParserStep<'p> {
     /// The schemas the pipeline produces, which type the keys the step does not.
     schemas: &'p [std::sync::Arc<crate::schema::Schema>],
+    into: String,
     /// The fields a grok step has a chosen type for; its parse warns of any that no pattern captures.
     chosen: Vec<String>,
 }
@@ -1045,17 +1023,15 @@ pub(super) fn auto_time(ty: &DataType) -> Option<TimeSource> {
     (*ty == DataType::DateTime).then_some(TimeSource::Auto)
 }
 
-/// Reads each of `fields` (name, type, time source) under `target` in the format `formats` gives it. `Err` says which
+/// Reads each of `fields` (name, type, time source) in the format `formats` gives it. `Err` says which
 /// format names no `datetime` field, or is not shaped as its field is.
 fn read_formats<'f>(
-    target: &str,
     mut formats: Vec<(String, TimeSource)>,
     fields: impl Iterator<Item = (&'f str, &'f DataType, &'f mut Option<TimeSource>)>,
 ) -> Result<(), String> {
     let mut fields: Vec<_> = fields.collect();
     while let Some((key, time)) = formats.pop() {
-        let name = tree::join(target, &key);
-        match (fields.iter_mut().find(|(n, ..)| *n == name), time) {
+        match (fields.iter_mut().find(|(n, ..)| *n == key), time) {
             (Some((_, ty, source)), time) => {
                 if !reads_time(ty, &time) {
                     let shape = match time {
@@ -1273,6 +1249,37 @@ fn fold_has_kernel(op: FoldOp, seed: &Option<DataType>, map: &DataType) -> bool 
         FoldOp::And | FoldOp::Or => seed.as_ref().is_none_or(boolean) && boolean(map),
         FoldOp::Push => matches!(seed, Some(DataType::Array(e)) if e.unify(map).is_some()),
     }
+}
+
+/// The fields of what a parse gives, `ty` its object type. The keys it can find, where it finds only those (`keys`), each
+/// have the type `ty` gives it, else the type one of `step`'s schemas does, else the type the parse does (`Holds::under`).
+/// Where the record names the keys, the one field is the whole object, whose name is `""`.
+fn parse_fields(keys: Option<Vec<(String, Holds)>>, ty: &DataType, step: &ParserStep) -> Vec<DeclaredField> {
+    let field = |name: String, ty: DataType| DeclaredField {
+        time_source: auto_time(&ty),
+        name,
+        ty,
+    };
+    let whole = vec![field(String::new(), ty.clone())];
+    let Some(keys) = keys else {
+        return whole;
+    };
+    // An object type may name fields the parse does not find, which are null; a closed one takes no other key.
+    let mut declared = lower_objects(&whole).0;
+    let open = matches!(ty, DataType::Struct(_, true));
+    let mut found = Vec::with_capacity(keys.len());
+    for (name, holds) in keys {
+        match declared.iter().position(|d| d.name == name) {
+            Some(at) => found.push(declared.remove(at)),
+            None if open => {
+                let Holds { ty, time_source } = holds.under(step.schemas, &tree::join(&step.into, &name));
+                found.push(DeclaredField { name, ty, time_source });
+            }
+            None => {}
+        }
+    }
+    found.append(&mut declared);
+    found
 }
 
 /// The keys under `target` that `schemas` type, each where they agree on a type a parse reads text as
@@ -2105,56 +2112,17 @@ impl Compiler<'_> {
     /// `plan::binding::writes` gives. Every place resolves before anything binds, so a place may read what the same
     /// assignment replaces.
     fn assign(&mut self, target: &str, value: &Expr, declares: bool, typed: bool, here: Here) {
-        let Here { id, .. } = here;
         // A `let` and `name: type = e` are the writes that give a name a type of their own.
         let typed = declares || typed;
-        // Each parse the value is, or spreads, makes its object before the write, so its text may be in what the write
-        // replaces.
-        let mut made = value.clone();
-        let mut parses = Vec::new();
-        parses_in(&mut made, &mut parses);
-        if !parses.is_empty() {
-            let path = self.syms.named(target).0.to_string();
-            let mut objects = Vec::new();
-            for (n, parse) in parses.into_iter().enumerate() {
-                let temp = format!("{OBJECT_TEMP}{n}");
-                let read = Expr::new(parse.span, ExprKind::Field(temp.clone()));
-                let parse = std::mem::replace(parse, read);
-                let (call, shape) = ParseCall::shaped(&parse).expect("`parses_in` gives parses");
-                let stated = match &value.kind {
-                    ExprKind::Check { ty, value, .. } if ParseCall::shaped(value).is_some() => Some(ty),
-                    _ => None,
-                };
-                if let Some(ty) = stated.filter(|ty| !matches!(ty, DataType::Struct(..))) {
-                    let message = format!(
-                        "`{}` gives an object, and `{target}` is declared {}",
-                        call.name,
-                        ty.spell()
-                    );
-                    return self.err(Some(id), message);
-                }
-                // A closed type drops keys, which only `as` does.
-                let stated = stated.filter(|ty| !matches!(ty, DataType::Struct(_, false)));
-                let ty = shape.or(stated).cloned().unwrap_or(DataType::Struct(Vec::new(), true));
-                objects.push((self.syms.open_scope(&temp), describe_expr(&parse)));
-                let dest = Dest {
-                    path: &path,
-                    ty: &ty,
-                    temp: &temp,
-                };
-                self.parse_call(&call, dest, here);
+        // Every parse is the whole value of a local (`inline::PARSE_PREFIX`).
+        if let Some((call, shape)) = ParseCall::shaped(value) {
+            let open = DataType::Struct(Vec::new(), true);
+            self.parse_call(&call, target, shape.unwrap_or(&open), here);
+            // One that does not compile gives an object too, so its error is the only one.
+            if self.syms.node(target).is_none() {
+                self.open_new(target, here.id);
             }
-            if objects.iter().all(|(scope, _)| self.syms.node(&scope.name).is_some()) {
-                let before = self.recorded();
-                self.assign(target, &made, declares, typed, here);
-                // An error names the parse, not the temporary that has its object.
-                for e in self.since(before) {
-                    for (scope, parse) in objects.iter().rev() {
-                        e.message = e.message.replace(&*crate::expr::inline::user_names(&scope.name), parse);
-                    }
-                }
-            }
-            return objects.iter().rev().for_each(|(scope, _)| self.syms.close_scope(scope));
+            return;
         }
         if target == tree::ROOT {
             return self.assign_root(value, typed, here);
@@ -2482,6 +2450,7 @@ impl Compiler<'_> {
             }
             self.note_listed_columns(place.name(), value, id);
             self.note_column_description(place.name(), value, id);
+            self.name_parsed(place, value);
         }
         if self.tries > 0 {
             writes = (writes.into_iter())
@@ -2588,6 +2557,22 @@ impl Compiler<'_> {
         out
     }
 
+    /// Names each slot of a parse's local that `value` reads for `place`, the first name of the author's that takes it, so
+    /// an exception the parse raises there cites that name.
+    fn name_parsed(&mut self, place: &Place, value: &Resolved) {
+        let origins = &mut self.syms.origins;
+        let mut name = |s: SlotId| {
+            if is_parsed(&origins[s].name) {
+                origins[s].name = place.to_string();
+            }
+        };
+        match value {
+            Resolved::Slot(s) => name(*s),
+            Resolved::Ir(ir) => walk_slots(ir, &mut name),
+            Resolved::Unclaimed(..) => {}
+        }
+    }
+
     /// `r`, what `place` takes, computed into a slot of its own first where it computes anything. Where a `try` is open, a
     /// row whose value fails then leaves the `try`'s body before anything is written there.
     fn staged(&mut self, place: &Place, r: Resolved, here: Here) -> Resolved {
@@ -2679,13 +2664,12 @@ impl Compiler<'_> {
         }
     }
 
-    /// Writes the object that `call` reads from `in_slot` to `dest`, under `here`'s guard, once the call is checked
+    /// Writes the object that `call` reads from `in_slot` to `local`, under `here`'s guard, once the call is checked
     /// against its input. The object has each field the parser declares. A dynamic parse lays every other key into the
     /// unclaimed fields of the deepest object at its name.
-    fn parse_into(&mut self, call: &ParseCall, in_slot: SlotId, dest: Dest, here: Here) {
-        let Dest { path, ty, temp } = dest;
+    fn parse_into(&mut self, call: &ParseCall, in_slot: SlotId, local: &str, ty: &DataType, here: Here) {
         let Here { guard, id } = here;
-        let ParserStep { schemas, chosen } = std::mem::take(&mut self.parser);
+        let step = std::mem::take(&mut self.parser);
         let (kind, matcher) = match call.kind(self.grok_patterns) {
             Ok(k) => k,
             Err(message) => return self.err(Some(id), message),
@@ -2715,8 +2699,8 @@ impl Compiler<'_> {
             }
         }
         let keys = matcher_keys(&kind, &matcher);
-        for name in chosen {
-            if !keys.iter().flatten().any(|(k, _)| *k == name) {
+        for name in &step.chosen {
+            if !keys.iter().flatten().any(|(k, _)| k == name) {
                 self.warn(
                     id,
                     format!("no pattern captures `{name}`, so this step never writes it"),
@@ -2727,7 +2711,7 @@ impl Compiler<'_> {
             Ok(f) => f,
             Err(message) => return self.err(Some(id), message),
         };
-        let declared = self.parse_fields(path, keys, ty, schemas);
+        let declared = parse_fields(keys, ty, &step);
         if let Some(message) = lower::declares_both(&declared) {
             return self.err(Some(id), message);
         }
@@ -2738,22 +2722,22 @@ impl Compiler<'_> {
             true => lower_objects(&declared),
             false => (declared, Vec::new()),
         };
-        let mut keys = leaves.iter().map(|d| tree::key_under(path, &d.name));
-        if let Some(key) = keys.find(|key| is_reserved(key)) {
-            return self.err(Some(id), reserved(key));
+        if let Some(d) = leaves.iter().find(|d| is_reserved(&d.name)) {
+            return self.err(Some(id), reserved(&d.name));
         }
         let fields = leaves.iter_mut().map(|d| (d.name.as_str(), &d.ty, &mut d.time_source));
-        if let Err(message) = read_formats(path, formats, fields) {
+        if let Err(message) = read_formats(formats, fields) {
             return self.err(Some(id), message);
         }
 
-        // Every declared field gets a slot of its declared type, whether or not anything reads it, named for the field,
-        // so an exception it records cites the field.
+        // Every declared field gets a slot of its declared type, whether or not anything reads it.
         let fields: Vec<Output> = leaves
             .iter()
             .map(|d| Output {
-                name: tree::key_under(path, &d.name).to_string(),
-                slot: self.syms.alloc(d.name.clone(), d.ty.clone(), Origin::Function(id)),
+                name: d.name.clone(),
+                slot: self
+                    .syms
+                    .alloc(tree::join(local, &d.name), d.ty.clone(), Origin::Function(id)),
                 ty: d.ty.clone(),
                 time_source: d.time_source.clone(),
                 unclaimed: false,
@@ -2761,30 +2745,29 @@ impl Compiler<'_> {
             .collect();
         let schema = match kind {
             ParserKind::Json { .. } | ParserKind::KeyValue(_) | ParserKind::Cef { .. } | ParserKind::Xml { .. } => {
-                schema_keys(schemas, path).map(std::sync::Arc::new)
+                schema_keys(step.schemas, &step.into).map(std::sync::Arc::new)
             }
             _ => None,
         };
         let objects: Vec<ParseObject> = declared_objects
             .iter()
             .map(|(name, closed)| ParseObject {
-                name: tree::key_under(path, name).to_string(),
+                name: name.clone(),
                 out: self.syms.alloc(
-                    Place::Unclaimed(name.clone()).to_string(),
+                    Place::Unclaimed(tree::join(local, name)).to_string(),
                     DataType::Variant,
                     Origin::Function(id),
                 ),
                 closed: *closed,
-                schema: schema.clone().filter(|_| name == path),
+                schema: schema.clone().filter(|_| name.is_empty()),
             })
             .collect();
         // The object the parse gives, whole: a write under the guard, as any is. A closed object has no unclaimed
         // fields: the parse dropped each key it had there.
-        let at = |name: &str| tree::join(temp, tree::key_under(path, name));
         let writes: Vec<(Place, Resolved)> = (declared_objects.iter().zip(&objects))
             .filter(|((_, closed), _)| !closed)
-            .map(|((name, _), o)| (Place::Unclaimed(at(name)), o.out))
-            .chain((leaves.iter().zip(&fields)).map(|(d, f)| (Place::Leaf(at(&d.name)), f.slot)))
+            .map(|((name, _), o)| (Place::Unclaimed(tree::join(local, name)), o.out))
+            .chain((leaves.iter().zip(&fields)).map(|(d, f)| (Place::Leaf(tree::join(local, &d.name)), f.slot)))
             .map(|(place, slot)| (place, Resolved::Slot(slot)))
             .collect();
         let out = self.syms.temp(DataType::Bool, Origin::Temp);
@@ -2800,7 +2783,7 @@ impl Compiler<'_> {
             id,
         );
 
-        self.bind_writes(temp, writes, false, here);
+        self.bind_writes(local, writes, false, here);
     }
 
     /// `try { body } catch (var: kinds) { catch } ... finally { finally }` under `here`'s guard. The body is a region a
@@ -3150,16 +3133,16 @@ impl Compiler<'_> {
         self.note_written(parent, here);
     }
 
-    /// Write what the parse function `call` gives to `dest`, as `parse_into` does. Without a declared type, an object
-    /// one, a field the target holds keeps its type, and a new one is open.
-    fn parse_call(&mut self, call: &ParseCall, dest: Dest, here: Here) {
+    /// Binds `local`, which every parse has (`inline::PARSE_PREFIX`), to the object of type `ty` that the parse function
+    /// `call` gives.
+    fn parse_call(&mut self, call: &ParseCall, local: &str, ty: &DataType, here: Here) {
         let Some(in_slot) = self.input_slot(call.input, here) else {
             return;
         };
         if call.name == "lookup" {
-            return self.lookup_call(call, in_slot, dest, here);
+            return self.lookup_call(call, in_slot, local, ty, here);
         }
-        self.parse_into(call, in_slot, dest, here);
+        self.parse_into(call, in_slot, local, ty, here);
     }
 
     /// The slot holding `e`'s value: a field's own, or one `e` is computed into under `here`'s guard.
@@ -3175,9 +3158,8 @@ impl Compiler<'_> {
 
     /// `lookup(table, key, {…})` into `dest`, as `parse_call` writes a parse: each output a field of the target, at its
     /// declared type, else the type its table gives the column, else `variant`.
-    fn lookup_call(&mut self, call: &ParseCall, in_slot: SlotId, dest: Dest, here: Here) {
+    fn lookup_call(&mut self, call: &ParseCall, in_slot: SlotId, local: &str, ty: &DataType, here: Here) {
         let Here { id, .. } = here;
-        let Dest { path, ty, .. } = dest;
         let args = match call.lookup() {
             Ok(args) => args,
             Err(message) => return self.err(Some(id), message),
@@ -3203,7 +3185,6 @@ impl Compiler<'_> {
             .fields
             .into_iter()
             .map(|(out, column, default)| {
-                let field = tree::join(path, &out);
                 let declared = table.fields.iter().find(|f| f.name == column);
                 let (ty, time_source) = match (type_under(ty, &out), declared) {
                     (Some(DataType::Array(t)), _) => ((**t).clone(), None),
@@ -3213,7 +3194,7 @@ impl Compiler<'_> {
                 };
                 LookupOutput {
                     source: column,
-                    field,
+                    field: out,
                     default,
                     time_source: time_source.or_else(|| auto_time(&ty)),
                     ty,
@@ -3223,7 +3204,7 @@ impl Compiler<'_> {
         let fields = outputs
             .iter_mut()
             .map(|o| (o.field.as_str(), &o.ty, &mut o.time_source));
-        if let Err(message) = call.formats().and_then(|f| read_formats(path, f, fields)) {
+        if let Err(message) = call.formats().and_then(|f| read_formats(f, fields)) {
             return self.err(Some(id), message);
         }
         let spec = LookupSpec {
@@ -3233,53 +3214,12 @@ impl Compiler<'_> {
             key_column: &args.key_column,
             outputs: &outputs,
         };
-        self.lookup_into(&describe_expr(call.input), in_slot, &spec, dest, here);
-    }
-
-    /// What a parse into `target` declares, at the types of `ty` where one is given. The keys it can find, where it
-    /// finds only those (`keys`), each have the type `ty` gives it, else the type one of `schemas` does, else the type
-    /// the parse does (`Holds::under`). A new target is an open object. Where the record names the keys and there is no
-    /// `ty`, the object is merged into `target`, which converts each to the type its field has, so the parse reads it at
-    /// that type.
-    fn parse_fields(
-        &self,
-        target: &str,
-        keys: Option<Vec<(String, Holds)>>,
-        ty: &DataType,
-        schemas: &[std::sync::Arc<crate::schema::Schema>],
-    ) -> Vec<DeclaredField> {
-        let field = |name: String, ty: DataType| DeclaredField {
-            time_source: auto_time(&ty),
-            name,
-            ty,
-        };
-        // A declared object type names fields the parse may not find, which are null; a closed one takes no other key.
-        if let Some(keys) = keys {
-            let (mut declared, open) = match ty {
-                t @ DataType::Struct(_, open) => (lower_objects(&[field(target.to_string(), t.clone())]).0, *open),
-                _ => (Vec::new(), true),
-            };
-            let mut found = Vec::with_capacity(keys.len());
-            for (k, holds) in keys {
-                let name = tree::join(target, &k);
-                match declared.iter().position(|d| d.name == name) {
-                    Some(at) => found.push(declared.remove(at)),
-                    None if open => {
-                        let Holds { ty, time_source } = holds.under(schemas, &name);
-                        found.push(DeclaredField { name, ty, time_source });
-                    }
-                    None => {}
-                }
-            }
-            found.append(&mut declared);
-            return found;
-        }
-        vec![field(target.to_string(), ty.clone())]
+        self.lookup_into(&describe_expr(call.input), in_slot, &spec, local, here);
     }
 
     /// Look `in_slot`, the key `input` names, up in a table as `spec` says, each output a write of its name under
     /// `here`'s guard.
-    fn lookup_into(&mut self, input: &str, in_slot: SlotId, spec: &LookupSpec, dest: Dest, here: Here) {
+    fn lookup_into(&mut self, input: &str, in_slot: SlotId, spec: &LookupSpec, local: &str, here: Here) {
         let Here { guard, id } = here;
         // A key is read, so a variant one needs its declaration. A `null` one belongs to every type, and
         // misses on every row.
@@ -3429,8 +3369,9 @@ impl Compiler<'_> {
                 };
                 Output {
                     name: o.source.clone(),
-                    // Named for the field, so an exception it records cites the field.
-                    slot: self.syms.alloc(o.field.clone(), out_ty, Origin::Function(id)),
+                    slot: self
+                        .syms
+                        .alloc(tree::join(local, &o.field), out_ty, Origin::Function(id)),
                     ty: o.ty.clone(),
                     time_source: o.time_source.clone(),
                     unclaimed: false,
@@ -3438,10 +3379,7 @@ impl Compiler<'_> {
             })
             .collect();
         let writes = (spec.outputs.iter().zip(&outputs))
-            .map(|(o, out)| {
-                let place = Place::Leaf(tree::join(dest.temp, tree::key_under(dest.path, &o.field)));
-                (place, Resolved::Slot(out.slot))
-            })
+            .map(|(o, out)| (Place::Leaf(tree::join(local, &o.field)), Resolved::Slot(out.slot)))
             .collect();
         let marker = self.syms.temp(DataType::Bool, Origin::Temp);
         self.emit(
@@ -3459,7 +3397,7 @@ impl Compiler<'_> {
             DataType::Bool,
             id,
         );
-        self.bind_writes(dest.temp, writes, false, here);
+        self.bind_writes(local, writes, false, here);
     }
 
     /// `ir` flattened, or `None` with its error recorded.
@@ -4332,6 +4270,7 @@ impl Compiler<'_> {
             } => {
                 self.parser = ParserStep {
                     schemas: self.produces,
+                    into: into.clone(),
                     chosen: match kind {
                         ParserKind::Grok(_) => declared.iter().map(|d| d.name.clone()).collect(),
                         _ => Vec::new(),

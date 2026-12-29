@@ -20,7 +20,8 @@ use crate::expr::ast::{Expr, ExprKind, Function, Parameter, Region, Site, Span, 
 use crate::expr::parse::{self, Depth};
 use crate::expr::unpack;
 use crate::ops::{BinOp, UnOp};
-use crate::plan::parse_call::{PARSE_FNS, ParseCall};
+use crate::plan::parse_call::ParseCall;
+use crate::plan::resolve::describe_expr;
 use crate::plan::{resolve, tree};
 
 /// The functions every pipeline has, written as a pipeline's own are.
@@ -85,9 +86,27 @@ pub(crate) const RESERVED_PREFIXES: [&str; 2] = ["__inl", LOCAL_PREFIX];
 /// The new name carries the user's name, which every message gives.
 const LOCAL_PREFIX: &str = "__loc";
 
-/// The prefix of a local that has what a parse inside an expression gives, named for its function. `lexical` counts
-/// from 1.
+/// The prefix of a local that has what a parse gives, named for its call (`as_name`). `lexical` counts from 1.
 const PARSE_PREFIX: &str = "__loc0";
+
+/// Where `as_name` puts a character that a name cannot have: the private use area, which no text means anything by.
+const MOVED: u32 = 0xE000;
+
+/// `code` as a name, which `user_names` gives back as it was.
+fn as_name(code: &str) -> String {
+    let moved = |c: char| match c.is_ascii() && !c.is_ascii_alphanumeric() {
+        true => char::from_u32(MOVED + u32::from(c)).expect("the private use area has every number"),
+        false => c,
+    };
+    code.chars().map(moved).collect()
+}
+
+/// The character that `as_name` moved to `c`.
+fn moved_back(c: char) -> char {
+    (u32::from(c).checked_sub(MOVED))
+        .and_then(|c| u8::try_from(c).ok())
+        .map_or(c, char::from)
+}
 
 /// `text` with every local `lexical` renamed under the name the user wrote.
 pub(crate) fn user_names(text: &str) -> std::borrow::Cow<'_, str> {
@@ -111,7 +130,7 @@ pub(crate) fn user_names(text: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     out.push_str(rest);
-    std::borrow::Cow::Owned(out)
+    std::borrow::Cow::Owned(out.chars().map(moved_back).collect())
 }
 
 /// `null` typed as `ty`: the seed of a function's result, and a field a returned object lacks.
@@ -351,7 +370,7 @@ pub(crate) fn is_temporary(name: &str) -> bool {
     name.starts_with("__inl")
 }
 
-/// Whether `name` is a local that has what a parse inside an expression gives.
+/// Whether `name` is a local that has what a parse gives.
 pub(crate) fn is_parsed(name: &str) -> bool {
     name.starts_with(PARSE_PREFIX)
 }
@@ -685,12 +704,8 @@ impl Inliner {
     /// `stmt` with each expression and block in it expanded.
     fn each(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let mut stmt = stmt.clone();
-        let write = matches!(stmt, Stmt::Assign { .. } | Stmt::Let { .. });
         for e in stmt.exprs_mut() {
-            match write {
-                true => self.written(e, out)?,
-                false => self.rewrite(e, out)?,
-            }
+            self.rewrite(e, out)?;
         }
         for b in stmt.blocks_mut() {
             *b = self.block(b)?;
@@ -735,25 +750,6 @@ impl Inliner {
         self.deeper(e.span, 1, |i| i.rewrite_inner(e, out))
     }
 
-    /// Rewrites `e`, the whole value of a write: a parse stays there, since a write is what the compiler makes one from.
-    fn written(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
-        match &mut e.kind {
-            ExprKind::Check { value, .. } => self.written(value, out),
-            ExprKind::Coerce {
-                ty: DataType::Struct(..),
-                value,
-            } => self.written(value, out),
-            ExprKind::Call { name, args } if PARSE_FNS.contains(&name.as_str()) => {
-                args.iter_mut().try_for_each(|arg| self.rewrite(arg, out))
-            }
-            ExprKind::Object(entries) => entries.iter_mut().try_for_each(|(key, value)| match key {
-                None => self.written(value, out),
-                Some(_) => self.rewrite(value, out),
-            }),
-            _ => self.rewrite(e, out),
-        }
-    }
-
     /// Runs `f`, whose value replaces the expression being rewritten, at that expression's own level.
     fn in_place<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let at = self.depth;
@@ -765,13 +761,29 @@ impl Inliner {
 
     fn rewrite_inner(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let span = e.span;
-        // A parse inside another expression is a local's value, read there.
-        if let Some((call, _)) = ParseCall::shaped(e) {
+        // An open object type declared for what a parse gives is its shape, as one written with `as` is. A closed one
+        // would drop keys, which only `as` does.
+        if let ExprKind::Check { ty, value, .. } = &mut e.kind
+            && matches!(ty, DataType::Struct(_, true))
+            && ParseCall::of(value).is_some()
+        {
+            let (ty, parse) = (ty.clone(), value.clone());
+            **value = Expr::new(span, ExprKind::Coerce { ty, value: parse });
+        }
+        // Every parse is a local's value, read where the parse was written.
+        if ParseCall::shaped(e).is_some() {
             self.next_tmp += 1;
-            let local = format!("{PARSE_PREFIX}{}_{}", self.next_tmp, call.name);
-            let mut value = std::mem::replace(e, Expr::new(span, ExprKind::Field(local.clone())));
-            self.written(&mut value, out)?;
-            out.push(Stmt::local(local, value));
+            let mut value = e.clone();
+            let call = match &mut value.kind {
+                ExprKind::Coerce { value, .. } => value,
+                _ => &mut value,
+            };
+            let local = format!("{PARSE_PREFIX}{}_{}", self.next_tmp, as_name(&describe_expr(call)));
+            for arg in call.children_mut() {
+                self.rewrite(arg, out)?;
+            }
+            out.push(Stmt::local(local.clone(), value));
+            *e = Expr::new(span, ExprKind::Field(local));
             return Ok(());
         }
         match &e.kind {
