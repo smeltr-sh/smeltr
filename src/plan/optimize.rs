@@ -212,9 +212,11 @@ impl Columns<'_> {
                 continue;
             };
             let time_source = read_of(read, object, key).expect("it is the read");
+            // Named for what the instruction writes, as an exception of the conversion names it.
+            let written = self.provenance[instr.out].name.clone();
             let slot = match whole {
                 true => instr.out,
-                false => self.slot(&name, read.ty.clone(), function),
+                false => self.slot(&written, read.ty.clone(), function),
             };
             let ty = read.ty.clone();
             read.kind = IrKind::Field(slot);

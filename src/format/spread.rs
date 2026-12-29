@@ -114,6 +114,8 @@ struct Frame {
     home_depth: usize,
     /// The value is copied only for a preview's tally: its object is closed and drops it.
     tally_only: bool,
+    /// The declared leaf at or above the key, on a row whose leaves are staged.
+    staged: Option<usize>,
     /// The name in `Spread::schema` the walk is at, where it names one.
     schema: Option<usize>,
     /// The position among its node's children of the last key entered under it, plus one; 0 before any.
@@ -220,8 +222,15 @@ pub(crate) struct Spread<'d> {
     contradictions: Vec<(usize, String)>,
     /// Whether each of `fields` is `Output::unclaimed`.
     unclaimed: Vec<bool>,
-    /// The values the row laid at such a field, each a range of the arena.
-    laid: Vec<(usize, Range<usize>)>,
+    /// The row's values at declared leaves, by their names, on a row that stages them: one where two objects arrive at
+    /// a leaf, which join as they do in the unclaimed fields, or a preview's, whose tally the walk keeps.
+    leaves: Stage<'d>,
+    /// Whether two objects arrived at a leaf that is not staged, so the row is walked again.
+    joins: bool,
+    /// Whether this is that second walk.
+    joining: bool,
+    /// How many of `contradictions`, `not_objects` and `misfits` the rows before this one left.
+    before: [usize; 3],
     /// Kept only for a preview.
     discovered: Option<Discovered>,
     /// Whether the parse's values are text. A preview reads them as `sniff_scalar` does, to suggest a type.
@@ -268,7 +277,10 @@ impl<'d> Spread<'d> {
             not_objects: Vec::new(),
             contradictions: Vec::new(),
             unclaimed: Vec::with_capacity(fields.len()),
-            laid: Vec::new(),
+            leaves: Stage::default(),
+            joins: false,
+            joining: false,
+            before: [0; 3],
             discovered: ctx.fields.is_some().then(Discovered::default),
             sniffs: false,
             lost: Lost::default(),
@@ -351,6 +363,7 @@ impl<'d> Spread<'d> {
             home,
             home_depth: 0,
             tally_only: false,
+            staged: None,
             schema: self.schema.as_ref().map(|_| 0),
             last: 0,
         });
@@ -363,7 +376,29 @@ impl<'d> Spread<'d> {
             self.row += 1;
             check();
         }
+        self.before = [self.contradictions.len(), self.not_objects.len(), self.misfits.len()];
         self.reset();
+    }
+
+    /// Whether the row just walked is to be walked again, to join the objects at a leaf. What it laid is taken back; a
+    /// leaf's builder takes back a row by itself.
+    fn again(&mut self) -> bool {
+        if !std::mem::take(&mut self.joins) {
+            return false;
+        }
+        let [contradictions, not_objects, misfits] = self.before;
+        self.contradictions.truncate(contradictions);
+        self.not_objects.truncate(not_objects);
+        self.misfits.truncate(misfits);
+        self.objects.iter_mut().for_each(|o| o.stage.clear());
+        self.leaves.clear();
+        self.arena.clear();
+        for node in &mut self.nodes {
+            (node.set_row, node.under_row) = (0, 0);
+        }
+        self.reset();
+        self.joining = true;
+        true
     }
 
     /// Enter `key` of the object the walk is at, whose value `arrives`: an object the walk can go into, text, or
@@ -371,7 +406,7 @@ impl<'d> Spread<'d> {
     /// object is entered at its `#text`, as the table converts it (`typed::TEXT`).
     pub(crate) fn enter(&mut self, key: Cow<'d, str>, arrives: Arrives) -> Step {
         let mut n = 1;
-        if self.split_dots && key.contains('.') {
+        if self.splits() && key.contains('.') {
             n = 0;
             match key {
                 Cow::Borrowed(k) => k.split('.').for_each(|p| {
@@ -392,6 +427,11 @@ impl<'d> Spread<'d> {
         }
         self.groups.push(n);
         self.decide(arrives == Arrives::Object)
+    }
+
+    /// Whether a key of the object the walk is at splits at its dots: not in a declared leaf, which is whole.
+    fn splits(&self) -> bool {
+        self.split_dots && self.frames.last().is_none_or(|f| f.staged.is_none())
     }
 
     /// Whether the walk's key is a declared object that takes text as its `#text` (`typed::takes_text`).
@@ -431,7 +471,10 @@ impl<'d> Spread<'d> {
             (Some(keys), Some(n)) => keys.nodes[n].0.get(key.as_ref()).copied(),
             _ => None,
         };
+        let leaf = node.and_then(|n| self.nodes[n].leaf);
+        let staged = leaf.filter(|&i| self.joining || self.unclaimed[i] && self.discovered.is_some());
         self.frames.push(Frame {
+            staged: parent.staged.or(staged),
             node,
             home,
             home_depth,
@@ -445,14 +488,17 @@ impl<'d> Spread<'d> {
 
     fn decide(&mut self, object: bool) -> Step {
         let f = *self.frames.last().expect("a key was entered");
+        if f.staged.is_some() {
+            return match object && self.leaves.holds(&stage_path(&self.keys, 0), &self.arena) {
+                true => Step::Into,
+                false => Step::Copy,
+            };
+        }
         if let Some(n) = f.node {
             let node = &self.nodes[n];
-            if let Some(i) = node.leaf {
-                // A preview tallies the key as the unclaimed fields' own.
-                return match self.unclaimed[i] && self.discovered.is_some() {
-                    true => Step::Copy,
-                    false => Step::Whole,
-                };
+            if node.leaf.is_some() {
+                self.joins |= object && node.set_row == self.row + 1;
+                return Step::Whole;
             }
             if object {
                 return Step::Into;
@@ -488,6 +534,14 @@ impl<'d> Spread<'d> {
     pub(crate) fn whole<'s>(&'s mut self, pool: &'s mut BufferPool) -> Slot<'s> {
         let i = self.stamped();
         Slot::new(&mut self.fields[i].3, self.row, pool)
+    }
+
+    /// The declared leaf at the walk's key took a value with nothing in it: null, as if the key had not arrived.
+    pub(crate) fn nothing(&mut self, pool: &mut BufferPool) {
+        let i = self.leaf();
+        self.fields[i].3.set_null(self.row, pool);
+        let n = self.frames.last().and_then(|f| f.node).expect("a leaf was entered");
+        self.nodes[n].set_row = 0;
     }
 
     /// Write a declared leaf's scalar value.
@@ -542,7 +596,8 @@ impl<'d> Spread<'d> {
     /// has its keys at that depth), and whether a key under it splits at its dots.
     pub(crate) fn copy(&mut self) -> (&mut Vec<u8>, usize, bool) {
         self.copy_start = self.arena.len();
-        (&mut self.arena, self.keys.len(), self.split_dots)
+        let splits = self.splits();
+        (&mut self.arena, self.keys.len(), splits)
     }
 
     /// The value written since `copy` is not kept: it was null, or the source walks it instead.
@@ -567,7 +622,8 @@ impl<'d> Spread<'d> {
     fn lay(&mut self, guess: Option<Tag<'_>>) {
         let range = self.copy_start..self.arena.len();
         let f = *self.frames.last().expect("a key was entered");
-        if let Some(discovered) = &mut self.discovered {
+        let declared = f.staged.is_some_and(|i| !self.unclaimed[i]);
+        if let Some(discovered) = (self.discovered.as_mut()).filter(|_| !declared && !self.joining) {
             let name = spelled(&self.keys);
             match &guess {
                 Some(g) => discovered.saw(name, g),
@@ -578,9 +634,11 @@ impl<'d> Spread<'d> {
             self.arena.truncate(range.start);
             return;
         }
-        if f.node.is_some_and(|n| self.nodes[n].leaf.is_some()) {
-            let i = self.stamped();
-            self.laid.push((i, range));
+        if f.staged.is_some() {
+            let hit = self.stamp() | self.leaves.insert(&stage_path(&self.keys, 0), range, &self.arena);
+            if hit {
+                self.contradicted();
+            }
             return;
         }
         let range = match f.schema.and_then(|n| self.schema.as_ref()?.nodes[n].1.clone()) {
@@ -671,7 +729,7 @@ impl<'d> Spread<'d> {
                 }
             }
             Step::Whole => tag::emit(v, &mut self.whole(pool)),
-            Step::Copy if arrives == Arrives::Object && self.split_dots => {
+            Step::Copy if arrives == Arrives::Object && self.splits() => {
                 if let Value::Object(inner) = value {
                     self.walk(inner, key, pool);
                 }
@@ -691,7 +749,12 @@ impl<'d> Spread<'d> {
     fn stamp(&mut self) -> bool {
         let r = self.row + 1;
         let mut hit = false;
-        let top = self.frames.len() - 1;
+        // A staged leaf and what is under it are `leaves`' to judge.
+        let top = self
+            .frames
+            .iter()
+            .position(|f| f.staged.is_some())
+            .unwrap_or(self.frames.len() - 1);
         for f in &self.frames[1..top] {
             if let Some(n) = f.node {
                 let node = &mut self.nodes[n];
@@ -699,7 +762,7 @@ impl<'d> Spread<'d> {
                 node.under_row = r;
             }
         }
-        if let Some(n) = self.frames[top].node {
+        if let (Some(n), None) = (self.frames[top].node, self.frames[top].staged) {
             let node = &mut self.nodes[n];
             hit |= node.set_row == r || node.under_row == r;
             node.set_row = r;
@@ -726,9 +789,17 @@ impl<'d> Spread<'d> {
 
     /// Write the row's unclaimed fields, one object per row, and clear them for the next.
     fn flush(&mut self, pool: &mut BufferPool) {
-        for (i, range) in self.laid.drain(..) {
-            let value = Encoded::check(&self.arena[range]);
-            tag::emit(value, &mut Slot::new(&mut self.fields[i].3, self.row, pool));
+        if self.leaves.keys.iter().next().is_some() {
+            for (_, _, name, builder) in &mut self.fields {
+                let path: Vec<_> = tree::segments(name).collect();
+                self.out.clear();
+                if self.leaves.write_at(&path, &self.arena, &mut self.out) {
+                    // SAFETY: every string and key a stage holds was written from a `&str`, or from an `Encoded`.
+                    let written = unsafe { Encoded::unchecked(&self.out) };
+                    tag::emit(written, &mut Slot::new(builder, self.row, pool));
+                }
+            }
+            self.leaves.clear();
         }
         for o in &mut self.objects {
             self.out.clear();
@@ -886,7 +957,12 @@ pub(crate) fn parse_batch<S: Scanner>(
         let mut scratch = S::Scratch::default();
         let start = ctx.errors.len();
         for row in (0..rows).filter(|&r| taken[r]) {
-            if scanner.scan(input, row, &mut scratch, &mut spread, ctx.pool) == Some(false) {
+            let mut parsed = scanner.scan(input, row, &mut scratch, &mut spread, ctx.pool);
+            if spread.again() {
+                parsed = scanner.scan(input, row, &mut scratch, &mut spread, ctx.pool);
+                spread.joining = false;
+            }
+            if parsed == Some(false) {
                 let kind = ExceptionKind::Unparsable;
                 // The record is spelled only where it did not parse: a repair names its source alone.
                 let a = ctx.raise_at(row, input_slot, kind);
@@ -936,6 +1012,19 @@ enum Held<'d> {
     /// A value, encoded there in the row's arena.
     Value(Range<usize>),
     Object(Stage<'d>),
+}
+
+impl Held<'_> {
+    /// Append it. Whether it holds anything.
+    fn write(&self, arena: &[u8], out: &mut Vec<u8>) -> bool {
+        match self {
+            Held::Value(range) => {
+                out.extend_from_slice(&arena[range.clone()]);
+                arena[range.start] != variant::NULL
+            }
+            Held::Object(inner) => inner.write(arena, out) > 0,
+        }
+    }
 }
 
 /// One row's keys of an object, laid at their names, in time linear in their number. A key written again leaves a hole
@@ -1014,6 +1103,16 @@ impl<'d> Stage<'d> {
         }
     }
 
+    /// Append what is at `path`. Whether anything is.
+    fn write_at(&self, path: &[Cow<'_, str>], arena: &[u8], out: &mut Vec<u8>) -> bool {
+        let (key, rest) = path.split_first().expect("a key");
+        match self.keys.find(key).and_then(|i| self.keys.at(i)) {
+            Some((_, Held::Object(inner))) if !rest.is_empty() => inner.write_at(rest, arena, out),
+            Some((_, held)) => held.write(arena, out),
+            None => false,
+        }
+    }
+
     /// Append this level as an object, leaving out an object under it that holds nothing. How many keys it holds.
     fn write(&self, arena: &[u8], out: &mut Vec<u8>) -> usize {
         let open = variant::begin_object(out);
@@ -1021,14 +1120,7 @@ impl<'d> Stage<'d> {
         for (key, held) in self.keys.iter() {
             let mark = out.len();
             variant::put_key(out, key);
-            let holds = match held {
-                Held::Value(range) => {
-                    out.extend_from_slice(&arena[range.clone()]);
-                    arena[range.start] != variant::NULL
-                }
-                Held::Object(inner) => inner.write(arena, out) > 0,
-            };
-            match holds {
+            match held.write(arena, out) {
                 true => count += 1,
                 false => out.truncate(mark),
             }

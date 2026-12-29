@@ -195,6 +195,20 @@ fn a_write_in_an_if_is_one_instruction() {
     assert_eq!(evals("if (flag) { x = x + 1; y = y + 2; }"), one + 1);
 }
 
+/// A key that code reads by its name from a parse is a column the parse fills, in the type the code converts it to, and
+/// the instruction that read it is gone.
+#[test]
+fn a_parse_fills_the_keys_code_reads_from_it() {
+    let evals = |body: &str| {
+        let p = ok(vec![code(0, body)]);
+        p.instrs.iter().filter(|i| matches!(i.op, Op::Eval { .. })).count()
+    };
+    let shaped = evals("let o = json(_raw) as {n: i64, ...}; x = o.n;");
+    assert_eq!(evals("let o = json(_raw); x: i64 = o.n;"), shaped);
+    // `keys` reads the whole object, so the parse builds it and the conversion stays.
+    assert!(evals("let o = json(_raw); x: i64 = o.n; k = keys(o);") > shaped);
+}
+
 /// A step's own `filter` is a guard, and a static parser may run under a guard.
 #[test]
 fn a_parser_carrying_a_filter_compiles() {

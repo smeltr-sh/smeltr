@@ -1789,3 +1789,107 @@ fn a_name_written_in_an_if_has_its_own_paths_value() {
         case(&code, &rows, Rows(&[(a, None), (b, None)]));
     }
 }
+
+/// Records that have the key `n` twice.
+const TWICE: [&str; 9] = [
+    r#"{"n": {"a": 1}, "n": {"b": 2}}"#,
+    r#"{"n": {"a": {"x": 1}}, "z": 1, "n": {"a": {"y": 2}}}"#,
+    r#"{"n": {"a": 1}, "n": {"a": 2}}"#,
+    r#"{"n": 1, "n": 2}"#,
+    r#"{"n": 1, "n": {"b": 2}}"#,
+    r#"{"n": {"b": 2}, "n": 1}"#,
+    r#"{"n": {"b": 2}, "n": {}}"#,
+    r#"{"n": {}, "n": 5}"#,
+    r#"{"n": {"a": 1}, "n": {"b": 2}, "n": 3, "n": {"c": 4}"#,
+];
+
+/// A read of a parse's key gives the same whether the parse fills a column with it or builds the whole object, which
+/// `keys(o)` makes it do.
+#[test]
+fn a_key_reads_the_same_however_the_parse_keeps_it() {
+    let values = [
+        "5",
+        "\"5\"",
+        "5.0",
+        "5.7",
+        "true",
+        "\"soon\"",
+        "\"\"",
+        "null",
+        "{}",
+        "{\"x\": {}}",
+        "{\"x\": 1}",
+        "[]",
+        "[{}]",
+        "1.50",
+        "9223372036854775808",
+        "\"2024-01-02T03:04:05Z\"",
+    ];
+    let rows: Vec<String> = values.iter().map(|v| format!(r#"{{"n": {v}}}"#)).collect();
+    let rows: Vec<&str> = rows
+        .iter()
+        .map(String::as_str)
+        .chain(["{}", "[1]", "no"])
+        .chain(TWICE)
+        .collect();
+    for ty in ["i64", "f64", "str", "bool", "datetime"] {
+        for read in [
+            format!("a: {ty} = o.n;"),
+            format!("a: {ty} = o.n; b: {ty} = o.n;"),
+            format!("if (length(_raw) > 8) {{ a: {ty} = o.n; }}"),
+            format!("try {{ a: {ty} = o.n; b = 1; }} catch (e) {{ k = e.kind; }}"),
+            format!("a = o.n ?? \"none\"; for (let i of [1, 2]) {{ b: {ty} = o.n; }}"),
+        ] {
+            let ran = |code: &str| -> Vec<(Value, usize)> {
+                let rows = run(code, &rows).unwrap_or_else(|e| panic!("`{code}`: {e}"));
+                rows.into_iter()
+                    .map(|(row, notes)| (row, notes.matches("could not").count()))
+                    .collect()
+            };
+            let column = ran(&format!("let o = json(_raw); {read}"));
+            let whole = ran(&format!(
+                "let o = json(_raw); {read} let k = keys(o); if (length(k) > 9) {{ c = 1; }}"
+            ));
+            assert_eq!(column, whole, "`{read}`");
+        }
+    }
+}
+
+/// An object with no keys that a parse reads is null, whatever type its key has, and its place in an array stays.
+#[test]
+fn an_empty_object_a_parse_reads_is_null() {
+    let row = [r#"{"n": {}, "o": {"p": {}}, "l": [{}, 1]}"#];
+    for ty in ["i64", "str", "variant", "{x: i64, ...}"] {
+        let code =
+            format!("let r = json(_raw) as {{n: {ty}, ...}}; a = r.n ?? null; if (r.n == null) {{ b = 1; }} l := r.l;");
+        case(&code, &row, Rows(&[(r#"{"b": 1, "l": [null, 1]}"#, None)]));
+    }
+    case(
+        "let r = json(_raw); if (r.n == null && r.o == null) { b = 1; }",
+        &row,
+        Rows(&[(r#"{"b": 1}"#, None)]),
+    );
+}
+
+/// Two objects at one key of a record join, and a scalar there takes the other's place, whatever type the key has and
+/// whether a type names it.
+#[test]
+fn a_key_a_record_has_twice_reads_the_same_with_a_type() {
+    for ty in ["i64", "str", "variant"] {
+        let ran = |shape: &str| {
+            let rows = run(&format!("let o = json(_raw){shape}; a: {ty} = o.n;"), &TWICE).unwrap();
+            // A parse and a conversion word the same failure each their own way.
+            let count = |notes: &str| (notes.matches("contradicts").count(), notes.matches("could not").count());
+            rows.into_iter()
+                .map(|(row, notes)| (row, count(&notes)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ran(&format!(" as {{n: {ty}, ...}}")), ran(""), "{ty}");
+    }
+    let joined = [(r#"{"a": {"a": 1, "b": 2}}"#, None)];
+    case(
+        "let o = json(_raw) as {n: variant, ...}; a := o.n;",
+        &TWICE[..1],
+        Rows(&joined),
+    );
+}

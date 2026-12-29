@@ -39,6 +39,10 @@ pub trait Sink<'d> {
     fn scalar(&mut self, tag: &Tag<'_>) {
         self.leaf().scalar(tag);
     }
+    /// The `Step::Whole` value just written had nothing in it.
+    fn nothing(&mut self) {
+        self.leaf().null();
+    }
     /// The buffer a `Step::Copy` value is encoded into, its key's depth, and whether a key under it splits at its dots.
     fn copy(&mut self) -> (&mut Vec<u8>, usize, bool);
     /// The copied value is complete.
@@ -257,11 +261,11 @@ fn scan_object<'d>(
                 // A container taken whole is written straight to its leaf; a skipped one, nowhere.
                 let mut copy = Copier::new(&mut scratch.keys, false);
                 if step == Step::Whole {
-                    {
-                        let mut leaf = sink.leaf();
-                        if !copy.value(s, &mut leaf, depth + 1, At::Leaf, None).map_err(|_| ())? {
-                            leaf.null();
-                        }
+                    let kept = copy
+                        .value(s, &mut sink.leaf(), depth + 1, At::Leaf, None)
+                        .map_err(|_| ())?;
+                    if !kept {
+                        sink.nothing();
                     }
                     copy.repeats.iter().for_each(|path| sink.repeated(path));
                 } else {

@@ -227,7 +227,7 @@ impl TypedBuilder {
     }
 
     /// Write nothing at `row`: no kind, no count.
-    fn set_null(&mut self, row: usize, pool: &mut BufferPool) {
+    pub(crate) fn set_null(&mut self, row: usize, pool: &mut BufferPool) {
         self.open_row(row, pool);
         self.pad(row + 1, pool);
         self.last_kind = None;
