@@ -810,8 +810,10 @@ impl Captures {
             let decoded = own.as_ref().unwrap_or(decoded);
             let fields = decoded.source_objects(&filter.meta);
             let noted = noted_by_row(decoded);
+            // One view for the batch: each new view reads the whole of each text column again.
+            let record = decoded.record(&filter.meta);
             (filter.keeps(decoded).iter().zip(&fields).enumerate())
-                .map(|(row, (keep, source))| keep.then(|| source_row(&filter.meta, decoded, row, source, &noted[row])))
+                .map(|(row, (keep, source))| keep.then(|| source_row(&filter.meta, &record, row, source, &noted[row])))
                 .collect()
         };
         if let Some(own) = own {
@@ -1045,6 +1047,24 @@ pub(crate) mod tests {
     use crate::worker::capture::tests::{
         at_destination, column, invitation, kafka_source, kept, offer, records, refused, rows, syslog_receiver, tap,
     };
+
+    /// How long a capture may take over a full batch of large records. It takes about a second, and reading the whole
+    /// batch again for each record takes minutes.
+    const SHOWN_WITHIN: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_full_batch_of_large_records_is_shown_soon() {
+        let captures = with_room();
+        captures.admit(&[invitation("s1", 4000, 1 << 30, 600)]);
+        let large = "x".repeat(8192);
+        let raws = vec![large.as_str(); 4000];
+        let recs = records(0, &raws);
+        let started = std::time::Instant::now();
+        tap(&captures, &recs, &raws);
+        let took = started.elapsed();
+        assert_eq!(rows(&captures.reports("w1")[0].batches), 4000);
+        assert!(took < SHOWN_WITHIN, "it took {took:?}");
+    }
 
     #[test]
     fn a_filter_keeps_only_matching_records() {

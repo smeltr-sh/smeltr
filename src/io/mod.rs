@@ -506,7 +506,7 @@ pub trait Source: Send {
 
     /// Copies of the records it keeps and has not handed over, oldest first: up to `max_rows` of them. A capture
     /// of the source is shown them while it is blocked. It still hands over every one. The default is none: a source that
-    /// keeps nothing between polls.
+    /// keeps nothing between polls, or whose records a capture can read again itself.
     fn held(&mut self, _max_rows: usize) -> Vec<SourceRecord> {
         Vec::new()
     }

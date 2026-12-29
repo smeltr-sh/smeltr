@@ -75,7 +75,7 @@ pub(crate) mod tests {
         let decoded = meta.decode(records, None::<&[&str]>, Some(&writers), None, &mut pool);
         let row = source_row(
             meta,
-            &decoded,
+            &decoded.record(meta),
             0,
             &crate::io::SourceFields::new(),
             &noted_by_row(&decoded)[0],

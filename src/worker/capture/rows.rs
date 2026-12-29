@@ -1,6 +1,7 @@
 use crate::core::batch::Batch;
 use crate::core::column::DataType;
 use crate::core::id::Id;
+use crate::format::record::RecordView;
 use crate::heartbeat::{CaptureColumn, CapturedRow};
 use crate::io::{DecodedBatch, Noted};
 use crate::plan::fields::{Entry, SourceMeta};
@@ -49,17 +50,18 @@ pub(crate) fn noted_by_row(decoded: &DecodedBatch) -> Vec<Vec<&Noted>> {
     by_row
 }
 
-/// Row `row` of `decoded` as a row of `source_columns(meta)`: its fields from its record object, a value that failed
+/// Row `row` of `record` as a row of `source_columns(meta)`: its fields from its record object, a value that failed
 /// its type as the source spelled it, then its `__source` fields from `source`, the row's `__source` object. `noted`
 /// is what decoding noted against the row.
 pub(crate) fn source_row(
     meta: &SourceMeta,
-    decoded: &DecodedBatch,
+    record: &RecordView,
     row: usize,
     source: &crate::io::SourceFields,
     noted: &[&Noted],
 ) -> CapturedRow {
-    let mut values = record_values(meta.record(), &decoded.record_object(meta, row));
+    let object = serde_json::from_slice(&record.row(row)).expect("a serialized row is a JSON object");
+    let mut values = record_values(meta.record(), &object);
     let mut failed = Vec::new();
     // What decoding noted against a field of the record, with the value as read: a value that is not its field's
     // type, or why the payload could not be read, held in the record's first field.

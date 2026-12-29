@@ -555,9 +555,8 @@ pub(super) struct FillQueue {
 struct Taking {
     /// `None` once the fill queue is closed: its client closes, or its source leaves the client.
     handle: Option<QueueHandle>,
-    /// Records taken off the queue that are in no batch: those past a batch's size, the record naming an Avro schema the
-    /// reader has yet to ask for and the records behind it, and those set aside before a pause. The next fill takes them
-    /// first.
+    /// Records taken off the queue that a fill did not put in its batch: those past the batch's size, and the record
+    /// naming an Avro schema the reader has yet to ask for, and the records behind it. The next fill takes them first.
     left: VecDeque<Fetched>,
     /// The Avro schemas this fill queue's fills have seen held, so each is read without the schemas' lock.
     known: crate::io::avro::Known,
@@ -1138,38 +1137,9 @@ impl Slot {
         Ok(())
     }
 
-    /// Whether `msg` ends its partition: a time stop ends one at its first record stamped at or after it, the record
-    /// Kafka's offsets-for-times would name. A record with no timestamp does not end it.
-    fn stops_at(&self, msg: &Fetched) -> bool {
-        matches!((self.stop, msg.timestamp().to_millis()), (Some(StopPosition::Timestamp(s)), Some(t)) if t >= s)
-    }
-
     /// How many records its fill queues' fills left for the next.
     pub(super) fn left(&self) -> usize {
         self.fill_queues().iter().map(|s| s.queue.lock().left.len()).sum()
-    }
-
-    /// Copies of the records its fill queues keep for their next fills, up to `max_rows` records.
-    /// A record naming an Avro schema the reader has yet to ask for ends its fill queue's part, as it does a fill's.
-    pub(super) fn held(&self, max_rows: usize) -> Vec<crate::io::SourceRecord> {
-        let mut records = crate::io::RecordChunkBuilder::new(super::FIELDS, 0);
-        let mut headers = Vec::new();
-        for queue in self.fill_queues().iter() {
-            let mut queue = queue.queue.lock();
-            let Taking { left, known, .. } = &mut *queue;
-            for msg in left.iter().take(max_rows - records.len()) {
-                if let Some(writers) = &self.writers
-                    && known.unasked(writers, msg.payload().unwrap_or(&[])).is_some()
-                {
-                    break;
-                }
-                if msg.error().is_none() && !self.stops_at(msg) {
-                    let repaired = headers_of(msg, true, &mut headers);
-                    push_record(&mut records, msg, repaired.map(|repaired| (&*headers, repaired)));
-                }
-            }
-        }
-        records.finish()
     }
 
     /// What a fill reads of its state, or `None` while it fills nothing: blocked, keeping its membership, settling,
@@ -1242,32 +1212,6 @@ struct Batch {
     taken: u64,
 }
 
-/// Takes up to `want` more records off librdkafka behind those in `left`, without waiting, and answers what they come to
-/// as `RoutesInner::taken` counts it: 0 when there are none.
-fn take_more(handle: &QueueHandle, left: &mut VecDeque<Fetched>, want: usize) -> u64 {
-    let mut taken = [std::ptr::null_mut(); FETCH_BATCH];
-    // SAFETY: the queue is live while its fill queue's lock is held, which holding `left` takes.
-    let fetched = unsafe { consume(handle, &mut taken[..want.min(FETCH_BATCH)]) };
-    let bytes = fetched.iter().map(taken_bytes).sum();
-    left.extend(fetched);
-    bytes
-}
-
-/// Adds `msg` to `records`, under [`FIELDS`](super::FIELDS).
-fn push_record(records: &mut crate::io::RecordChunkBuilder, msg: &Fetched, headers: Option<(&[u8], bool)>) {
-    let time = msg.timestamp().to_millis().and_then(|millis| millis.checked_mul(1000));
-    records.push(
-        &[msg.payload().unwrap_or(&[])],
-        &[
-            Meta::Str(msg.topic().as_bytes()),
-            Meta::I64(i64::from(msg.partition())),
-            Meta::I64(msg.offset()),
-            time.map_or(Meta::Null, Meta::Time),
-            headers.map_or(Meta::Null, |(headers, repaired)| Meta::Variant(headers, repaired)),
-        ],
-    );
-}
-
 /// Puts what `queue` holds into `out`, what the fill left there first, and answers the last offset this fill read of
 /// each partition. Stops once `out` is full, or at a record naming an Avro schema the reader has yet to ask for.
 fn fill_from(
@@ -1284,13 +1228,20 @@ fn fill_from(
     };
     let mut read: Vec<(TopicPartition, i64)> = Vec::new();
     let mut last: Option<Arc<str>> = None;
+    let mut taken = [std::ptr::null_mut(); FETCH_BATCH];
     loop {
         if left.is_empty() {
-            let taken = take_more(handle, left, max_rows.saturating_sub(out.rows));
-            if taken == 0 {
+            let want = FETCH_BATCH.min(max_rows.saturating_sub(out.rows));
+            if want == 0 {
                 return read;
             }
-            out.taken += taken;
+            // SAFETY: the queue is live while its fill queue's lock is held.
+            let fetched = unsafe { consume(handle, &mut taken[..want]) };
+            if fetched.is_empty() {
+                return read;
+            }
+            out.taken += fetched.iter().map(taken_bytes).sum::<u64>();
+            left.extend(fetched);
         }
         while let Some(msg) = left.front() {
             // An error librdkafka returns in place of a record is transient (the client reconnects underneath), or says
@@ -1317,7 +1268,10 @@ fn fill_from(
                 left.pop_front();
                 continue;
             }
-            if slot.stops_at(msg) {
+            let timestamp = msg.timestamp().to_millis();
+            // A time stop ends a partition at its first record stamped at or after it, the record Kafka's
+            // offsets-for-times would name; a record with no timestamp does not end it.
+            if matches!((slot.stop, timestamp), (Some(StopPosition::Timestamp(s)), Some(t)) if t >= s) {
                 out.exhausted.push(key());
                 left.pop_front();
                 continue;
@@ -1334,7 +1288,17 @@ fn fill_from(
                 _ => view.name(topic),
             };
             last = Some(Arc::clone(&name));
-            push_record(&mut out.records, msg, headers.map(|repaired| (&*out.headers, repaired)));
+            let time = timestamp.and_then(|millis| millis.checked_mul(1000));
+            out.records.push(
+                &[payload],
+                &[
+                    Meta::Str(name.as_bytes()),
+                    Meta::I64(i64::from(partition)),
+                    Meta::I64(msg.offset()),
+                    time.map_or(Meta::Null, Meta::Time),
+                    headers.map_or(Meta::Null, |repaired| Meta::Variant(&out.headers, repaired)),
+                ],
+            );
             out.rows += 1;
             out.bytes += size;
             match read
@@ -1523,22 +1487,6 @@ impl Routes {
         Filled {
             records: out.records.finish(),
             serve,
-        }
-    }
-
-    /// Takes up to [`FETCH_BATCH`] fetched records off librdkafka into each of `slot`'s fill queues that keeps none, for its
-    /// next fill. Called before its partitions are paused, because librdkafka drops what it has fetched of a paused partition
-    /// and a capture of the blocked source is shown the records kept.
-    pub(super) fn set_aside(&self, slot: &Slot) {
-        for queue in slot.fill_queues().iter() {
-            let mut queue = queue.queue.lock();
-            let Taking { handle, left, .. } = &mut *queue;
-            if let Some(handle) = handle.as_ref()
-                && left.is_empty()
-            {
-                let taken = take_more(handle, left, FETCH_BATCH);
-                self.0.taken.fetch_add(taken, Ordering::Relaxed);
-            }
         }
     }
 
@@ -3186,63 +3134,6 @@ mod tests {
             Some(&(N as i64 - 1))
         );
         drop(held);
-        routes.close_queues();
-    }
-
-    /// `slot` once librdkafka has `n` records for it, blocked as its source blocks it: some set aside, then its
-    /// partitions paused.
-    fn block_with(routes: &Routes, consumer: &TestConsumer, slot: &Arc<Slot>, n: usize) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while queued(slot) < n {
-            assert!(Instant::now() < deadline, "librdkafka fetched {} of {n}", queued(slot));
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        routes.set_aside(slot);
-        let mut state = slot.lock();
-        state.blocked = true;
-        slot.sync(consumer, &state).unwrap();
-    }
-
-    /// The records a source set aside before it paused end at its stop, for a capture and for the fill that takes them
-    /// once it is released.
-    #[test]
-    fn the_records_set_aside_end_at_the_stop() {
-        let mut source = config(&["a"]);
-        source.stop = Some(StopPosition::Timestamp(3));
-        let slot = Arc::new(Slot::new(&source, 0, 1));
-        let (_mock, routes, consumer) = client_on(&["a"], 4, 1, std::slice::from_ref(&slot));
-        block_with(&routes, &consumer, &slot, 4);
-        assert_eq!(offsets(&slot.held(10)), [0, 1]);
-        assert!(
-            routes.fill(&slot, 1, 10, usize::MAX).records.is_empty(),
-            "it is blocked"
-        );
-
-        slot.lock().blocked = false;
-        slot.sync(&consumer, &slot.lock()).unwrap();
-        assert_eq!(offsets(&routes.fill(&slot, 1, 10, usize::MAX).records), [0, 1]);
-        assert!(matches!(
-            slot.lock().owned.get(&("a".to_string(), 0)),
-            Some(Partition::Placed { at_stop: true, .. })
-        ));
-        routes.close_queues();
-    }
-
-    /// A revoke while a source is blocked forgets the records set aside: they are the new owner's to read.
-    #[test]
-    fn a_revoke_forgets_the_records_set_aside() {
-        let slot = Arc::new(Slot::new(&config(&["a"]), 0, 1));
-        let (_mock, routes, consumer) = client_on(&["a"], 3, 1, std::slice::from_ref(&slot));
-        block_with(&routes, &consumer, &slot, 3);
-        assert_eq!(offsets(&slot.held(10)), [0, 1, 2]);
-
-        let mut revoked = TopicPartitionList::new();
-        revoked.add_partition("a", 0);
-        routes.revoked(&consumer, &revoked);
-        assert!(slot.held(10).is_empty());
-        assert_eq!(slot.left(), 0);
-        slot.lock().blocked = false;
-        assert!(routes.fill(&slot, 1, 10, usize::MAX).records.is_empty());
         routes.close_queues();
     }
 
