@@ -1843,14 +1843,6 @@ impl Compiler<'_> {
             local_declared(name)
         } else if name == tree::ROOT {
             "`$` is the record, which its parsers type".to_string()
-        } else if self.syms.lookup(name).is_some_and(|slot| self.syms.is_unwritten(slot)) {
-            return self.assign(
-                name,
-                &typed_null(to, Span::default()),
-                false,
-                true,
-                Here { guard: None, id },
-            );
         } else if let Some(node) = self.syms.node(name) {
             let held = node_type(&self.syms, node);
             if held == *to {
@@ -2427,17 +2419,6 @@ impl Compiler<'_> {
     /// stands. `None` means an error was recorded, and each place is bound already so a later read does not report
     /// again.
     fn resolve_writes(&mut self, target: &str, value: &Expr, id: FunctionId) -> Option<Vec<(Place, Resolved)>> {
-        // A copy shares the slot it reads, so no expression reads it.
-        fn copied<'e>(value: &'e Expr, out: &mut Vec<&'e str>) {
-            match &value.kind {
-                ExprKind::Field(name) => out.push(name),
-                ExprKind::Object(entries) => entries.iter().for_each(|(_, v)| copied(v, out)),
-                _ => {}
-            }
-        }
-        let mut names = Vec::new();
-        copied(value, &mut names);
-        names.into_iter().for_each(|n| self.syms.note_read(n));
         let writes = match binding::writes(target, value, &mut self.syms, &mut self.res) {
             Ok(writes) => writes,
             Err(message) => {
@@ -2710,7 +2691,7 @@ impl Compiler<'_> {
     fn bind_resolved(&mut self, place: &Place, r: Resolved, here: Here) {
         let Here { guard, id } = here;
         let held = self.syms.slot_of(place);
-        let shares = |s: SlotId| !self.in_loop() && !self.syms.free.contains(&s) && !self.syms.is_unwritten(s);
+        let shares = |s: SlotId| !self.in_loop() && !self.syms.free.contains(&s);
         let ir = match r {
             // A spread lays a name's own value back: nothing to write.
             Resolved::Slot(s) if held == Some(s) => return,
@@ -3750,10 +3731,8 @@ impl Compiler<'_> {
                     );
                 }
                 Stmt::Leave { to, .. } => self.leave(*to, here),
-                // An `if` or a loop that writes a name nothing binds is a construct: typed in a pass of its own, then
-                // compiled (`construct`). One that writes only bound names has nothing for that pass to find.
                 Stmt::If { .. } | Stmt::For { .. } | Stmt::While { .. } | Stmt::Try { .. } | Stmt::Body(_) => {
-                    self.construct(here.id, |c| c.construct_stmt(stmt, here));
+                    self.construct_stmt(stmt, here);
                 }
                 // A `let` puts the name's own binding from before it out of reach, whatever its value binds. The scope
                 // puts it back when the block ends.
@@ -3809,21 +3788,13 @@ impl Compiler<'_> {
         }
     }
 
-    /// Compiles a construct, an `if`, a loop, a `try` or a step with a filter, whose body `f` compiles. A trip of a loop
-    /// starts where the loop does or where the last trip ended, so a name is there what those meet as, and a name read
-    /// ahead of its first write is null: the construct is compiled again until each such name is bound before it.
-    fn construct(&mut self, id: FunctionId, f: impl Fn(&mut Self)) {
+    /// Compiles a loop with `f`. A trip starts where the loop does or where the last trip ended, so a name is there what
+    /// those meet as: the loop is compiled again until each name starts as that.
+    fn settle_loop(&mut self, id: FunctionId, f: impl Fn(&mut Self)) {
         loop {
             let saved = self.snapshot();
             f(self);
             let mut late = std::mem::take(&mut self.late);
-            let start = &saved.0.syms;
-            let early = &self.syms.unbound[start.unbound.len()..];
-            for (place, slot) in self.syms.root.places() {
-                if start.slot_of(&place).is_none() && early.iter().any(|n| tree::overlaps(n, place.name())) {
-                    late.push((place, self.syms.type_of(slot).clone(), false));
-                }
-            }
             if late.is_empty() {
                 return;
             }
@@ -3836,7 +3807,7 @@ impl Compiler<'_> {
         }
     }
 
-    /// Binds `place` ahead of a construct to what it holds there, at a type that takes `ty` too.
+    /// Binds `place` ahead of a loop to what it holds there, at a type that takes `ty` too.
     fn start_as(&mut self, place: &Place, ty: &DataType, free: bool, id: FunctionId) {
         match (place, self.syms.node(place.name())) {
             // A trip reads what the trip before it wrote, so what was null before the loop may hold a value in it.
@@ -3846,15 +3817,11 @@ impl Compiler<'_> {
             }
             (Place::Unclaimed(name), _) => self.open_object(name, true, id),
             (Place::Leaf(name), Some(Node::Object(_))) => self.flatten_object(name, id),
-            (Place::Leaf(name), node) => {
-                let (unbound, (ir, held_free)) = (node.is_none(), self.version(place));
+            (Place::Leaf(name), _) => {
+                let (ir, held_free) = self.version(place);
                 self.open_path(name, id);
                 let met = ir.ty.unify(ty).unwrap_or(DataType::Variant);
-                let null = ir.ty == DataType::Null;
                 self.bind_version(place, ir, &met, free || held_free, id);
-                if let Some(slot) = self.syms.slot_of(place).filter(|_| unbound && null) {
-                    self.syms.unwritten.insert(slot);
-                }
             }
         }
     }
@@ -3908,6 +3875,54 @@ impl Compiler<'_> {
         }
     }
 
+    /// A `for`'s loop over `array`, its slot and the type of its elements.
+    fn for_loop(&mut self, var: &str, array: (SlotId, &DataType), body: &[Stmt], here: Here) {
+        let (id, (array_slot, element_ty)) = (here.id, array);
+        let scope = self.syms.open_scope(var);
+        let element_slot = self
+            .syms
+            .alloc(var.to_string(), element_ty.clone(), Origin::Function(id));
+        let mut leaves = Vec::new();
+        bind_element(&mut self.syms, var, element_slot, &Origin::Function(id), &mut leaves);
+
+        // A fold cannot stop part-way, which an exception inside a `try` must. It keeps its accumulator's type,
+        // and does not note what it writes, which a destination's field needs.
+        if self.tries == 0
+            && let Some(accs) = independent(body, var, &self.syms)
+            && accs.iter().all(|a| {
+                (self.syms.lookup(a)).is_some_and(|slot| !holds_null(self.syms.type_of(slot)))
+                    && !self.syms.is_free(a)
+                    && tree::head(a) != tree::DESTINATION
+            })
+            && self.array_fold(&accs, (array_slot, element_slot), &leaves, body, here)
+        {
+            self.syms.close_scope(&scope);
+            return;
+        }
+
+        // Every place the body binds outside the loop variable is an accumulator. Each trip reads the
+        // element's leaves from it first.
+        self.unshare_assigned(body, Some(var), id);
+        let mut ends = Default::default();
+        let (body_instrs, (_, accumulators)) = self.loop_body(Some(var), id, |c| {
+            for (slot, ir) in &leaves {
+                c.emit(Op::Eval { ir: ir.clone() }, *slot, ir.ty.clone(), id);
+            }
+            ends = c.trip(None, body, id);
+        });
+        let (stay, around) = ends;
+        self.syms.close_scope(&scope);
+
+        let compiled = Loop {
+            array: Some((array_slot, element_slot)),
+            accumulators,
+            body: body_instrs,
+            stay,
+            budget: None,
+        };
+        self.emit_loop(compiled, around, here);
+    }
+
     /// Compile an `if` or a loop statement under `here`'s guard.
     fn construct_stmt(&mut self, stmt: &Stmt, here: Here) {
         let Here { guard, id } = here;
@@ -3921,15 +3936,11 @@ impl Compiler<'_> {
                     return;
                 };
                 self.branches(guard, cond_ir, [true, false], id, |c, _, mask| {
-                    c.while_loop(
-                        cond,
-                        body,
-                        next,
-                        Here {
-                            guard: Some(mask),
-                            ..here
-                        },
-                    )
+                    let taken = Here {
+                        guard: Some(mask),
+                        ..here
+                    };
+                    c.settle_loop(id, |c| c.while_loop(cond, body, next, taken));
                 });
             }
             Stmt::If { cond, then, else_ } => self.if_stmt(cond, [then, else_], "an `if` condition", here),
@@ -3941,50 +3952,10 @@ impl Compiler<'_> {
                     return;
                 };
 
-                let scope = self.syms.open_scope(var);
-                let element_slot = self.syms.alloc(var.clone(), element_ty, Origin::Function(id));
-                let mut leaves = Vec::new();
-                bind_element(&mut self.syms, var, element_slot, &Origin::Function(id), &mut leaves);
-
-                // A fold cannot stop part-way, which an exception inside a `try` must. It keeps its accumulator's type,
-                // and does not note what it writes, which a destination's field needs.
-                if self.tries == 0
-                    && let Some(accs) = independent(body, var, &self.syms)
-                    && accs.iter().all(|a| {
-                        (self.syms.lookup(a)).is_some_and(|slot| !holds_null(self.syms.type_of(slot)))
-                            && !self.syms.is_free(a)
-                            && tree::head(a) != tree::DESTINATION
-                    })
-                    && self.array_fold(&accs, (array_slot, element_slot), &leaves, body, here)
-                {
-                    self.syms.close_scope(&scope);
-                    return;
-                }
-
-                // Every place the body binds outside the loop variable is an accumulator. Each trip reads the
-                // element's leaves from it first.
-                self.unshare_assigned(body, Some(var), id);
-                let mut ends = Default::default();
-                let (body_instrs, (_, accumulators)) = self.loop_body(Some(var), id, |c| {
-                    for (slot, ir) in &leaves {
-                        c.emit(Op::Eval { ir: ir.clone() }, *slot, ir.ty.clone(), id);
-                    }
-                    ends = c.trip(None, body, id);
-                });
-                let (stay, around) = ends;
-                self.syms.close_scope(&scope);
-
-                let compiled = Loop {
-                    array: Some((array_slot, element_slot)),
-                    accumulators,
-                    body: body_instrs,
-                    stay,
-                    budget: None,
-                };
-                self.emit_loop(compiled, around, here);
+                self.settle_loop(id, |c| c.for_loop(var, (array_slot, &element_ty), body, here));
             }
             Stmt::Try { body, catches, finally } => self.try_catch(body, catches, finally, here),
-            _ => unreachable!("only an `if`, a `try` or a loop is a construct"),
+            _ => unreachable!("only an `if`, a `try`, a loop or a body opens a region"),
         }
     }
 
@@ -4279,13 +4250,6 @@ impl Compiler<'_> {
         self.reached &= reached;
     }
 
-    /// Warns of each name the steps of `id` read before their branch of an `if` wrote it.
-    fn note_unwritten_reads(&mut self, id: FunctionId) {
-        for name in std::mem::take(&mut self.syms.read_unwritten) {
-            self.warn(id, format!("`{name}` is read here before it is written, so it is null"));
-        }
-    }
-
     /// `if (cond) { then } else { else_ }` under `here`'s guard, `what` naming the condition where it is not a Bool. A
     /// condition with no branch still runs, for what it notes.
     fn if_stmt(&mut self, cond: &Expr, arms: [&[Stmt]; 2], what: &str, here: Here) {
@@ -4326,19 +4290,12 @@ impl Compiler<'_> {
                         self.note_constant(ir, cond, *id);
                     }
                     self.in_field(before, "condition");
-                    self.note_unwritten_reads(*id);
                     let Some(cond_ir) = cond_ir else {
                         continue;
                     };
                     let arms = [then, else_];
-                    self.construct(*id, |c| {
-                        c.branches(
-                            guard,
-                            cond_ir.clone(),
-                            [true, !else_.is_empty()],
-                            *id,
-                            |c, arm, mask| c.block(arms[arm], Some(mask)),
-                        );
+                    self.branches(guard, cond_ir, [true, !else_.is_empty()], *id, |c, arm, mask| {
+                        c.block(arms[arm], Some(mask))
                     });
                 }
                 Step::Function(f) => {
@@ -4385,25 +4342,22 @@ impl Compiler<'_> {
                             guard,
                         );
                     } else {
-                        self.construct(f.id, |c| {
-                            let skipped = (c.syms.root.clone(), None);
-                            c.function(
-                                &f.kind,
-                                Here {
-                                    guard: effective,
-                                    id: f.id,
-                                },
-                                guard,
-                            );
-                            // The rows the filter leaves out take none of the step's writes.
-                            let taken = (c.syms.root.clone(), effective);
-                            c.join(vec![skipped, taken], f.id);
-                        });
+                        let skipped = (self.syms.root.clone(), None);
+                        self.function(
+                            &f.kind,
+                            Here {
+                                guard: effective,
+                                id: f.id,
+                            },
+                            guard,
+                        );
+                        // The rows the filter leaves out take none of the step's writes.
+                        let taken = (self.syms.root.clone(), effective);
+                        self.join(vec![skipped, taken], f.id);
                     }
                     if let Some(field) = text_field(&f.kind) {
                         self.in_field(before, field);
                     }
-                    self.note_unwritten_reads(f.id);
                 }
             }
         }
@@ -4565,7 +4519,6 @@ impl Compiler<'_> {
     /// What the tree holds at `name`, for a step's declarations.
     fn held(&self, name: &str) -> lower::Held {
         match self.syms.node(name) {
-            Some(Node::Leaf(slot)) if self.syms.is_unwritten(*slot) => lower::Held::Free,
             Some(Node::Leaf(slot)) if self.syms.free.contains(slot) => lower::Held::Key,
             Some(node) => lower::Held::Bound(node_type(&self.syms, node)),
             // `$` is the record, which the tree names `""`.
@@ -5466,61 +5419,35 @@ mod tests {
         plan.warnings.into_iter().map(|w| w.message).collect()
     }
 
-    /// An `if` declares what it writes ahead of itself, so a branch that reads a name before it writes it reads null.
+    /// A read takes the version that reaches it. In a record that cannot hold the name, a read that no write reaches is
+    /// refused, wherever it is.
     #[test]
-    fn a_read_before_its_branch_writes_the_name_is_a_warning() {
-        let early = ["`x` is read here before it is written, so it is null"];
-        assert_eq!(closed_warnings(r#"if (_raw == "a") { y = x; x = 1 }"#), early);
-        // The other branch's write is not on this branch's rows.
-        assert_eq!(closed_warnings(r#"if (_raw == "a") { x = 1 } else { y = x }"#), early);
-        assert_eq!(
-            closed_warnings(r#"if (_raw == "a") { if (_raw == "b") { y = x } x = 1 }"#),
-            early
-        );
-        assert_eq!(
-            closed_warnings(r#"if (_raw == "a") { x = 1; y = x }"#),
-            Vec::<String>::new()
-        );
-        // After an inner `if` that wrote it, it holds a value on the rows that `if` took.
-        assert_eq!(
-            closed_warnings(r#"if (_raw == "a") { if (_raw == "b") { x = 1 } y = x }"#),
-            Vec::<String>::new()
-        );
-        // A write before the `if`, in the construct that holds it, is on every row the `if` takes.
-        assert_eq!(
-            closed_warnings(r#"try { x = 1; if (_raw == "a") { y = x } } catch (e) {}"#),
-            Vec::<String>::new()
-        );
-        // An object literal copies what it names.
-        assert_eq!(closed_warnings(r#"if (_raw == "a") { y = {a: x}; x = 1 }"#), early);
-        // A loop reads what its last trip wrote.
-        assert_eq!(
-            closed_warnings(r#"if (_raw == "a") { let i = 0; while (i < 2) { y = x; x = 1; i = i + 1 } }"#),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            closed_warnings(r#"if (_raw == "a") { let i = 0; while (i < 2) { x = 1; i = i + 1 } y = x }"#),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            closed_warnings(r#"if (_raw == "a") { x = 0; let i = 0; while (i < 2) { x = x + 1; i = i + 1 } }"#),
-            Vec::<String>::new()
-        );
-    }
-
-    /// A read of a whole local is no early read of a key that a later `if` adds to it, inside a function or outside
-    /// one.
-    #[test]
-    fn a_read_of_a_local_before_an_if_adds_a_key_is_no_warning() {
-        let adds = r#"let o = {}; if (_raw == "b") { o.a = 1; } y = o; if (_raw == "c") { o.c = 2; } w = o.c;"#;
+    fn a_read_that_no_write_reaches_is_refused() {
+        let error = |body: &str| {
+            let refused = compile(&code_pipeline(body), &SourceMeta::NONE).expect_err(body);
+            refused.into_iter().map(|e| e.message).collect::<Vec<_>>()
+        };
         for body in [
-            format!(r#"if (_raw == "a") {{ {adds} }}"#),
-            format!(
-                r#"function f(s: str) {{ {} return 1; }} if (_raw == "a") {{ z = f(_raw); }}"#,
-                adds.replace("y = o;", "let y = o;")
-            ),
+            "y = x; x = 1;",
+            r#"if (_raw == "a") { y = x; x = 1 }"#,
+            r#"if (_raw == "a") { x = 1 } else { y = x }"#,
+            r#"if (_raw == "a") { if (_raw == "b") { y = x } x = 1 }"#,
+            r#"if (_raw == "a") { y = {a: x}; x = 1 }"#,
+            "try { y = x; x = 1 } catch (e) {}",
+            "while (x < 3) { x = 1 }",
         ] {
-            assert_eq!(closed_warnings(&body), Vec::<String>::new(), "{body}");
+            assert_eq!(error(body), ["`x` is not a field"], "{body}");
+        }
+        for body in [
+            r#"if (_raw == "a") { x = 1; y = x }"#,
+            r#"if (_raw == "a") { if (_raw == "b") { x = 1 } y = x }"#,
+            r#"try { x = 1; if (_raw == "a") { y = x } } catch (e) {}"#,
+            // A trip reads what the trip before it wrote.
+            "let i = 0; while (i < 2) { y = x; x = 1; i = i + 1 }",
+            "for (let i of [1, 2]) { for (let j of [1, 2]) { y = x } x = 1 }",
+            "let i = 0; while (i < 2) { x = 1; i = i + 1 } y = x",
+        ] {
+            assert_eq!(closed_warnings(body), Vec::<String>::new(), "{body}");
         }
     }
 

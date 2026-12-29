@@ -92,12 +92,6 @@ pub struct SymbolTable {
     /// The slots whose type the next write need not keep: what the record arrived with, and a variant that versions of
     /// more than one type met as.
     pub(crate) free: HashSet<SlotId>,
-    /// The slots a name read ahead of its first write starts as, null.
-    pub(crate) unwritten: HashSet<SlotId>,
-    /// The names read where nothing bound them.
-    pub(crate) unbound: Vec<String>,
-    /// The names read ahead of any write on the way here, since the compiler last took them.
-    pub(crate) read_unwritten: Vec<String>,
 }
 
 /// A local's binding, opened before the local is bound and closed when its block ends. A local's name is its own
@@ -115,28 +109,6 @@ impl SymbolTable {
             Some(Node::Leaf(slot)) => *self.type_of(*slot) == DataType::Null || self.free.contains(slot),
             Some(Node::Object(o)) => o.unclaimed.is_some_and(|u| self.free.contains(&u)),
             None => false,
-        }
-    }
-
-    /// Whether no write on the way here filled `slot`, so it is null.
-    pub(crate) fn is_unwritten(&self, slot: SlotId) -> bool {
-        self.unwritten.contains(&slot)
-    }
-
-    /// Notes a read of `name`: one that nothing binds, or one that is null, because no write on the way here reached it.
-    pub(crate) fn note_read(&mut self, name: &str) {
-        // A local's key is there once it is written.
-        if self.node(name).is_none() && !self.is_local(name) {
-            self.unbound.push(name.to_string());
-        }
-        if self.unwritten.is_empty() {
-            return;
-        }
-        let read = |(at, slot): &(String, SlotId)| self.unwritten.contains(slot) && tree::overlaps(at, name);
-        if let Some((name, _)) = self.root.leaves().into_iter().find(read)
-            && !self.read_unwritten.contains(&name)
-        {
-            self.read_unwritten.push(name);
         }
     }
 
@@ -1594,7 +1566,6 @@ fn null_test(value: Ir, span: Span) -> Ir {
 /// A read of `name`. A name laid over the tree (`SymbolTable::laid`) reads its slot where that holds a value, else what
 /// the tree reads there, or its slot alone where the tree has nothing there.
 fn read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
-    syms.note_read(name);
     if let Some(&(_, slot)) = syms.laid.iter().find(|(n, _)| n == name) {
         let laid = field_ir(slot, span, syms);
         std::mem::swap(&mut syms.root, &mut syms.under);
