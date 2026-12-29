@@ -994,8 +994,7 @@ fn drive(
     };
     for batch in batches {
         let rows = delivered(record, leaves, &batch.rows);
-        let now = d
-            .send(batch.id, &rows)
+        let now = crate::fake::hand_over(d, batch.id, &rows)
             .map_err(|e| format!("batch {} not delivered: {e:?}", batch.id))?;
         refused.entry(batch.id).or_default().extend(now.iter().map(|r| r.doc));
         waiting.push(batch.id);
@@ -2264,8 +2263,7 @@ fn drive_one(
     let rows = delivered(record, leaves, rows);
     let deadline = Instant::now() + Duration::from_secs(60);
     for again in [false, true] {
-        let mut refused: Vec<usize> = dest
-            .send(batch, &rows)
+        let mut refused: Vec<usize> = crate::fake::hand_over(dest, batch, &rows)
             .map_err(|e| format!("batch {batch} not delivered: {e:?}"))?
             .iter()
             .map(|r| r.doc)

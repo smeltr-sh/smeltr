@@ -169,7 +169,8 @@ pub(crate) trait Computed: std::fmt::Debug + Send + Sync {
     fn field(&self) -> Arc<Field>;
     /// Why `columns`' row can take no value. Each row admitted is filled at most once, after it is admitted.
     fn admit(&self, columns: &Columns) -> Result<(), Refused>;
-    /// Does the work that `admit` leaves to it, which may wait on the network. Err when it could not be done yet.
+    /// Does the work that `admit` leaves to it for a batch of `rows`, which may wait on the network. Err when it could not
+    /// be done yet.
     fn prepare(&self, rows: u64) -> Result<(), IoError>;
     /// The column's values for `batch`'s rows, each admitted, `batch` under the record's own names.
     fn fill(&self, batch: &RecordBatch) -> ArrayRef;
@@ -477,7 +478,8 @@ impl Schema {
         self.computed.iter().try_for_each(|c| c.admit(columns))
     }
 
-    /// Does the work that `admit` leaves to it, which may wait on the network. Err when it could not be done yet.
+    /// Does the work that `admit` leaves to it for a batch of `rows`, which may wait on the network. Err when it could not
+    /// be done yet.
     pub(crate) fn prepare(&self, rows: u64) -> Result<(), IoError> {
         self.computed.iter().try_for_each(|c| c.prepare(rows))
     }
