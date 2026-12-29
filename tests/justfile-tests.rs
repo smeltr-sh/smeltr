@@ -45,7 +45,7 @@ fn recipes_get_every_variable_the_msvc_script_prints() {
         .expect("the script lists its variables");
     let names: Vec<&str> = names.split(", ").map(|name| name.trim_matches('\'')).collect();
     // cc-rs has Cargo watch these for `cl.exe`.
-    for watched in ["INCLUDE", "EXTERNAL_INCLUDE", "LIBPATH"] {
+    for watched in ["INCLUDE", "EXTERNAL_INCLUDE", "LIBPATH", "VCINSTALLDIR"] {
         assert!(names.contains(&watched), "the script does not print {watched}");
     }
     let printed: String = names.iter().map(|name| format!("{name}=of-{name}\r\n")).collect();

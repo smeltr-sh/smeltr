@@ -25,15 +25,16 @@ export WARN_CFLAGS := env("WARN_CFLAGS", "-Wall")
 
 # ISA-L builds on Windows with nmake, from the MSVC environment `tools/msvc-env.ps1` sets, so every recipe runs in it
 # as though from a Developer PowerShell. That environment includes VSCMD_ARG_TGT_ARCH, so a `just` that a recipe runs
-# finds it set and does not enter it again. Cargo rebuilds AWS-LC when INCLUDE, EXTERNAL_INCLUDE or LIBPATH changes, so
-# `just` gives recipes the values that a shell has after the script. Elsewhere each of the variables below keeps its
-# value, or is empty where it had none.
+# finds it set and does not enter it again. Cargo rebuilds AWS-LC when INCLUDE, EXTERNAL_INCLUDE, LIBPATH or
+# VCINSTALLDIR changes, so `just` gives recipes the values that a shell has after the script. Elsewhere each of the
+# variables below keeps its value, or is empty where it had none.
 msvc := if os_family() == "windows" { `powershell -NoProfile -ExecutionPolicy Bypass -File tools\msvc-env.ps1 print` } else { "" }
 export PATH := if msvc == "" { env("PATH") } else { replace_regex(msvc, '(?s)^PATH=([^\r\n]*).*', '$1') }
 export INCLUDE := if msvc == "" { env("INCLUDE", "") } else { replace_regex(msvc, '(?s).*\nINCLUDE=([^\r\n]*).*', '$1') }
 export EXTERNAL_INCLUDE := if msvc == "" { env("EXTERNAL_INCLUDE", "") } else { replace_regex(msvc, '(?s).*\nEXTERNAL_INCLUDE=([^\r\n]*).*', '$1') }
 export LIB := if msvc == "" { env("LIB", "") } else { replace_regex(msvc, '(?s).*\nLIB=([^\r\n]*).*', '$1') }
 export LIBPATH := if msvc == "" { env("LIBPATH", "") } else { replace_regex(msvc, '(?s).*\nLIBPATH=([^\r\n]*).*', '$1') }
+export VCINSTALLDIR := if msvc == "" { env("VCINSTALLDIR", "") } else { replace_regex(msvc, '(?s).*\nVCINSTALLDIR=([^\r\n]*).*', '$1') }
 export VSCMD_ARG_TGT_ARCH := if msvc == "" { env("VSCMD_ARG_TGT_ARCH", "") } else { replace_regex(msvc, '(?s).*\nVSCMD_ARG_TGT_ARCH=([^\r\n]*).*', '$1') }
 
 [private]
