@@ -299,7 +299,9 @@ impl Case {
     }
 }
 
-fn case(rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
+/// `one_time_partition` keeps a table from having two time partitions on one column, such as `year(ts)` and `day(ts)`,
+/// which Lakekeeper refuses.
+fn case(one_time_partition: bool, rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
     let mut pool = COLUMNS.to_vec();
     let mut columns = Vec::new();
     for _ in 0..1 + rng.below(5) {
@@ -343,6 +345,7 @@ fn case(rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
     }
     let mut partition_by = Vec::new();
     let mut names = Vec::new();
+    let mut timed = Vec::new();
     for _ in 0..rng.below(4) {
         let Some(term) = term(rng, &columns) else {
             continue;
@@ -352,6 +355,12 @@ fn case(rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
         let name = partition_name(&transform, &path);
         if names.contains(&name) {
             continue;
+        }
+        if one_time_partition && ["year", "month", "day", "hour"].contains(&transform.to_string().as_str()) {
+            if timed.contains(&path) {
+                continue;
+            }
+            timed.push(path.clone());
         }
         names.push(name);
         // An existing table keeps its own partitioning.
@@ -578,14 +587,12 @@ fn live_generated_tables_hold_every_row_once() {
         .map(String::from),
     );
     let mut coverage = Coverage::new(expected);
+    let one_time_partition = matches!(catalog.kind, Kind::Lakekeeper { .. });
     fuzz::run(SEEDS, |seed| {
         let mut rng = Rng::seeded(seed);
         // Drawn apart, so the seeds reach what they reached before tables had sort orders.
         let mut orders = Rng::seeded(!seed);
-        let mut case = case(&mut rng, &mut orders, &mut coverage);
-        if matches!(catalog.kind, Kind::Lakekeeper { .. }) {
-            keep_one_time_partition(&mut case.partition_by);
-        }
+        let case = case(one_time_partition, &mut rng, &mut orders, &mut coverage);
         let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run(&catalog, &principal, &trino, seed, &case)
         }))
@@ -852,21 +859,6 @@ fn run(catalog: &Catalog, principal: &(String, String), trino: &str, seed: u64, 
         assert_eq!(after, before, "the comments with evolve schema off");
     }
     seen
-}
-
-/// Keeps the first term of `partition_by` that partitions each column by time. Lakekeeper refuses a table that has two
-/// for one column, such as `year(ts)` and `day(ts)`.
-fn keep_one_time_partition(partition_by: &mut Vec<String>) {
-    let mut held = Vec::new();
-    partition_by.retain(|term| {
-        let (transform, path) = partition_term(term).unwrap();
-        if !["year", "month", "day", "hour"].contains(&transform.to_string().as_str()) {
-            return true;
-        }
-        let first = !held.contains(&path);
-        held.push(path);
-        first
-    });
 }
 
 /// Sets the table to keep 2 snapshots and let any older one go, as another engine would. False while the table is not
