@@ -638,7 +638,8 @@ pub(super) fn column_id(fields: &[NestedField], path: &[String]) -> Option<i32> 
 
 const RESPECIFIED: &str = "another writer changed the table's partition spec";
 const DROPPED: &str = "the table was dropped";
-const REPLACED: &str = "the table was replaced by another table with the same name; the destination is restarting";
+const REPLACED: &str =
+    "the table was replaced by another table with the same name; the destination is opening the new table";
 
 /// Adds the record's new columns to the table, and gives its `unknown` columns the record's types, so every file is
 /// written with ids that the table has. Returns what `build` makes of the table and its schema for the record. Before
