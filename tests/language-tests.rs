@@ -677,7 +677,7 @@ cases! {
     a_typed_catch_that_continues_gives_back_the_other_kinds: r#"k: str = null; for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e: NaN) { k = e.kind; continue; } }"#,
         [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some("_raw.a contradicts"))]);
     a_typed_catch_that_returns_gives_back_the_other_kinds: r#"function f(s: str): str { try { o: {a: i64, ...} = json(s); } catch (e: NaN) { return e.kind; } return "none"; } Object.assign($, json(_raw)) s: str = $.s; k = f(s);"#,
-        [r#"{"s": "{\"a\": \"x\", \"v\": NaN}"}"#], Rows(&[(r#"{"s": "{\"a\": \"x\", \"v\": NaN}", "k": "NaN"}"#, Some(r#"which could not parse as i64 in o.a"#))]);
+        [r#"{"s": "{\"a\": \"x\", \"v\": NaN}"}"#], Rows(&[(r#"{"s": "{\"a\": \"x\", \"v\": NaN}", "k": "NaN"}"#, Some(r#"which could not convert to i64 in o.a"#))]);
     a_typed_catch_that_breaks_gives_back_the_other_kinds: r#"k: str = null; for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e: NaN) { k = e.kind; break; } }"#,
         [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some("_raw.a contradicts"))]);
     a_catch_that_continues_leaves_the_next_catch_its_kinds: r#"k: str = null; m: str = null; for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e: NaN) { k = e.kind; continue; } catch (f: KeyContradiction) { m = f.kind; } }"#,
@@ -831,7 +831,7 @@ cases! {
     a_type_that_drops_keys_of_a_parse_is_refused: r#"o: {n: i64} = json(_raw);"#,
         ["{}"], Error(&["`json(_raw)` is {...}, not {n: i64}", "`o: {n: i64} = json(_raw) as {n: i64}`"]);
     a_value_that_does_not_fit_the_shape_of_a_parse_is_an_exception: r#"o = grok(_raw, ["n=%{WORD:n}"]) as {n: i64, ...};"#,
-        ["n=x"], Rows(&[("{}", Some(r#"_raw.n is "x", which could not parse as i64 in o.n"#))]);
+        ["n=x"], Rows(&[("{}", Some(r#"_raw.n is "x", which could not convert to i64 in o.n"#))]);
     a_spread_of_a_call_names_the_value_first: "Object.assign($, json(_raw)) x = {...undeclared($), b: 1};",
         [r#"{"a": 1}"#], Error(&["`let v = …; {...v}`"]);
     a_spread_takes_a_named_undeclared: "Object.assign($, json(_raw)) let r = undeclared($); x = {...r, b: 1}; $ = {x: x};",

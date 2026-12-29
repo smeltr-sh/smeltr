@@ -829,7 +829,7 @@ mod tests {
             ann(
                 0,
                 Some(SlotId::new(0)),
-                ExceptionKind::UnparsableField { to: DataType::I64 },
+                ExceptionKind::CoercionRefused { to: DataType::I64 },
             ),
             ann(1, None, ExceptionKind::GuessedEncoding { encoding: "utf-8" }),
         ];
@@ -843,13 +843,13 @@ mod tests {
         let entries = vec![ann(
             0,
             Some(SlotId::new(0)),
-            ExceptionKind::UnparsableField { to: DataType::I64 },
+            ExceptionKind::CoercionRefused { to: DataType::I64 },
         )];
         assert_eq!(
             raised(&entries)[&0],
             vec![exception(
-                "UnparsableField",
-                "a value, which could not parse as i64 in status"
+                "CoercionRefused",
+                "a value, which could not convert to i64 in status"
             )]
         );
     }

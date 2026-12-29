@@ -144,7 +144,7 @@ fn a_declared_field_that_does_not_coerce_fails_only_that_field() {
         env.errors
             .entries()
             .iter()
-            .any(|a| a.row == 0 && matches!(a.kind, ExceptionKind::UnparsableField { .. })),
+            .any(|a| a.row == 0 && matches!(a.kind, ExceptionKind::CoercionRefused { .. })),
         "{:?}",
         env.errors.entries()
     );
@@ -300,7 +300,7 @@ fn a_filtered_parser_marks_only_the_rows_its_filter_takes() {
         ]
     );
     let marks: Vec<_> = env.errors.entries().iter().map(|a| (a.row, a.kind.label())).collect();
-    assert_eq!(marks, [(3, "UnparsableField")], "{:?}", env.errors.entries());
+    assert_eq!(marks, [(3, "CoercionRefused")], "{:?}", env.errors.entries());
 }
 
 /// Two filtered steps may read one `datetime` field, each in its own format: the first declares the field, and the
@@ -332,5 +332,5 @@ fn two_filtered_parsers_read_one_datetime_in_their_own_formats() {
     let want = serde_json::json!("2024-03-15T07:30:00.000000Z");
     assert_eq!(ts, [want.clone(), want, serde_json::Value::Null]);
     let marks: Vec<_> = env.errors.entries().iter().map(|a| (a.row, a.kind.label())).collect();
-    assert_eq!(marks, [(2, "UnparsableField")], "{:?}", env.errors.entries());
+    assert_eq!(marks, [(2, "CoercionRefused")], "{:?}", env.errors.entries());
 }

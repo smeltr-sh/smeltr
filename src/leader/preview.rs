@@ -2341,7 +2341,7 @@ mod tests {
                 e["message"]
                     .as_str()
                     .unwrap()
-                    .contains(r#"time is "soon", which could not parse as i64"#)
+                    .contains(r#"time is "soon", which could not convert to i64"#)
             });
             assert_eq!(refused, parser, "{body}: {}", rows[1]["exceptions"]);
             let sample = previewed.body.as_sample.unwrap();

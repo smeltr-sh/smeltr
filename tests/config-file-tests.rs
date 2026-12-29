@@ -2044,7 +2044,7 @@ fn a_route_preview_reports_each_routes_exceptions_and_answer() {
     assert_eq!(through.answer, Answer::Drop);
     assert!(through.documents.is_empty(), "the answer dropped it");
     assert_eq!(through.exceptions.len(), 1, "got {:?}", through.exceptions);
-    assert_eq!(through.exceptions[0].0, "UnparsableField");
+    assert_eq!(through.exceptions[0].0, "CoercionRefused");
 
     let (rows, audit) = preview(r#"{"categories":{"parse":{"deliver":["kafka-audit"]}}}"#);
     let through = &rows[0].through[0];
@@ -2053,7 +2053,7 @@ fn a_route_preview_reports_each_routes_exceptions_and_answer() {
     assert_eq!(doc.destinations, vec![audit]);
     assert_eq!(
         doc.document,
-        r#"{"smeltr":{"exception":{"route":"catch-all","routeName":"orders → audit everything","pipeline":"audit everything","exceptions":[{"step":"parse","kind":"UnparsableField","message":"_raw.total is \"many\", which could not parse as i64 in total"}]}},"_raw":"{\"total\":\"many\"}"}"#,
+        r#"{"smeltr":{"exception":{"route":"catch-all","routeName":"orders → audit everything","pipeline":"audit everything","exceptions":[{"step":"parse","kind":"CoercionRefused","message":"_raw.total is \"many\", which could not convert to i64 in total"}]}},"_raw":"{\"total\":\"many\"}"}"#,
         "the record, saying where it failed"
     );
 }

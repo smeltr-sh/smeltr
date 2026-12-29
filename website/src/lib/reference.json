@@ -3433,11 +3433,6 @@
       "when": "A parser got nothing from the record: malformed JSON, an unterminated CSV quote, a Grok pattern that matched nothing."
     },
     {
-      "kind": "UnparsableField",
-      "category": "parse",
-      "when": "One declared field could not be read as its declared type while the rest of the record parsed. That field is null."
-    },
-    {
       "kind": "KeyContradiction",
       "category": "parse",
       "when": "Two keys of a record contradict after flattening, such as the same key twice. One is kept."

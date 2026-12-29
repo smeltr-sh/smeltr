@@ -1421,7 +1421,7 @@ fn an_exception_tags_its_row_with_its_message() {
     let parser = || code(0, "status: i64; code: i64; Object.assign($, json(_raw));");
     for (label, steps, raw, offset) in [
         ("Unparsable", vec![parser()], "[1,2,3]", 0),
-        ("UnparsableField", vec![parser()], r#"{"status":"x","code":7}"#, 0),
+        ("CoercionRefused", vec![parser()], r#"{"status":"x","code":7}"#, 0),
         ("Overflow", vec![code(0, "big = __source.offset + 1;")], "x", i64::MAX),
     ] {
         let src = FakeSource::new([record(raw, offset, 0)]);
@@ -1437,7 +1437,7 @@ fn an_exception_tags_its_row_with_its_message() {
         let row = body(&dlq_sent[0].value);
         assert!(exception_text(&row).is_some(), "{label}: {row}");
         assert!(exception_text(&row).unwrap().contains(label), "{label}: {row}");
-        if label == "UnparsableField" {
+        if label == "CoercionRefused" {
             assert!(
                 row.get("status").is_none() && row["code"] == 7,
                 "the bad field is null, the rest survives: {row}"
@@ -1636,7 +1636,7 @@ fn a_guarded_parser_shields_the_rows_it_masks() {
     // A declared field that did not fit is tagged with a message naming it.
     assert_eq!(
         exception_text(&rows[0]).unwrap(),
-        "UnparsableField: text.code is \"x\", which could not parse as i64 in code",
+        "CoercionRefused: text.code is \"x\", which could not convert to i64 in code",
         "{}",
         rows[0]
     );
@@ -1823,7 +1823,7 @@ fn a_row_takes_the_strongest_answer_of_its_kinds() {
     assert!(rows[0].pointer("/smeltr/exception").is_none(), "{}", rows[0]);
     assert_eq!(
         exception_text(&rows[1]).unwrap(),
-        "UnparsableField: _raw.status is \"x\", which could not parse as i64 in status",
+        "CoercionRefused: _raw.status is \"x\", which could not convert to i64 in status",
         "the default tags: {}",
         rows[1]
     );

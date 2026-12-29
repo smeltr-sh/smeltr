@@ -784,7 +784,7 @@ impl<'d> Spread<'d> {
     }
 
     /// Every staged field as its final `Column`, with its slot, marking each declared-type exception as a
-    /// `UnparsableField` on that row, and each row whose keys contradict as a `KeyContradiction`. Each object's
+    /// `CoercionRefused` on that row, and each row whose keys contradict as a `KeyContradiction`. Each object's
     /// unclaimed fields are last: one object per row of the keys laid there, null where a row has none.
     /// Each exception names what it read under `input`.
     fn collapse(mut self, ctx: &mut Ctx, input: SlotId) -> Vec<(SlotId, Column)> {
@@ -800,13 +800,13 @@ impl<'d> Spread<'d> {
         }
         for (row, n, key, value) in std::mem::take(&mut self.not_objects) {
             let field = self.objects[self.nodes[n].object.expect("an object's node")].out;
-            let kind = ExceptionKind::UnparsableField { to: self.type_at(n) };
+            let kind = ExceptionKind::CoercionRefused { to: self.type_at(n) };
             ctx.raise_at(row, field, kind).read = vec![Read::new(Some((input, key)), value)];
         }
         if let Some(root) = self.nodes[0].object {
             let field = self.objects[root].out;
             for (row, key, value, to) in std::mem::take(&mut self.misfits) {
-                let kind = ExceptionKind::UnparsableField { to };
+                let kind = ExceptionKind::CoercionRefused { to };
                 ctx.raise_at(row, field, kind).read = vec![Read::new(Some((input, key)), Some(value))];
             }
         }
@@ -820,11 +820,7 @@ impl<'d> Spread<'d> {
             let (col, failed) = stage.finish(rows, ctx.pool);
             let n = failed.len() as u32;
             for (row, value) in failed {
-                let to = pinned.clone();
-                let kind = match unclaimed {
-                    true => ExceptionKind::CoercionRefused { to },
-                    false => ExceptionKind::UnparsableField { to },
-                };
+                let kind = ExceptionKind::CoercionRefused { to: pinned.clone() };
                 ctx.raise_at(row, slot, kind).read = vec![Read::new(Some((input, name.clone())), value)];
             }
             if let (Some(tally), false) = (ctx.fields.as_deref_mut(), unclaimed) {

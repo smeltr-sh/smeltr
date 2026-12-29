@@ -47,9 +47,7 @@ pub enum ExceptionKind {
     /// The parser got nothing from this row: malformed JSON, an unterminated CSV quote, a Grok pattern that matched
     /// nothing. Its field is the *input* slot.
     Unparsable,
-    /// One declared field could not be produced as its declared type `to`; every sibling parsed fine. That field is null.
-    UnparsableField { to: DataType },
-    /// A value a declaration met could not be coerced to the declared type: the value is null.
+    /// A value could not be converted to the type `to`: the value is null.
     CoercionRefused { to: DataType },
     /// I64 arithmetic overflowed, or F64 arithmetic gave an infinity: the result is null.
     Overflow,
@@ -91,9 +89,8 @@ impl ExceptionKind {
     }
 
     /// Every kind's `label` and category, in `index` order: what an `exceptions` setting answers by.
-    pub const KINDS: [(&'static str, Category); 14] = [
+    pub const KINDS: [(&'static str, Category); 13] = [
         ("Unparsable", Category::Parse),
-        ("UnparsableField", Category::Parse),
         ("CoercionRefused", Category::Parse),
         ("Overflow", Category::Math),
         ("DivideByZero", Category::Math),
@@ -112,19 +109,18 @@ impl ExceptionKind {
     pub fn index(&self) -> usize {
         match self {
             ExceptionKind::Unparsable => 0,
-            ExceptionKind::UnparsableField { .. } => 1,
-            ExceptionKind::CoercionRefused { .. } => 2,
-            ExceptionKind::Overflow => 3,
-            ExceptionKind::DivideByZero => 4,
-            ExceptionKind::InvalidUtf8 => 5,
-            ExceptionKind::GuessedEncoding { .. } => 6,
-            ExceptionKind::LoopBudgetExceeded { .. } => 7,
-            ExceptionKind::KeyContradiction { .. } => 8,
-            ExceptionKind::IndexOutOfRange => 9,
-            ExceptionKind::NaN => 10,
-            ExceptionKind::Unmatched => 11,
-            ExceptionKind::Unprocessable => 12,
-            ExceptionKind::Refused => 13,
+            ExceptionKind::CoercionRefused { .. } => 1,
+            ExceptionKind::Overflow => 2,
+            ExceptionKind::DivideByZero => 3,
+            ExceptionKind::InvalidUtf8 => 4,
+            ExceptionKind::GuessedEncoding { .. } => 5,
+            ExceptionKind::LoopBudgetExceeded { .. } => 6,
+            ExceptionKind::KeyContradiction { .. } => 7,
+            ExceptionKind::IndexOutOfRange => 8,
+            ExceptionKind::NaN => 9,
+            ExceptionKind::Unmatched => 10,
+            ExceptionKind::Unprocessable => 11,
+            ExceptionKind::Refused => 12,
         }
     }
 
@@ -226,9 +222,6 @@ impl Exception {
             .map_or(String::new(), |n| format!(" in {n}"));
         match &self.kind {
             ExceptionKind::Unparsable => format!("{first}, which {} could not parse{slot}", self.call),
-            ExceptionKind::UnparsableField { to } => {
-                format!("{first}, which could not parse as {}{slot}", to.spell())
-            }
             ExceptionKind::CoercionRefused { to } => {
                 format!("{first}, which could not convert to {}{slot}", to.spell())
             }
@@ -399,7 +392,7 @@ mod tests {
     #[test]
     fn a_try_catches_every_kind_but_encoding_and_delivery() {
         for (kind, caught) in [
-            (ExceptionKind::UnparsableField { to: DataType::I64 }, true),
+            (ExceptionKind::CoercionRefused { to: DataType::I64 }, true),
             (ExceptionKind::NaN, true),
             (ExceptionKind::IndexOutOfRange, true),
             (ExceptionKind::InvalidUtf8, false),
@@ -451,10 +444,10 @@ mod tests {
         assert_eq!(refused, "\"many\", which could not convert to i64 in out");
         // A bracketed key joins its slot with no dot; a read with neither name nor value is `a value`.
         let bracketed = Read::new(Some((SlotId::new(1), "[\"a.b\"]".into())), Some("\"x\"".into()));
-        let parse = ExceptionKind::UnparsableField { to: DataType::I64 };
+        let parse = ExceptionKind::CoercionRefused { to: DataType::I64 };
         assert_eq!(
             message(parse, "", vec![bracketed]),
-            "a[\"a.b\"] is \"x\", which could not parse as i64 in out"
+            "a[\"a.b\"] is \"x\", which could not convert to i64 in out"
         );
         let unnamed = Read::new(Some((SlotId::new(7), String::new())), None);
         assert_eq!(
@@ -527,7 +520,7 @@ mod tests {
         assert_ne!(refused(DataType::I64), refused(DataType::F64));
         let parsed = |v: &str| {
             message(
-                ExceptionKind::UnparsableField { to: DataType::I64 },
+                ExceptionKind::CoercionRefused { to: DataType::I64 },
                 "",
                 vec![field(1, v)],
             )

@@ -652,7 +652,7 @@ pub struct LookupOutput {
     pub field: String,
     pub default: Option<String>,
     /// The field's type: a scalar, `Str` unless declared. A row table's cells and the default are checked against
-    /// it before a worker runs; an MMDB value that does not fit is null on its row with a `UnparsableField`.
+    /// it before a worker runs; an MMDB value that does not fit is null on its row with a `CoercionRefused`.
     pub ty: DataType,
     /// `Some` only for a declared `datetime`: how the convert pass after the lookup reads the text the match wrote.
     pub time_source: Option<TimeSource>,

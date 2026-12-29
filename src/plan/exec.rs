@@ -361,7 +361,7 @@ fn run_try(step: &TryStep, out: SlotId, batch: &Batch, ctx: &mut Ctx) -> Column 
 }
 
 /// Turn each output a lookup wrote as text into its declared type. Text that does not fit is null on its row and the
-/// row is marked `UnparsableField`, as a declared parser field's is. A row table never reaches that branch: the
+/// row is marked `CoercionRefused`, as a declared parser field's is. A row table never reaches that branch: the
 /// compiler checked its cells. Under `Multiplicity::All` the slot is an array of text and each element is converted,
 /// on the same offsets.
 fn convert_outputs(outputs: &[Output], batch: &mut Batch, ctx: &mut Ctx) {
@@ -381,7 +381,7 @@ fn convert_outputs(outputs: &[Output], batch: &mut Batch, ctx: &mut Ctx) {
                         row += 1;
                     }
                     if list.child.is_valid(i) && !child.is_valid(i) {
-                        let kind = ExceptionKind::UnparsableField { to: out.ty.clone() };
+                        let kind = ExceptionKind::CoercionRefused { to: out.ty.clone() };
                         ctx.raise_at(row, out.slot, kind).read = vec![Read::of(None, list.child, i)];
                     }
                 }
@@ -397,7 +397,7 @@ fn convert_outputs(outputs: &[Output], batch: &mut Batch, ctx: &mut Ctx) {
                 let converted = convert_text(ctx, col, &out.ty, out.time_source.as_ref());
                 for row in 0..col.len() {
                     if col.is_valid(row) && !converted.is_valid(row) {
-                        let kind = ExceptionKind::UnparsableField { to: out.ty.clone() };
+                        let kind = ExceptionKind::CoercionRefused { to: out.ty.clone() };
                         ctx.raise_at(row, out.slot, kind).read = vec![Read::of(Some(out.slot), col, row)];
                     }
                 }

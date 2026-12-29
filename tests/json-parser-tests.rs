@@ -975,7 +975,7 @@ fn an_empty_string_under_a_typed_field_is_null_and_clean() {
 }
 
 /// Text that names no instant fails only its own row, under auto and under a format alike, with the
-/// `UnparsableField` an ordinary declared `I64` field gets. A format also fails the row auto would have read: the
+/// `CoercionRefused` an ordinary declared `I64` field gets. A format also fails the row auto would have read: the
 /// space form is a shape auto knows and the `T` format does not.
 #[test]
 fn a_value_that_is_not_a_time_fails_only_its_own_row() {
@@ -1016,7 +1016,7 @@ fn an_absent_datetime_field_is_null_without_a_parse_failure() {
         !env.errors
             .entries()
             .iter()
-            .any(|a| matches!(a.kind, ExceptionKind::UnparsableField { .. })),
+            .any(|a| matches!(a.kind, ExceptionKind::CoercionRefused { .. })),
         "{:?}",
         env.errors.entries()
     );

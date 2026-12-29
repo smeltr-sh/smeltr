@@ -3896,7 +3896,7 @@ test('A8: while authoring, a row that fails to parse is shown failing, with why'
   );
 
   // The grid carries each exception in the row itself, and an opened row unfolds it.
-  await expect(grid.getByRole('cell', { name: /"kind":"UnparsableField"/ })).toBeVisible();
+  await expect(grid.getByRole('cell', { name: /"kind":"CoercionRefused"/ })).toBeVisible();
   await expect(grid.getByRole('cell', { name: /"kind":"Unparsable"/ })).toBeVisible();
   // Under the row's head, after the step that raised it, and as the unfolded exception's message.
   const why = (message: string) => async () => {
@@ -3905,7 +3905,7 @@ test('A8: while authoring, a row that fails to parse is shown failing, with why'
       /^\s*Step \d+ · Parser · .*: /,
     );
   };
-  await why('_raw.id is "two", which could not parse as i64 in id')();
+  await why('_raw.id is "two", which could not convert to i64 in id')();
   await admin.getByRole('button', { name: 'row 2', exact: true }).click();
   await why('_raw is "not json", which json could not parse')();
 });

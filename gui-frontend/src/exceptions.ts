@@ -12,7 +12,6 @@ export type Category = (typeof CATEGORIES)[number];
 
 export const KINDS: readonly (readonly [string, Category])[] = [
   ['Unparsable', 'parse'],
-  ['UnparsableField', 'parse'],
   ['CoercionRefused', 'parse'],
   ['Overflow', 'math'],
   ['DivideByZero', 'math'],
@@ -31,8 +30,6 @@ export const KINDS: readonly (readonly [string, Category])[] = [
 export const KIND_HELP: Record<string, string> = {
   Unparsable:
     'The parser got nothing from the row: malformed JSON, an unterminated CSV quote, a Grok pattern that matched nothing.',
-  UnparsableField:
-    'A declared field could not be read as its declared type, and is null. A field declared n: i64 receiving "abc".',
   CoercionRefused: 'A value could not be converted to the type a declaration gave it, and is null.',
   Overflow: 'Integer arithmetic ran past the range of i64. The result is null.',
   DivideByZero: 'A division by zero. The result is null, not Infinity.',

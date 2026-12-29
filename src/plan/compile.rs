@@ -501,8 +501,8 @@ struct Compiler<'p> {
     /// What `type_at` asks: the type of an expression where a step begins.
     probe: Option<std::rc::Rc<Probe>>,
     /// The versions a block wrote that have the value from before the block on every row the block does not run on. Each
-    /// maps to the block's mask and the version from before the block.
-    kept: HashMap<SlotId, (SlotId, SlotId)>,
+    /// maps to the block's mask and the version from before the block, `None` where that was null.
+    kept: HashMap<SlotId, (SlotId, Option<SlotId>)>,
     /// What the Parser step being compiled gives its parse. Empty where code calls one.
     parser: ParserStep<'p>,
     /// Each name a write of a `ColumnList` lists, with the step that writes it.
@@ -1612,8 +1612,13 @@ impl Compiler<'_> {
             let Some(((theirs, ty, free), ours)) = self.versions_at(&place, &mut tree) else {
                 continue;
             };
-            if let (IrKind::Field(theirs), IrKind::Field(ours), false) = (&theirs.kind, &ours.kind, free)
-                && self.keeps(*theirs, *ours, rows)
+            let before = match ours.kind {
+                IrKind::Field(slot) => Some(Some(slot)),
+                IrKind::Literal(Value::Null) => Some(None),
+                _ => None,
+            };
+            if let (IrKind::Field(theirs), Some(before), false) = (&theirs.kind, before, free)
+                && self.keeps(*theirs, before, rows)
             {
                 self.syms.put_place(&place, *theirs);
                 continue;
@@ -1633,8 +1638,8 @@ impl Compiler<'_> {
     /// Whether `version`, which a block wrote, already has the value of `before` on every row the block does not run on.
     /// Then nothing is written where the paths meet. `rows` is the block's mask, which was made before anything the
     /// block wrote.
-    fn keeps(&self, version: SlotId, before: SlotId, rows: SlotId) -> bool {
-        let made = std::iter::successors(Some(version), |s| self.kept.get(s).map(|&(_, before)| before));
+    fn keeps(&self, version: SlotId, before: Option<SlotId>, rows: SlotId) -> bool {
+        let made = std::iter::successors(Some(version), |s| self.kept.get(s).and_then(|&(_, before)| before));
         (made.take_while(|&s| s > rows)).any(|s| self.kept.get(&s).is_some_and(|&(_, replaced)| replaced == before))
     }
 
@@ -2620,17 +2625,20 @@ impl Compiler<'_> {
         let null = self.is_null_ir(&ir);
         // The version from before the block, which this write keeps on every row the block does not run on. A second
         // write in the block keeps the same one.
-        let before = (held.filter(|&s| matches!(place, Place::Leaf(_)) && *self.syms.type_of(s) == ir.ty)).map(|s| {
-            self.kept
-                .get(&s)
-                .filter(|(rows, _)| Some(*rows) == guard)
-                .map_or(s, |&(_, before)| before)
+        let version = matches!(place, Place::Leaf(_)).then(|| self.version(place).0);
+        let before = version.and_then(|version| match version.kind {
+            IrKind::Literal(Value::Null) => Some(None),
+            IrKind::Field(s) if version.ty == ir.ty => Some(match self.kept.get(&s) {
+                Some(&(rows, before)) if Some(rows) == guard => before,
+                _ => Some(s),
+            }),
+            _ => None,
         });
         // What runs, runs only on the rows of its path, so no other row takes an exception from it.
         let ir = match guard {
             Some(rows) if before.is_some() || !matches!(ir.kind, IrKind::Literal(_) | IrKind::Field(_)) => {
                 let rows = Ir::new(DataType::Bool, ir.span, IrKind::Field(rows));
-                let other = match before {
+                let other = match before.flatten() {
                     Some(s) => Ir::new(ir.ty.clone(), ir.span, IrKind::Field(s)),
                     None => Ir::new(DataType::Null, ir.span, IrKind::Literal(Value::Null)),
                 };

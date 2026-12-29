@@ -253,7 +253,7 @@ impl SourceMeta {
             return;
         }
         for (field, value) in failed {
-            let kind = ExceptionKind::UnparsableField {
+            let kind = ExceptionKind::CoercionRefused {
                 to: self.record[field].1.clone(),
             };
             noted.push((row, record_slot(field), kind, Some(value.clone())));

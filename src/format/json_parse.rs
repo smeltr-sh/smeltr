@@ -2,7 +2,7 @@
 //! `spread`.
 //!
 //! A key is one key unless the call splits keys at their dots. A declared name receives its value whole, an object or
-//! an array as one value, so a mismatch against a declared scalar is a `UnparsableField`. A declared `Struct` is its
+//! an array as one value, so a mismatch against a declared scalar is a `CoercionRefused`. A declared `Struct` is its
 //! fields, each a declared name, and an object (`ParseObject`) that takes the keys under it no field takes. A key
 //! nothing claims is laid into the unclaimed fields of the deepest object at its name, its value copied whole.
 

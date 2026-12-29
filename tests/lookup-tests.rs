@@ -561,7 +561,7 @@ fn an_mmdb_value_that_does_not_fit_is_null_with_a_field_parse_failure() {
         .errors
         .entries()
         .iter()
-        .filter(|a| matches!(a.kind, ExceptionKind::UnparsableField { .. }))
+        .filter(|a| matches!(a.kind, ExceptionKind::CoercionRefused { .. }))
         .collect();
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert_eq!(failures[0].row, 0);
@@ -648,7 +648,7 @@ fn a_filtered_mmdb_lookup_marks_only_the_row_its_filter_takes() {
         .errors
         .entries()
         .iter()
-        .filter(|a| matches!(a.kind, ExceptionKind::UnparsableField { .. }))
+        .filter(|a| matches!(a.kind, ExceptionKind::CoercionRefused { .. }))
         .map(|a| a.row)
         .collect();
     assert_eq!(marked, [0]);

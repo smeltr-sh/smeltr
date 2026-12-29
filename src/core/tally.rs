@@ -65,7 +65,7 @@ pub struct FieldSeen {
     /// Rows the parser read, which is `present`'s denominator.
     pub rows: u32,
     pub counts: TagCounts,
-    /// Rows whose value would not coerce to the declared type, each of which is also a `UnparsableField`
+    /// Rows whose value would not coerce to the declared type, each of which is also a `CoercionRefused`
     /// exception. Zero unless `declared`.
     pub failed: u32,
 }

@@ -564,7 +564,7 @@ mod tests {
                 "route": "all",
                 "routeName": "orders → next (1)",
                 "pipeline": "next",
-                "exceptions": [{"kind": "UnparsableField", "message": "id is \"forty\", which could not parse as i64"}],
+                "exceptions": [{"kind": "CoercionRefused", "message": "id is \"forty\", which could not convert to i64"}],
             }}}),
             "a value not its type is null and names the field"
         );
