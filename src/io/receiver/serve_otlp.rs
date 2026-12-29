@@ -426,13 +426,13 @@ pub(super) async fn read_grpc(
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
     use super::super::tests::http_config;
     use super::*;
     use crate::port::free_loopback;
 
     /// A receiver that cannot open leaves the OTLP port it shares to the others, and its own exporters retry.
-    #[cfg(target_os = "linux")]
     #[test]
     fn an_otlp_receiver_that_cannot_open_leaves_its_port_to_the_others() {
         let address = free_loopback();
