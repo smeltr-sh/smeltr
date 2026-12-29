@@ -1645,7 +1645,7 @@ export class DemoLeader {
       stoppedAt: null,
     };
     this.save();
-    return ok({ session, maxMatches, maxBytes: 8 * 1024 * 1024, deadlineSecs });
+    return ok({ session, maxMatches, maxBytes: 64 * 1024 * 1024, deadlineSecs });
   }
 
   /** What `capture` holds now: the kept rows that have arrived, as their batches had them. */

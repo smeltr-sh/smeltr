@@ -1345,7 +1345,7 @@ impl Transform {
                         record_of: Some(RecordOf::Route(route as u32)),
                         columns: row.columns.clone(),
                         riders: Vec::new(),
-                        record: Some(arrived.batch_place(origin)),
+                        record: Some(arrived.first + arrived.payload_of(origin)),
                         source: blocks_at[slot].then(|| arrived.source_row(origin)),
                     },
                 );
@@ -1604,7 +1604,7 @@ impl Transform {
                             .collect(),
                         record_of: Some(of),
                         columns: chunk.clone().map(|chunk| Columns { chunk, row: i as u32 }),
-                        record: Some(arrived.batch_place(row)),
+                        record: Some(arrived.first + arrived.payload_of(row)),
                         source: blocks.then(|| arrived.source_row(row)),
                         ..OwnedRecord::default()
                     },

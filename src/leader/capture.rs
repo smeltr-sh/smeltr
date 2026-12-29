@@ -2046,6 +2046,17 @@ mod tests {
         assert_eq!(invitation.deadline_secs, MAX_DEADLINE_SECS);
     }
 
+    /// A capture that names no byte limit gets the most one may hold, so that a large record fits in it.
+    #[test]
+    fn a_capture_with_no_byte_limit_gets_the_most() {
+        let request = CaptureRequest {
+            max_bytes: None,
+            ..request(None)
+        };
+        let invitation = open_by(&Captures::default(), "s1", "s1", request, &["w1"], &[]);
+        assert_eq!(invitation.max_bytes, MAX_BYTES_CEILING);
+    }
+
     /// The latest is where a capture reads from with no start, so asking for it is asking for no start: the capture
     /// taps a deployment that reads the source rather than reading it again.
     #[test]

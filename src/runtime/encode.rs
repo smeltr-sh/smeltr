@@ -162,11 +162,6 @@ impl Arrived<'_> {
         self.decoded.map_or(row, |decoded| decoded.payload[row] as usize)
     }
 
-    /// Where in the batch the source record of row `row` is.
-    pub(crate) fn batch_place(&self, row: usize) -> usize {
-        self.first + self.payload_of(row)
-    }
-
     /// The source record of row `row`, shown if the row is refused.
     pub(crate) fn source_row(&self, row: usize) -> SourceRow {
         let (payload, nth) = self.decoded.map_or((row, 0), |decoded| decoded.place(row));
