@@ -1086,6 +1086,13 @@ pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileE
     coerce_ir(ir, ty, span)
 }
 
+/// `ir` as a name of type `to` takes it, or none where only `as` or `:=` would do: a variant converts, and any other
+/// type must fit. A variant's datetimes are read as `time` says.
+pub(crate) fn assign_ir(ir: Ir, to: &DataType, unnamed: Unnamed, time: Option<&TimeSource>, span: Span) -> Option<Ir> {
+    let takes = ir.ty == DataType::Variant || fits_with(&ir.ty, to, unnamed);
+    takes.then(|| coerce_read(ir, to, time, span).ok()).flatten()
+}
+
 /// `ir` where it already has `to`, the type declared at `site`: `null` takes the type at any depth, an `i64` widens to
 /// `f64`, a variant holds any value, and an object fits an object type that names each
 /// of its fields and takes each field's type, a field it lacks being null, where the type is open or the object
@@ -1100,15 +1107,13 @@ fn check_ir(
     span: Span,
     syms: &SymbolTable,
 ) -> Result<Ir, CompileError> {
-    let from = match &ir.ty {
-        from if fits(from, to) => return coerce_ir(ir, to, span),
-        DataType::Variant if matches!(site, Site::Declaration(_)) => return coerce_read(ir, to, time, span),
-        DataType::Variant => match refuse_variant(&ir, e, syms) {
-            Err(err) => return Err(CompileError::new(None, format!("{site}: {}", err.message))),
-            Ok(()) => unreachable!("a variant is refused"),
-        },
-        from => from,
-    };
+    if *to != DataType::Variant && !matches!(site, Site::Declaration(_)) {
+        refuse_variant(&ir, e, syms).map_err(|err| CompileError::new(None, format!("{site}: {}", err.message)))?;
+    }
+    let from = &ir.ty.clone();
+    if let Some(ir) = assign_ir(ir, to, Unnamed::Refused, time, span) {
+        return Ok(ir);
+    }
     let named = named_expr(e).filter(|n| !crate::expr::inline::is_temporary(n));
     let (from_s, to_s) = (from.spell(), to.spell());
     let message = match (site, named) {

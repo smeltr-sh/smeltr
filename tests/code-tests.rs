@@ -4888,10 +4888,10 @@ fn a_guarded_fold_never_computes_a_masked_rows_elements() {
     assert_eq!(cols(&run(&plan, &docs), &["r"]), rows![[9007199254740993_i64], [5]]);
 }
 
-/// A fold that assigns a variant to its accumulator keeps the accumulator's type: `as` converts the variant on each
-/// row, and a plain write of it is a compile error naming `as`.
+/// A fold that assigns a variant to its accumulator keeps the accumulator's type: the variant converts on each
+/// row, with `as` or without.
 #[test]
-fn a_folds_variant_write_needs_as() {
+fn a_folds_variant_write_converts() {
     let plan = ok(vec![
         code(0, &json("xs: array<i64>; pairs: array<{key: str, value: str}>;")),
         build(1, "m"),
@@ -4910,7 +4910,7 @@ fn a_folds_variant_write_needs_as() {
         ),
     ]);
     assert_eq!(cols(&run(&plan, &[r#"{"xs":[1],"host":"h"}"#]), &["r"]), rows![["h!"]]);
-    let e = err(vec![
+    let plan = ok(vec![
         code(0, &json("xs: array<i64>; pairs: array<{key: str, value: str}>;")),
         build(1, "m"),
         code(
@@ -4918,7 +4918,7 @@ fn a_folds_variant_write_needs_as() {
             r#"let total = 0.0; for (let x of xs) { total = m.host; } r = total + 1;"#,
         ),
     ]);
-    assert!(e.contains("`m.host as f64`"), "{e}");
+    assert_eq!(cols(&run(&plan, &[&doc]), &["r"]), rows![[2.5]]);
 }
 
 /// An `i64` fold that overflows is null on that row, marked `Overflow`, and `i64` on the rows beside it, whether

@@ -30,8 +30,8 @@ use crate::plan::lower;
 use crate::plan::optimize;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
-    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, Unnamed, bind_element, binop_result, blend, coerce_ir,
-    coercible, describe_expr, field_ir, fits_with, holds_null, is_builtin, is_condition, lay_key, member_ir,
+    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, Unnamed, assign_ir, bind_element, binop_result, blend,
+    coerce_ir, coercible, describe_expr, field_ir, holds_null, is_builtin, is_condition, lay_key, member_ir,
     object_key, path_under, refuse_variant, resolve, source_ir, split_struct, undeclared_use, variant_use, widen_to,
 };
 use crate::plan::tree::{self, Node, Object, Place};
@@ -1306,11 +1306,6 @@ fn type_kept(target: &str, value: &Expr, from: &DataType, to: &DataType) -> Stri
         return format!("`{shown}` is {f}, not {t}; to convert the value, write `{target}[{index}] = {shown} as {t}`");
     }
     let shown = describe_expr(value);
-    // A variant has no type of its own to change the name to: `as` is its one fix.
-    if *from == DataType::Variant {
-        let to = to.spell();
-        return format!("`{shown}` is variant, but `{target}` is {to}; to convert the value, write `{shown} as {to}`");
-    }
     let converts = match &value.kind {
         ExprKind::Object(_) | ExprKind::Coerce { .. } => String::new(),
         _ if coercible(from, to) => format!("to convert the value, write `{shown} as {}`; ", to.spell()),
@@ -1326,18 +1321,25 @@ fn field_type_kept(target: &str, value: &Expr, field: &str, made: String, held: 
     format!("`{field}` is {held}, and this makes it {made}; to change its type, write `{target} := {shown}`")
 }
 
-/// `ir`, written by `value` to `target`, kept at `to`, the type the name keeps (Language): `null` takes
-/// the type at any depth, an `i64` widens to `f64`, and nothing else converts, a variant included. `Err` is the
-/// message.
+/// `ir`, written by `value` to `target`, at `to`, the type the name keeps (Language). A variant keeps the keys that
+/// `to` does not name: only `as` drops keys. `Err` is the message.
 fn keep_ir(target: &str, value: &Expr, ir: Ir, to: &DataType) -> Result<Ir, String> {
     let from = ir.ty.clone();
-    if from == *to {
-        return Ok(ir);
+    let opened = (from == DataType::Variant).then(|| opened(to));
+    let kept = opened.as_ref().unwrap_or(to);
+    assign_ir(ir, kept, Unnamed::JoinsUnclaimed, None, value.span).ok_or_else(|| type_kept(target, value, &from, to))
+}
+
+/// `ty`, open at every depth where it is an object.
+fn opened(ty: &DataType) -> DataType {
+    match ty {
+        DataType::Struct(fields, _) => DataType::Struct(
+            fields.iter().map(|(name, ty)| (name.clone(), opened(ty))).collect(),
+            true,
+        ),
+        DataType::Array(element) => DataType::Array(Box::new(opened(element))),
+        _ => ty.clone(),
     }
-    if !fits_with(&from, to, Unnamed::JoinsUnclaimed) {
-        return Err(type_kept(target, value, &from, to));
-    }
-    coerce_ir(ir, to, value.span).map_err(|_| type_kept(target, value, &from, to))
 }
 
 /// The places `laid`, an object `lay_key` built, writes under `name`, each with what fills it.

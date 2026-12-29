@@ -423,10 +423,23 @@ cases! {
     // -- a declaration types the name; `as` converts the value
     o3_an_object_replaces_an_object: r#"o = {a: 1}; o = {b: "x"};"#,
         ["{}"], Rows(&[(r#"{"o": {"b": "x"}}"#, None)]);
-    o4_a_variant_needs_as: "Object.assign($, json(_raw)) o = {a: 1}; o = $.user;",
-        [r#"{"user": 7}"#], Error(&["`o`", "`user as {a: i64}`"]);
-    l1_a_plain_write_of_a_variant_needs_as: "x: i64 = 0; Object.assign($, json(_raw)) x = $.v;",
-        [r#"{"v": "5"}"#], Error(&["`x`", "`v as i64`"]);
+    o4_a_plain_write_of_a_variant_keeps_the_other_keys: "Object.assign($, json(_raw)) o = {a: 1, p: {n: 2}}; o = $.user;",
+        [r#"{"user": {"a": "3", "b": 4, "p": {"n": "5", "m": 6}}}"#, r#"{"user": 7}"#],
+        Rows(&[(r#"{"user": {"a": "3", "b": 4, "p": {"n": "5", "m": 6}}, "o": {"a": 3, "b": 4, "p": {"n": 5, "m": 6}}}"#, None),
+            (r#"{"user": 7}"#, Some("7, which could not convert to {a: i64, p: {n: i64, ...}, ...} in o"))]);
+    o4a_a_plain_write_of_a_variant_keeps_the_other_keys_in_an_array: "Object.assign($, json(_raw)) a = [{n: 1}]; if ($.v != null) { a = $.v; }",
+        [r#"{"v": [{"n": "2", "m": 3}]}"#, "{}"], Rows(&[(r#"{"v": [{"n": "2", "m": 3}], "a": [{"n": 2, "m": 3}]}"#, None), (r#"{"a": [{"n": 1}]}"#, None)]);
+    o4b_a_closed_declaration_drops_the_other_keys: "Object.assign($, json(_raw)) o: {a: i64} = $.user;",
+        [r#"{"user": {"a": "3", "b": 4}}"#], Rows(&[(r#"{"user": {"a": "3", "b": 4}, "o": {"a": 3}}"#, None)]);
+    l1_a_plain_write_of_a_variant_converts: "Object.assign($, json(_raw)) x: i64 = 0; x = $.v;",
+        [r#"{"v": "5"}"#, r#"{"v": 2.5}"#],
+        Rows(&[(r#"{"v": "5", "x": 5}"#, None), (r#"{"v": 2.5}"#, Some("2.5, which could not convert to i64 in x"))]);
+    l1b_a_plain_write_of_a_variant_converts_in_an_if: r#"Object.assign($, json(_raw)) x: i64 = 0; if ($.v != null) { x = $.v; }"#,
+        [r#"{"v": "5"}"#, r#"{"w": 1}"#], Rows(&[(r#"{"v": "5", "x": 5}"#, None), (r#"{"w": 1, "x": 0}"#, None)]);
+    l1c_a_plain_write_of_a_variant_converts_in_a_loop: "Object.assign($, json(_raw)) x: i64 = 0; for (let i of [1]) { x = $.v; }",
+        [r#"{"v": "5"}"#], Rows(&[(r#"{"v": "5", "x": 5}"#, None)]);
+    l1d_a_plain_write_of_a_variant_converts_at_a_field: "Object.assign($, json(_raw)) o = {a: 1}; o.a = $.v; u = {a: 1}; u = {a: $.v};",
+        [r#"{"v": "5"}"#], Rows(&[(r#"{"v": "5", "o": {"a": 5}, "u": {"a": 5}}"#, None)]);
     o5_an_open_object_replaces_a_closed_one: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o := fromEntries(pairs);"#,
         ["{}"], Rows(&[(r#"{"o": {"a": "5", "z": "y"}}"#, None)]);
     o6_as_converts_the_value: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o = fromEntries(pairs) as {a: i64};"#,
@@ -1265,8 +1278,8 @@ cases! {
         [r#"{"by": "aGk=", "n": 1, "xs": [{"n": 2}, {"by": "aGkh", "k": 3}]}"#],
         Rows(&[(r#"{"n": 3, "k": 3, "l": 3}"#, None)]);
     a_record_write_that_changes_a_fields_type_in_a_loop_is_refused:
-        "n: i64; Object.assign($, json(_raw)); for (let x of [1, 2]) { $ = {n: $.v}; }",
-        [r#"{"n": 1, "v": "a"}"#], Error(&["`n` is i64", "`$ := {n: v}`"]);
+        r#"n: i64; Object.assign($, json(_raw)); for (let x of [1, 2]) { $ = {n: "a"}; }"#,
+        [r#"{"n": 1}"#], Error(&["`n` is i64", r#"`$ := {n: "a"}`"#]);
     a_literals_value_that_may_be_null_keeps_the_field_where_it_is:
         "n: i64; q: i64; Object.assign($, json(_raw)); Object.assign($, {n: q}); m = n + 1;",
         [r#"{"n": 1, "q": 5}"#, r#"{"n": 1}"#],
