@@ -574,7 +574,7 @@ website: need-node
 # Every one names its file. `compose.yaml` is a deployment, and `down -v`
 # aimed at that would take an operator's volumes with it.
 
-# Start Kafka, Elasticsearch, Splunk, the S3, GCS, Azure and Event Hubs emulators, Polaris, SFTP and PostgreSQL for the live tests.
+# Start Kafka, Elasticsearch, Splunk, the S3, GCS, Azure and Event Hubs emulators, Polaris, Lakekeeper, SFTP and PostgreSQL for the live tests.
 [private]
 live-up: need-docker
     # What the universal forwarder reads, made before compose mounts it.
@@ -619,6 +619,7 @@ check-live: check-all live-tests
 [env("S3_TEST_ENDPOINT", "http://localhost:4566")]
 [env("SEAWEEDFS_TEST_ENDPOINT", "http://localhost:8333")]
 [env("POLARIS_TEST_URL", "http://localhost:8181")]
+[env("LAKEKEEPER_TEST_URL", "http://localhost:8183")]
 [env("TRINO_TEST_URL", "http://localhost:8095")]
 [env("SCHEMA_REGISTRY_TEST_URL", "http://localhost:8082/apis/ccompat/v7")]
 [env("GCS_TEST_ENDPOINT", "http://localhost:4443")]
@@ -645,7 +646,7 @@ check-live: check-all live-tests
 [env("TELEMETRYGEN_TEST_IMAGE", "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.135.0")]
 [env("SYSLOG_SENDER_TEST_IMAGE", "debian:bookworm-slim")]
 [env("SOCKET_SENDER_TEST_IMAGE", "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7")]
-[env("S2S_FORWARDER_TEST_IMAGE", "splunk/universalforwarder:10.6.0.5@sha256:944fd52a8da3cb5709532a8d8e349732fdccaf6e09c165d1877be7c41f1c88e3")]
+[env("S2S_FORWARDER_TEST_IMAGE", "splunk/universalforwarder:10.6.2.5@sha256:fb73808011a463088931cf4766d8986e587737fd60bc3f68cf0a4ce1202a3c63")]
 [env("SMELTR_LIVE_TESTS", "required")]
 [env("SMELTR_NO_GUI", "1")]
 live-tests: need-docker
@@ -672,7 +673,9 @@ live-tests: need-docker
     t cargo test --test integration objects_fuzz::live_ -- --test-threads=4
     t cargo test --test integration object_source_fuzz::live_ -- --test-threads=7
     t cargo test --test integration iceberg_live_tests::
+    t env ICEBERG_TEST_CATALOG=lakekeeper cargo test --test integration iceberg_live_tests::
     t cargo test --test integration iceberg_live_fuzz::
+    t env ICEBERG_TEST_CATALOG=lakekeeper cargo test --test integration iceberg_live_fuzz::
     t cargo test --test integration delta_live_tests::
     t cargo test --test integration delta_live_fuzz::
     t cargo test --test integration event_hubs_live_fuzz::

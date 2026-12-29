@@ -247,7 +247,6 @@ impl Sockets {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::http_config;
     use super::*;
     use crate::port::free_loopback;
 
@@ -318,7 +317,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_handed_socket_that_refused_senders_serves_them_again() {
-        let http = http_config(1024);
+        let http = super::super::tests::http_config(1024);
         let syslog = ReceiverConfig {
             receiver: Receiver::Socket(crate::io::settings::SocketReceiverConfig {
                 transport: Transport::Udp,

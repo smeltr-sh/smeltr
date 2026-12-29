@@ -27,11 +27,17 @@ source without advancing it where the source supports that, or taps the records
 its pipelines finish for a destination, into a bounded buffer.
 
 Every capture takes a filter, read where it taps: the record as it arrived at a
-source, the record as its pipeline finished it at a destination.
+source, the record as its pipeline finished it at a destination. A capture of
+original records, or as sent, takes none.
 
-A capture of a source a block holds is shown the records that blocked, once,
-each with why. So is a capture at a destination the records it refused and
-keeps, whatever its filter.
+A capture of a blocked source shows each record that blocked it once, with its
+reason. Only a capture of the destination shows the records that destination
+refused.
+
+A capture at a destination is shown the records it refused and still has, once,
+each with its reason, whatever its filter. Instead of standard records, a
+capture of original records shows the source records that produced the refused
+ones.
 
 A capture of a stream source starts where it asks, at the latest unless it
 names another start; one that names another start reads the source itself on
@@ -47,14 +53,6 @@ before the receiver frames any of it, with who sent it, how, and why it closed
 a connection unread. It takes no filter, since there is no record yet to read.
 A worker running the receiver taps it; one that is not listens on its address
 itself, answers nothing, and is refused a port a receiver there holds.
-
-A blocked receiver whose senders stream over TCP reads on while a capture of it
-as sent can still take records, and keeps what it reads until the block clears.
-What it keeps is charged to the source's memory account. The cost falls on
-senders that wait for no acknowledgement. The worker then has the only copy, so
-it is lost if, before the block clears, a deployment replaces the receiver, the
-worker stops, or the source [gives back its
-memory](runtime-stages.md#giving-memory-back).
 
 A worker fills its buffer only while the leader still wants the capture from
 it. A credential lent for a capture stays only while the capture is wanted from

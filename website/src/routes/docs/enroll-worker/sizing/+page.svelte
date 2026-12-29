@@ -99,11 +99,12 @@
 
   <h2 id="memory">Memory</h2>
   <p>
-    A worker uses 90% of its container's memory limit or host memory by default.
-    <code>worker.runtime.memory</code> overrides the default to set the exact amount to use instead. The
-    worker sets aside a minimum for each part below, and they can grow to share the rest up to the worker
-    limit. More memory holds more data in flight, with no change to the configuration. A busy destination
-    takes the room that idle ones leave.
+    A worker uses 90% of its container's memory limit or host memory by default. If a leader runs in
+    the same service, the worker leaves 2 GiB of that to the leader, but always uses at least half
+    of the limit or host memory. <code>worker.runtime.memory</code> overrides the default to set the exact
+    amount to use instead. The worker sets aside a minimum for each part below, and they can grow to share
+    the rest up to the worker limit. More memory holds more data in flight, with no change to the configuration.
+    A busy destination takes the room that idle ones leave.
   </p>
   <p>
     Give a worker at least the sum of the parts below for the sources and destinations its group
@@ -225,10 +226,30 @@
   <h2 id="disk">Disk</h2>
   <p>
     The state directory holds the worker's credential, its clone of the configuration repository,
-    the lookup tables that configuration names and the progress of the single-worker sources it
-    holds. A new version of a lookup table, and the index built beside it, arrive before the old
-    ones are removed, so leave room for each table and its index twice. Once this volume is full,
-    the worker takes no new configuration, lookup table or source handoff.
+    lookup tables, and what its sources save.
+  </p>
+  <p>Start with 10 GiB for each worker. Give a worker more if any of these apply:</p>
+  <ul>
+    <li>
+      <strong>It runs a receiver and has more than 8 GiB of memory.</strong> A receiver that stops saves
+      the records it has not delivered. Add the memory it has beyond 8 GiB. For example, add 24 GiB for
+      a worker with 32 GiB of memory.
+    </li>
+    <li>
+      <strong>It uses lookup tables.</strong> Add four times their size. Each table has an index, which
+      can be nearly as large as the table. A new version of both arrives before the old ones are removed.
+      For example, add 20 GiB for 5 GiB of tables.
+    </li>
+    <li>
+      <strong>
+        A source on it lists objects or files and has <code>afterCommit</code> set to
+        <code>keep</code>.
+      </strong>
+      The worker keeps an entry for each one. Add 4 GiB for every 10 million objects or files.
+    </li>
+  </ul>
+  <p>
+    Once the disk is full, the worker takes no new configuration, lookup table or source handoff.
   </p>
 
   <h2 id="see-also">See also</h2>

@@ -578,14 +578,14 @@ async function routeFromMap(
   // The journey's sources run in `default`, so that is where the map marks them.
   const card = page.locator(`a.node[title="${source}"][href*="group=default"]`);
   const panel = page.getByRole('complementary', { name: source });
-  // A stream is listed once a worker's heartbeat has carried it to the leader.
+  // The leader writes what workers saw of their streams once a minute, and a stream is listed once it has.
   await goto(page, leader, '#/map');
   await expect(async () => {
     // A card drawn once rows arrive comes with a new layout.
     await page.reload();
     await card.click({ timeout: 2_000 });
     await expect(plus(panel)).toBeVisible({ timeout: 2_000 });
-  }).toPass({ timeout: 60_000 });
+  }).toPass({ timeout: 90_000 });
   await plus(panel).click();
 
   const picker = page.getByRole('combobox', { name: 'pipeline', exact: true });
@@ -1965,10 +1965,7 @@ const admitSenders: Move = {
     await openSettings(page, id);
     const tls = page.getByRole('button', { name: /^TLS\b/ }).last();
     if ((await tls.getAttribute('aria-expanded')) === 'false') await tls.click();
-    await page
-      .getByRole('combobox', { name: /^server certificate\b/ })
-      .last()
-      .selectOption('leader');
+    await pick(page.getByRole('combobox', { name: /^server certificate\b/ }).last(), 'leader');
     await page
       .getByRole('textbox', { name: /^sender fingerprints\b/ })
       .last()

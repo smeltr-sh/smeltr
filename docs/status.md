@@ -62,7 +62,7 @@ document's systems.
 | MySQL and MariaDB (`mysql`) (Runtime stages, Config plane, Control plane, Secrets boundary) | built, on the SQL source engine through its MySQL driver (`io::mysql`), with its source form and its website page |
 | Delta (`delta`) (Runtime stages, Config plane, Control plane, Secrets boundary) | built (`io::table_source`, `io::delta::source`), on the object source core, each data file a commit adds a message of its own, with its website page. A table is named by its location or as a Unity Catalog external table. A data file the source cannot read is skipped after five tries. Not built: reading a row group larger than the source can hold; a live test against a Databricks workspace |
 | Iceberg (`iceberg`) (Runtime stages, Config plane, Control plane, Secrets boundary) | built (`io::table_source`, `io::iceberg::source`), as the Delta source is, over the catalog, storage and delete files the Iceberg destination reads, with its website page. It reads the main branch of a table of format version 2 or 3, without the rows its delete files and deletion vectors delete. Not built: reading a row group larger than the source can hold; data files with no field ids, such as those a migration registers, which are skipped after five tries; data files in Avro or ORC, which are skipped the same way; data files that an equality delete naming a dropped or nested column applies to, skipped the same way; the rows of commits that main gains when it is moved to a branch, where their sequence numbers are lower than one the source has read; a live test against Glue or S3 Tables |
-| HTTP receiver (`httpReceiver`) (Runtime stages, Config plane, Control plane, Security) | built, on the receiver core (`io::receiver`); socket hand-over across runtimes is unix only. A worker's heartbeat names where each receiver it runs listens, and its detail on Status shows it |
+| HTTP receiver (`httpReceiver`) (Runtime stages, Config plane, Control plane, Security) | built, on the receiver core (`io::receiver`); socket hand-over across runtimes is unix only. What a receiver has not delivered at a stop is saved for its next start (`io::receiver::saved`). A worker's heartbeat names where each receiver it runs listens, and its detail on Status shows it |
 | HEC receiver (`hecReceiver`) (Runtime stages, Config plane, Security) | built |
 | S2S receiver (`s2sReceiver`) (Runtime stages, Config plane, Security) | built. Not built: heartbeats to the forwarder |
 | OTLP receiver (`otlpReceiver`): logs, metrics, traces over HTTP and gRPC (Runtime stages, Config plane, Security) | built |
@@ -171,7 +171,7 @@ a bastion offers an address its workers cannot use.
 
 - **A non-worker leader keeps its own logs only in its own store.** Nothing ships them anywhere else: no syslog emitter, and no worker to run a smeltr logs source.
 - **A tree confirmed dead by its pipe's end-of-file assumes every member still holds that pipe.** A descendant that closed its copy before wedging is not waited on, so `kill_and_confirm` can report a tree gone while it remains. No runtime spawns a descendant today.
-- **A capture invitation can be routed to a runtime about to be replaced.** `route_invitations` acts before the same beat's redeploy decision, so a capture racing a redeploy can be lost.
+- **A capture invitation can be routed to a runtime about to be replaced.** `CaptureSessions::route` acts before the same beat's redeploy decision, so a capture racing a redeploy can be lost.
 - **A runtime releases a capture session once it writes the report to its own pipe, not once the leader has it,** so a slow upload can see the session re-admitted and re-captured. Closing it needs an acknowledgment frame back from the supervisor.
 - **A heartbeat's state has no share of the body limit.** Each part of a window does, and counters past theirs spread over beats, but a beat's state -- its threads, their gauges and facts -- grows with the sources and destinations deployed, which have no ceiling.
 - **Capture sessions are retained without a cap; only the outbox (`CAPTURES_WAITING`) is capped.**
@@ -202,8 +202,12 @@ a bastion offers an address its workers cannot use.
 - **A finished capture names neither its source nor its filter.**
 - **A finished capture's workers stay "filling"** (`AddSampleDialog.svelte`) until the capture is saved or discarded.
 - **A capture open when a batch blocks holds its blocking records twice:** once as read, and once as held, with why.
-- **A capture of a blocked source shows only the records that blocked first:** a batch stops at the first slice and route that blocks, so records a later one would have blocked are not shown.
+- **A capture of a blocked source shows only the records that blocked first:** a batch stops at the first slice and route that blocks, or at the first record too large for its destination, so it does not show records that a later slice, route or record would have blocked.
+- **A capture of original records can leave out a refused record.** A delivery unit keeps no source records when they would make it too large for its destination's account. A row that a destination writing files has taken, and is given again after a failed commit, has none either.
+- **A capture of a source blocked by `Unmatched`, `Unprocessable` or an exception can show too many records.** When one record of a request blocks, every record of that request is shown, each with the reason of the record that blocked.
 - **A record a destination refused and keeps names no route** in a capture at it: egress knows the record, not the route that sent it.
+- **A capture of a source that waits for a destination shows none of the records that wait.**
+- **A capture of source records shows none larger than about 27 MiB.** A capture can take 64 MiB from a worker, and it takes each record twice, as text and as bytes.
 - **A captured record shows only its start,** so for syslog the text a filter matched is not visible.
 - **A capture as sent of an OTLP receiver shows what arrives at its port for every signal,** since a read is not yet an export of any one.
 - **Two routes from one source to one pipeline are told apart only by their order** (`LoadedSystem::route_name`):

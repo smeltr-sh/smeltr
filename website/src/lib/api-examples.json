@@ -1915,7 +1915,7 @@
   "POST /api/captures": {
     "deadlineSecs": 30,
     "errors": [],
-    "maxBytes": 8388608,
+    "maxBytes": 67108864,
     "maxMatches": 10,
     "ok": true,
     "session": "3b47dd3c7c5252e5"

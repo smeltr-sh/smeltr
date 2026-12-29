@@ -361,6 +361,20 @@ fn commit_reported(workers: &serde_json::Value) -> Option<String> {
     (crate::harness::threads(workers).iter()).find_map(|t| t["commit"].as_str().map(str::to_string))
 }
 
+/// The most memory the supervisor's process may use, as a worker in `workers`, an answer of `/api/workers`, reports it.
+fn supervisor_memory_part(workers: &serde_json::Value) -> Option<f64> {
+    let supervisor = serde_json::json!(["part", "supervisor"]);
+    (crate::harness::threads(workers).iter())
+        .flat_map(|t| t["metrics"].as_array().into_iter().flatten())
+        .find(|m| {
+            m["metric"] == "smeltr_memory_part_bytes"
+                && m["labels"]
+                    .as_array()
+                    .is_some_and(|labels| labels.contains(&supervisor))
+        })
+        .and_then(|m| m["value"]["value"].as_f64())
+}
+
 /// Whether a worker of the leader at `base` reports running `commit`.
 fn runs(agent: &ureq::Agent, base: &str, commit: &str) -> bool {
     let Some(workers) = agent
@@ -933,6 +947,8 @@ fn standalone_enrolls_its_own_worker() {
 /// The commit on a heartbeat is the worker's own answer to what it is running, and it can only give one by having
 /// fetched `main` and deployed what it found. Since those are three separate threads now, a worker reporting a
 /// commit is the three of them having agreed without any of them waiting on the others.
+///
+/// The deployment counts the leader in the memory of the supervisor's process, which they share.
 #[test]
 fn a_worker_discovers_main_and_reports_the_commit_it_deployed() {
     let data_dir = temp_dir("standalone-discovers");
@@ -990,7 +1006,11 @@ fn a_worker_discovers_main_and_reports_the_commit_it_deployed() {
             last_seen = parsed.clone();
             let commit = commit_reported(&parsed)?;
             let deployed = read("/api/main/history?limit=1").unwrap_or_default();
-            Some((commit, deployed["deployed"].as_str().unwrap_or_default().to_string()))
+            Some((
+                commit,
+                deployed["deployed"].as_str().unwrap_or_default().to_string(),
+                supervisor_memory_part(&parsed)?,
+            ))
         },
     )
     .ok();
@@ -1001,7 +1021,12 @@ fn a_worker_discovers_main_and_reports_the_commit_it_deployed() {
         eprintln!("last /api/workers: {last_seen:#}");
         eprintln!("smeltr standalone console:\n{}", console.lock());
     }
-    let (commit, deployed) = reported.expect("the worker should fetch main and report the commit it deployed");
+    let (commit, deployed, supervisor) =
+        reported.expect("the worker should fetch main and report the commit it deployed");
+    assert!(
+        supervisor > smeltr::worker::BASELINE_BYTES as f64,
+        "the leader is counted in its process: {supervisor}"
+    );
     assert_eq!(commit.len(), 40, "a full commit id, not a ref name: {commit}");
     // What the worker says it runs is what the leader says `main` holds: discovery found it and the deployment
     // took it, on two schedules neither of which is the one that heartbeats.
@@ -1544,6 +1569,11 @@ fn a_signaled_runtime_drains_and_is_replaced() {
 
 /// A service on `ip` that takes every POST, keeps its body, and answers 200, on as many connections as it is sent.
 fn collector(ip: &str) -> (String, Arc<smeltr::sync::Mutex<Vec<String>>>) {
+    answering(ip, "200 OK")
+}
+
+/// As [`collector`], answering each POST `status`.
+fn answering(ip: &str, status: &'static str) -> (String, Arc<smeltr::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind((ip.parse::<std::net::IpAddr>().unwrap(), 0)).unwrap();
     let url = format!("http://{}/intake", listener.local_addr().unwrap());
@@ -1576,7 +1606,7 @@ fn collector(ip: &str) -> (String, Arc<smeltr::sync::Mutex<Vec<String>>>) {
                     kept.lock().push(String::from_utf8_lossy(&body).to_string());
                     if reader
                         .get_mut()
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes())
                         .is_err()
                     {
                         return;
@@ -2050,4 +2080,190 @@ fn a_standalone_worker_fetches_over_https_with_no_leader_role_in_its_own_process
         "the worker's own HTTPS fetch, in a process where nothing else touches rustls first, still lands the \
          commit the leader deployed"
     );
+}
+
+/// A TCP syslog receiver, whose senders hear nothing of what became of what they sent.
+struct Unacknowledged {
+    standalone: Standalone,
+    at: std::net::SocketAddr,
+}
+
+impl Unacknowledged {
+    /// One in a process of its own named `name`, delivering to `intake`.
+    fn start(name: &str, intake: &str) -> Unacknowledged {
+        let reach = Reach {
+            receivers: Some("127.0.0.1"),
+            ..Reach::LOOPBACK
+        };
+        let receiver = Unacknowledged {
+            standalone: Standalone::start_reaching(name, &reach),
+            at: free_loopback(),
+        };
+        let started = (receiver.standalone.running_runtime(Duration::from_secs(40)))
+            .ok_or("no runtime".to_string())
+            .and_then(|_| receiver.redeploy(&[receiver.source("sys")], intake));
+        match started {
+            Ok(()) => receiver,
+            Err(e) => {
+                receiver.standalone.finish(Err(e));
+                unreachable!("finish panics on a failure")
+            }
+        }
+    }
+
+    /// Its source, under `id`.
+    fn source(&self, id: &str) -> String {
+        serde_json::json!({"id": id, "type": "syslogReceiver", "port": self.at.port(), "transport": "tcp",
+                           "allowFrom": ["127.0.0.0/8"]})
+        .to_string()
+    }
+
+    /// Deploys `sources` delivering to `intake`, and returns once a new runtime runs them.
+    fn redeploy(&self, sources: &[String], intake: &str) -> Result<(), String> {
+        let before = self.standalone.incarnation().unwrap_or(0);
+        self.standalone.deploy(sources, intake)?;
+        wait_for("the redeploy", Duration::from_secs(120), || {
+            self.standalone.incarnation().filter(|n| *n > before)
+        })
+        .map(drop)
+    }
+
+    /// Sends records numbered from 0 until `most` are sent, or until the receiver has read nothing for some seconds.
+    /// Returns how many were sent whole.
+    fn send(&self, most: usize) -> Result<usize, String> {
+        use std::io::Write;
+        let mut sender = wait_for("the receiver", Duration::from_secs(60), || {
+            std::net::TcpStream::connect(self.at).ok()
+        })?;
+        sender.set_write_timeout(Some(Duration::from_secs(8))).unwrap();
+        let sent = (0..most).take_while(|n| {
+            let record = format!("<13>rec-{n}-end {}\n", "x".repeat(200));
+            sender.write_all(record.as_bytes()).is_ok()
+        });
+        Ok(sent.count())
+    }
+}
+
+/// The numbers of the records in `bodies`, in order, each as often as it arrived.
+fn numbers(bodies: &smeltr::sync::Mutex<Vec<String>>) -> Vec<usize> {
+    let bodies = bodies.lock();
+    let mut numbers: Vec<usize> = (bodies.iter())
+        .flat_map(|body| body.split("rec-").skip(1))
+        .filter_map(|record| record.split("-end").next()?.parse().ok())
+        .collect();
+    numbers.sort_unstable();
+    numbers
+}
+
+/// How long a runtime is given to read what a test sent it and find its destination takes none of it.
+const BLOCKS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Sends `most` records to a receiver whose destination `blocked` takes none, deploys one that does, and returns how
+/// many were sent and which of them arrived.
+fn sent_through_a_redeploy(name: &str, blocked: &str, most: usize) -> (usize, Vec<usize>) {
+    let receiver = Unacknowledged::start(name, blocked);
+    let (good, bodies) = collector("127.0.0.1");
+    let mut sent = 0;
+    let outcome = (|| {
+        sent = receiver.send(most)?;
+        std::thread::sleep(BLOCKS_WITHIN);
+        receiver.redeploy(&[receiver.source("sys")], &good)?;
+        let read_back = "took back the records its last runtime had not delivered";
+        wait_for("the records read back", Duration::from_secs(60), || {
+            receiver.standalone.said().contains(read_back).then_some(())
+        })?;
+        // Everything read back is delivered once nothing more arrives.
+        let mut arrived = 0;
+        wait_for("the records delivered", Duration::from_secs(60), || {
+            std::thread::sleep(Duration::from_secs(2));
+            let now = numbers(&bodies).len();
+            (now > 0 && std::mem::replace(&mut arrived, now) == now).then_some(())
+        })
+    })();
+    receiver.standalone.finish(outcome);
+    (sent, numbers(&bodies))
+}
+
+/// Records a receiver answered for reach the destination a new deployment names, when the one before refused them.
+#[test]
+fn records_a_destination_refused_survive_the_redeploy_that_replaces_it() {
+    let (refuses, _) = answering("127.0.0.1", "400 Bad Request");
+    let (sent, arrived) = sent_through_a_redeploy("undelivered-refused", &refuses, 1000);
+    assert_eq!(sent, 1000);
+    assert!(arrived.into_iter().eq(0..sent), "every record sent");
+}
+
+/// The same when the destination cannot be reached.
+#[test]
+fn records_for_a_destination_that_is_down_survive_the_redeploy_that_replaces_it() {
+    let (sent, arrived) = sent_through_a_redeploy("undelivered-down", "http://127.0.0.1:9/intake", 1000);
+    assert_eq!(sent, 1000);
+    assert!(arrived.into_iter().eq(0..sent), "every record sent");
+}
+
+/// A blocked receiver that holds all it has room for keeps all of it. What its operating system had received and it had
+/// not read is lost with its connections, so what arrives is every record up to one.
+#[test]
+fn a_full_receivers_records_survive_a_redeploy() {
+    let (refuses, _) = answering("127.0.0.1", "400 Bad Request");
+    let (sent, arrived) = sent_through_a_redeploy("undelivered-full", &refuses, usize::MAX);
+    let through = arrived.len();
+    eprintln!("sent {sent}, arrived {through}");
+    assert!(through > 1000 && through <= sent);
+    assert!(
+        arrived.into_iter().eq(0..through),
+        "no record is missing between two that arrived"
+    );
+}
+
+/// A receiver whose settings a deployment gets wrong keeps its saved records until a later deployment corrects the
+/// settings.
+#[test]
+fn records_survive_a_deployment_that_refuses_their_receivers_settings() {
+    let (refuses, _) = answering("127.0.0.1", "400 Bad Request");
+    let receiver = Unacknowledged::start("undelivered-settings", &refuses);
+    let (good, bodies) = collector("127.0.0.1");
+    let outcome = (|| {
+        receiver.send(10)?;
+        std::thread::sleep(BLOCKS_WITHIN);
+        let mut wrong: serde_json::Value = serde_json::from_str(&receiver.source("sys")).unwrap();
+        wrong["idleTimeoutSecs"] = 0.into();
+        receiver.redeploy(&[wrong.to_string()], &good)?;
+        receiver.redeploy(&[receiver.source("sys")], &good)?;
+        wait_for("the records delivered", Duration::from_secs(60), || {
+            numbers(&bodies).into_iter().eq(0..10).then_some(())
+        })
+    })();
+    receiver.standalone.finish(outcome);
+}
+
+/// A receiver removed, or replaced by another type of source, before its records were delivered loses them, and says
+/// so.
+#[test]
+fn a_removed_receivers_records_are_counted_lost() {
+    let (refuses, _) = answering("127.0.0.1", "400 Bad Request");
+    let receiver = Unacknowledged::start("undelivered-removed", &refuses);
+    let (good, bodies) = collector("127.0.0.1");
+    let outcome = (|| {
+        let metrics = r#"{"id":"sys","type":"metrics","bucketSeconds":1}"#.to_string();
+        for (losses, instead) in [receiver.source("other"), metrics].into_iter().enumerate() {
+            receiver.send(10)?;
+            std::thread::sleep(BLOCKS_WITHIN);
+            receiver.redeploy(&[instead], &good)?;
+            wait_for("the loss logged", Duration::from_secs(30), || {
+                let said = receiver.standalone.said();
+                let lost = said.matches("a receiver was removed before its undelivered records were delivered");
+                (lost.count() > losses).then_some(())
+            })?;
+            receiver.redeploy(&[receiver.source("sys")], &refuses)?;
+        }
+        // The source comes back: nothing of what it held before does.
+        receiver.redeploy(&[receiver.source("sys")], &good)?;
+        std::thread::sleep(BLOCKS_WITHIN);
+        match numbers(&bodies).len() {
+            0 => Ok(()),
+            n => Err(format!("{n} records of a removed source arrived")),
+        }
+    })();
+    receiver.standalone.finish(outcome);
 }

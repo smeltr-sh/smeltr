@@ -207,6 +207,12 @@
     <code>delta.checkpointInterval</code> on the table to change this interval.
   </p>
   <p>
+    To have Smeltr's checkpoints also store the table's statistics as typed columns, set
+    <code>delta.checkpoint.writeStatsAsStruct</code> to <code>true</code> on a table that Smeltr did not
+    create, or that it created before 1.5.1. A query engine may then plan queries on a large table faster.
+    The checkpoints are larger. Smeltr sets the property on each table it creates.
+  </p>
+  <p>
     To have Smeltr write V2 checkpoints, set <code>delta.checkpointPolicy</code> to <code>v2</code>
     on the table. The table must also have the <code>v2Checkpoint</code> feature. Smeltr writes classic
     checkpoints for every other table.

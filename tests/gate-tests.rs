@@ -8,6 +8,7 @@
 use crate::harness::port::free_loopback;
 use crate::harness::receiver::{client_config, refused_before_its_body};
 use crate::harness::routes;
+use crate::live;
 use smeltr::sync::Mutex;
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
@@ -5172,9 +5173,6 @@ fn a_key_account_holding_no_role_reaches_no_operator_route() {
 
 // -- OIDC sign-in against a real Keycloak --------------------------------------
 
-/// The `smeltr` realm's client, as `tests/live/keycloak/smeltr-realm.json` sets it.
-const KEYCLOAK_SECRET: &str = "smeltr-live-1";
-
 /// The `Set-Cookie` values `response` carries, as one `Cookie` header adds them.
 fn cookies_of(response: &ureq::http::Response<ureq::Body>) -> Vec<String> {
     response
@@ -5211,7 +5209,7 @@ fn keycloak_sign_in(leader: &Leader, username: &str) -> (String, Option<String>)
     let posted = browser
         .post(&action)
         .header("cookie", &held)
-        .send_form([("username", username), ("password", KEYCLOAK_SECRET)])
+        .send_form([("username", username), ("password", live::KEYCLOAK_SECRET)])
         .unwrap();
     assert_eq!(posted.status(), 302, "Keycloak took the password");
     let returned = browser
@@ -5236,7 +5234,7 @@ fn live_keycloak_signs_in_only_a_role_s_group() {
         &op,
         "/api/settings/oidc",
         serde_json::json!({
-            "enabled": true, "issuer": issuer, "clientId": "smeltr", "clientSecret": KEYCLOAK_SECRET,
+            "enabled": true, "issuer": issuer, "clientId": "smeltr", "clientSecret": live::KEYCLOAK_SECRET,
         }),
     );
     assert_eq!((status, body["ok"].clone()), (200, serde_json::json!(true)), "{body}");
@@ -5262,31 +5260,6 @@ fn live_keycloak_signs_in_only_a_role_s_group() {
     assert_eq!(keycloak_sign_in(&leader, "bob"), ("/?oidc=refused".to_string(), None));
 }
 
-/// Keycloak's admin API, as its bootstrap administrator: a bearer token, and the realm's admin base.
-fn keycloak_admin(issuer: &str) -> (String, String) {
-    let base = &issuer[..issuer.find("/realms/").expect("a realm issuer")];
-    let mut answer = ureq::post(format!("{base}/realms/master/protocol/openid-connect/token"))
-        .send_form([
-            ("grant_type", "password"),
-            ("client_id", "admin-cli"),
-            ("username", "admin"),
-            ("password", KEYCLOAK_SECRET),
-        ])
-        .expect("Keycloak's admin token");
-    let token: serde_json::Value = answer.body_mut().read_json().unwrap();
-    (
-        format!("Bearer {}", token["access_token"].as_str().unwrap()),
-        format!("{base}/admin/realms/smeltr"),
-    )
-}
-
-/// The id of the first thing Keycloak's admin API lists at `path`.
-fn keycloak_id(bearer: &str, path: &str) -> String {
-    let mut answer = ureq::get(path).header("authorization", bearer).call().unwrap();
-    let found: serde_json::Value = answer.body_mut().read_json().unwrap();
-    found[0]["id"].as_str().expect("found").to_string()
-}
-
 /// A Keycloak user made for one test, in `smeltr-admins`, deleted however the test ends: its admin URL and the
 /// bearer to delete it with. Its own, so taking it out of a group or ending its sessions disturbs no other test.
 struct KeycloakUser(String, String);
@@ -5306,12 +5279,12 @@ impl KeycloakUser {
             .send_json(serde_json::json!({
                 "username": username, "enabled": true, "email": format!("{username}@example.com"),
                 "emailVerified": true, "firstName": "Cleo", "lastName": "Refresh", "groups": ["/smeltr-admins"],
-                "credentials": [{ "type": "password", "value": KEYCLOAK_SECRET, "temporary": false }],
+                "credentials": [{ "type": "password", "value": live::KEYCLOAK_SECRET, "temporary": false }],
             }))
             .unwrap();
         assert_eq!(made.status(), 201, "Keycloak made {username}");
         KeycloakUser(
-            format!("{admin}/users/{}", keycloak_id(bearer, &path)),
+            format!("{admin}/users/{}", live::keycloak_id(bearer, &path)),
             bearer.to_string(),
         )
     }
@@ -5336,7 +5309,7 @@ fn live_keycloak_refreshes_and_ends_sessions() {
         &op,
         "/api/settings/oidc",
         serde_json::json!({
-            "enabled": true, "issuer": issuer, "clientId": "smeltr", "clientSecret": KEYCLOAK_SECRET,
+            "enabled": true, "issuer": issuer, "clientId": "smeltr", "clientSecret": live::KEYCLOAK_SECRET,
         }),
     );
     assert_eq!((status, body["ok"].clone()), (200, serde_json::json!(true)), "{body}");
@@ -5346,9 +5319,9 @@ fn live_keycloak_refreshes_and_ends_sessions() {
         serde_json::json!({ "groups": ["smeltr-admins"] }),
     );
     assert_eq!(status, 200, "{role}");
-    let (bearer, admin) = keycloak_admin(&issuer);
+    let (bearer, admin) = live::keycloak_admin(&issuer);
     let cleo = KeycloakUser::make(&bearer, &admin, "cleo");
-    let group = keycloak_id(&bearer, &format!("{admin}/groups?search=smeltr-admins&exact=true"));
+    let group = live::keycloak_id(&bearer, &format!("{admin}/groups?search=smeltr-admins&exact=true"));
     let membership = format!("{}/groups/{group}", cleo.0);
 
     let session = |ended: (String, Option<String>)| {
@@ -5975,7 +5948,6 @@ fn a_leader_that_stops_writes_the_statistics_it_holds() {
     worker.beat["threads"][0]["metrics"] = serde_json::json!([
         { "metric": "smeltr_rows_polled_total", "labels": [["source", "events"]], "value": { "kind": "counter", "value": 5 } },
     ]);
-    // The first sets off the minute's write, which leaves the open bucket in memory. The rest wait for the next write.
     for _ in 0..3 {
         assert_eq!(worker.heartbeat(&leader), 200);
     }
@@ -6115,10 +6087,16 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
         }],
         "unmatched": [{ "source": "events", "rows": 7, "keys": [{ "key": "audit", "rows": 7 }] }],
     });
-    assert_eq!(reporting_worker(&on.leader, &on.op, streams).heartbeat(&on.leader), 200);
-    // While the leader reads a new deployment, it answers with the warnings of the one before.
+    let worker = reporting_worker(&on.leader, &on.op, streams);
+    assert_eq!(worker.heartbeat(&on.leader), 200);
+    // The warning is read from what the leader writes once a minute. While the leader reads a new deployment, it answers
+    // with the warnings of the one before.
     let warnings = || on.call("GET", "/api/warnings", None).to_string();
-    eventually("the warning", || warnings().contains("streamUnrouted"));
+    crate::harness::wait_until("the warning", std::time::Duration::from_secs(90), || {
+        warnings().contains("streamUnrouted")
+    });
+    // The leader shows the worker as silent after the wait. Another heartbeat makes the examples show it running.
+    assert_eq!(worker.heartbeat(&on.leader), 200);
     for name in [
         "GET /api/areas/{area}/sources/{id}/chart",
         "GET /api/areas/{area}/sources/{id}/senders/chart",

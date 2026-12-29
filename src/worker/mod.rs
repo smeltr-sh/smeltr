@@ -231,6 +231,7 @@ pub(crate) mod tests {
     use crate::metrics::Metrics;
 
     use crate::worker::deploy::Deployment;
+    use crate::worker::deploy::start_deployment;
     use crate::worker::report::COUNTERS_BYTES_PER_HEARTBEAT;
     use crate::worker::report::Reporting;
     use crate::worker::report::Window;
@@ -238,7 +239,6 @@ pub(crate) mod tests {
     use crate::worker::report::record_log_counts;
     use crate::worker::report::record_memory_gauge;
     use crate::worker::report::take_window;
-    use crate::worker::supervisor::start_deployment;
 
     use super::*;
     use std::process::Command;
@@ -595,6 +595,7 @@ pub(crate) mod tests {
     pub(crate) fn capture_invitation(session: &str) -> crate::heartbeat::CaptureInvitation {
         crate::heartbeat::CaptureInvitation {
             raw: false,
+            original: false,
             session: session.to_string(),
             group: "g".to_string(),
             destination: None,
@@ -736,25 +737,6 @@ pub(crate) mod tests {
     /// How long a test waits for a fake runtime to write what it was sent. On Windows the fake runtime is PowerShell,
     /// which had written nothing after 5 seconds in nightly run 50633496329.
     pub(crate) const RUNTIME_WRITES_WITHIN: Duration = Duration::from_secs(30);
-
-    /// Route the assignments until `file` records `frames` assignments frames, and answer them.
-    pub(crate) fn routed_until(
-        supervisor: &Supervisor,
-        handle: &mut child::RuntimeHandle,
-        file: &Path,
-        frames: usize,
-    ) -> Vec<String> {
-        let mut seen = Vec::new();
-        crate::wait::wait_for("the assignments to be sent", RUNTIME_WRITES_WITHIN, || {
-            assert!(!supervisor.route_assignments(Some(&mut *handle)));
-            seen = (std::fs::read_to_string(file).unwrap_or_default().lines())
-                .filter(|l| l.contains(r#""kind":"assignments""#))
-                .map(str::to_string)
-                .collect();
-            (seen.len() >= frames).then(|| seen.clone())
-        })
-        .unwrap_or_else(|late| panic!("{late}: {seen:?}"))
-    }
 
     pub(crate) fn commit(dir: &Path, message: &str) -> String {
         git_ok(&["add", "-A"], dir);

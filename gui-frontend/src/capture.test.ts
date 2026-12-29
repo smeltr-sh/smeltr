@@ -265,6 +265,16 @@ describe('captureRequest', () => {
     });
   });
 
+  it('captures the original records at a destination with no filter', () => {
+    expect(captureRequest({ destination: 'search' }, { ...ask, original: true })).toEqual({
+      group: 'east',
+      destination: 'search',
+      original: true,
+      maxMatches: 50,
+      deadlineSecs: 20,
+    });
+  });
+
   it('carries a source as the form has it', () => {
     const source = { id: 'm', type: 'metrics' } as SourceDto;
     expect(captureRequest({ source }, ask)).toEqual({

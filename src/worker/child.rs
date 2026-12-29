@@ -171,8 +171,8 @@ pub(crate) struct Runtime {
     pub(crate) registry: Arc<crate::metrics::Metrics>,
     pub(crate) assigned: Arc<super::assigned::Assigned>,
     pub(crate) sender_fields: crate::runtime::streams::SenderEdits,
-    /// The folder its sources keep their ledgers in, under the worker's state folder.
-    pub(crate) ledgers: std::path::PathBuf,
+    /// The worker's state folder, which its sources keep files under.
+    pub(crate) state: std::path::PathBuf,
 }
 
 /// Everything a runtime needs to become one. No path to a working tree: a commit is read out of the object store.
@@ -529,12 +529,13 @@ pub fn run_runtime_child() -> ! {
     };
 
     let mut runtime = Runtime {
-        ledgers: spec.state_dir.join(crate::io::ledger::FOLDER),
+        state: spec.state_dir.clone(),
         ..Runtime::default()
     };
     // Held by the lock above, so no other runtime's ledgers are in it: what is left is an ended runtime's.
-    if let Err(e) = crate::io::ledger::clear(&runtime.ledgers) {
-        tracing::warn!(name: "ledgers_not_cleared", target: "sources", folder = %runtime.ledgers.display(), error = %e,
+    let ledgers = runtime.state.join(crate::io::ledger::FOLDER);
+    if let Err(e) = crate::io::ledger::clear(&ledgers) {
+        tracing::warn!(name: "ledgers_not_cleared", target: "sources", folder = %ledgers.display(), error = %e,
             "the ledgers an ended runtime left could not be removed, so they stay on the disk");
     }
     runtime.secrets.take(spec.secrets.clone());
@@ -584,7 +585,7 @@ pub fn run_runtime_child() -> ! {
     }
 
     let out = std::io::stdout();
-    let deployment = match super::supervisor::start_deployment(&spec, &runtime) {
+    let deployment = match super::deploy::start_deployment(&spec, &runtime) {
         Ok(d) => d,
         Err(reason) => {
             let _ = send(&mut out.lock(), &FromRuntime::Failed { reason });
@@ -712,7 +713,7 @@ fn obey(frame: ToRuntime, runtime: &Runtime) -> bool {
             tracing::info!(name: "stopping", target: "processes", "the supervisor asked the runtime to stop");
             return false;
         }
-        ToRuntime::Capture(invitation) => super::supervisor::serve_capture(captures, *invitation, registry, secrets),
+        ToRuntime::Capture(invitation) => super::capture::serve(captures, *invitation, registry, secrets),
         ToRuntime::Listed { sessions } => captures.drop_unlisted(&sessions.into_iter().collect()),
         ToRuntime::Mirror { samples, logs } => {
             registry.mirror(samples.into_iter().filter_map(MetricSampleDto::into_sample));

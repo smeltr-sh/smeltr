@@ -75,7 +75,7 @@ const TOP_LEVEL: [&str; 6] = [
 
 /// A row group of a checkpoint is written, and uploaded, once it is this large. A sidecar ends when its row
 /// group does.
-const ROW_GROUP_BYTES: usize = 32 * 1024 * 1024;
+const ROW_GROUP_BYTES: usize = 8 * 1024 * 1024;
 
 /// The level a checkpoint is compressed at, whatever the destination's: a zstd codec holds megabytes at a high one, and
 /// a checkpoint has a codec for each of its columns.
@@ -486,8 +486,8 @@ impl Out {
     ) -> Result<Out, String> {
         let failed = |e| format!("a checkpoint's schema: {e}");
         let columns = (ArrowSchemaConverter::new().convert(&schema).map_err(failed)?).num_columns();
-        // A zstd codec holds more the larger its pages are, and typed statistics give a wide table's checkpoint
-        // thousands of columns.
+        // A zstd codec uses more memory the larger its pages are, and typed statistics can give a wide table's
+        // checkpoint thousands of columns.
         let page_bytes = DEFAULT_PAGE_SIZE.min(ROW_GROUP_BYTES / columns);
         let options = (options.set_data_page_size_limit(page_bytes))
             .set_dictionary_page_size_limit(page_bytes)
@@ -1545,28 +1545,36 @@ pub(crate) mod tests {
     fn a_large_checkpoint_fits_in_the_reserve() {
         const WIDTH: usize = 90;
         const ADDED: usize = 9_000;
-        let (store, log) = table();
-        let mut rng = crate::fuzz::Rng::seeded(1);
-        let mut added = |file: usize| {
-            let mut values = || {
-                let of = |c| format!(r#""column_{c}":"host-{:016x}""#, rng.next_u64());
-                (0..WIDTH).map(of).collect::<Vec<_>>().join(",")
+        let field = |c| json!({"name": format!("column_{c}"), "type": "string", "nullable": true, "metadata": {}});
+        let schema = json!({"type": "struct", "fields": (0..WIDTH).map(field).collect::<Vec<_>>()}).to_string();
+        for typed in ["false", "true"] {
+            let (store, log) = table();
+            let mut rng = crate::fuzz::Rng::seeded(1);
+            let mut added = |file: usize| {
+                let mut values = || {
+                    let of = |c| format!(r#""column_{c}":"host-{:016x}""#, rng.next_u64());
+                    (0..WIDTH).map(of).collect::<Vec<_>>().join(",")
+                };
+                let (least, most) = (values(), values());
+                let mut added = add(&format!("part-{file}"));
+                added["add"]["stats"] = json!(format!(
+                    r#"{{"numRecords":1,"minValues":{{{least}}},"maxValues":{{{most}}}}}"#
+                ));
+                added
             };
-            let (least, most) = (values(), values());
-            let mut added = add(&format!("part-{file}"));
-            added["add"]["stats"] = json!(format!(
-                r#"{{"numRecords":1,"minValues":{{{least}}},"maxValues":{{{most}}}}}"#
-            ));
-            added
-        };
-        let mut lines = vec![protocol(), json!({"metaData": metadata_json(&[])}), txn(ME, 0)];
-        lines.extend((0..ADDED).map(&mut added));
-        commit(&log, 0, &lines);
-        write(&log, &load(&log)).unwrap();
-        commit(&log, 1, &[added(ADDED)]);
-        let memory = crate::memory_bank::MemoryBank::new(crate::worker::memory::CHECKPOINT_RESERVE).open(0);
+            let mut metadata = metadata_json(&[("delta.checkpoint.writeStatsAsStruct", typed)]);
+            metadata["schemaString"] = json!(schema);
+            let mut lines = vec![protocol(), json!({"metaData": metadata}), txn(ME, 0)];
+            lines.extend((0..ADDED).map(&mut added));
+            commit(&log, 0, &lines);
+            super::write(&log, &load(&log), Compression::Zstd(3)).unwrap();
+            commit(&log, 1, &[added(ADDED)]);
+            let memory = crate::memory_bank::MemoryBank::new(crate::worker::memory::CHECKPOINT_RESERVE).open(0);
 
-        write(&on(&store, memory), &load(&log)).unwrap();
+            let written = super::write(&on(&store, memory), &load(&log), Compression::Zstd(3));
+
+            assert!(written.is_ok(), "typed {typed}: {written:?}");
+        }
     }
 
     #[test]
@@ -1575,7 +1583,10 @@ pub(crate) mod tests {
         let columns: Vec<String> = (0..100).map(|c| format!("c{c}")).collect();
         let field = |name| json!({"name": name, "type": "long", "nullable": true, "metadata": {}});
         let fields: Vec<Value> = columns.iter().map(field).collect();
-        let mut metadata = metadata_json(&[("delta.checkpoint.writeStatsAsStruct", "true")]);
+        let mut metadata = metadata_json(&[
+            ("delta.checkpoint.writeStatsAsStruct", "true"),
+            ("delta.dataSkippingNumIndexedCols", "-1"),
+        ]);
         metadata["schemaString"] = json!(json!({"type": "struct", "fields": fields}).to_string());
         let ones: BTreeMap<&String, i64> = columns.iter().map(|name| (name, 1)).collect();
         let mut added = add("a0");
@@ -2194,6 +2205,76 @@ pub(crate) mod tests {
             .map(|s| s.name().as_str())
             .collect();
         assert_eq!(of_ok, ["nullCount"]);
+    }
+
+    /// `day` partitions the table, so it is not one of the two columns indexed.
+    #[test]
+    fn typed_statistics_are_of_the_columns_that_take_statistics() {
+        for (config, expected) in [
+            (
+                &[("delta.dataSkippingNumIndexedCols", "2")][..],
+                vec!["col-n", "col-at"],
+            ),
+            (&[("delta.dataSkippingStatsColumns", "s")], vec!["col-s"]),
+            (
+                &[("delta.dataSkippingStatsColumns", "`At`, `s`.`X`")],
+                vec!["col-at", "col-s"],
+            ),
+            (
+                &[
+                    ("delta.dataSkippingNumIndexedCols", "1"),
+                    ("smeltr.sortOrder", r#"[["col-ok"]]"#),
+                ],
+                vec!["col-n", "col-ok"],
+            ),
+        ] {
+            let (_, log) = table();
+            create_typed(&log, config, &[]);
+            let fields = schema::typed_fields(&load(&log)).unwrap();
+            let statistics = fields.last().unwrap().data_type();
+            let Arrow::Struct(statistics) = statistics else {
+                panic!("the statistics are a struct")
+            };
+            let (_, counts) = statistics.find("nullCount").unwrap();
+            let Arrow::Struct(counts) = counts.data_type() else {
+                panic!("the null counts are a struct")
+            };
+            let names: Vec<&str> = counts.iter().map(|count| count.name().as_str()).collect();
+            assert_eq!(names, expected, "{config:?}");
+        }
+    }
+
+    #[test]
+    fn typed_statistics_alone_are_kept_only_of_the_columns_that_still_take_statistics() {
+        let (_, log) = table();
+        let config = [
+            ("delta.checkpoint.writeStatsAsJson", "false"),
+            ("delta.checkpoint.writeStatsAsStruct", "true"),
+        ];
+        create_typed(&log, &config, &[add_with("p0", Some(&typed_statistics()))]);
+        let mut snapshot = load(&log);
+        snapshot.checkpoint = Some(write(&log, &snapshot).unwrap());
+        (snapshot.metadata.configuration).insert("delta.dataSkippingNumIndexedCols".into(), "1".into());
+
+        let mut live = Vec::new();
+        for_each_live(&log, &snapshot, |_, add| {
+            live.push(serde_json::from_str::<Value>(add["stats"].as_str().unwrap()).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        let next = write(&log, &snapshot).unwrap();
+
+        let kept = json!({
+            "numRecords": 3,
+            "tightBounds": true,
+            "minValues": {"col-n": 1},
+            "maxValues": {"col-n": 2},
+            "nullCount": {"col-n": 0},
+        });
+        assert_eq!(live, std::slice::from_ref(&kept));
+        let rows = file_rows(&log, &next);
+        let add = rows.iter().find_map(|row| row.get("add")).unwrap();
+        assert_eq!((add.get("stats"), &add["stats_parsed"]), (None, &kept));
     }
 
     #[test]

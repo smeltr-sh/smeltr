@@ -5,13 +5,16 @@ use crate::config_file::LoadedSystem;
 use crate::core::buffer::MemoryBudget;
 use crate::core::id::{DestId, SourceId};
 use crate::heartbeat::{self, PartitionRef};
+use crate::io::settings::SourceKind;
 use crate::io::{IoError, Opener};
+use crate::leader::git::content_id;
 use crate::memory_bank::{MemoryAccount, MemoryBank};
 use crate::metrics::{Metrics, MetricsHandle};
 use crate::runtime::egress::{Egress, EgressHandle};
 use crate::runtime::handoff::{Acks, BlockCause, Ready};
 use crate::runtime::{Depth, DestinationTarget, Lane, Reader, Transform};
 use crate::sync::Mutex;
+use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -44,14 +47,31 @@ pub fn process_memory_budget() -> MemoryBudget {
 }
 
 /// The share of its container's limit, or of the host's memory, a worker sizes to when nothing states its memory. The
-/// rest is left to what runs beside it: a leader in the same process, or the host's own.
+/// rest is the host's own, and what a sum of parts cannot count.
 const MACHINE_SHARE: f64 = 0.9;
 
-/// The bytes a worker sizes its deployments to: `worker.runtime.memory` when set, else [`MACHINE_SHARE`] of its
-/// container's memory limit or, with none, of the host's memory. `None` only where neither could be read.
+/// The memory left to a leader in the same process: the figure on the website's "Size a leader" page.
+const LEADER_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// What a leader in the same process gets of `limit` bytes: [`LEADER_BYTES`], or less where that would leave the worker
+/// under half of `limit`. Zero where no leader runs.
+fn left_to_leader(limit: u64, runs_leader: bool) -> usize {
+    let most = (limit as f64 * (MACHINE_SHARE - 0.5)) as usize;
+    if runs_leader { LEADER_BYTES.min(most) } else { 0 }
+}
+
+/// The worker's part of `limit` bytes: [`MACHINE_SHARE`] of them, minus what [`left_to_leader`] returns.
+fn left_to_worker(limit: u64, runs_leader: bool) -> usize {
+    (limit as f64 * MACHINE_SHARE) as usize - left_to_leader(limit, runs_leader)
+}
+
+/// The bytes a worker sizes its deployments to: `worker.runtime.memory` when set. Else [`left_to_worker`] of its
+/// container's memory limit, or of the host's memory where the container has no limit. `None` only where neither could
+/// be read.
 pub fn memory_to_fit() -> Option<usize> {
+    let runs_leader = crate::startup_config::leader_enabled();
     crate::startup_config::worker_memory_bytes()
-        .or_else(|| crate::resources::memory_limit_bytes().map(|limit| (limit as f64 * MACHINE_SHARE) as usize))
+        .or_else(|| crate::resources::memory_limit_bytes().map(|limit| left_to_worker(limit, runs_leader)))
 }
 
 /// One source's reader thread.
@@ -285,7 +305,7 @@ fn run_reader_loop(
             break;
         }
         // A source blocked by a route or a refusal commits nothing more until a new config or the destination takes the
-        // rows, so waiting out the drain would only delay the deployment. What is left is read again.
+        // rows, so waiting out the drain would only delay the deployment. What is left is read again, or saved.
         if matches!(reader.block_cause, Some(BlockCause::Held | BlockCause::Refused)) {
             break;
         }
@@ -353,8 +373,8 @@ struct Shared {
     assigned: Arc<assigned::Assigned>,
     /// What the deployment's sources borrow from above their reserves (`memory::fit`).
     sources: Arc<MemoryBank>,
-    /// The folder the deployment's sources keep their ledgers in.
-    ledgers: std::path::PathBuf,
+    /// The worker's state folder, which the deployment's sources keep files under.
+    state: std::path::PathBuf,
     /// Every destination's egress queue.
     queues: Vec<(DestId, EgressHandle)>,
     /// The Kafka clients the deployment's Kafka sources share: one for each client configuration.
@@ -379,7 +399,7 @@ fn spawn_reader(
         let open = move || {
             crate::io::check_refused(&config.refused)?;
             let mut source: Box<dyn crate::io::Source> = match &config.kind {
-                crate::io::settings::SourceKind::Kafka(kafka) => {
+                SourceKind::Kafka(kafka) => {
                     let tls = config.tls.as_ref();
                     Box::new(crate::io::kafka::KafkaSource::open(
                         kafka,
@@ -394,14 +414,14 @@ fn spawn_reader(
                     &shared.subjects,
                     &secrets,
                     &shared.sources,
-                    &shared.ledgers,
+                    &shared.state,
                 )?,
             };
             source.tap_raw(shared.captures.raw_tap(&config.name));
             Ok(source)
         };
         let receiver = match kind {
-            crate::io::settings::SourceKind::Receiver(receiver) => Some(receiver.clone()),
+            SourceKind::Receiver(receiver) => Some(receiver.clone()),
             _ => None,
         };
         Box::new(move || {
@@ -418,7 +438,7 @@ fn spawn_reader(
         ),
         None => assigned::DeployedSource::unassigned(open),
     };
-    let stops_last = matches!(kind, crate::io::settings::SourceKind::Metrics(_));
+    let stops_last = matches!(kind, SourceKind::Metrics(_));
     let stop = Arc::new(Stop::default());
     let thread_id = format!("reader-{source_id}");
     let report = Arc::new(Mutex::new(child::ReaderReport {
@@ -471,7 +491,7 @@ fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -
 /// A source or a destination that cannot be opened does not stop the others: its reader or its egress thread reports
 /// why and tries again. Rows routed to a destination that has not opened wait, so the sources they came
 /// from stop reading.
-pub(crate) fn deploy(
+fn deploy(
     system: &LoadedSystem,
     topology: Arc<crate::topology::CompiledTopology>,
     thread_limit: usize,
@@ -486,7 +506,7 @@ pub(crate) fn deploy(
         registry,
         assigned,
         sender_fields,
-        ledgers,
+        state,
     } = runtime;
     let registry = registry.clone();
     let refusals = Arc::new(crate::runtime::refusals::RefusalRing::default());
@@ -624,7 +644,7 @@ pub(crate) fn deploy(
         subjects: subjects.clone(),
         assigned: assigned.clone(),
         sources: source_bank.clone(),
-        ledgers: ledgers.clone(),
+        state: state.clone(),
         queues: egress.iter().map(|e| (e.id(), e.handle())).collect(),
         // Each Kafka source has a fill queue for each transform thread that fills its batches.
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
@@ -721,10 +741,16 @@ pub(crate) fn deploy(
     registry_gauge(registry, "smeltr_worker_transform_threads", pool.len() as f64);
     registry_gauge(registry, "smeltr_worker_egress_threads", egress.len() as f64);
 
-    // A worker is two processes, its supervisor and the runtime running the deployment, as `fit` counts it.
-    let mut ceilings: Vec<memory::Part> = ["supervisor", "runtime"]
-        .map(|process| memory::Part::worker(format!("{process} process"), process, memory::BASELINE_BYTES))
-        .into();
+    // A worker is two processes: its supervisor, and the runtime that runs the deployment. `fit` counts both. A leader
+    // runs in the supervisor's process. This code runs in the runtime, which has the supervisor's environment.
+    let limit = crate::resources::memory_limit_bytes();
+    let leader = limit.map_or(0, |limit| {
+        left_to_leader(limit, crate::startup_config::leader_enabled())
+    });
+    let mut ceilings = vec![
+        memory::Part::worker("supervisor process", "supervisor", memory::BASELINE_BYTES + leader),
+        memory::Part::worker("runtime process", "runtime", memory::BASELINE_BYTES),
+    ];
     ceilings.push(memory::Part::worker("captures", "captures", memory::CAPTURE_RESERVE));
     for s in &system.topology.sources {
         if let Some(reserve) = memory::source_reserve(&s.kind) {
@@ -763,15 +789,22 @@ pub(crate) fn deploy(
         ceilings.push(memory::Part::worker("columnar budget", "columnar", limit));
     }
     record_memory_parts(registry, &ceilings);
-    deployment.memory_warning = memory::check(ceilings, crate::resources::memory_limit_bytes());
+    // Runs once nothing can refuse the deployment. Until then, the deployment before it may start again and need these
+    // files. A source whose settings a check refused may be a receiver, and takes its records back once the settings
+    // are fixed.
+    let receivers: Vec<&str> = (system.topology.sources.iter())
+        .filter(|s| matches!(s.kind, SourceKind::Receiver(_) | SourceKind::Refused))
+        .map(|s| s.name.as_str())
+        .collect();
+    if let Err(e) = crate::io::receiver::delete_others(state, &receivers, registry) {
+        tracing::warn!(name: "undelivered_not_deleted", target: "sources", error = %e, "the undelivered records of removed receivers could not be deleted, so they stay on the disk");
+    }
+    deployment.memory_warning = memory::check(ceilings, limit);
     Ok(deployment)
 }
 
 /// Every destination a source of `system` reaches. One no route delivers to is never connected.
-pub(crate) fn delivered(
-    system: &LoadedSystem,
-    topology: &crate::topology::CompiledTopology,
-) -> Vec<crate::core::id::DestId> {
+fn delivered(system: &LoadedSystem, topology: &crate::topology::CompiledTopology) -> Vec<crate::core::id::DestId> {
     let mut reached: Vec<crate::core::id::DestId> = system
         .topology
         .sources
@@ -798,14 +831,114 @@ fn pool_targets(system: &LoadedSystem, egress: &[Egress]) -> Vec<DestinationTarg
         .collect()
 }
 
+/// Load what `group_id` runs at `commit`, not yet compiled. A refusal costs nothing that was running.
+pub(super) fn load_target(repo_dir: &Path, commit: &str, group_id: &str) -> Result<LoadedSystem, String> {
+    // Whether the commit holds this group at all, which is what tells an unauthored group from an unreadable one.
+    let content = content_id(repo_dir, commit, group_id)?;
+    let mut system = match crate::leader::tree::resolve_group_at(repo_dir, commit, group_id) {
+        Ok(s) => s,
+        // A commit carries every group, so it holds this one before anybody authors it and after somebody deletes
+        // it. Nothing to run is a state, not a failure.
+        Err(_) if content.group.is_none() => {
+            // Debug: the supervisor validates the commit and the runtime loads it, so an info line would be two.
+            tracing::debug!(name: "group_not_authored", target: "deploy", %group_id, subject = %commit, "the commit has nothing for this worker's group, so it runs nothing");
+            LoadedSystem::default()
+        }
+        Err(e) => return Err(format!("a commit was fetched but does not load: {e}")),
+    };
+    // What orders this commit's Kafka `start`s after those of the commits before it.
+    let deployed_at = committer_time(repo_dir, commit)?;
+    // Here rather than with the zone in `start_deployment`, so the supervisor holds the address the runtime binds.
+    let listen_address = crate::startup_config::worker_listen_address();
+    for source in &mut system.topology.sources {
+        match &mut source.kind {
+            crate::io::settings::SourceKind::Kafka(kafka) => kafka.deployed_at = deployed_at,
+            crate::io::settings::SourceKind::Receiver(receiver) => receiver.listen.set_ip(listen_address),
+            _ => {}
+        }
+    }
+    Ok(system)
+}
+
+/// `commit`'s committer time, in unix seconds.
+fn committer_time(repo_dir: &Path, commit: &str) -> Result<i64, String> {
+    let repo = gix::open(repo_dir).map_err(|e| format!("opening {}: {e}", repo_dir.display()))?;
+    let unreadable = |e: &dyn std::fmt::Display| format!("reading {commit}: {e}");
+    let id = repo.rev_parse_single(commit).map_err(|e| unreadable(&e))?;
+    let commit = id
+        .object()
+        .map_err(|e| unreadable(&e))?
+        .try_into_commit()
+        .map_err(|e| unreadable(&e))?;
+    let time = commit
+        .committer()
+        .map_err(|e| unreadable(&e))?
+        .time()
+        .map_err(|e| unreadable(&e))?;
+    Ok(time.seconds)
+}
+
+/// Load a commit and start running it, in the process that will run it. Every refusal here happens before
+/// anything is consumed, and the supervisor tries the latest target again.
+pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime) -> Result<Deployment, String> {
+    let mut system = load_target(&spec.repo_dir, &spec.commit, &spec.group_id)?;
+    // After the load: the configuration it reads can have large tables, and its only compiled regexes are the sources'
+    // line breakers.
+    let before = crate::core::buffer::thread_allocated_bytes();
+    let topology = system.compile_runnable();
+    let compiled = usize::try_from(crate::core::buffer::thread_allocated_bytes() - before).unwrap_or(0);
+    // What differs between the workers of a group, which the bundle they all run cannot say.
+    let zone = crate::startup_config::worker_zone();
+    for source in &mut system.topology.sources {
+        if let crate::io::settings::SourceKind::Kafka(kafka) = &mut source.kind
+            && kafka.service == crate::io::settings::KafkaService::Kafka
+        {
+            kafka.member = Some(spec.worker_id.clone());
+            kafka.rack = zone.clone();
+        }
+    }
+    for destination in &mut system.topology.destinations {
+        destination.kind.take_zone(zone.as_deref());
+    }
+    let delivered = delivered(&system, &topology);
+    let regex_tables = topology.regex_tables();
+    let regex_needs = memory::RegexNeeds::of(&regex_tables, compiled, spec.thread_limit);
+    let fitted = memory::fit(
+        &mut system.topology,
+        &delivered,
+        &regex_needs,
+        spec.memory,
+        spec.thread_limit,
+        crate::startup_config::stated_memory_budget_bytes(),
+        spec.memory_weights,
+    );
+    let regex = memory::RegexMemory::open(&regex_tables, &regex_needs, fitted.regexes);
+    tracing::debug!(name: "memory_fitted", target: "processes", columnar_bytes = fitted.columnar, "the deployment was sized to this worker's memory");
+    process_memory_budget().set_limit(fitted.columnar);
+    deploy(
+        &system,
+        Arc::new(topology),
+        spec.thread_limit,
+        spec.heartbeat_interval,
+        fitted,
+        regex,
+        runtime,
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::port::free_loopback;
+    use crate::worker::report::DEPLOY_LABEL;
     use crate::worker::report::Reporting;
     use crate::worker::report::thread_reports;
     use crate::worker::tests::beat_from;
     use crate::worker::tests::commit;
+    use crate::worker::tests::head_of;
     use crate::worker::tests::install_crypto_provider;
+    use crate::worker::tests::receiver_into_elasticsearch;
+    use crate::worker::tests::repo;
     use crate::worker::tests::sample;
     use crate::worker::tests::started_unanswered;
     use crate::worker::tests::unanswered;
@@ -820,6 +953,28 @@ mod tests {
     use crate::metrics::{Metrics, MetricsHandle};
 
     use super::*;
+
+    /// A leader in the same process gets 2 GiB, but the worker keeps at least half of the limit. A worker without a
+    /// leader keeps 90%.
+    #[test]
+    fn a_worker_leaves_memory_to_a_leader_in_its_process() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for (limit, alone, beside_leader) in [
+            (2, 1.8, 1.0),
+            (4, 3.6, 2.0),
+            (5, 4.5, 2.5),
+            (8, 7.2, 5.2),
+            (16, 14.4, 12.4),
+        ] {
+            for (runs_leader, expected) in [(false, alone), (true, beside_leader)] {
+                let gib = left_to_worker(limit * GIB, runs_leader) as f64 / GIB as f64;
+                assert!(
+                    (gib - expected).abs() < 0.001,
+                    "{limit} GiB, leader {runs_leader}: {gib}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_sample_no_running_thread_claims_still_travels() {
@@ -1031,7 +1186,7 @@ mod tests {
         let mut runtime = child::Runtime::default();
         runtime.secrets.set_stored([("t".to_string(), 1, "T".to_string())]);
 
-        let deployment = crate::worker::supervisor::start_deployment(&spec, &runtime)
+        let deployment = start_deployment(&spec, &runtime)
             .unwrap_or_else(|e| panic!("a source that cannot open refused the deployment: {e}"));
 
         let sent = |port: u16, body: &str| {
@@ -1110,7 +1265,7 @@ mod tests {
             ("split".to_string(), 1, "a\nb".to_string()),
         ]);
 
-        let deployment = crate::worker::supervisor::start_deployment(&spec, &runtime)
+        let deployment = start_deployment(&spec, &runtime)
             .unwrap_or_else(|e| panic!("a destination that cannot be built refused the deployment: {e}"));
 
         eventually("the source did not open", &|| {
@@ -1142,7 +1297,7 @@ mod tests {
             r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
         );
         let began = Instant::now();
-        let deployment = crate::worker::supervisor::start_deployment(&spec, &child::Runtime::default()).unwrap();
+        let deployment = start_deployment(&spec, &child::Runtime::default()).unwrap();
         let took = began.elapsed();
         stop_deployment(deployment);
         assert!(took < Duration::from_secs(4), "the start took {took:?}");
@@ -1164,7 +1319,7 @@ mod tests {
                 &format!(r#"[{{"id":"d","type":"delta","location":"s3://lake/t","maintainTable":{maintained}}}]"#),
             );
             spec.commit = commit(&spec.repo_dir, "a table to checkpoint");
-            let deployment = crate::worker::supervisor::start_deployment(&spec, &child::Runtime::default()).unwrap();
+            let deployment = start_deployment(&spec, &child::Runtime::default()).unwrap();
             let gauge = |name: &str, part: Option<&str>| {
                 (deployment.registry.snapshot().iter())
                     .find(|s| {
@@ -1205,7 +1360,7 @@ mod tests {
 
     /// Deploys `spec` and stops it. Returns its gauges, each by its name and its memory part.
     fn deployed_gauges(spec: &child::StartSpec) -> impl Fn(&str, Option<&str>) -> Option<f64> {
-        let deployment = crate::worker::supervisor::start_deployment(spec, &child::Runtime::default()).unwrap();
+        let deployment = start_deployment(spec, &child::Runtime::default()).unwrap();
         deployment.note_banks();
         let samples = deployment.registry.snapshot();
         stop_deployment(deployment);
@@ -1280,7 +1435,7 @@ mod tests {
         write(&spec.repo_dir, "groups/west/pipelines/p.json", &pipeline.to_string());
         spec.commit = commit(&spec.repo_dir, "a regex");
 
-        let deployment = crate::worker::supervisor::start_deployment(&spec, &child::Runtime::default()).unwrap();
+        let deployment = start_deployment(&spec, &child::Runtime::default()).unwrap();
         let compiled = deployment.regex.held();
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         eventually("no cache was counted", &|| {
@@ -1490,5 +1645,209 @@ mod tests {
         };
         assert_eq!(named("kafka-out"), r#"the stored secret "kafka-pw" at version 2"#);
         assert_eq!(named("kafka-dlq"), "");
+    }
+
+    /// Each part of a deployment sized to the worker's memory reports the most it may hold, named for what it is and,
+    /// when it is one source's or destination's, for whose.
+    #[test]
+    fn a_fitted_deployment_reports_each_memory_part_by_what_it_is_and_whose() {
+        let dir = repo("memory-parts");
+        let port = free_loopback().port();
+        let head = receiver_into_elasticsearch(&dir, port);
+        let spec = child::StartSpec {
+            state_dir: dir.clone(),
+            repo_dir: dir.clone(),
+            commit: head,
+            group_id: "west".to_string(),
+            thread_limit: 1,
+            memory: 1024 * 1024 * 1024,
+            memory_weights: Default::default(),
+            heartbeat_interval: Duration::from_secs(1),
+            worker_id: "w1".to_string(),
+            secrets: vec![],
+        };
+        let mut runtime = child::Runtime::default();
+        runtime.secrets.set_stored([("t".to_string(), 1, "T".to_string())]);
+        let registry = runtime.registry.clone();
+        let deployment = start_deployment(&spec, &runtime).unwrap();
+
+        let parts = |samples: Vec<crate::metrics::MetricSample>| {
+            let mut parts: Vec<Vec<(&'static str, String)>> = samples
+                .into_iter()
+                .filter(|s| s.key.name == "smeltr_memory_part_bytes")
+                .map(|s| {
+                    assert!(
+                        matches!(s.value, crate::metrics::MetricValue::Gauge(g) if g > 0.0),
+                        "{s:?}"
+                    );
+                    let mut labels = s.key.labels;
+                    labels.sort();
+                    labels
+                })
+                .collect();
+            parts.sort();
+            parts
+        };
+        let label = |pairs: &[(&'static str, &str)]| {
+            let mut labels: Vec<(&'static str, String)> = pairs.iter().map(|(k, v)| (*k, v.to_string())).collect();
+            labels.push(("thread", DEPLOY_LABEL.to_string()));
+            labels.sort();
+            labels
+        };
+        // By position, as every sample labels its subject until the heartbeat resolves it to the author's name.
+        let (source, destination) = ("0", "0");
+        let mut expected = vec![
+            label(&[("part", "supervisor")]),
+            label(&[("part", "runtime")]),
+            label(&[("part", "captures")]),
+            label(&[("part", "reserve"), ("source", source)]),
+            label(&[("part", "lanes")]),
+            label(&[("part", "reserve"), ("destination", destination)]),
+            label(&[("part", "senders"), ("destination", destination)]),
+            label(&[("part", "destination shared memory")]),
+            label(&[("part", "source shared memory")]),
+            label(&[("part", "regexes")]),
+            label(&[("part", "columnar")]),
+        ];
+        expected.sort();
+        assert_eq!(parts(registry.snapshot()), expected);
+
+        // Recorded once, at deploy, and still on the heartbeat's read after the last one was sent.
+        let sent = registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT);
+        registry.commit_delta(crate::metrics::SUBSCRIBER_HEARTBEAT, &sent);
+        assert_eq!(
+            parts(registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT)),
+            expected
+        );
+        stop_deployment(deployment);
+    }
+
+    /// A runtime handed a commit that does not load starts nothing and says why.
+    #[test]
+    fn a_commit_that_does_not_load_is_refused_rather_than_started() {
+        let dir = repo("no-compile");
+        let runtime = child::Runtime::default();
+
+        // An empty bundle deploys: no sources, no destinations, and so no threads.
+        let good = head_of(&dir);
+        let spec = |commit: &str| child::StartSpec {
+            state_dir: dir.clone(),
+            repo_dir: dir.clone(),
+            commit: commit.to_string(),
+            group_id: "west".to_string(),
+            thread_limit: 1,
+            memory: 4 << 30,
+            memory_weights: Default::default(),
+            heartbeat_interval: Duration::from_secs(1),
+            worker_id: "w1".to_string(),
+            secrets: vec![],
+        };
+        let Ok(deployment) = start_deployment(&spec(&good), &runtime) else {
+            panic!("an empty bundle runs")
+        };
+        stop_deployment(deployment);
+
+        write(
+            &dir,
+            "groups/west/pipelines/p.json",
+            r#"{"id":"p","steps":[{"type":"nonsense"}]}"#,
+        );
+        let bad = commit(&dir, "a pipeline that does not load");
+        let Err(refused) = start_deployment(&spec(&bad), &runtime) else {
+            panic!("a commit that does not load cannot start")
+        };
+        assert!(refused.contains("does not load"), "unexpected refusal: {refused}");
+    }
+
+    /// Anything wrong with one source or destination keeps only it from opening, and the deployment still starts: a
+    /// setting a save would refuse, a pipeline's error for the source feeding it, a certificate this worker lacks for
+    /// the source serving it, and a credential it lacks for the destination signing in with it.
+    #[test]
+    fn what_is_wrong_with_a_source_or_a_destination_keeps_only_it_from_opening() {
+        let dir = repo("one-part-broken");
+        write(
+            &dir,
+            "groups/west/sources.json",
+            r#"[{"id":"unset","type":"kafka","brokers":"","topics":["t"],"groupId":"g"},
+                {"id":"broken","type":"metrics","bucketSeconds":1},
+                {"id":"receiver","type":"socketReceiver","framing":"syslog","port":1514,"allowFrom":["10.0.0.0/8"],"certificate":"rx"},
+                {"id":"works","type":"metrics","bucketSeconds":1}]"#,
+        );
+        write(
+            &dir,
+            "groups/west/destinations.json",
+            r#"[{"id":"d","type":"http","url":"http://127.0.0.1:9",
+                 "credentials":{"X-Key":{"secret":"pw","version":3}}}]"#,
+        );
+        write(
+            &dir,
+            "groups/west/pipelines/bad.json",
+            r#"{"id":"bad","name":"Bad","steps":[{"id":"s","type":"code","body":"x = nope;"}]}"#,
+        );
+        write(
+            &dir,
+            "groups/west/pipelines/good.json",
+            r#"{"id":"good","name":"Good","steps":[]}"#,
+        );
+        write(
+            &dir,
+            "groups/west/routes.json",
+            r#"[{"id":"r1","source":"broken","pipeline":"bad","deliver":[{"to":["d"]}]},
+                {"id":"r2","source":"works","pipeline":"good"},
+                {"id":"r3","source":"receiver","pipeline":"good","deliver":[{"to":["d"]}]}]"#,
+        );
+        let head = commit(&dir, "a source, a pipeline and a destination that cannot run");
+        let spec = child::StartSpec {
+            state_dir: dir.clone(),
+            repo_dir: dir.clone(),
+            commit: head,
+            group_id: "west".to_string(),
+            thread_limit: 1,
+            memory: 4 << 30,
+            memory_weights: Default::default(),
+            heartbeat_interval: Duration::from_secs(1),
+            worker_id: "w1".to_string(),
+            secrets: vec![],
+        };
+        let runtime = child::Runtime::default();
+        let deployment = start_deployment(&spec, &runtime).unwrap_or_else(|e| panic!("{e}"));
+
+        let errors = || -> Vec<Option<String>> {
+            (deployment.readers.iter())
+                .map(|r| {
+                    let error = r.report.lock().connection_error.clone()?;
+                    match error.value {
+                        heartbeat::MetricValueDto::Text(why) => Some(why.to_string()),
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // No record reaches the destination, so only its opening can mark it down.
+        let destination_down = || {
+            (runtime.registry.snapshot().iter()).any(|s| {
+                s.key.name == "smeltr_destination_healthy"
+                    && matches!(s.value, crate::metrics::MetricValue::Gauge(v) if v == 0.0)
+            })
+        };
+        while (errors().iter().flatten().count() < 3 || !destination_down()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (errors, destination_down) = (errors(), destination_down());
+        stop_deployment(deployment);
+        assert!(destination_down, "the destination lacks its credential");
+        let [Some(unset), Some(broken), Some(receiver), None] = &errors[..] else {
+            panic!("only the three that cannot open report an error: {errors:?}")
+        };
+        assert!(
+            unset.contains("source \"unset\"") && unset.contains("brokers"),
+            "{unset}"
+        );
+        assert!(
+            broken.contains("pipeline Bad, step s") && broken.contains("nope"),
+            "{broken}"
+        );
+        assert!(receiver.contains("certificate \"rx\""), "{receiver}");
     }
 }

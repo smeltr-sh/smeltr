@@ -1114,7 +1114,7 @@ fn source_texts<'a>(
 ///
 /// The registry keeps a silent worker's last reports, so an old report says nothing about now.
 ///
-/// A source blocked on a destination holds nothing a capture of the source sees: its rows wait at the destination.
+/// A source blocked by a destination has no records to show: what the destination refused is shown there.
 pub fn holding_for_capture(
     snapshot: &[ThreadHealth],
     group: &str,
@@ -6238,9 +6238,9 @@ mod tests {
     }
 
     /// A capture waits for the workers holding rows it is shown: a reader whose block keeps records, for a capture of
-    /// its source, and an egress thread keeping refused rows, for one at its destination. A source blocked on a
-    /// destination holds nothing there, and a worker not expected, in another group, or heard from only by a thread
-    /// long gone, is not waited for.
+    /// its source, and an egress thread keeping refused rows, for one at its destination. A source blocked by a
+    /// destination has no records to show, and a worker not expected, in another group, or heard from only by a
+    /// thread long gone, is not waited for.
     #[test]
     fn a_capture_waits_for_the_workers_holding_its_rows() {
         const WITHIN: Duration = Duration::from_secs(30);
@@ -6260,6 +6260,7 @@ mod tests {
             thread_health("held", "reader-0", 0, vec![caused("orders", BlockCause::Held)]),
             thread_health("unnamed", "reader-0", 0, vec![blocked_metric("orders", "blocked")]),
             thread_health("refused", "reader-0", 0, vec![caused("orders", BlockCause::Refused)]),
+            thread_health("waiting", "reader-0", 0, vec![caused("orders", BlockCause::Waiting)]),
             thread_health("other", "reader-0", 0, vec![caused("audit", BlockCause::Held)]),
             thread_health("keeps", "egress-0", 0, vec![kept("search", 3.0)]),
             thread_health("drained", "egress-0", 0, vec![kept("search", 0.0)]),
@@ -6277,6 +6278,7 @@ mod tests {
             "held",
             "unnamed",
             "refused",
+            "waiting",
             "other",
             "keeps",
             "drained",

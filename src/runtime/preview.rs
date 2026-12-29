@@ -586,6 +586,7 @@ mod tests {
         let arrived = Arrived {
             meta: &meta,
             records: &records,
+            first: 0,
             decoded: Some(&typed),
         };
         let view = arrived.view().unwrap();
@@ -604,6 +605,7 @@ mod tests {
         let arrived = Arrived {
             meta: &SourceMeta::KAFKA,
             records: &bytes,
+            first: 0,
             decoded: Some(&line),
         };
         let view = arrived.view().unwrap();

@@ -13,6 +13,7 @@ use smeltr::io::settings::SourceMetas;
 use smeltr::io::{
     BatchId, Destination, IoError, ListedColumns, PartitionLag, Rejection, Source, SourceRecord, TopicPartition,
 };
+use smeltr::memory_bank::MemoryBank;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step, Wrap};
@@ -2697,6 +2698,44 @@ fn an_unprocessable_destination_that_fails_holds_the_commit_until_it_takes_the_b
     assert_eq!(counter_total(&w, "smeltr_rows_dropped_total"), 0, "nothing lost");
 }
 
+/// A batch that waits for room at one of the destinations it is delivered to goes once to each.
+#[test]
+fn a_poison_batch_that_waits_for_room_goes_once_to_each_destination() {
+    let src = FakeSource::new([record(r#"{"a":1}"#, 0, 0)]);
+    let mut w = worker(
+        plain_route(),
+        vec![pipeline(0, vec![code(0, "Object.assign($, json(_raw));")])],
+        &src,
+    );
+    let (first, full) = (FakeDestination::new(), FakeDestination::new());
+    w.add_destination(target(DestId::new(0), FakeDestination::new()));
+    poison(&mut w);
+    w.add_destination(target(DestId::new(1), first.clone()));
+    let account = MemoryBank::new(1 << 20).open(0);
+    let others = account.try_take(1 << 20).unwrap().expect("room for other records");
+    let stage = Egress::start(
+        DestId::new(2),
+        "d",
+        Box::new(full.clone()),
+        Duration::from_secs(5),
+        2 * (1 << 20),
+        account,
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    w.add_destination(Target::of(DestId::new(2), stage));
+    set_unprocessable(&mut w, deliver(&[DestId::new(1), DestId::new(2)]));
+
+    turn(&mut w).unwrap();
+    assert_eq!(
+        (first.sent().len(), full.sent().len()),
+        (1, 0),
+        "it waits at the second"
+    );
+    drop(others);
+    settle_until(&mut w, "the second to have it", || full.sent().len() == 1);
+    assert_eq!(first.sent().len(), 1);
+}
+
 /// An unprocessable destination answers for what it refuses with its own reject policy, as any destination does. The
 /// DLQ takes the row, and the commit waits for it.
 #[test]
@@ -4077,6 +4116,48 @@ fn a_dlq_without_room_holds_the_refusing_destinations_acknowledgment() {
     assert_eq!(src.committed().last(), Some(&[(tp(0), 11i64)].into_iter().collect()));
 }
 
+/// A refused row that does not fit beside its DLQ's extra senders has a claim until the DLQ takes it.
+#[test]
+fn a_large_refused_row_claims_its_room_at_a_dlq() {
+    let row = salvaged_unit_bytes("a");
+    let bank = MemoryBank::new(2 * row);
+    let (account, neighbor) = (bank.open(0), bank.open(0));
+    let senders = account
+        .for_senders()
+        .try_take(2 * row - 1)
+        .unwrap()
+        .expect("room for the senders");
+    let borrows = || neighbor.try_take(1).unwrap().is_some();
+
+    let src = FakeSource::new([record("a", 10, 0)]);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    let (main, dlq) = (AsyncDestination::new(), AsyncDestination::new());
+    w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
+    let stage = Egress::start(
+        DestId::new(1),
+        "d",
+        Box::new(dlq.clone()),
+        Duration::from_secs(5),
+        2 * row,
+        account,
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    w.add_destination(Target::of(DestId::new(1), stage));
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
+    assert!(borrows(), "nothing waits yet");
+
+    main.complete_with(batch, vec![refusal(0)]);
+    settle_until(&mut w, "the refused row to claim its room", || !borrows());
+    turn(&mut w).unwrap();
+    assert!(!borrows(), "the claim lasts from one look to the next");
+    assert!(dlq.units().is_empty(), "the senders still use the memory");
+
+    drop(senders);
+    settle_until(&mut w, "the refused row to reach the DLQ", || !dlq.units().is_empty());
+    assert!(borrows(), "the claim ended");
+}
+
 /// Refused rows larger together than a DLQ could ever hold go to it in parts that fit. Only a row too large on its own
 /// is lost, a DLQ with room for them all takes each once, and the batch commits once every part has landed.
 #[test]
@@ -4268,6 +4349,35 @@ fn a_batch_handed_over_in_parts_waits_for_room_for_its_next_part() {
         Some(1),
         "the batch waits once, not once a tick"
     );
+}
+
+/// A part waits for its own room, even once the whole batch would fit in the queue's share. If the whole batch asked for
+/// room instead, it would give up the part's room and wait again.
+#[test]
+fn a_part_of_a_batch_uses_the_room_it_waited_for() {
+    let row = unit_bytes(&["a"]);
+    let bank = MemoryBank::new(2 * row);
+    let (account, neighbor) = (bank.open(0), bank.open(0));
+    let _others = account.try_take(row).unwrap().expect("room for other records");
+    let borrowed = neighbor.try_take(row).unwrap().expect("room for the neighbor");
+    let dest = AsyncDestination::new();
+    let stage = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        Duration::from_secs(5),
+        2 * row,
+        account,
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    let src = FakeSource::new([record("a", 0, 0), record("b", 1, 0)]);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    w.add_destination(Target::of(DestId::new(0), stage));
+    turn(&mut w).unwrap();
+    assert_eq!(dest.sent(), 0, "the first part waits");
+
+    drop(borrowed);
+    settle_until(&mut w, "the first part to be sent", || dest.sent() == 1);
 }
 
 /// The bytes the one delivery unit a batch of `raws` makes through a plain route holds: what a queue that holds exactly
@@ -4506,6 +4616,54 @@ fn a_row_too_large_for_its_destination_alone_meets_the_unprocessable_answer() {
             salvaged,
             "{label}: the large row goes where the answer sends it"
         );
+    }
+}
+
+/// A row made from a record larger than its destination, or a DLQ after it, could ever hold is still taken when the row
+/// itself fits, though the destination is set to block and so would keep the record for a capture.
+#[test]
+fn a_row_that_fits_is_taken_though_its_source_record_is_too_large_to_keep() {
+    let large = format!(r#"{{"n":1{}}}"#, " ".repeat(64 * 1024));
+    let small = |id: u32, dest: &FakeDestination| {
+        let room = 4 * salvaged_unit_bytes("a");
+        let egress = Egress::start(
+            DestId::new(id),
+            "d",
+            Box::new(dest.clone()),
+            Duration::from_secs(5),
+            room,
+            crate::harness::account(room),
+            MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+        );
+        Target::of(DestId::new(id), egress)
+    };
+    for salvaged in [false, true] {
+        let src = FakeSource::new([record(&large, 10, 0), record(&large, 11, 0)]);
+        let (main, dlq) = (FakeDestination::new(), FakeDestination::new());
+        let mut w = worker_with_dlqs(
+            plain_route(),
+            vec![pipeline(
+                0,
+                vec![code(0, "n: i64; Object.assign($, json(_raw)); _raw = null;")],
+            )],
+            &src,
+            &[(DestId::new(0), vec![DestId::new(1)])],
+        );
+        if salvaged {
+            main.reject_next_sends(2);
+            w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
+        } else {
+            w.add_destination(small(0, &main));
+        }
+        w.add_destination(small(1, &dlq));
+
+        wait_until("the batch to be committed", Duration::from_secs(5), || {
+            let _ = turn(&mut w);
+            !src.committed().is_empty()
+        });
+        let taken = if salvaged { &dlq } else { &main };
+        assert_eq!(taken.sent().len(), 2, "salvaged: {salvaged}");
+        assert_eq!(counter(&w, "smeltr_rows_lost_total", &[("destination", "1")]), None);
     }
 }
 
@@ -4839,54 +4997,6 @@ fn an_unmatched_record_of_declared_fields_is_written_with_its_source_s_record_ty
     let sent = avro.sent();
     assert_eq!(sent[0].value, [2, 14, 2, 2, b'a'], "{:?}", sent[0].value);
     assert_eq!(sent[1].value, [2, 16, 2, 2, b'b'], "{:?}", sent[1].value);
-}
-
-/// A row a destination calls too large is Unprocessable: it meets that answer, not the destination's refusal answer,
-/// and the batch commits once both answers are acknowledged.
-#[test]
-fn a_row_too_large_for_its_destination_meets_the_unprocessable_answer() {
-    let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
-    let (mut w, main, dlq1, dlq2) = salvaging_worker(&src);
-    let unprocessable = AsyncDestination::new();
-    w.add_destination(target(DestId::new(3), unprocessable.clone()));
-    set_unprocessable(&mut w, deliver(&[DestId::new(3)]));
-
-    turn(&mut w).unwrap();
-    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
-    main.complete_with(
-        batch,
-        vec![
-            Rejection::of(&[], 0, "refused"),
-            Rejection::too_large(&[], 1, "too large"),
-        ],
-    );
-    settle_until(&mut w, "each row to meet its answer", || {
-        [&dlq1, &dlq2, &unprocessable].iter().all(|d| !d.units().is_empty())
-    });
-
-    let rows = |d: &AsyncDestination| d.records().into_iter().map(|(_, rows)| rows.len()).sum::<usize>();
-    assert_eq!(
-        (rows(&dlq1), rows(&dlq2)),
-        (1, 1),
-        "the refused row meets the refusal answer"
-    );
-    assert_eq!(
-        rows(&unprocessable),
-        1,
-        "the row too large meets the Unprocessable answer"
-    );
-
-    complete_held(&dlq1);
-    complete_held(&dlq2);
-    std::thread::sleep(SETTLED);
-    turn(&mut w).unwrap();
-    assert!(
-        src.committed().is_empty(),
-        "the Unprocessable answer has not acknowledged"
-    );
-    complete_held(&unprocessable);
-    w.settle().unwrap();
-    assert_eq!(src.committed(), vec![[(tp(0), 11i64)].into_iter().collect()]);
 }
 
 /// A row bound for a destination of a format with its own fields arrives there encoded from its fields. One that

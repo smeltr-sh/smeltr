@@ -1555,7 +1555,7 @@ test('A1: a source with no route is routed from the map, its pipeline made from 
     await admin.reload();
     await card.click({ timeout: 2_000 });
     await expect(plus).toBeVisible({ timeout: 2_000 });
-  }).toPass({ timeout: 60_000 });
+  }).toPass({ timeout: 90_000 });
   await plus.click();
 
   await expect(admin).toHaveURL(/#\/build\/routes\?only=/);

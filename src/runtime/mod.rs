@@ -16,13 +16,14 @@ use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
 use crate::io::{BatchId, OwnedRecord, Source, SourceRecord};
-use crate::memory_bank::{MemoryGrant, TooLarge};
+use crate::memory_bank::{Claim, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
 use crate::plan::fields::{Placement, SourceMeta};
 use crate::runtime::commit::CommitTracker;
 use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, LaneId, Ready, Reports};
 use crate::topology::CompiledTopology;
+use crate::worker::capture::session::{Captures, HeldAt, Holding};
 
 mod capture_copy;
 mod commit;
@@ -231,9 +232,12 @@ pub struct Reader {
 struct Parked {
     /// Batches a destination would not take, oldest first. Each keeps the id it was tracked under.
     retry: VecDeque<Undelivered>,
+    /// The claim of the first batch in `retry`, the only one that asks for room.
+    claim: Option<Claim>,
 }
 
 /// A batch a destination would not take, kept for a re-run.
+#[derive(Default)]
 struct Undelivered {
     batch: BatchId,
     records: Vec<SourceRecord>,
@@ -254,10 +258,9 @@ struct Undelivered {
     processed: Option<Processed>,
     /// While `held`: that this worker holds records for a capture of the source, until the batch is gone. Kept for its
     /// drop.
-    _hold: Option<crate::worker::capture::session::Holding>,
+    _hold: Option<Holding>,
 }
 
-/// What one run of a batch's pipelines made and has not handed over yet.
 impl Undelivered {
     /// The rows of the part that waits on `w`'s destination.
     fn waiting_rows(&self, w: &Waiting) -> &[OwnedRecord] {
@@ -266,6 +269,7 @@ impl Undelivered {
     }
 }
 
+/// What one run of a batch's pipelines made and has not handed over yet.
 struct Processed {
     /// The destinations still to be handed their rows, in hand-off order.
     dests: Vec<DestId>,
@@ -274,11 +278,10 @@ struct Processed {
 }
 
 /// A batch waiting for room on one destination's queue. The lane is skipped by the pool until the queue has room for
-/// `bytes`, so no thread runs a pipeline whose rows have nowhere to go.
+/// `rows`, so no thread runs a pipeline whose rows have nowhere to go.
 #[derive(Clone, Copy)]
 struct Waiting {
     dest: DestId,
-    bytes: usize,
     /// How many of its rows for `dest` are in the part that waits: the first that many.
     rows: usize,
     /// Since the first refusal: a re-run that is refused again keeps waiting from then, so a queue that is nearly
@@ -310,6 +313,8 @@ enum HandOff {
     /// A destination's queue had no room. The batch is parked on its lane and nothing was reported: a wait is not a
     /// hold until it has lasted.
     Parked,
+    /// A row too large for its destination blocked. The batch is held on its lane, and its reader was told.
+    Held,
 }
 
 /// Rows a destination refused, on their way to its DLQs.
@@ -318,8 +323,55 @@ struct Salvage {
     /// Its refused delivery unit is reported acknowledged once every DLQ has them.
     batch: BatchId,
     rows: Vec<OwnedRecord>,
-    /// The DLQs that have not taken them yet.
-    left: Vec<DestId>,
+    /// The DLQs that have not taken them yet, each with the rows' claim there.
+    left: Vec<(DestId, Option<Claim>)>,
+}
+
+/// What reading a source's records takes, and what showing them to a capture of it takes.
+pub(crate) struct SourceFacts {
+    /// The id the author gave this source, which is what a capture names. `None` outside a deployment, and a capture
+    /// only ever reaches a deployment's sources.
+    name: Option<String>,
+    /// What this source's records carry, and how their payloads are decoded.
+    meta: SourceMeta,
+    /// The writers' schemas an Avro source's payloads name, which its batches are decoded with.
+    writers: Option<Arc<crate::io::avro::Writers>>,
+}
+
+impl SourceFacts {
+    /// Note that something here holds records of this source for a block, for as long as what it returns is kept.
+    fn holding(&self, captures: &Arc<Captures>) -> Option<Holding> {
+        Some(captures.holding(HeldAt::Source(self.name.clone()?)))
+    }
+
+    /// Show the records `blocking` gives to each capture that takes the source records a block keeps at `at`, of this
+    /// source or at a destination that refused them, and whose admission is not in `shown`. It also gives
+    /// why each record decoded from them blocked, by [`DecodedBatch::place`](crate::io::DecodedBatch::place). A record
+    /// with no reason is not shown. Called for as long as a block lasts, so `blocking` runs only for a capture that has
+    /// not yet seen them.
+    fn show_held<Why: Fn(usize, usize) -> Option<String>>(
+        &self,
+        captures: &Captures,
+        at: &HeldAt,
+        shown: &mut HashSet<u64>,
+        blocking: impl FnOnce() -> (Vec<SourceRecord>, Why),
+    ) {
+        if !captures.owed_held(at, shown) {
+            return;
+        }
+        let (records, why) = blocking();
+        let name = self.name.as_deref();
+        let mut pool = BufferPool::new();
+        let decoded = self
+            .meta
+            .decode(&records, None::<&[&str]>, self.writers.as_ref(), name, &mut pool);
+        let why: Vec<Option<String>> = (0..decoded.rows())
+            .map(|row| decoded.place(row))
+            .map(|(payload, nth)| why(payload, nth))
+            .collect();
+        captures.tap_held(at, shown, &records, &self.meta, &decoded, &why);
+        decoded.batch.reclaim(&mut pool);
+    }
 }
 
 /// One source's side of transform: the facts every batch of its records is run against, and what is parked waiting to
@@ -327,13 +379,7 @@ struct Salvage {
 /// handles a batch's rows are handed to -- stays on [`Transform`].
 pub struct Lane {
     source_id: SourceId,
-    /// The id the author gave this source, which is what a capture names. `None` outside a deployment, and a capture
-    /// only ever reaches a deployment's sources.
-    source_name: Option<String>,
-    /// What this source's records carry, and how their payloads are decoded.
-    meta: SourceMeta,
-    /// The writers' schemas an Avro source's payloads name, which its batches are decoded with.
-    writers: Option<Arc<crate::io::avro::Writers>>,
+    source: Arc<SourceFacts>,
     /// Batches this source's reader has polled and no transform thread has taken.
     pub batches: Handoff,
     /// Every destination reachable from this source: what its batches are handed to.
@@ -361,18 +407,14 @@ impl Lane {
     /// A lane fed through `batches`. Its parked batches wake the lane as its arrivals do.
     fn new(
         source_id: SourceId,
-        source_name: Option<String>,
-        meta: SourceMeta,
-        writers: Option<Arc<crate::io::avro::Writers>>,
+        source: Arc<SourceFacts>,
         batches: Handoff,
         destinations: Vec<DestId>,
         reports: Reports,
     ) -> Lane {
         Lane {
             source_id,
-            source_name,
-            meta,
-            writers,
+            source,
             batches,
             destinations,
             reports,
@@ -386,24 +428,25 @@ impl Lane {
     /// and so does everything behind it. A batch too large for it is taken, to be handed over in parts.
     fn take_parked(
         &self,
-        take_room: impl Fn(DestId, &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>,
+        take_room: impl Fn(DestId, &[OwnedRecord], &mut Option<Claim>) -> Result<Option<MemoryGrant>, TooLarge>,
     ) -> ParkedTake {
         let mut parked = self.parked.lock();
-        let Some(front) = parked.retry.front() else {
+        let Parked { retry, claim } = &mut *parked;
+        let Some(front) = retry.front() else {
             return ParkedTake::Nothing;
         };
         if front.held {
             return ParkedTake::Held;
         }
         let room = match front.waiting {
-            Some(w) => match take_room(w.dest, front.waiting_rows(&w)) {
+            Some(w) => match take_room(w.dest, front.waiting_rows(&w), claim) {
                 Ok(None) => return ParkedTake::Waiting(w),
-                Ok(Some(grant)) => Some(Room { bytes: w.bytes, grant }),
+                Ok(Some(grant)) => Some(Room { rows: w.rows, grant }),
                 Err(TooLarge { .. }) => None,
             },
             None => None,
         };
-        ParkedTake::Batch(Box::new(parked.retry.pop_front().expect("front was just seen")), room)
+        ParkedTake::Batch(Box::new(retry.pop_front().expect("front was just seen")), room)
     }
 
     /// Whether what the lane reads next waits on `dest`: the destination its oldest parked batch has no room at, or any
@@ -427,43 +470,43 @@ impl Lane {
         }
     }
 
+    /// Parks `undelivered` in front of the others, with its `claim`. Only the first batch asks for room, so the claim of
+    /// the one behind it is dropped.
+    fn park(&self, mut undelivered: Undelivered, claim: Option<Claim>) {
+        crate::io::own_rows(undelivered.records.iter_mut());
+        let mut parked = self.parked.lock();
+        parked.claim = claim;
+        parked.retry.push_front(undelivered);
+    }
+
     /// Kept and re-run, never dropped: the offsets are uncommitted, and a running worker must not move past data it
     /// has not delivered.
-    fn park_retry(&self, batch: BatchId, mut records: Vec<SourceRecord>, unprocessable: bool) {
-        crate::io::own_rows(&mut records);
-        self.parked.lock().retry.push_front(Undelivered {
+    fn park_retry(&self, batch: BatchId, records: Vec<SourceRecord>, unprocessable: bool) {
+        let undelivered = Undelivered {
             batch,
             records,
-            waiting: None,
-            held: false,
             unprocessable,
-            blocking: Vec::new(),
-            shown: HashSet::new(),
-            processed: None,
-            _hold: None,
-        });
+            ..Undelivered::default()
+        };
+        self.park(undelivered, None);
         self.batches.wake().wake();
     }
 
-    /// Show the records the held batch blocked on to each capture of `name` that has not been shown them. Under the
+    /// Show the records the held batch blocked on to each capture of this source that has not been shown them. Under the
     /// lock, so two threads serving this source cannot show a capture the same records twice.
-    fn show_held(&self, captures: &crate::worker::capture::session::Captures, name: &str) {
-        let mut parked = self.parked.lock();
-        let Some(held) = parked.retry.front_mut().filter(|u| u.held) else {
+    fn show_held(&self, captures: &Captures) {
+        let Some(name) = &self.source.name else {
             return;
         };
-        // Every turn while a capture is open: the copy and decode below only for a capture still owed them.
-        if !captures.owed_held(name, &held.shown) {
-            return;
+        if let Some(held) = self.parked.lock().retry.front_mut().filter(|u| u.held) {
+            self.source
+                .show_held(captures, &HeldAt::Source(name.clone()), &mut held.shown, || {
+                    let records = held.blocking.iter().map(|(i, _)| held.records[*i].clone());
+                    (records.collect(), |payload: usize, _| {
+                        Some(held.blocking[payload].1.clone())
+                    })
+                });
         }
-        let records: Vec<SourceRecord> = held.blocking.iter().map(|(i, _)| held.records[*i].clone()).collect();
-        let why: Vec<String> = held.blocking.iter().map(|(_, why)| why.clone()).collect();
-        let mut pool = BufferPool::new();
-        let decoded = self
-            .meta
-            .decode(&records, None::<&[&str]>, self.writers.as_ref(), Some(name), &mut pool);
-        captures.tap_held(name, &mut held.shown, &records, &self.meta, &decoded, &why);
-        decoded.batch.reclaim(&mut pool);
     }
 
     /// Kept until the config changes, with `blocking`, the records that blocked and why, for a capture of the source
@@ -471,25 +514,20 @@ impl Lane {
     fn park_held(
         &self,
         batch: BatchId,
-        mut records: Vec<SourceRecord>,
+        records: Vec<SourceRecord>,
         blocking: Vec<(usize, String)>,
-        captures: Option<&Arc<crate::worker::capture::session::Captures>>,
+        captures: Option<&Arc<Captures>>,
     ) {
-        crate::io::own_rows(&mut records);
-        let hold = captures
-            .zip(self.source_name.as_ref())
-            .map(|(c, name)| c.holding(crate::worker::capture::session::HeldAt::Source(name.clone())));
-        self.parked.lock().retry.push_front(Undelivered {
+        let hold = captures.and_then(|c| self.source.holding(c));
+        let undelivered = Undelivered {
             batch,
             records,
-            waiting: None,
             held: true,
-            unprocessable: false,
             blocking,
-            shown: HashSet::new(),
-            processed: None,
             _hold: hold,
-        });
+            ..Undelivered::default()
+        };
+        self.park(undelivered, None);
     }
 
     /// Kept until `waiting.dest` has room, with what its pipelines made if they ran clean. The lane waits for room: the
@@ -497,23 +535,21 @@ impl Lane {
     fn park_waiting(
         &self,
         batch: BatchId,
-        mut records: Vec<SourceRecord>,
+        records: Vec<SourceRecord>,
         waiting: Waiting,
         unprocessable: bool,
         processed: Option<Processed>,
+        claim: Option<Claim>,
     ) {
-        crate::io::own_rows(&mut records);
-        self.parked.lock().retry.push_front(Undelivered {
+        let undelivered = Undelivered {
             batch,
             records,
             waiting: Some(waiting),
-            held: false,
             unprocessable,
-            blocking: Vec::new(),
-            shown: HashSet::new(),
             processed,
-            _hold: None,
-        });
+            ..Undelivered::default()
+        };
+        self.park(undelivered, claim);
         self.batches.wake().wait_for_room();
     }
 }
@@ -533,7 +569,7 @@ pub struct LaneSource<'a> {
     pub name: Option<&'a str>,
     pub source: Box<dyn Source>,
     /// The captures that may ask for it; its reader keeps its headers while one watches.
-    pub captures: Option<&'a Arc<crate::worker::capture::session::Captures>>,
+    pub captures: Option<&'a Arc<Captures>>,
     /// The writers' schemas its payloads name, for an Avro source.
     pub writers: Option<Arc<crate::io::avro::Writers>>,
 }
@@ -556,14 +592,18 @@ pub fn lane(
     } = of;
     let destinations = topology.destinations_reachable_from(id);
     let wake = ready.lane();
-    let (reports, acks) = crate::runtime::handoff::reports(id, wake.clone());
+    let source_facts = Arc::new(SourceFacts {
+        name: name.map(str::to_string),
+        meta: topology.meta_for(id),
+        writers,
+    });
+    let (mut reports, acks) = crate::runtime::handoff::reports(id, wake.clone());
+    reports.facts = Some(source_facts.clone());
     let max_in_flight = depth.lane + MAX_IN_FLIGHT;
     let byte_budget = depth.lane * depth.batch_bytes + depth.ack;
     let lane = Arc::new(Lane::new(
         id,
-        name.map(str::to_string),
-        topology.meta_for(id),
-        writers,
+        source_facts,
         Handoff::watched(wake, depth.lane * depth.batch_bytes),
         destinations.clone(),
         reports,
@@ -609,7 +649,7 @@ pub struct Transform {
     /// Kept across attempts, so a batch reuses the buffers the last one gave back.
     pool: BufferPool,
     /// Capture sessions this worker is running, if any. `None` outside a deployment.
-    captures: Option<Arc<crate::worker::capture::session::Captures>>,
+    captures: Option<Arc<Captures>>,
     /// Each capture at a destination's filter, compiled against each route feeding it, by session, admission and route
     /// index. Compiled once per session rather than per batch: a parser has no place on the hot path.
     capture_filters: HashMap<(String, u64, usize), RouteFilter>,
@@ -643,9 +683,9 @@ struct Turn {
     room: Option<Room>,
 }
 
-/// Room taken on a destination for a delivery unit of `bytes`.
+/// Room taken on a destination for the first `rows` rows that a batch has for it.
 struct Room {
-    bytes: usize,
+    rows: usize,
     grant: MemoryGrant,
 }
 

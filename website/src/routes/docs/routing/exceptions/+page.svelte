@@ -84,7 +84,7 @@
       <strong>block:</strong> the source stops. Processing waits for a new deployment; Smeltr sends
       a refused record again until the destination takes it. Status → Issues shows it as Source
       blocked, or Blocked by destination refusals;
-      <a href="/docs/capture-sample#blocked">capture it</a> to see the records.
+      <a href="/docs/capture-sample#blocked">capture the source or the destination</a> to see the records.
     </li>
   </ul>
   <p>

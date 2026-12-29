@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::id::{DestId, SourceId};
 use crate::io::{BatchId, Rejection, SourceRecord};
+use crate::runtime::SourceFacts;
 
 /// Bytes of raw records one queue may hold before ingest waits, per batch of depth. A lane's depth is how many
 /// transform threads could be working on it at once, plus one of slack so the reader can poll while they do
@@ -366,6 +367,9 @@ impl Handoff {
 #[derive(Clone)]
 pub struct Reports {
     source: SourceId,
+    /// How the source's records are read, so egress can show the records its destination refused to a capture of
+    /// original records. `None` where nothing captures them.
+    pub(crate) facts: Option<Arc<SourceFacts>>,
     tx: Sender<Report>,
     returned: Arc<ReturnedUnits>,
 }
@@ -388,7 +392,13 @@ pub fn reports(source: SourceId, wake: Wake) -> (Reports, Acks) {
         units: Mutex::new(VecDeque::new()),
         wake,
     });
-    (Reports { source, tx, returned }, Acks(rx))
+    let reports = Reports {
+        source,
+        facts: None,
+        tx,
+        returned,
+    };
+    (reports, Acks(rx))
 }
 
 impl Reports {

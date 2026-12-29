@@ -9,6 +9,7 @@ use std::fmt;
 
 use self::parquet::Columns;
 pub use self::settings::RecordOf;
+use crate::core::FoldHashMap;
 use crate::core::buffer::allocated;
 use crate::core::column::DataType;
 use crate::core::id::DestId;
@@ -110,16 +111,18 @@ pub type Opener<T> = Box<dyn FnMut() -> Result<Box<T>, IoError> + Send>;
 /// Opens `source` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
 /// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share. A
-/// source that keeps a ledger keeps it in `ledgers`, a folder on the worker's disk.
+/// source that keeps a ledger, and a receiver whose buffers survive a restart, keep it under `state`, a folder on the
+/// worker's disk.
 pub fn build_source(
     source: &crate::io::settings::SourceConfig,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
     secrets: &crate::io::secrets::HeldSecrets,
     sources: &std::sync::Arc<crate::memory_bank::MemoryBank>,
-    ledgers: &std::path::Path,
+    state: &std::path::Path,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::SourceKind;
+    let ledgers = &state.join(ledger::FOLDER);
     let tls = source.tls.as_ref();
     match &source.kind {
         SourceKind::Kafka(cfg) => Ok(Box::new(kafka::KafkaSource::new(cfg, tls, secrets)?)),
@@ -129,7 +132,10 @@ pub fn build_source(
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
         SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources, ledgers),
         SourceKind::Api(cfg) => api::open(cfg, tls, secrets, sources),
-        SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, sources),
+        SourceKind::Receiver(cfg) => {
+            let saved = receiver::Saved::new(state, &source.name);
+            receiver::open(cfg, tls, secrets, sources, saved)
+        }
         SourceKind::Delta(cfg) => table_source::open::<delta::source::DeltaLog>(cfg, tls, secrets, sources, ledgers),
         SourceKind::Iceberg(cfg) => {
             table_source::open::<iceberg::source::IcebergLog>(cfg, tls, secrets, sources, ledgers)
@@ -443,7 +449,7 @@ impl fmt::Display for IoError {
 /// One record a destination refused, by its position in the records sent to that destination for the batch. A
 /// destination whose acknowledgment is batched refuses after `send` has returned, and the position is enough to
 /// find the record again.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Rejection {
     pub doc: usize,
     pub reason: String,
@@ -780,9 +786,17 @@ impl<'a> OutgoingRecord<'a> {
     }
 }
 
+/// One of the records that decoding a source's payload makes.
+#[derive(Clone, Debug)]
+pub struct SourceRow {
+    pub record: SourceRecord,
+    /// Its place among the records of `record`'s payload.
+    pub(crate) nth: usize,
+}
+
 /// An [`OutgoingRecord`] held past the batch it borrows from: queued for a destination on another thread, or handed
 /// back with its refusal.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct OwnedRecord {
     pub value: Vec<u8>,
     pub payload: Payload,
@@ -801,6 +815,12 @@ pub struct OwnedRecord {
     /// have no value of their own. If the DLQ refuses it, each goes on as itself, with the value in its `kept`, one copy
     /// for all.
     pub riders: Vec<OwnedRecord>,
+    /// The index, in its batch, of the source record this record came from, so a block on this record can name it.
+    /// `None` once this record is sent to a DLQ.
+    pub record: Option<usize>,
+    /// The source record it was made from, for a capture of original records at the destination to show if it refuses
+    /// this record. Kept only on a record bound for a destination set to block, or with a DLQ set to block.
+    pub source: Option<SourceRow>,
 }
 
 impl OwnedRecord {
@@ -825,6 +845,8 @@ impl OwnedRecord {
             record_of: r.record_of,
             columns: r.columns.cloned(),
             riders: Vec::new(),
+            record: None,
+            source: None,
         }
     }
 
@@ -959,6 +981,7 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
     let mut chunks: Vec<&Arc<parquet::Chunk>> = Vec::new();
     // By address: most rows keep forms of their own, so a delivery unit can hold as many as it has rows.
     let mut kept: HashMap<*const u8, usize> = HashMap::new();
+    let sources = source_bytes(rows);
     let rows = || rows.iter().flat_map(|r| std::iter::once(r).chain(&r.riders));
     for r in rows() {
         if let Some(c) = &r.columns
@@ -974,6 +997,37 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
     rows().map(OwnedRecord::bytes).sum::<usize>()
         + chunks.iter().map(|c| c.bytes()).sum::<usize>()
         + kept.values().sum::<usize>()
+        + sources
+}
+
+/// The part of [`held_bytes`] that is the source records of `rows`: their chunks, each counted once.
+pub(crate) fn source_bytes(rows: &[OwnedRecord]) -> usize {
+    let mut chunks: FoldHashMap<*const chunk::RecordChunk, usize> = FoldHashMap::default();
+    for source in rows
+        .iter()
+        .flat_map(|r| std::iter::once(r).chain(&r.riders))
+        .filter_map(|r| r.source.as_ref())
+    {
+        let chunk = &source.record.chunk;
+        chunks.entry(Arc::as_ptr(chunk)).or_insert_with(|| chunk.held());
+    }
+    chunks.values().sum()
+}
+
+/// The `source` of each of `rows` and their riders.
+fn sources<'a>(rows: impl IntoIterator<Item = &'a mut OwnedRecord>) -> impl Iterator<Item = &'a mut Option<SourceRow>> {
+    rows.into_iter()
+        .flat_map(|r| std::iter::once(&mut r.source).chain(r.riders.iter_mut().map(|rider| &mut rider.source)))
+}
+
+/// Copies the source records of `rows` out of their polls, as [`own_rows`] does for records.
+pub(crate) fn own_sources<'a>(rows: impl IntoIterator<Item = &'a mut OwnedRecord>) {
+    own_rows(sources(rows).flatten().map(|source| &mut source.record));
+}
+
+/// Let go of the source records of `rows`, which only a capture reads. False when there were none.
+pub(crate) fn drop_sources(rows: &mut [OwnedRecord]) -> bool {
+    sources(rows).filter_map(Option::take).count() > 0
 }
 
 /// Gives `rows` chunks of their own, so that keeping them keeps none of the rows they shared a chunk with in memory.
@@ -1075,12 +1129,6 @@ pub trait Destination: Send + Sync {
     /// committed.
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError>;
 
-    /// How much of its egress queue's account the senders it spawned past those it started with hold, which its
-    /// delivery units cannot take. 0 for a destination that spawns none.
-    fn senders_held(&self) -> usize {
-        0
-    }
-
     /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
     /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in
     /// the delivery unit's one grant, so a delivery unit is handed over only with room for its own sending. `None` from
@@ -1138,8 +1186,6 @@ pub enum RejectionKind {
     /// The destination refused the credentials it was sent with, so every record of the request was refused: its group's
     /// `Refused` answer takes it.
     SignInRefused,
-    /// It costs more alone than the destination could ever hold: its group's `Unprocessable` answer takes it.
-    TooLarge,
 }
 
 impl Rejection {
@@ -1155,14 +1201,6 @@ impl Rejection {
             reason: reason.into(),
             kind: RejectionKind::Refused,
             record: rows.get(doc).cloned(),
-        }
-    }
-
-    /// As [`Rejection::of`], for `rows[doc]`, which costs more alone than the destination could ever hold.
-    pub fn too_large(rows: &[OwnedRecord], doc: usize, reason: impl Into<String>) -> Rejection {
-        Rejection {
-            kind: RejectionKind::TooLarge,
-            ..Rejection::of(rows, doc, reason)
         }
     }
 }
@@ -1198,6 +1236,8 @@ mod tests {
                 record_of: None,
                 columns: None,
                 riders: Vec::new(),
+                record: None,
+                source: None,
             };
             // Pushed as `offer_salvage` does, which leaves spare room in the list.
             row.kept.push((payload.clone(), value.into()));
@@ -1220,6 +1260,25 @@ mod tests {
                 "values of {length} bytes: {held} counted, {allocated} allocated"
             );
         }
+    }
+
+    /// The chunk of a poll's records is counted once, however many rows were made from them, riders included.
+    #[test]
+    fn a_chunk_rows_were_made_from_is_counted_once() {
+        let source = SourceRecord::of_topic([b'x'; 4096], "t", 0, 0);
+        let made = |source: Option<SourceRecord>| OwnedRecord {
+            source: source.map(|record| SourceRow { record, nth: 0 }),
+            ..OwnedRecord::default()
+        };
+        let rows = |source: Option<SourceRecord>| {
+            let mut rows = vec![made(source.clone()); 2];
+            rows[1].riders.push(made(source));
+            rows
+        };
+        assert_eq!(
+            held_bytes(&rows(Some(source.clone()))),
+            held_bytes(&rows(None)) + source.chunk.held()
+        );
     }
 
     #[test]

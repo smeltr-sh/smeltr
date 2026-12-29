@@ -129,6 +129,8 @@
   let start: StartPosition | undefined = $state();
   /** A receiver captured as sent, in place of its records. */
   let raw = $state(false);
+  /** The records that blocked a destination, in place of the ones it is sent. */
+  let original = $state(false);
 
   // A lost session closes the capture dialog, and the form says why.
   const capture = new CaptureSession((e) => (error = e));
@@ -258,6 +260,7 @@
   /** Only a receiver has bytes before records. */
   let receiver = $derived(!!captureSource && isReceiver(captureSource));
   let asSent = $derived(receiver && raw);
+  let originals = $derived(!!captureDestination && original);
 
   let captureTarget = $derived<CaptureTarget | null>(
     captureDestination
@@ -285,6 +288,7 @@
         deadlineSecs,
         start: streams ? start : undefined,
         raw: asSent,
+        original: originals,
       }),
     );
     busy = false;
@@ -401,10 +405,11 @@
             selected = target;
             start = undefined;
             raw = false;
+            original = false;
           }}
         />
       </Field>
-      {#if !asSent}
+      {#if !asSent && !originals}
         <Field optional label="Keep records where" error={filterError} warning={filterWarning}>
           {#snippet help()}
             {#each filterHelp(at) as part, i (i)}{#if part.code}<code>{part.text}</code
@@ -446,8 +451,8 @@
           <span class="dim">seconds</span>
         </div>
       </Field>
-      {#if streams || receiver}
-        <Advanced modified={start !== undefined || asSent}>
+      {#if streams || receiver || captureDestination}
+        <Advanced modified={start !== undefined || asSent || originals}>
           {#if streams}
             <StartAt bind:start label="Start at" fallback="latest">
               {#snippet help()}
@@ -464,6 +469,15 @@
                 its port itself, and its senders get no answer.
               {/snippet}
               <Toggle bind:checked={raw} ariaLabel="Capture as sent" />
+            </Field>
+          {/if}
+          {#if captureDestination}
+            <Field label="Original records">
+              {#snippet help()}
+                Turn this on to see the records that block this destination as they arrived at their
+                source, each with the reason. The capture then keeps only those records.
+              {/snippet}
+              <Toggle bind:checked={original} ariaLabel="Original records" />
             </Field>
           {/if}
         </Advanced>

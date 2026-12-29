@@ -17,6 +17,10 @@ const ALLOWED: &[(&str, &str)] = &[
     // Once per request to the leader, poll, commit or connection.
     ("src/io/stored.rs", "a stored record, read once per request"),
     ("src/io/columns/stored.rs", "a stored record, read once per request"),
+    (
+        "src/io/receiver/saved.rs",
+        "what a stopping receiver saves, read once at its next start",
+    ),
     ("src/worker/capture/", "a captured row, at most a capture's bound"),
     ("src/bin/smeltr-demo/", "the demo's preview API, one request at a time"),
     ("src/config_file/", "config, read and written as it changes"),

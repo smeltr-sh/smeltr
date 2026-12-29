@@ -27,9 +27,11 @@
 //! again. A batch delivered twice is its rows twice in the table, as for every at-least-once destination.
 //!
 //! Every open file closes at the commit, so the batches a commit completes are exactly the ones delivered before it
-//! began. The commit happens when the interval has passed since the last one, when the bytes held since the last one
-//! reach [`commit_at`] of the egress budget, or once the destination is told to finish. The first interval is shorter
-//! by [`FileConfig::head_start`].
+//! began. The commit happens when the interval has passed since the last one, when the egress queue's account reaches
+//! [`commit_at`], when its files keep a claim from the memory it waits for ([`MemoryAccount::blocks_claim`]), or once
+//! the destination is told to finish. The account still counts a commit's batches until egress releases them, so until
+//! then it does not bring on the next commit. The first interval is shorter by
+//! [`FileConfig::head_start`].
 
 use crate::io::ListedColumns;
 use crate::io::settings::{Compression, DestinationConfig, GzipLevel};
@@ -61,6 +63,7 @@ use crate::core::column::DataType;
 use crate::io::settings::{Records, WrittenRecord};
 use crate::io::table::one_line;
 use crate::plan::config::Payload;
+use crate::runtime::egress::POLL_INTERVAL;
 
 /// Files open per destination, across its encoders. An encoder that has files open and would open one more closes its
 /// least recently written first; one with none opens one whatever the others hold.
@@ -136,10 +139,11 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// The longest wait after a `Conflict`. A longer wait could leave the table free with writers still to commit.
 const CONFLICT_WAIT_MAX: Duration = Duration::from_secs(2);
 
-/// What a commit leaves free of the egress budget: room for three batches of 4 MiB, in rows of 1 KiB or more. Smaller
-/// rows take more room for the same bytes. A batch is counted as the queue's account counts it: its rows and `encoded`.
-/// Egress refuses a batch past the budget, so a writer that waited for the budget to fill would never see the batch
-/// that fills it, and its sources would wait out the commit interval.
+/// What a commit leaves free of the egress budget: room for three batches of 4 MiB, in rows of 1 KiB or more, or for
+/// two that still keep their source records. Smaller rows take more room for the same bytes. A batch is counted as the
+/// queue's account counts it: its rows, their source records and `encoded`. Egress refuses a batch past the budget, so
+/// a writer that waited for the budget to fill would never see the batch that fills it, and its sources would wait out
+/// the commit interval.
 const COMMIT_ROOM: usize = 5 * 2 * crate::worker::deploy::TICK_MAX_BYTES;
 
 /// Tables are closed only once every file is committed (`Writer::next_interval`).
@@ -156,7 +160,7 @@ fn commit_at(bound: usize) -> usize {
 /// What the open files that encode `rows` hold until they commit, as the egress queue's account counts it: as much as
 /// the rows themselves.
 fn encoded(rows: &[OwnedRecord]) -> usize {
-    super::held_bytes(rows)
+    super::held_bytes(rows) - super::source_bytes(rows)
 }
 
 /// A table's partition for one row: the schema its file holds, the directory its file goes under, and the values a
@@ -745,10 +749,6 @@ struct Group {
 struct Job {
     batch: BatchId,
     groups: Vec<Group>,
-    /// What the egress queue's account holds for the batch while it is in flight: its rows (`held_bytes`), the refused
-    /// rows and the whole chunk included, since the queue lets none of it go before the batch completes, and as much
-    /// again for the files that encode them (`sending_cost`).
-    bytes: usize,
     /// The destination's generation when the job was handed over. A failure ends a generation: egress hands every
     /// batch of it over again, so a job of that generation still in the inbox is one the writer must not write.
     generation: u64,
@@ -758,7 +758,7 @@ struct Job {
 }
 
 pub struct FileDestination {
-    targets: Arc<Targets>,
+    shared: Arc<Shared>,
     tables: Option<Tables>,
     /// `None` once dropping has closed the channel, which ends the writer thread. Unbounded: what the jobs hold is
     /// the grant's, taken before each is handed over.
@@ -769,10 +769,6 @@ pub struct FileDestination {
     thread: Option<JoinHandle<()>>,
     /// Counts the failures reported to the caller; each job carries the count at its hand-over.
     generation: AtomicU64,
-    /// The memory the writer's open files hold, as it last measured.
-    open_bytes: Arc<AtomicUsize>,
-    /// Set by `finish`: the writer commits what it holds from then on, without waiting for its interval.
-    finishing: Arc<AtomicBool>,
 }
 
 impl FileDestination {
@@ -791,59 +787,55 @@ impl FileDestination {
             Writes::One(target) => (HashMap::from([(None, Ok(Arc::new(target)))]), None),
             Writes::Tables(tables) => (HashMap::new(), Some(tables)),
         };
-        let targets = Arc::new(Targets {
-            open: RwLock::new(opened),
-            preparing: Mutex::new(()),
+        let shared = Arc::new(Shared {
+            name,
+            subject: subject.to_string(),
+            config,
+            targets: Targets {
+                open: RwLock::new(opened),
+                preparing: Mutex::new(()),
+            },
+            runtime,
+            open_files: AtomicUsize::new(0),
+            started: AtomicUsize::new(0),
+            fault: Mutex::new(None),
+            open_bytes: AtomicUsize::new(0),
+            finishing: AtomicBool::new(false),
+            unreleased: AtomicUsize::new(0),
+            account,
         });
-        let writing = targets.clone();
         let (jobs, inbox) = channel();
         let (reports, results) = channel();
-        let open_bytes = Arc::new(AtomicUsize::new(0));
-        let measured = open_bytes.clone();
-        let finishing = Arc::new(AtomicBool::new(false));
-        let told = finishing.clone();
-        let subject = subject.to_string();
+        let writing = shared.clone();
         let thread = crate::sync::spawn(format!("{name}-file-writer"), move || {
-            let shared = Shared {
-                name,
-                subject,
-                config,
-                targets: writing,
-                runtime,
-                open_files: AtomicUsize::new(0),
-                started: AtomicUsize::new(0),
-                fault: Mutex::new(None),
-                open_bytes: measured,
-                account,
-            };
             let mut writer = Writer {
-                shared: Arc::new(shared),
+                shared: writing,
                 encoders: Vec::new(),
                 home: HashMap::new(),
                 closed: Vec::new(),
                 pending: Vec::new(),
-                held: 0,
                 next_commit: Instant::now(),
                 reset_said: crate::logs::Repeat::new(),
                 seen: 0,
                 ended: None,
                 unread: None,
-                finishing: told,
             };
             writer.next_commit += writer.shared.config.commit_interval - writer.shared.config.head_start;
             writer.run(inbox, reports);
         })
         .expect("a thread for the table writer");
         FileDestination {
-            targets,
+            shared,
             tables,
             jobs: Some(jobs),
-            polled: Mutex::new(Polled { results, failed: None }),
+            polled: Mutex::new(Polled {
+                results,
+                failed: None,
+                returned: 0,
+            }),
             ready: Mutex::new(Vec::new()),
             thread: Some(thread),
             generation: AtomicU64::new(0),
-            open_bytes,
-            finishing,
         }
     }
 
@@ -870,6 +862,8 @@ struct Polled {
     /// A failure read in the same poll as completions: the completions are returned first, and the failure is held
     /// for the next call.
     failed: Option<IoError>,
+    /// The commits whose completions the last call returned. Egress has released their batches by the next call.
+    returned: usize,
 }
 
 impl Destination for FileDestination {
@@ -880,7 +874,6 @@ impl Destination for FileDestination {
         let mut refused = Vec::new();
         let mut groups: Vec<Group> = Vec::new();
         let mut at: HashMap<Partition, usize> = HashMap::new();
-        let bytes = super::held_bytes(rows) + encoded(rows);
         // Each table the rows name, its target and the layout they are admitted in.
         let mut tables = HashMap::new();
         let mut unfit = None;
@@ -894,7 +887,7 @@ impl Destination for FileDestination {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(new) => {
                     let name = table.map(Arc::from);
-                    match self.targets.open.read().get(&name) {
+                    match self.shared.targets.open.read().get(&name) {
                         None => return Err(Unsent::Waits),
                         Some(Err(why)) => {
                             refused.push(Rejection::of(rows, i, why.clone()));
@@ -943,6 +936,8 @@ impl Destination for FileDestination {
             });
             groups[group].rows.push(admitted);
         }
+        // Out of their polls, so that each refused row keeps no more than its own.
+        super::own_sources(refused.iter_mut().flat_map(|r| &mut r.record));
         // Nothing for the table, so nothing to wait for: the refusals go back now.
         if groups.is_empty() && unfit.is_none() {
             self.ready.lock().push(BatchCompletion::answered(batch, Vec::new()));
@@ -953,7 +948,6 @@ impl Destination for FileDestination {
         jobs.send(Job {
             batch,
             groups,
-            bytes,
             generation,
             unfit,
         })
@@ -967,7 +961,7 @@ impl Destination for FileDestination {
         let Some(tables) = &self.tables else {
             return Ok(());
         };
-        let _preparing = self.targets.preparing.lock();
+        let _preparing = self.shared.targets.preparing.lock();
         // A row whose record type the destination does not write does not decide its table's record type: a table
         // opens for the first row naming it whose record type is written, and is refused, with its rows, when no row
         // has one.
@@ -986,7 +980,7 @@ impl Destination for FileDestination {
         for (table, (record, mut lists, comment)) in named {
             let name = table.map(Arc::from);
             // Read apart, so the lock is free while a catalog is asked: a commit takes it with the table's own held.
-            let opened = self.targets.open.read().get(&name).cloned();
+            let opened = self.shared.targets.open.read().get(&name).cloned();
             if let Some(opened) = opened {
                 if let Ok(target) = opened {
                     target.used.store(true, Ordering::Relaxed);
@@ -1012,13 +1006,13 @@ impl Destination for FileDestination {
                 Err(e) if e.is_rejection() => Err(e.to_string()),
                 Err(e) => return Err(e),
             };
-            self.targets.open.write().insert(name, opened);
+            self.shared.targets.open.write().insert(name, opened);
         }
         Ok(())
     }
 
     fn open_bytes(&self) -> Option<usize> {
-        Some(self.open_bytes.load(Ordering::Relaxed))
+        Some(self.shared.open_bytes.load(Ordering::Relaxed))
     }
 
     /// The open files hold as much again as the rows they encode, until the files commit.
@@ -1028,18 +1022,23 @@ impl Destination for FileDestination {
 
     /// The writer sees it within `MEASURE_EVERY`. A flag rather than a message, so it never waits on a full queue.
     fn finish(&self) {
-        self.finishing.store(true, Ordering::Relaxed);
+        self.shared.finishing.store(true, Ordering::Relaxed);
     }
 
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
         let mut polled = self.polled.lock();
+        let released = std::mem::take(&mut polled.returned);
+        self.shared.unreleased.fetch_sub(released, Ordering::Relaxed);
         if let Some(e) = polled.failed.take() {
             return Err(self.report(e));
         }
         let mut done = std::mem::take(&mut *self.ready.lock());
         loop {
             match polled.results.try_recv() {
-                Ok(Ok(more)) => done.extend(more),
+                Ok(Ok(more)) => {
+                    done.extend(more);
+                    polled.returned += 1;
+                }
                 // Completions beside the failure are real commits; a failure returned now would take them back, so it
                 // waits for the next call.
                 Ok(Err(e)) if done.is_empty() => return Err(self.report(e)),
@@ -1107,13 +1106,13 @@ struct EncoderFile {
     _slot: Slot,
 }
 
-/// What the writer and its encoders share.
+/// What the destination, its writer and its encoders share.
 struct Shared {
     name: &'static str,
     /// The destination, as its author named it, for its lines.
     subject: String,
     config: FileConfig,
-    targets: Arc<Targets>,
+    targets: Targets,
     runtime: Arc<tokio::runtime::Runtime>,
     /// Files open across every encoder.
     open_files: AtomicUsize,
@@ -1122,7 +1121,12 @@ struct Shared {
     /// The first failure of an encoder's write, which the writer fails the destination with.
     fault: Mutex<Option<String>>,
     /// The memory every encoder's open files hold, as each last measured.
-    open_bytes: Arc<AtomicUsize>,
+    open_bytes: AtomicUsize,
+    /// Set by `finish`: the writer commits what it holds from then on, without waiting for its interval.
+    finishing: AtomicBool,
+    /// The number of commits reported whose batches egress may not have released yet. The account still counts those
+    /// batches.
+    unreleased: AtomicUsize,
     /// The destination's egress queue's account: its share of memory bounds what it holds (`Shared::bound`).
     account: Arc<MemoryAccount>,
 }
@@ -1200,8 +1204,6 @@ struct Writer {
     closed: Vec<DataFile>,
     /// Batches handed over since the last commit; they complete together.
     pending: Vec<BatchId>,
-    /// Bytes of the egress budget those batches hold.
-    held: usize,
     /// When the interval next commits what is pending.
     next_commit: Instant,
     /// The newest generation a job carried, and the generation the last failure ended: a job of that one or an older
@@ -1211,8 +1213,6 @@ struct Writer {
     /// The table that must be read again, and why. The writer reads it when a batch next fails, and each batch fails
     /// until a read succeeds.
     unread: Option<(Arc<Target>, String)>,
-    /// See `FileDestination::finishing`.
-    finishing: Arc<AtomicBool>,
     /// Each reset's error names its own file, so a reset is told by time: once, then on the interval until a commit
     /// lands.
     reset_said: crate::logs::Repeat,
@@ -1222,13 +1222,19 @@ impl Writer {
     fn run(&mut self, inbox: Receiver<Job>, reports: Sender<Result<Vec<BatchCompletion>, IoError>>) {
         // A job taken from the inbox ahead of a commit, handled before any other.
         let mut next = None;
+        // Whether the last look found commits whose batches egress may not have released yet. The next wait goes by that
+        // look, because the count may have fallen since.
+        let mut unreleased = false;
         loop {
             // Woken at least every `MEASURE_EVERY`, so a `finish` is seen. A finishing writer's commit is always due,
             // so with nothing to commit it waits for a batch rather than spinning.
-            let finishing = self.finishing.load(Ordering::Relaxed);
+            let finishing = self.shared.finishing.load(Ordering::Relaxed);
             let wait = match (finishing, self.holds_nothing()) {
                 (true, true) => MEASURE_EVERY,
                 (true, false) => Duration::ZERO,
+                // Batches can fill the account again before the count of commits falls, and then no batch comes to
+                // wake the writer.
+                (false, _) if unreleased => POLL_INTERVAL,
                 (false, _) => self
                     .next_commit
                     .saturating_duration_since(Instant::now())
@@ -1250,19 +1256,21 @@ impl Writer {
                     break;
                 }
             }
-            let bound = self.shared.bound();
-            let full = self.held >= commit_at(bound);
-            if full && !finishing && Instant::now() < self.next_commit && !self.holds_nothing() {
-                tracing::debug!(name: "committed_for_room", target: "destinations", destination = %self.shared.subject, held = self.held, bound, "the records held reached the commit point, below what the destination may hold, so its files were committed before the interval");
-            }
+            // Read before the account: egress lowers the account before the count, so a count of zero means the account no
+            // longer has the released batches.
+            unreleased = self.shared.unreleased.load(Ordering::Relaxed) > 0;
+            let (held, bound) = (self.shared.account.held(), self.shared.bound());
+            let due_for_room = held >= commit_at(bound) || self.shared.account.blocks_claim();
+            let full = due_for_room && !unreleased && !self.holds_nothing();
             let mut due = full || finishing || Instant::now() >= self.next_commit;
-            if due && !full && finishing {
-                // A finishing writer takes what is queued before it commits, so the queue lands as one commit rather
-                // than one per batch.
-                if let Ok(job) = inbox.try_recv() {
-                    next = Some(job);
-                    due = false;
-                }
+            // What is already queued is counted in the account, so the writer takes it before the commit, and it lands
+            // with this commit rather than in one of its own.
+            if due && let Ok(job) = inbox.try_recv() {
+                next = Some(job);
+                due = false;
+            }
+            if due && full && !finishing && Instant::now() < self.next_commit {
+                tracing::debug!(name: "committed_for_room", target: "destinations", destination = %self.shared.subject, held, bound, "the files were committed before the interval, because their records reached the commit point, which is below what the destination may use, or because a claim waited for their memory");
             }
             if due {
                 if self.holds_nothing() {
@@ -1309,7 +1317,6 @@ impl Writer {
             self.dispatch(group.target, group.partition, group.rows)?;
         }
         self.pending.push(job.batch);
-        self.held += job.bytes;
         Ok(())
     }
 
@@ -1376,8 +1383,8 @@ impl Writer {
     fn commit(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
         match self.try_commit() {
             Ok(()) => {
-                self.held = 0;
                 self.next_interval();
+                self.shared.unreleased.fetch_add(1, Ordering::Relaxed);
                 Ok(self
                     .pending
                     .drain(..)
@@ -1568,7 +1575,6 @@ impl Writer {
         self.shared.fault.lock().take();
         self.ended = Some(self.seen);
         self.pending.clear();
-        self.held = 0;
         self.next_commit = Instant::now() + self.shared.config.commit_interval;
         IoError::transient(format!("{}: {why}", self.shared.name))
     }
@@ -2369,6 +2375,186 @@ mod tests {
         assert_eq!(commit_at(512 * mib), 512 * mib - COMMIT_ROOM);
         // A buffer smaller than twice the room commits at half of it.
         assert_eq!(commit_at(4 * mib), 2 * mib);
+    }
+
+    /// Commits any files, under names of their ids.
+    struct Anything;
+
+    impl Committer for Anything {
+        fn file_path(&self, _: &Partition, id: &str) -> String {
+            id.to_string()
+        }
+
+        fn commit(&mut self, _: &[DataFile]) -> Result<(), CommitError> {
+            Ok(())
+        }
+    }
+
+    /// A destination that writes lines, with an interval too long to pass in a test. `account` is its egress queue's.
+    fn lines_every_ten_minutes(account: Arc<MemoryAccount>) -> FileDestination {
+        let format = Arc::new(crate::io::lines::LineFormat::new(
+            crate::io::settings::ObjectFormat::Ndjson,
+            crate::io::settings::Compression::None,
+        ));
+        let layout = Layout {
+            format,
+            partitioner: Arc::new(Unpartitioned),
+        };
+        let store = Arc::new(object_store::memory::InMemory::new());
+        FileDestination::new(
+            "files",
+            "d",
+            FileConfig {
+                commit_interval: Duration::from_secs(600),
+                head_start: Duration::ZERO,
+                stall_after: Duration::from_secs(30),
+                attributes: Attributes::new(),
+                encoders: 1,
+                parts_in_flight: 1,
+            },
+            Writes::One(Target::new(layout, None, store, Box::new(Anything), 1 << 20)),
+            crate::io::objects::runtime().unwrap(),
+            account,
+        )
+    }
+
+    fn row() -> [OwnedRecord; 1] {
+        [OwnedRecord {
+            value: b"row".to_vec(),
+            ..OwnedRecord::default()
+        }]
+    }
+
+    /// The batches of the next commit.
+    fn next_commit(destination: &FileDestination) -> Vec<BatchId> {
+        let done = crate::wait::wait_for("the commit", Duration::from_secs(10), || {
+            Some(destination.poll_completions().unwrap()).filter(|done| !done.is_empty())
+        });
+        done.unwrap().iter().map(|done| done.batch).collect()
+    }
+
+    /// Rows the destination refused and egress keeps count against its queue's account after their batch commits, so
+    /// they bring on a commit as rows in flight do. Each keeps its source record, copied out of its poll.
+    #[test]
+    fn refused_rows_that_egress_keeps_force_a_commit_before_the_interval() {
+        const SOURCE: usize = 4096;
+        let mut poll = crate::io::RecordChunkBuilder::new(&[], 10 * SOURCE);
+        for _ in 0..10 {
+            poll.push(&[&[b'x'; SOURCE]], &[]);
+        }
+        let chunk = Arc::new(poll.into_chunk());
+        let mut rows: Vec<OwnedRecord> = (0..10)
+            .map(|row| OwnedRecord {
+                value: b"row".to_vec(),
+                source: Some(crate::io::SourceRow {
+                    record: crate::io::SourceRecord {
+                        chunk: chunk.clone(),
+                        row,
+                    },
+                    nth: 0,
+                }),
+                ..OwnedRecord::default()
+            })
+            .collect();
+        rows[3].unfit = Some("it is not a record".into());
+        let share = 1 << 20;
+        let account = crate::memory_bank::MemoryBank::new(share).open(share);
+        // What egress keeps of batches refused before this one.
+        let _kept = account.try_take(commit_at(share)).unwrap().expect("there is room");
+        let destination = lines_every_ten_minutes(account);
+        let refused = destination.send(1, &rows).unwrap();
+        assert_eq!(refused.len(), 1);
+        let kept = refused[0].record.as_ref().unwrap().source.as_ref().unwrap();
+        assert!(
+            !Arc::ptr_eq(&kept.record.chunk, &chunk),
+            "the refusal keeps the whole poll"
+        );
+        assert_eq!(next_commit(&destination), [1]);
+    }
+
+    /// The account counts a committed batch until egress releases it, and until then the batch does not bring on the
+    /// next commit.
+    #[test]
+    fn a_batch_sent_before_egress_releases_the_last_commit_waits_for_a_commit_of_its_own_size() {
+        /// Long enough for the writer to commit what it holds.
+        const SETTLED: Duration = Duration::from_millis(200);
+        let share = 1 << 20;
+        let account = crate::memory_bank::MemoryBank::new(share).open(share);
+        let destination = lines_every_ten_minutes(account.clone());
+        let committed = account.try_take(commit_at(share)).unwrap().expect("there is room");
+        destination.send(1, &row()).unwrap();
+        assert_eq!(next_commit(&destination), [1]);
+        destination.send(2, &row()).unwrap();
+        std::thread::sleep(SETTLED);
+        drop(committed);
+        let done = destination.poll_completions().unwrap();
+        assert!(done.is_empty(), "the second batch was committed by itself");
+        let _full = account.try_take(commit_at(share)).unwrap().expect("the commit's room");
+        destination.send(3, &row()).unwrap();
+        assert_eq!(next_commit(&destination), [2, 3]);
+    }
+
+    /// Batches that wait for room take what a commit gives back at once, before the poll that tells the writer of it.
+    /// They fill the account, so no other batch comes to wake the writer.
+    #[test]
+    fn a_batch_that_fills_the_account_as_a_commit_is_released_is_committed_at_once() {
+        /// Long enough for the writer to take a batch and wait for the next.
+        const TAKEN: Duration = Duration::from_millis(50);
+        let share = 1 << 20;
+        let account = crate::memory_bank::MemoryBank::new(share).open(share);
+        let destination = lines_every_ten_minutes(account.clone());
+        let committed = account.try_take(commit_at(share)).unwrap().expect("there is room");
+        destination.send(1, &row()).unwrap();
+        assert_eq!(next_commit(&destination), [1]);
+        drop(committed);
+        let _full = account.try_take(commit_at(share)).unwrap().expect("the commit's room");
+        destination.send(2, &row()).unwrap();
+        std::thread::sleep(TAKEN);
+        let released = Instant::now();
+        assert_eq!(next_commit(&destination), [2]);
+        let waited = released.elapsed();
+        assert!(waited < MEASURE_EVERY * 3 / 4, "the writer slept {waited:?}");
+    }
+
+    /// Long enough for the writer to commit what it holds.
+    const SETTLED: Duration = Duration::from_millis(1200);
+
+    /// A claim keeps every other account from borrowing, so files that use the memory it waits for would never grow to
+    /// their commit point. Files that leave it room wait for their interval.
+    #[test]
+    fn files_commit_early_only_when_they_keep_a_claim_from_its_memory() {
+        let bank = crate::memory_bank::MemoryBank::new(1 << 20);
+        let (account, other) = (bank.open(0), bank.open(0));
+        let _files = account.try_take(100 << 10).unwrap().expect("there is room");
+        let _others = other.try_take(500 << 10).unwrap().expect("there is room");
+        let destination = lines_every_ten_minutes(account);
+        destination.send(1, &row()).unwrap();
+        let mut claim = other.claim();
+        assert_eq!(claim.try_fill(500 << 10), Ok(false));
+        std::thread::sleep(SETTLED);
+        let done = destination.poll_completions().unwrap();
+        assert!(
+            done.is_empty(),
+            "the claim has room once the other's own memory comes back"
+        );
+        assert_eq!(claim.try_fill(1 << 20), Ok(false));
+        assert_eq!(next_commit(&destination), [1]);
+    }
+
+    /// Committing them would give a claim nothing, because a reserve is never lent.
+    #[test]
+    fn files_within_their_reserve_do_not_commit_for_a_claim() {
+        const RESERVE: usize = 200 << 10;
+        let bank = crate::memory_bank::MemoryBank::new(1 << 20);
+        let (account, other) = (bank.open(RESERVE), bank.open(0));
+        let _files = account.try_take(RESERVE / 2).unwrap().expect("there is room");
+        let _others = other.try_take(500 << 10).unwrap().expect("there is room");
+        let destination = lines_every_ten_minutes(account);
+        destination.send(1, &row()).unwrap();
+        let mut claim = other.claim();
+        assert_eq!(claim.try_fill((1 << 20) - RESERVE), Ok(false));
+        std::thread::sleep(SETTLED);
+        assert!(destination.poll_completions().unwrap().is_empty());
     }
 
     #[test]

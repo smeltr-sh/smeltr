@@ -38,8 +38,7 @@ pub struct RawRead<'a> {
 
 /// Where a receiver copies what arrives while someone captures it as sent.
 pub trait RawTap: Send + Sync {
-    /// Whether a capture of this receiver still takes what arrives. Asked on every read, so it takes no lock while nobody
-    /// captures a receiver as sent. A connection of a blocked receiver reads on while it answers yes.
+    /// Whether anyone wants what arrives now. Asked on every read, so it answers without taking a lock.
     fn watching(&self) -> bool;
 
     fn offer(&self, read: RawRead<'_>);

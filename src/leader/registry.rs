@@ -807,7 +807,6 @@ fn persist_heartbeat(
         }
     }
 
-    store.maybe_maintain(now_ms);
     recorded
 }
 
@@ -1456,7 +1455,7 @@ mod tests {
             beat(&r, vec![reading, itself.clone()], false, started_at);
             beat(&r, vec![itself.clone(), counted_last], true, started_at + 1);
             assert_eq!(rows(&r), stopped);
-            r.series().unwrap().maintain(started_at + 20_000).unwrap();
+            r.series().unwrap().maintain(started_at + 20_000, |_| ()).unwrap();
         }
 
         let r = Registry::open(&path).unwrap();

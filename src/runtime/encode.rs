@@ -12,7 +12,7 @@ use crate::core::time::DateTime;
 use crate::format::record::RecordView;
 use crate::io::forms::Forms;
 use crate::io::parquet::{self, Chunk, Columns};
-use crate::io::{ListedColumns, RecordOf, RowSchemas, SourceRecord};
+use crate::io::{ListedColumns, RecordOf, RowSchemas, SourceRecord, SourceRow};
 use crate::metrics::MetricsHandle;
 use crate::plan::compile::Plan;
 use crate::plan::config::{Answer, Payload};
@@ -151,6 +151,8 @@ pub(crate) struct Senders<'a> {
 pub(crate) struct Arrived<'a> {
     pub(crate) meta: &'a SourceMeta,
     pub(crate) records: &'a [SourceRecord],
+    /// Where `records` begin in the batch.
+    pub(crate) first: usize,
     pub(crate) decoded: Option<&'a DecodedBatch>,
 }
 
@@ -158,6 +160,15 @@ impl Arrived<'_> {
     /// Where in `records` row `row`'s payload is. Undecoded, each row is its own.
     pub(crate) fn payload_of(&self, row: usize) -> usize {
         self.decoded.map_or(row, |decoded| decoded.payload[row] as usize)
+    }
+
+    /// The source record of row `row`, shown if the row is refused.
+    pub(crate) fn source_row(&self, row: usize) -> SourceRow {
+        let (payload, nth) = self.decoded.map_or((row, 0), |decoded| decoded.place(row));
+        SourceRow {
+            record: self.records[payload].clone(),
+            nth,
+        }
     }
 
     /// The record of each row, where it was decoded.

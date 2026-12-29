@@ -45,7 +45,6 @@ pub(crate) const HELD_AT_MOST: Duration = Duration::from_secs(12 * 60 * 60);
 pub(crate) const REPORT_BODY_LIMIT: usize = 6 * MAX_BYTES_CEILING + 8 * 1024 * 1024;
 
 const DEFAULT_MAX_MATCHES: usize = 100;
-const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_DEADLINE_SECS: u64 = 30;
 
 /// What a caller asked for, before clamping. Exactly one of `source` and `destination` is set.
@@ -58,7 +57,8 @@ pub struct CaptureRequest {
     #[serde(default)]
     pub source: Option<crate::config_file::SourceDto>,
     /// A destination the group's deployment sends to, by name. What it reads saves as a sample that names no source:
-    /// an outgoing row is what a pipeline finished, which no route takes in.
+    /// an outgoing row is what a pipeline finished, which no route takes in, and original records can come
+    /// from many sources.
     #[serde(default)]
     pub destination: Option<String>,
     #[serde(default)]
@@ -70,6 +70,10 @@ pub struct CaptureRequest {
     /// (`CaptureInvitation::raw`).
     #[serde(default)]
     pub raw: bool,
+    /// Capture the records that blocked a destination, as their sources read them, in place of the rows it is sent
+    /// (`CaptureInvitation::original`).
+    #[serde(default)]
+    pub original: bool,
     /// How many records the capture wants in all, at most what a sample holds. Each worker is handed the same
     /// number as its own bound, so any one of them can fill the capture alone, and the leader stops at that many
     /// whoever sent them.
@@ -646,6 +650,7 @@ impl Captures {
                 .start
                 .filter(|s| *s != crate::config_file::StartPositionDto::Latest {}),
             raw: request.raw,
+            original: request.original,
             // A capture ends as a sample, so it asks for no more than one holds.
             max_matches: request
                 .max_matches
@@ -653,7 +658,7 @@ impl Captures {
                 .clamp(1, crate::config_file::MAX_SAMPLE_RECORDS),
             max_bytes: request
                 .max_bytes
-                .unwrap_or(DEFAULT_MAX_BYTES)
+                .unwrap_or(MAX_BYTES_CEILING)
                 .clamp(1, MAX_BYTES_CEILING),
             deadline_secs: request
                 .deadline_secs
@@ -704,6 +709,7 @@ impl Captures {
             filter: None,
             start: None,
             raw: false,
+            original: false,
             max_matches: rows,
             max_bytes: bytes,
             deadline_secs: 0,
@@ -1012,6 +1018,7 @@ mod tests {
     fn request(deadline_secs: Option<u64>) -> CaptureRequest {
         CaptureRequest {
             raw: false,
+            original: false,
             group: "prod-west".to_string(),
             source: Some(SourceDto {
                 folder: None,
@@ -2037,6 +2044,17 @@ mod tests {
         assert_eq!(invitation.max_matches, crate::config_file::MAX_SAMPLE_RECORDS);
         assert_eq!(invitation.max_bytes, MAX_BYTES_CEILING);
         assert_eq!(invitation.deadline_secs, MAX_DEADLINE_SECS);
+    }
+
+    /// A capture that names no byte limit gets the most one may hold, so that a large record fits in it.
+    #[test]
+    fn a_capture_with_no_byte_limit_gets_the_most() {
+        let request = CaptureRequest {
+            max_bytes: None,
+            ..request(None)
+        };
+        let invitation = open_by(&Captures::default(), "s1", "s1", request, &["w1"], &[]);
+        assert_eq!(invitation.max_bytes, MAX_BYTES_CEILING);
     }
 
     /// The latest is where a capture reads from with no start, so asking for it is asking for no start: the capture

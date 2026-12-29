@@ -517,11 +517,11 @@ leader keeps series and the counts of streams in memory, and writes them once a
 minute and when it stops. It writes each worker's state once a minute.
 
 - A chart shows what is in memory and what is on disk together.
+- The leader writes the series in many transactions. Heartbeats are processed
+  between transactions, so none waits for the whole write.
 - What a group's streams show, and the warnings read from it, run up to a minute
-  behind. Only a heartbeat sets off the write, so while no worker sends one,
-  they stay in memory until the next heartbeat, or until the leader stops.
-  Streams that cannot be written are dropped, since they would fail the same way
-  every time, and the leader logs it.
+  behind. Streams that cannot be written are dropped, since they would fail the
+  same way every time, and the leader logs it.
 - A worker that says it is stopping has its state written at once.
 - A leader that is killed loses up to a minute of statistics. Delivered
   records do not depend on them.
@@ -542,6 +542,10 @@ window (`GET /api/series`):
 The Status page's chart and the Metrics page read it, and the agent links a
 person to the view that answers their question. A reader sees only the groups
 it views.
+
+A read takes one series at a time and adds it to the answer before it takes the
+next. So the memory it needs follows the size of the answer, not the number of
+points it reads, and heartbeats can be recorded between two series.
 
 ### The leader's own logs
 

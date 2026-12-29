@@ -213,11 +213,9 @@ fn history(registry: &std::path::Path) {
     // Each source's loops, one per subject that read it, for the swings below.
     let mut sources = std::collections::BTreeMap::<(String, String), Vec<Loop>>::new();
     for metric in THROUGHPUT {
-        let tiers = [Tier::TenSeconds, Tier::OneMinute];
-        let fine = store.series_since_at(metric, &tiers, 0).expect("the series");
         let mut subjects = std::collections::BTreeMap::<String, Vec<Read>>::new();
-        for (tier, series) in tiers.iter().zip(fine) {
-            for (subject, points) in series {
+        for tier in [Tier::TenSeconds, Tier::OneMinute] {
+            for (subject, points) in store.series_since(metric, tier, 0).expect("the series") {
                 subjects
                     .entry(subject)
                     .or_default()
@@ -285,7 +283,7 @@ fn history(registry: &std::path::Path) {
         }
     }
     write(|| store.record_swings(&swings));
-    write(|| store.maintain(now));
+    write(|| store.maintain(now, |_| ()));
     println!("{written} buckets of history, {} swings", swings.len());
 }
 

@@ -248,6 +248,8 @@ export interface CaptureAsk {
   start?: StartPosition;
   /** A receiver captured as sent, which takes no filter. */
   raw?: boolean;
+  /** The records that blocked a destination, in place of the ones it is sent. No filter applies. */
+  original?: boolean;
 }
 
 /** The request that starts a capture. An empty filter is left out: it keeps everything. */
@@ -255,10 +257,16 @@ export function captureRequest(
   target: CaptureTarget,
   ask: CaptureAsk,
 ): Parameters<typeof startCapture>[0] {
-  const filter = (!ask.raw && ask.filter.trim()) || undefined;
+  const filter = (!ask.raw && !ask.original && ask.filter.trim()) || undefined;
   const bounds = { maxMatches: ask.maxMatches, deadlineSecs: ask.deadlineSecs };
   if ('destination' in target)
-    return { group: ask.group, destination: target.destination, filter, ...bounds };
+    return {
+      group: ask.group,
+      destination: target.destination,
+      filter,
+      ...(ask.original ? { original: true } : {}),
+      ...bounds,
+    };
   return {
     group: ask.group,
     source: target.source,

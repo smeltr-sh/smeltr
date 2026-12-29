@@ -136,6 +136,14 @@
       listing; with <code>delete</code> or
       <code>move</code> the source skips it with a warning.
     </dd>
+    <dt>
+      <strong
+        >listing takes longer than the source's poll interval, so new objects or files are read late</strong
+      >
+    </dt>
+    <dd>
+      If a delay is acceptable, increase <code>pollIntervalSecs</code>.
+    </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>Check that at least one worker in the group is running and can reach the leader.</dd>
   </dl>

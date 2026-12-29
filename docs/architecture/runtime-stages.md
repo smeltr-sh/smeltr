@@ -110,12 +110,13 @@ read again from its start.
 ### A receiver
 
 A receiver answers a request once it is in the inbox, so a sender never waits
-on a destination. What the inbox holds then has no other copy:
+on a destination. The worker then has the only copy, and keeps it in memory
+until it is delivered:
 
-- a stop delivers it;
+- a stop delivers it, or [saves it](#what-a-receiver-saves);
 - a crash loses it;
-- a destination that is down loses it when it [gives back its
-  memory](#giving-memory-back).
+- a receiver blocked by a destination that is down loses it when the
+  receiver [gives back its memory](#giving-memory-back).
 
 Set to answer after delivery, a receiver answers once every batch holding the
 request's records is done. A protocol whose answer is its acknowledgement
@@ -128,7 +129,42 @@ window before the line ends. The line is lost if the receiver stops before the
 line ends. It is also lost if, before the line is delivered, the receiver
 crashes or a destination gives back its memory.
 
-A receiver counts everything it holds against one ceiling.
+A receiver counts everything it uses against one ceiling, except the [copies
+it keeps to save](#what-a-receiver-saves), which use only spare memory.
+
+#### What a receiver saves
+
+A receiver's buffers survive a restart. What it answered for on receipt and
+has not delivered when it stops goes to a file on the worker's disk, and its
+next start takes the records back:
+
+```text
+  stop ──► drain ──► what is not delivered ──► file
+  next start ──► open the file and delete it ──► read it back into the inbox
+```
+
+- **A request is saved whole**, so records of it already delivered are
+  delivered again.
+- **The next start takes back the whole file**, even if that is more than its
+  memory. It then takes nothing from its senders until there is room again, so
+  a file never grows from one restart to the next.
+- **The file has the records as they arrived, unencrypted**
+  ([Security](security.md#what-a-receiver-leaves-on-disk)).
+- **The file is not synced.** It carries memory from one runtime to the next,
+  and a host that crashes loses it.
+- **A removed receiver's file is deleted** by the first deployment without it.
+  Its records are lost, counted, and logged as an error.
+- **What the operating system has is not saved:** what a connection carried
+  and the receiver had not read is lost when it stops.
+
+Once a pipeline takes a request, the receiver keeps a copy of it until it is
+delivered. Copies use only the spare memory of the sources' bank, so they never
+keep a source from taking more. Once a source borrows that memory, receivers let
+go of their oldest copies. A request with no copy is lost only if the receiver
+stops before the request is delivered, and the loss is logged as an error.
+
+A UDP receiver keeps no copies, because the network can lose a datagram too. It
+saves only what no pipeline has taken.
 
 ## Reader
 
@@ -300,12 +336,27 @@ queues, so a source never stops a queue from draining.
   bank, above a reserve of the most one capture may hold.
 - A delivery unit takes one grant for its rows and what sending them holds,
   so it is queued only with room for its own sending.
+- A delivery unit for a destination set to block, or with a DLQ set to block,
+  also keeps the source records its rows were made from, for a capture of the
+  original records there. It lets them go if they would make it too large for
+  its destination's account. A file destination refuses rows only upon intake,
+  keeping only the source records of the refused rows.
 - A destination that sends many requests at once starts extra senders, and
-  each takes memory from the destination's account. An extra sender that
+  each takes memory from an account of the extra senders. That account and the
+  queue's have one reserve and one share between them. An extra sender that
   goes idle ends and gives its memory back. Requests use the destination's
   initial senders before extra ones, so unneeded extra senders go idle.
 - Pacing keeps each queue to its share of its bank, so a busy destination
   takes what idle ones leave.
+- A delivery unit that is refused room because extra senders or another queue
+  have it claims its room. While the claim waits, extra senders end after their
+  current request, and no other queue borrows from the bank. A file destination
+  immediately commits files that use memory needed by a claim. A delivery unit
+  makes no claim in three cases:
+  - Its destination is down.
+  - It waits only for its own queue's earlier delivery units.
+  - It is one record that needs its queue's reserve as well as all that may be
+    borrowed.
 - A delivery unit too large for its account goes in parts that fit. A record
   too large alone meets the `Unprocessable` answer. A refused record too large
   alone for its DLQ is lost, logged and counted.
@@ -347,8 +398,7 @@ What happens to records given up depends on who else has them:
 | smeltr's own metrics | their counts go in a later bucket, because the source kept them |
 | receiver that answers on receipt, and smeltr's own logs | they are lost, counted, and logged as an error |
 
-A record is lost only when the worker held the only copy, which a restart
-would lose too. There are two costs:
+A record is lost only when the worker held the only copy. There are two costs:
 
 - A source reads again everything it had not committed, so a destination that
   is up can get a record twice.

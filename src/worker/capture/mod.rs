@@ -20,8 +20,58 @@ pub mod cold;
 pub mod rows;
 pub mod session;
 
+use crate::metrics::Metrics;
+use std::sync::Arc;
+
+/// Serve one capture invitation. A source this deployment already reads is tapped by the transform threads with
+/// no help from here, unless the capture reads the source itself; any other is opened on a thread of its own, which
+/// never commits. A destination is tapped by its egress thread, and one nothing here sends to is answered as such: a
+/// capture there opens nothing.
+pub(crate) fn serve(
+    captures: &Arc<session::Captures>,
+    invitation: crate::heartbeat::CaptureInvitation,
+    registry: &Arc<Metrics>,
+    secrets: &crate::io::secrets::HeldSecrets,
+) {
+    for admitted in captures.admit(std::slice::from_ref(&invitation)) {
+        if let Some(destination) = &admitted.invitation.destination {
+            if !captures.sends_to(destination) {
+                captures.fail(
+                    &admitted,
+                    format!("no deployment on this worker sends to destination {destination:?}"),
+                );
+            }
+            continue;
+        }
+        if captures.served(&admitted) {
+            continue;
+        }
+        let _about = admitted.invitation.span().entered();
+        let (captures, thread_captures, registry) = (captures.clone(), captures.clone(), registry.clone());
+        // Its own copy: a capture opens a source of its own, and a secured broker answers it no differently than
+        // it answers the deployment.
+        let secrets = secrets.clone();
+        let name = format!("smeltr-capture-{}", admitted.invitation.session);
+        let driven = admitted.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name(name)
+            .spawn(move || cold::run_cold_capture(&thread_captures, &driven, &registry, &secrets))
+        {
+            tracing::warn!(
+                name: "thread_failed", target: "captures",
+                error = %e,
+                "could not start a capture thread"
+            );
+            // Admitted above, so a repeated invitation for this session would otherwise be ignored as a
+            // duplicate forever. Reported rather than silently timing out as a quiet source.
+            captures.fail(&admitted, format!("starting a capture thread failed: {e}"));
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use crate::config_file::KafkaSourceDto;
@@ -33,7 +83,7 @@ pub(crate) mod tests {
     use crate::plan::fields::SourceMeta;
 
     use super::rows::{noted_by_row, source_row};
-    use super::session::{Admitted, Captures, Filter};
+    use super::session::{Admitted, Captures, Filter, HeldAt};
     use crate::heartbeat::CapturedRow;
 
     /// Captures charged to a bank that always has room, for a test that is not about memory.
@@ -61,6 +111,15 @@ pub(crate) mod tests {
     pub(crate) fn tap(captures: &Captures, records: &[SourceRecord], text: &[&str]) {
         decoded(records, text, |decoded| {
             captures.tap("orders", records, &SourceMeta::KAFKA, decoded)
+        })
+    }
+
+    /// Shows `captures` the records a block keeps at the source `orders`, each with `why`.
+    pub(crate) fn tap_held(captures: &Captures, records: &[SourceRecord], text: &[&str], why: &str) {
+        let at = HeldAt::Source("orders".to_string());
+        let why = vec![Some(why.to_string()); records.len()];
+        decoded(records, text, |decoded| {
+            captures.tap_held(&at, &mut HashSet::new(), records, &SourceMeta::KAFKA, decoded, &why)
         })
     }
 
@@ -161,6 +220,7 @@ pub(crate) mod tests {
     ) -> CaptureInvitation {
         CaptureInvitation {
             raw: false,
+            original: false,
             session: session.to_string(),
             group: "prod-west".to_string(),
             source: Some(kafka_source("orders")),

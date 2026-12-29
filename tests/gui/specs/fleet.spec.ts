@@ -1,6 +1,7 @@
 // The data engineer's view of a running fleet, and the groups it is split into. Rows flow from each worker's own
 // `metrics` source into a fake Elasticsearch the test stands up (`sinks.ts`), which accepts, refuses or is down.
 import type { Locator, Page } from '@playwright/test';
+import { once } from 'node:events';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -996,6 +997,86 @@ test('a capture at a destination set to block shows the rows it refused, and why
   await expect(saving).toBeVisible({ timeout: 60_000 });
   await expect(saving).toContainText('mapper_parsing_exception');
   await admin.screenshot({ path: 'results/refused-destination-capture.png' });
+});
+
+test('a capture of the original records at a blocked destination shows them as they arrived, and why', async ({
+  admin,
+  api,
+  fleet,
+  leader,
+  sink,
+}) => {
+  const refusing = await sink('refuse');
+  const port = await freePort();
+  // The pipeline leaves out what arrived, so only the source record still holds it.
+  await deploy(api, 'refused-original', [], {
+    default: {
+      destinations: [
+        {
+          id: 'search',
+          type: 'elasticsearch',
+          url: refusing.url,
+          defaultIndex: 'logs',
+          exceptions: { kinds: { Refused: 'block' } },
+        },
+      ],
+      pipelines: [
+        {
+          id: 'parse',
+          name: 'parse',
+          steps: [
+            { id: 'parse', type: 'code', body: 'text = _raw.split("app: ")[1]; _raw = null;' },
+          ],
+        },
+      ],
+      sources: [
+        {
+          id: 'firewalls',
+          type: 'socketReceiver',
+          framing: 'syslog',
+          port,
+          transport: 'tcp',
+          allowFrom: ['127.0.0.0/8'],
+        },
+      ],
+      routes: [
+        { id: 'all', source: 'firewalls', pipeline: 'parse', deliver: [{ to: ['search'] }] },
+      ],
+    },
+  });
+  await fleet.startWorker(leader, api, 'default', 'w1');
+  const sent = '<13>Oct 11 22:14:15 fw1 app: denied 10.0.0.7';
+  await expect(async () => {
+    const socket = net.connect(port, '127.0.0.1');
+    await once(socket, 'connect');
+    socket.end(`${sent}\n`);
+  }).toPass({ timeout: 30_000 });
+  await goto(admin, leader, '#/status/issues');
+  await expect(issue(admin, 'Blocked by destination refusals', 'firewalls', 'default')).toBeVisible(
+    {
+      timeout: 30_000,
+    },
+  );
+
+  await admin.getByRole('link', { name: 'Map' }).click();
+  await band(admin, 'default')
+    .getByRole('link', { name: /search/ })
+    .first()
+    .click();
+  await focus(admin, 'search').getByRole('button', { name: 'Capture' }).click();
+  const dialog = admin.getByRole('dialog', { name: /search/ });
+  await dialog.getByRole('spinbutton', { name: 'records' }).fill('1');
+  await dialog.getByRole('button', { name: /Advanced/ }).click();
+  await dialog.getByRole('switch', { name: 'Original records' }).check();
+  await expect(dialog.getByLabel(/^Keep records where/)).toBeHidden();
+  await admin.screenshot({ path: 'results/original-records-form.png' });
+  await dialog.getByRole('button', { name: 'Start' }).click();
+
+  const saving = admin.getByRole('dialog', { name: /^Captured (from|at) / });
+  await expect(saving).toBeVisible({ timeout: 60_000 });
+  await expect(saving).toContainText(sent);
+  await expect(saving).toContainText('mapper_parsing_exception');
+  await admin.screenshot({ path: 'results/original-records-capture.png' });
 });
 
 test('a destination refusing rows and one that cannot be reached are each their own condition', async ({

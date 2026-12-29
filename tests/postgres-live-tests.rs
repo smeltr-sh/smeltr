@@ -825,6 +825,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
         let captures = crate::harness::captures();
         let admitted = captures.admit(&[smeltr::heartbeat::CaptureInvitation {
             raw: false,
+            original: false,
             session: "s1".to_string(),
             group: "g".to_string(),
             source: Some(source),
@@ -1430,7 +1431,7 @@ fn a_table_changed_under_a_running_destination_fails_the_send_and_is_read_again(
     let sent = rows(&plan, &[r#"{"id": 1, "name": "a"}"#]);
     assert_eq!(deliver(d.as_ref(), &sent), []);
     owner.run(&format!("ALTER TABLE {table} DROP COLUMN name"));
-    assert_eq!(d.send(2, &sent).expect("handed over"), []);
+    assert!(d.send(2, &sent).expect("handed over").is_empty());
     let done = harness::wait_for("the delivery unit to fail", COMMITTED, || {
         d.poll_completions().expect("polled").into_iter().next()
     })
@@ -1465,7 +1466,7 @@ fn a_not_null_column_added_under_a_running_destination_fails_the_send_and_is_rea
     owner.run(&format!(
         "ALTER TABLE {table} ADD COLUMN must text NOT NULL DEFAULT 'x'; ALTER TABLE {table} ALTER COLUMN must DROP DEFAULT"
     ));
-    assert_eq!(d.send(2, &sent).expect("handed over"), []);
+    assert!(d.send(2, &sent).expect("handed over").is_empty());
     let done = harness::wait_for("the delivery unit to fail", COMMITTED, || {
         d.poll_completions().expect("polled").into_iter().next()
     })
@@ -1516,7 +1517,7 @@ fn a_table_destination_s_senders_hold_no_more_than_they_are_counted_at() {
     let d = table_destination(&host, port, READER, &table, &plan);
     for (batch, rows) in (1..).zip(&batches) {
         d.prepare(rows).expect("prepared");
-        assert_eq!(d.send(batch, rows).expect("handed over"), []);
+        assert!(d.send(batch, rows).expect("handed over").is_empty());
     }
     let mut committed = 0;
     harness::wait_for("every batch to commit", COMMITTED, || {
