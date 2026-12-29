@@ -294,8 +294,7 @@ pub enum Refused {
     /// No row can be written until the table is read again, because another writer changed the table or it could not
     /// be reached. The batch is sent again.
     Unfit(String),
-    /// The table has no column yet for a key of the row, and adding one waits on the network. [`FileFormat::prepare`]
-    /// adds it.
+    /// There is no column yet for a key of the row. [`FileFormat::prepare`] adds it.
     Waits,
 }
 
@@ -319,7 +318,7 @@ impl From<Refused> for String {
     fn from(refused: Refused) -> String {
         match refused {
             Refused::Row(why) | Refused::Unfit(why) => why,
-            Refused::Waits => "the table has no column yet for a key of the row".to_string(),
+            Refused::Waits => "there is no column yet for a key of the row".to_string(),
         }
     }
 }
@@ -329,7 +328,8 @@ pub trait FileFormat: Send + Sync + 'static {
     /// `row`, whose partition is `partition`, as its file takes it; `Err` is why it is not.
     /// The format may move the row to another of its parts, as a widening does (`other_keys::Parts`).
     fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused>;
-    /// Does the network work that `admit` of `row` would otherwise wait for. `admit` then says whether it was done.
+    /// Does the work that `admit` of `row` leaves to it, which may wait on the network. `admit` then says whether it was
+    /// done.
     fn prepare(&self, _row: &OwnedRecord, _partition: &Partition) {}
     /// A new file's encoder for `partition`.
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder>;
@@ -2272,13 +2272,14 @@ mod tests {
         let (asked, asks) = channel();
         let (answer, answers) = channel();
         let answers = Mutex::new(answers);
+        const DEADLINE: Duration = Duration::from_secs(10);
         let (built, calls) = (Schema::route(&record).unwrap(), AtomicUsize::new(0));
         // The table takes the record, then the key `x` that every row has. It is asked for any other key.
         let widen = move |_: usize, widened: &DataType| match calls.fetch_add(1, Ordering::Relaxed) {
             0 | 1 => Ok(built.clone().with_keys(widened)?),
             _ => {
                 asked.send(()).unwrap();
-                answers.lock().recv().unwrap()
+                answers.lock().recv_timeout(DEADLINE).unwrap()
             }
         };
         let format = ParquetFormat::widening(&[&record], Box::new(widen), Compression::None.into());
@@ -2288,7 +2289,7 @@ mod tests {
         assert_eq!(admit(r#"{"j":3}"#), Err(Refused::Waits));
         std::thread::scope(|scope| {
             scope.spawn(|| format.prepare(&row(r#"{"j":3}"#), &partition));
-            asks.recv().unwrap();
+            asks.recv_timeout(DEADLINE).unwrap();
             assert_eq!(admit("{}"), Ok(()), "a row with no new key");
             assert_eq!(admit(r#"{"j":3}"#), Err(Refused::Waits));
             answer.send(Err(Refused::Unfit("down".into()))).unwrap();
