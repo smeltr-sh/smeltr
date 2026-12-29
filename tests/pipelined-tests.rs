@@ -518,3 +518,14 @@ fn a_sender_is_made_only_when_it_is_spawned() {
     assert_eq!(made.load(Ordering::SeqCst), 2, "the two it starts with");
     assert_eq!(pool.spawned(), 2);
 }
+
+/// Dropping a pool with more answers waiting than its channel holds ends its senders.
+#[test]
+fn dropping_a_pool_with_many_unread_answers_does_not_hang() {
+    let (pool, _) = slow_pool(2, Duration::ZERO);
+    for batch in 0..50 {
+        pool.submit(batch, vec![0]);
+    }
+    let dropped = std::thread::spawn(move || drop(pool));
+    wait_until("the pool to be dropped", WITHIN, || dropped.is_finished());
+}

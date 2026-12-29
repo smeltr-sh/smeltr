@@ -345,7 +345,10 @@ impl<S: Sender> Drop for Pool<S> {
     fn drop(&mut self) {
         // Closing the job queue ends the sender loops.
         self.jobs.close();
-        for h in self.state.lock().handles.drain(..) {
+        let mut state = self.state.lock();
+        // Nobody reads an answer from here, so a sender must not wait to give one.
+        state.done = sync_channel(0).1;
+        for h in state.handles.drain(..) {
             let _ = h.join();
         }
     }
