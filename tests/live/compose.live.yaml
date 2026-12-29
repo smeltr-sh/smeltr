@@ -189,7 +189,7 @@ services:
   # A second S3, for `just connector-speed` and the Iceberg live tests: SeaweedFS's master, volume, filer and S3 in one
   # process on every core, where LocalStack serves S3 from about one. Its identities, in
   # tests/live/seaweedfs/iam.json, take any request that is unsigned or signed with the key `test`. One signed with
-  # credentials Polaris vended is held to what they allow.
+  # credentials an Iceberg catalog vended is held to what they allow.
   # Each bucket starts with 7 volumes, which the bucket's writers share. A volume is at most 256 MB and takes disk only
   # as it is written. `-volume.max=0` lets SeaweedFS make as many volumes as the free disk holds, so buckets that
   # earlier runs left do not use them up.
@@ -201,6 +201,8 @@ services:
       - ./seaweedfs/iam.json:/etc/seaweedfs/iam.json:ro
     ports:
       - "8333:8333"
+      # Lakekeeper's, which shares this container's network.
+      - "8183:8183"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8333/healthz || exit 1"]
       interval: 2s
@@ -263,7 +265,49 @@ services:
       timeout: 5s
       retries: 60
 
-  # Trino, reading back the Iceberg tables in Polaris and the Delta tables in SeaweedFS that the live tests
+  # Lakekeeper, the other Iceberg catalog, keeping its tables in the same bucket and vending credentials as Polaris does.
+  # Its principals are clients of Keycloak's `smeltr` realm, and OpenFGA holds what each may do. It names one S3 endpoint
+  # for itself and its clients, so it shares SeaweedFS's network, where `localhost:8333` is S3 as it is on the host.
+  # Versions before 0.15.2 ignore statistics that replace a snapshot's.
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.2
+    command: ["serve"]
+    network_mode: "service:seaweedfs"
+    environment:
+      LAKEKEEPER__LISTEN_PORT: "8183"
+      LAKEKEEPER__DEBUG__MIGRATE_BEFORE_SERVE: "true"
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgres://smeltr:smeltr-live-1@postgres:5432/lakekeeper
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgres://smeltr:smeltr-live-1@postgres:5432/lakekeeper
+      LAKEKEEPER__PG_ENCRYPTION_KEY: smeltr-live-1
+      LAKEKEEPER__AUTHZ_BACKEND: openfga
+      LAKEKEEPER__OPENFGA__ENDPOINT: http://openfga:8081
+      LAKEKEEPER__OPENID_PROVIDER_URI: http://keycloak:8080/realms/smeltr
+      # The issuer of a token asked for on the host.
+      LAKEKEEPER__OPENID_ADDITIONAL_ISSUERS: http://localhost:8180/realms/smeltr
+      LAKEKEEPER__OPENID_AUDIENCE: lakekeeper
+    depends_on:
+      seaweedfs: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+      keycloak: { condition: service_healthy }
+      openfga: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  # What each of Lakekeeper's principals may do, kept in memory. After Docker restarts, run `just down` first, because
+  # Lakekeeper then has no administrator.
+  openfga:
+    image: openfga/openfga:v1.14
+    command: ["run"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/grpc_health_probe", "-addr=openfga:8081"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Trino, reading back the Iceberg tables in either catalog and the Delta tables in SeaweedFS that the live tests
   # write, as a query engine reads them after the destination maintains them. It also fills the tables that the Delta and
   # Iceberg sources of `just connector-speed` read. Its catalogs are in tests/live/trino.
   trino:
@@ -272,6 +316,7 @@ services:
       - "8095:8080"
     volumes:
       - ./trino/iceberg.properties:/etc/trino/catalog/iceberg.properties:ro
+      - ./trino/lakekeeper.properties:/etc/trino/catalog/lakekeeper.properties:ro
       - ./trino/delta.properties:/etc/trino/catalog/delta.properties:ro
     depends_on: [polaris, seaweedfs]
     healthcheck:

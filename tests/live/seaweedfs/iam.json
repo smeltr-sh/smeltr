@@ -15,8 +15,8 @@
   },
   "roles": [
     {
-      "roleName": "polaris",
-      "roleArn": "arn:aws:iam::000000000000:role/polaris",
+      "roleName": "iceberg-catalog",
+      "roleArn": "arn:aws:iam::000000000000:role/iceberg-catalog",
       "trustPolicy": {
         "Version": "2012-10-17",
         "Statement": [{ "Effect": "Allow", "Principal": "*", "Action": ["sts:AssumeRole"] }]

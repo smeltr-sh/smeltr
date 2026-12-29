@@ -55,6 +55,7 @@
     <li>
       Workers can reach its Iceberg REST catalog, such as
       <a href="https://polaris.apache.org/">Apache Polaris</a>,
+      <a href="https://docs.lakekeeper.io/">Lakekeeper</a>,
       <a href="https://docs.aws.amazon.com/glue/latest/dg/iceberg-rest-endpoint.html"
         >AWS Glue's Iceberg endpoint</a
       >
@@ -82,7 +83,10 @@
   <ul>
     <li>
       <strong>Catalog</strong>: permission to load the table and read its data.
-      <a href="/docs/destinations/iceberg#sign-in">Choose a sign-in method</a> as for an Iceberg destination.
+      <a href="/docs/destinations/iceberg#sign-in">Choose a sign-in method</a> as for an Iceberg
+      destination. For Lakekeeper,
+      <a href="/docs/destinations/iceberg#lakekeeper">follow the destination's steps</a> on the source,
+      but grant only read permission.
     </li>
     <li>
       <strong>Storage</strong>: permission to list and read objects under the table's location. In

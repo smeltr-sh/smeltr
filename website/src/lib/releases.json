@@ -310,6 +310,10 @@
         "title": "Docs",
         "items": [
           {
+            "text": "The docs now explain how to use Lakekeeper as the catalog for Iceberg sources and destinations.",
+            "prs": [2222]
+          },
+          {
             "text": "You can now read these docs in the GUI, without internet access. Choose Docs in the top bar, or Read more in a ? popup.",
             "prs": [1689, 1692]
           },

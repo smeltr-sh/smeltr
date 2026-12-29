@@ -1,12 +1,13 @@
-//! The Iceberg destination against a real REST catalog: Apache Polaris, keeping its tables in SeaweedFS's S3, as
-//! `just live-up` runs them.
+//! The Iceberg destination against a real REST catalog, Apache Polaris or Lakekeeper, keeping its tables in SeaweedFS's
+//! S3, as `just live-up` runs them.
 //!
 //! `io::iceberg`'s unit tests cover the catalog protocol and the table's files against a fake catalog and an in-memory
 //! store. This file is the contract with a real one: the destination signs in, creates the table, writes its files with
-//! the credentials Polaris vends for it, the catalog takes each commit as a snapshot, and the snapshot's files are in
+//! the credentials the catalog vends for it, the catalog takes each commit as a snapshot, and the snapshot's files are in
 //! the bucket.
 //!
-//! Point it at `POLARIS_TEST_URL` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
+//! `ICEBERG_TEST_CATALOG` names the catalog. Point it at `SEAWEEDFS_TEST_ENDPOINT`, `TRINO_TEST_URL`, and
+//! `POLARIS_TEST_URL` or `LAKEKEEPER_TEST_URL` with `KEYCLOAK_TEST_ISSUER`. Under `SMELTR_LIVE_TESTS=required` a missing one
 //! fails rather than skips.
 
 use crate::harness;
@@ -23,18 +24,17 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, IcebergTable, SecretRef, TableChanges,
-    WrittenRecord,
+    Compression, DestinationKind, IcebergDestinationConfig, IcebergTable, SecretRef, TableChanges, WrittenRecord,
 };
 use smeltr::io::{Destination, ListedColumns, OwnedRecord};
 use smeltr::plan::compile::Plan;
 
-use live::{POLARIS_BUCKET as BUCKET, Polaris};
+use live::iceberg::{BUCKET, Catalog, Privilege, WAREHOUSE, WRITER};
 
-/// A destination writing `written` to `table` of `namespace`, signed in to Polaris as `principal`, a client id and
-/// secret. Its files are written with the credentials Polaris vends.
+/// A destination writing `written` to `table` of `namespace`, signed in to the catalog as `principal`, a client id and
+/// secret. Its files are written with the credentials the catalog vends.
 fn open(
-    polaris: &Polaris,
+    catalog: &Catalog,
     principal: (String, String),
     namespace: &str,
     table: &str,
@@ -50,17 +50,15 @@ fn open(
         listed: Default::default(),
         comment: None,
         table: IcebergTable {
-            catalog: polaris.catalog(),
-            warehouse: Some(live::POLARIS_CATALOG.to_string()),
-            sign_in: CatalogSignIn::ClientCredentials {
-                token_url: None,
+            catalog: catalog.uri(),
+            warehouse: Some(WAREHOUSE.to_string()),
+            sign_in: catalog.sign_in(
                 client_id,
-                client_secret: SecretRef::LeaderStored {
+                SecretRef::LeaderStored {
                     name: "secret".to_string(),
                     version: 1,
                 },
-                scope: Some(live::POLARIS_SCOPE.to_string()),
-            },
+            ),
             namespace: vec![namespace.to_string()],
             name: table.to_string(),
             storage: None,
@@ -164,20 +162,20 @@ fn summary(metadata: &serde_json::Value) -> serde_json::Value {
 /// files in the bucket.
 #[test]
 fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
-    let Some(polaris) = live::polaris("live_rows_are_committed_as_snapshots_of_a_table_it_creates") else {
+    let Some(catalog) = live::iceberg::catalog("live_rows_are_committed_as_snapshots_of_a_table_it_creates") else {
         return;
     };
-    let s3 = polaris.s3.as_str();
+    let s3 = catalog.s3.as_str();
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
+    catalog.make_namespace(std::slice::from_ref(&namespace));
 
     let plan = harness::compile_ok(vec![harness::code(
         0,
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
-    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let writer = catalog.principal(&namespace, &WRITER);
     let mut d = open(
-        &polaris,
+        &catalog,
         writer,
         &namespace,
         "access",
@@ -198,7 +196,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
         ),
     );
 
-    let first = polaris.table(std::slice::from_ref(&namespace), "access");
+    let first = catalog.table(std::slice::from_ref(&namespace), "access");
     let schema_id = &first["metadata"]["current-schema-id"];
     let columns: Vec<&str> = first["metadata"]["schemas"]
         .as_array()
@@ -224,7 +222,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
 
     deliver(d.as_mut(), 2, rows(&plan, &[r#"{"host":"c","n":4}"#]));
 
-    let second = polaris.table(std::slice::from_ref(&namespace), "access");
+    let second = catalog.table(std::slice::from_ref(&namespace), "access");
     assert_eq!(
         second["metadata"]["snapshots"].as_array().unwrap().len(),
         2,
@@ -237,7 +235,8 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     // The files the snapshot's manifests name are the files in the bucket.
     let mut named: Vec<String> = read_back(s3, &second).files.into_iter().map(|f| f.path).collect();
     named.sort();
-    let listing = ureq::get(format!("{s3}/{BUCKET}?list-type=2&prefix={namespace}/access/data/"))
+    let root = catalog.table_root(std::slice::from_ref(&namespace), "access");
+    let listing = ureq::get(format!("{s3}/{BUCKET}?list-type=2&prefix={root}/data/"))
         .call()
         .expect("listed")
         .body_mut()
@@ -257,20 +256,20 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
 #[test]
 fn live_trino_shows_the_descriptions_of_a_tables_fields_as_comments() {
     let name = "live_trino_shows_the_descriptions_of_a_tables_fields_as_comments";
-    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+    let (Some(catalog), Some(trino)) = (live::iceberg::catalog(name), live::trino(name)) else {
         return;
     };
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
+    catalog.make_namespace(std::slice::from_ref(&namespace));
     let body = r#"host: str; own: str; Object.assign($, json(_raw));"#;
     let plan = harness::compile_ok(vec![harness::code(0, body)]);
-    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let table = format!("iceberg.\"{namespace}\".described");
+    let writer = catalog.principal(&namespace, &WRITER);
+    let table = catalog.in_trino(&namespace, "described");
     let query = |sql: &str| live::trino_query(&trino, sql).unwrap_or_else(|e| panic!("Trino: {e}"));
     // The second comment is given after an engine clears the first.
     for batch in 1..=2 {
         let written = harness::described(&plan, &[("host", "The machine's name.")]);
-        let mut d = open(&polaris, writer.clone(), &namespace, "described", &[], 2, written);
+        let mut d = open(&catalog, writer.clone(), &namespace, "described", &[], 2, written);
         let mut sent = rows(&plan, &[r#"{"host":"a","own":"b"}"#]);
         sent[0].table_description = Some("Logins".into());
         deliver(d.as_mut(), batch, sent);
@@ -289,27 +288,28 @@ fn live_trino_shows_the_descriptions_of_a_tables_fields_as_comments() {
 #[test]
 fn live_a_table_it_creates_at_format_version_3_holds_a_variant_that_trino_reads() {
     let name = "live_a_table_it_creates_at_format_version_3_holds_a_variant_that_trino_reads";
-    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+    let (Some(catalog), Some(trino)) = (live::iceberg::catalog(name), live::trino(name)) else {
         return;
     };
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
+    catalog.make_namespace(std::slice::from_ref(&namespace));
     let plan = harness::compile_ok(vec![harness::code(
         0,
         "n: i64; doc: variant; Object.assign($, json(_raw));",
     )]);
-    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "v3", &[], 3, harness::record(&plan));
+    let writer = catalog.principal(&namespace, &WRITER);
+    let mut d = open(&catalog, writer, &namespace, "v3", &[], 3, harness::record(&plan));
     let texts = [
         r#"{"n":1,"doc":{"user":"ada","tries":2}}"#,
         r#"{"n":2,"doc":{"user":"bob"}}"#,
     ];
     deliver(d.as_mut(), 1, rows(&plan, &texts));
 
-    let table = polaris.table(std::slice::from_ref(&namespace), "v3");
+    let table = catalog.table(std::slice::from_ref(&namespace), "v3");
     assert_eq!(table["metadata"]["format-version"], 3);
     assert_eq!(table["metadata"]["next-row-id"], 2);
-    let sql = format!("SELECT n, CAST(doc['user'] AS varchar) FROM iceberg.\"{namespace}\".v3 ORDER BY n");
+    let table = catalog.in_trino(&namespace, "v3");
+    let sql = format!("SELECT n, CAST(doc['user'] AS varchar) FROM {table} ORDER BY n");
     let read = live::trino_query(&trino, &sql).unwrap_or_else(|e| panic!("Trino reads the table: {e}"));
     let want = [
         [serde_json::json!(1), serde_json::json!("ada")],
@@ -323,17 +323,17 @@ fn live_a_table_it_creates_at_format_version_3_holds_a_variant_that_trino_reads(
 #[test]
 fn live_a_table_carries_the_bloom_filters_its_rows_name() {
     let name = "live_a_table_carries_the_bloom_filters_its_rows_name";
-    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+    let (Some(catalog), Some(trino)) = (live::iceberg::catalog(name), live::trino(name)) else {
         return;
     };
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
+    catalog.make_namespace(std::slice::from_ref(&namespace));
     let plan = harness::compile_ok(vec![harness::code(
         0,
         "host: str; source: {ip: str}; Object.assign($, json(_raw));",
     )]);
-    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "searched", &[], 2, harness::record(&plan));
+    let writer = catalog.principal(&namespace, &WRITER);
+    let mut d = open(&catalog, writer, &namespace, "searched", &[], 2, harness::record(&plan));
     let mut batch = |batch: u64, filters: &[&str], text: &str| {
         let mut rows = rows(&plan, &[text]);
         rows[0].listed = Some(Arc::new(ListedColumns {
@@ -341,7 +341,7 @@ fn live_a_table_carries_the_bloom_filters_its_rows_name() {
             sort_order: None,
         }));
         deliver(d.as_mut(), batch, rows);
-        let table = polaris.table(std::slice::from_ref(&namespace), "searched");
+        let table = catalog.table(std::slice::from_ref(&namespace), "searched");
         let properties = table["metadata"]["properties"].as_object().unwrap().clone();
         (properties.into_iter())
             .filter_map(|(key, on)| {
@@ -357,7 +357,8 @@ fn live_a_table_carries_the_bloom_filters_its_rows_name() {
     assert_eq!(second, [on("host"), on("source.ip")]);
 
     let find = |ip: &str| {
-        let sql = format!("SELECT host FROM iceberg.\"{namespace}\".searched WHERE source.ip = '{ip}'");
+        let table = catalog.in_trino(&namespace, "searched");
+        let sql = format!("SELECT host FROM {table} WHERE source.ip = '{ip}'");
         live::trino_query(&trino, &sql).unwrap_or_else(|e| panic!("Trino reads the table: {e}"))
     };
     assert_eq!(find("10.0.0.1"), [[serde_json::json!("a")]]);
@@ -373,18 +374,18 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
     use arrow_array::types::{Date32Type, Float32Type, Int32Type, TimestampMicrosecondType};
     use arrow_schema::{DataType as Arrow, TimeUnit};
     let name = "live_a_table_made_with_narrower_columns_takes_rows_as_its_types";
-    let Some(polaris) = live::polaris(name) else {
+    let Some(catalog) = live::iceberg::catalog(name) else {
         return;
     };
-    let s3 = polaris.s3.as_str();
+    let s3 = catalog.s3.as_str();
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
+    catalog.make_namespace(std::slice::from_ref(&namespace));
     // As Spark makes it: an int, a float, a date and a timestamp without a zone, partitioned by the last two.
     let field =
         |id: i32, name: &str, ty: &str| serde_json::json!({"id": id, "name": name, "required": false, "type": ty});
-    let (status, answer) = polaris.call(
+    let (status, answer) = catalog.call(
         "POST",
-        &format!("api/catalog/v1/{}/namespaces/{namespace}/tables", live::POLARIS_CATALOG),
+        &format!("namespaces/{namespace}/tables"),
         serde_json::json!({
             "name": "narrow",
             "schema": {"type": "struct", "schema-id": 0, "fields": [
@@ -403,8 +404,8 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         0,
         "n: i64; ratio: f64; day: datetime; at: datetime; Object.assign($, json(_raw));",
     )]);
-    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let d = open(&polaris, writer, &namespace, "narrow", &[], 2, harness::record(&plan));
+    let writer = catalog.principal(&namespace, &WRITER);
+    let d = open(&catalog, writer, &namespace, "narrow", &[], 2, harness::record(&plan));
 
     let texts = [
         r#"{"n":7,"ratio":0.1,"day":"2026-10-30T23:59:59Z","at":"2026-10-30T01:02:03.000004Z"}"#,
@@ -425,7 +426,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         d.poll_completions().expect("landed").iter().any(|c| c.batch == 1)
     });
 
-    let table = polaris.table(std::slice::from_ref(&namespace), "narrow");
+    let table = catalog.table(std::slice::from_ref(&namespace), "narrow");
     let schema_id = &table["metadata"]["current-schema-id"];
     let fields = table["metadata"]["schemas"]
         .as_array()
@@ -494,28 +495,28 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
     );
 }
 
-/// A destination whose principal may not create its table refuses the rows, naming what Polaris denied, and delivers
+/// A destination whose principal may not create its table refuses the rows, naming what the catalog denied, and delivers
 /// them once the principal is granted it, without a restart.
 #[test]
 fn live_a_table_it_may_not_create_is_written_once_it_may() {
-    let Some(polaris) = live::polaris("live_a_table_it_may_not_create_is_written_once_it_may") else {
+    let Some(catalog) = live::iceberg::catalog("live_a_table_it_may_not_create_is_written_once_it_may") else {
         return;
     };
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
+    catalog.make_namespace(std::slice::from_ref(&namespace));
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
-    let [create, others @ ..] = live::POLARIS_WRITER;
-    let writer = polaris.principal(&namespace, &others);
-    let d = open(&polaris, writer, &namespace, "t", &[], 2, harness::record(&plan));
+    let [create, others @ ..] = WRITER;
+    let writer = catalog.principal(&namespace, &others);
+    let d = open(&catalog, writer, &namespace, "t", &[], 2, harness::record(&plan));
 
     let rows = rows(&plan, &[r#"{"n":1}"#]);
     let refused = harness::fake::hand_over(&*d, 1, &rows).expect("answered");
     assert!(
-        matches!(&refused[..], [r] if r.reason.contains("ForbiddenException") && r.reason.contains(&namespace)),
+        matches!(&refused[..], [r] if r.reason.contains("Forbidden") && r.reason.contains(&namespace)),
         "{refused:?}"
     );
 
-    polaris.grant(&namespace, create);
+    catalog.grant(&namespace, create);
     // The table is opened again at the destination's next commit, which `finish` asks for.
     harness::wait_until("the table to open", Duration::from_secs(90), || {
         d.finish();
@@ -526,7 +527,7 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     harness::wait_until("the batch to finish", Duration::from_secs(90), || {
         d.poll_completions().expect("landed").iter().any(|c| c.batch == 2)
     });
-    let table = polaris.table(std::slice::from_ref(&namespace), "t");
+    let table = catalog.table(std::slice::from_ref(&namespace), "t");
     assert_eq!(summary(&table)["total-records"], "1");
 }
 
@@ -543,8 +544,8 @@ fn distinct(trino: &str, table: &str, columns: &[&str]) -> Vec<Option<f64>> {
 }
 
 /// Whether the table's current snapshot has the one statistics entry the table lists.
-fn only_the_current_snapshot_has_statistics(polaris: &live::Polaris, namespace: &str, table: &str) -> bool {
-    let table = &polaris.table(&[namespace.to_string()], table)["metadata"];
+fn only_the_current_snapshot_has_statistics(catalog: &Catalog, namespace: &str, table: &str) -> bool {
+    let table = &catalog.table(&[namespace.to_string()], table)["metadata"];
     let entries = table["statistics"].as_array().expect("the table's statistics entries");
     matches!(&entries[..], [entry] if entry["snapshot-id"] == table["current-snapshot-id"])
 }
@@ -554,18 +555,18 @@ fn only_the_current_snapshot_has_statistics(polaris: &live::Polaris, namespace: 
 #[test]
 fn live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_them() {
     let name = "live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_them";
-    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+    let (Some(catalog), Some(trino)) = (live::iceberg::catalog(name), live::trino(name)) else {
         return;
     };
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
+    catalog.make_namespace(std::slice::from_ref(&namespace));
     let plan = harness::compile_ok(vec![harness::code(
         0,
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
-    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "counted", &[], 2, harness::record(&plan));
-    let table = format!("iceberg.\"{namespace}\".counted");
+    let writer = catalog.principal(&namespace, &WRITER);
+    let mut d = open(&catalog, writer, &namespace, "counted", &[], 2, harness::record(&plan));
+    let table = catalog.in_trino(&namespace, "counted");
 
     let first = [
         r#"{"host":"a","n":1}"#,
@@ -594,7 +595,7 @@ fn live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_the
     deliver(d.as_mut(), 3, rows(&plan, &[r#"{"host":"z","n":100}"#]));
     assert_eq!(distinct(&trino, &table, &["host", "n"]), [Some(4.0), Some(6.0)]);
     assert!(only_the_current_snapshot_has_statistics(
-        &polaris, &namespace, "counted"
+        &catalog, &namespace, "counted"
     ));
 }
 
@@ -603,15 +604,15 @@ fn live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_the
 #[test]
 fn live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next() {
     let name = "live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next";
-    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+    let (Some(catalog), Some(trino)) = (live::iceberg::catalog(name), live::trino(name)) else {
         return;
     };
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
+    catalog.make_namespace(std::slice::from_ref(&namespace));
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
-    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let writer = catalog.principal(&namespace, &WRITER);
     let mut d = open(
-        &polaris,
+        &catalog,
         writer,
         &namespace,
         "recounted",
@@ -619,7 +620,7 @@ fn live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next(
         2,
         harness::record(&plan),
     );
-    let table = format!("iceberg.\"{namespace}\".recounted");
+    let table = catalog.in_trino(&namespace, "recounted");
     let count = || distinct(&trino, &table, &["n"]);
 
     deliver(d.as_mut(), 1, rows(&plan, &[r#"{"n":0}"#]));
@@ -643,7 +644,7 @@ fn live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next(
     deliver(d.as_mut(), 5, rows(&plan, &[r#"{"n":4}"#]));
     assert_eq!(count(), [Some(5.0)]);
     assert!(only_the_current_snapshot_has_statistics(
-        &polaris,
+        &catalog,
         &namespace,
         "recounted"
     ));
@@ -655,18 +656,18 @@ fn live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next(
 #[test]
 fn live_statistics_trino_recomputes_while_the_destination_commits_join_the_counts() {
     let name = "live_statistics_trino_recomputes_while_the_destination_commits_join_the_counts";
-    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+    let (Some(catalog), Some(trino)) = (live::iceberg::catalog(name), live::trino(name)) else {
         return;
     };
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
+    catalog.make_namespace(std::slice::from_ref(&namespace));
     let plan = harness::compile_ok(vec![harness::code(
         0,
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
-    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let writer = catalog.principal(&namespace, &WRITER);
     let mut d = open(
-        &polaris,
+        &catalog,
         writer,
         &namespace,
         "recomputed",
@@ -674,7 +675,7 @@ fn live_statistics_trino_recomputes_while_the_destination_commits_join_the_count
         2,
         harness::record(&plan),
     );
-    let table = format!("iceberg.\"{namespace}\".recomputed");
+    let table = catalog.in_trino(&namespace, "recomputed");
     let row = |n: u64| format!(r#"{{"host":"smeltr","n":{n}}}"#);
     let mut batch = 0..;
     let mut commit = |d: &mut dyn Destination, n: u64| {
@@ -706,7 +707,7 @@ fn live_statistics_trino_recomputes_while_the_destination_commits_join_the_count
         committed += 1;
     }
     assert!(only_the_current_snapshot_has_statistics(
-        &polaris,
+        &catalog,
         &namespace,
         "recomputed"
     ));
@@ -726,14 +727,14 @@ fn live_statistics_trino_recomputes_while_the_destination_commits_join_the_count
 #[test]
 fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
     let name = "live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it";
-    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+    let (Some(catalog), Some(trino)) = (live::iceberg::catalog(name), live::trino(name)) else {
         return;
     };
     let query = |sql: &str| live::trino_query(&trino, sql).unwrap_or_else(|e| panic!("Trino: {e}: {sql}"));
     for format_version in [2, 3] {
         let namespace = harness::unique("smeltr");
-        polaris.make_namespace(std::slice::from_ref(&namespace));
-        let table = format!("iceberg.\"{namespace}\".in_order");
+        catalog.make_namespace(std::slice::from_ref(&namespace));
+        let table = catalog.in_trino(&namespace, "in_order");
         query(&format!(
             "CREATE TABLE {table} (host varchar, n bigint) \
              WITH (format_version = {format_version}, sorted_by = ARRAY['host', 'n DESC NULLS LAST'])"
@@ -742,9 +743,10 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
             0,
             "host: str; n: i64; Object.assign($, json(_raw));",
         )]);
-        let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+        let writer = catalog.principal(&namespace, &WRITER);
+        let root = catalog.table_root(std::slice::from_ref(&namespace), "in_order");
         let mut d = open(
-            &polaris,
+            &catalog,
             writer,
             &namespace,
             "in_order",
@@ -768,8 +770,8 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         }
         // How many files are in the table's order, once each is checked to be in the order it says.
         let in_order = || {
-            let metadata = polaris.table(std::slice::from_ref(&namespace), "in_order");
-            let read = read_back(&polaris.s3, &metadata);
+            let metadata = catalog.table(std::slice::from_ref(&namespace), "in_order");
+            let read = read_back(&catalog.s3, &metadata);
             let default = metadata["metadata"]["default-sort-order-id"]
                 .as_i64()
                 .expect("a sort order");
@@ -781,7 +783,7 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
                     .path
                     .strip_prefix(&format!("s3://{BUCKET}/"))
                     .expect("in the bucket");
-                let rows = file_rows(&polaris.s3, key);
+                let rows = file_rows(&catalog.s3, key);
                 let source = |row: usize, column: &str| match column {
                     "host" => Some(PrimitiveLiteral::String(rows[row].0.clone())),
                     _ => rows[row].1.map(PrimitiveLiteral::Long),
@@ -799,7 +801,7 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         query(&format!("DELETE FROM {table} WHERE n = {deleted}"));
         held.retain(|(_, n)| *n != Some(deleted));
         let left = held.len();
-        live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
+        live::maintain_in(&root, smeltr::io::table::Maintenance::Daily);
         assert_eq!(in_order(), (1, 1));
 
         held.sort();
@@ -824,15 +826,15 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
             "INSERT INTO {table} (host, n) VALUES ('h9', 1), ('h0', 2), ('h3', 3)"
         ));
         deliver(d.as_mut(), 9, rows(&plan, &[r#"{"host":"h2","n":5}"#]));
-        live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
+        live::maintain_in(&root, smeltr::io::table::Maintenance::Daily);
         assert_eq!(in_order(), (2, 2));
         let keep_one = serde_json::json!({"requirements": [], "updates": [{"action": "set-properties", "updates": {
             "history.expire.max-snapshot-age-ms": "1",
             "history.expire.min-snapshots-to-keep": "1",
         }}]});
-        let path = live::table_path(std::slice::from_ref(&namespace), "in_order");
-        assert_eq!(polaris.call("POST", &path, keep_one).0, 200);
-        live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
+        let path = live::iceberg::table_path(std::slice::from_ref(&namespace), "in_order");
+        assert_eq!(catalog.call("POST", &path, keep_one).0, 200);
+        live::maintain_in(&root, smeltr::io::table::Maintenance::Daily);
         assert_eq!(in_order(), (1, 1));
         let count = query(&format!("SELECT count(*) FROM {table}"));
         assert_eq!(count[0][0].as_u64(), Some(left as u64 + 4));
@@ -842,16 +844,17 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         let before = of(&rows);
         query(&format!("ALTER TABLE {table} SET PROPERTIES sorted_by = ARRAY['n']"));
         assert_eq!(in_order(), (0, 1));
-        live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
+        live::maintain_in(&root, smeltr::io::table::Maintenance::Daily);
         assert_eq!(in_order(), (1, 1));
         assert_eq!(of(&rows), before);
 
         // The file is rewritten for the rows Trino deletes from it, and Trino's deletes go with the old file.
-        let deletes = format!("SELECT count(*) FROM iceberg.\"{namespace}\".\"in_order$files\" WHERE content <> 0");
+        let files = catalog.in_trino(&namespace, "in_order$files");
+        let deletes = format!("SELECT count(*) FROM {files} WHERE content <> 0");
         query(&format!("DELETE FROM {table} WHERE host = 'h4'"));
         assert_eq!(query(&deletes)[0][0].as_u64(), Some(1));
         let before = of(&rows);
-        live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
+        live::maintain_in(&root, smeltr::io::table::Maintenance::Daily);
         assert_eq!(query(&deletes)[0][0].as_u64(), Some(0));
         assert_eq!(in_order(), (1, 1));
         assert_eq!(of(&rows), before);
@@ -885,12 +888,12 @@ fn file_rows(s3: &str, key: &str) -> Vec<(String, Option<i64>)> {
 fn live_a_source_sends_what_trino_changes_in_a_table() {
     use crate::harness::table_source;
     let name = "live_a_source_sends_what_trino_changes_in_a_table";
-    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+    let (Some(catalog), Some(trino)) = (live::iceberg::catalog(name), live::trino(name)) else {
         return;
     };
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
-    let (id, secret) = polaris.principal(&namespace, &["TABLE_READ_DATA"]);
+    catalog.make_namespace(std::slice::from_ref(&namespace));
+    let (id, secret) = catalog.principal(&namespace, &[Privilege::Read]);
     let query = |sql: &str| live::trino_query(&trino, sql).unwrap_or_else(|e| panic!("Trino: {e}"));
     const FIELDS: [(&str, &str); 4] = [("id", "i64"), ("host", "str"), ("n", "i64"), ("at", "datetime")];
     // The same in microseconds since the epoch.
@@ -899,7 +902,7 @@ fn live_a_source_sends_what_trino_changes_in_a_table() {
     for (version, rewritten) in [(2, "read"), (2, "skip"), (3, "read")] {
         let case = format!("format version {version}, rewritten files {rewritten}");
         let name = format!("changed_{version}_{rewritten}");
-        let table = format!("iceberg.\"{namespace}\".{name}");
+        let table = catalog.in_trino(&namespace, &name);
         query(&format!(
             "CREATE TABLE {table} (id bigint, host varchar, n integer, at timestamp(6) with time zone) \
              WITH (format_version = {version}, partitioning = ARRAY['host'])"
@@ -908,7 +911,7 @@ fn live_a_source_sends_what_trino_changes_in_a_table() {
             "INSERT INTO {table} VALUES (1, 'a', 10, {AT}), (2, 'a', 20, {AT}), (3, 'a', 30, {AT}), \
              (4, 'b', NULL, NULL)"
         ));
-        let mut config = polaris.source(&id, std::slice::from_ref(&namespace), &name);
+        let mut config = catalog.source(&id, std::slice::from_ref(&namespace), &name);
         config["rewrittenFiles"] = rewritten.into();
         let mut source = table_source::open(config, &FIELDS, "earliest", &secret);
         let mut next = |rows: usize| {
@@ -948,10 +951,12 @@ fn live_a_source_sends_what_trino_changes_in_a_table() {
 #[test]
 fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
     let name = "live_twenty_workers_create_a_table_change_it_and_commit_at_once";
-    let Some(polaris) = live::polaris(name) else { return };
+    let Some(catalog) = live::iceberg::catalog(name) else {
+        return;
+    };
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
-    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    catalog.make_namespace(std::slice::from_ref(&namespace));
+    let writer = catalog.principal(&namespace, &WRITER);
     let plan = |fields: &str| {
         harness::compile_ok(vec![harness::code(
             0,
@@ -961,7 +966,7 @@ fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
     let (narrow, wide) = (plan("n: i64;"), plan("n: i64; host: str;"));
     let open = |plan: &Plan| {
         open(
-            &polaris,
+            &catalog,
             writer.clone(),
             &namespace,
             "shared",
@@ -987,19 +992,19 @@ fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
         },
     );
 
-    let table = polaris.table(std::slice::from_ref(&namespace), "shared");
+    let table = catalog.table(std::slice::from_ref(&namespace), "shared");
     assert_eq!(summary(&table)["total-records"], "40", "every row once");
 }
 
 /// Twenty workers each add a column of their own to one table at once: each change waits its turn, and none gives up.
 #[test]
 fn live_twenty_workers_each_add_a_column_at_once() {
-    let Some(polaris) = live::polaris("live_twenty_workers_each_add_a_column_at_once") else {
+    let Some(catalog) = live::iceberg::catalog("live_twenty_workers_each_add_a_column_at_once") else {
         return;
     };
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
-    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    catalog.make_namespace(std::slice::from_ref(&namespace));
+    let writer = catalog.principal(&namespace, &WRITER);
     let plan = |fields: &str| {
         harness::compile_ok(vec![harness::code(
             0,
@@ -1008,7 +1013,7 @@ fn live_twenty_workers_each_add_a_column_at_once() {
     };
     let open = |plan: &Plan| {
         open(
-            &polaris,
+            &catalog,
             writer.clone(),
             &namespace,
             "columns",
@@ -1026,7 +1031,7 @@ fn live_twenty_workers_each_add_a_column_at_once() {
         d.prepare(&rows(&plan, &[r#"{"n":2}"#])).expect("its column added");
     });
 
-    let table = polaris.table(std::slice::from_ref(&namespace), "columns");
+    let table = catalog.table(std::slice::from_ref(&namespace), "columns");
     let schemas = table["metadata"]["schemas"].as_array().unwrap();
     let current = (schemas.iter())
         .find(|s| s["schema-id"] == table["metadata"]["current-schema-id"])
@@ -1046,11 +1051,11 @@ fn live_twenty_workers_each_add_a_column_at_once() {
 #[test]
 fn live_a_table_gets_the_sort_order_its_rows_name() {
     let name = "live_a_table_gets_the_sort_order_its_rows_name";
-    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+    let (Some(catalog), Some(trino)) = (live::iceberg::catalog(name), live::trino(name)) else {
         return;
     };
     let namespace = harness::unique("smeltr");
-    polaris.make_namespace(std::slice::from_ref(&namespace));
+    catalog.make_namespace(std::slice::from_ref(&namespace));
     let plan = harness::compile_ok(vec![harness::code(
         0,
         "host: str; source: {ip: str}; Object.assign($, json(_raw));",
@@ -1068,11 +1073,11 @@ fn live_a_table_gets_the_sort_order_its_rows_name() {
         }
         rows
     };
-    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let writer = catalog.principal(&namespace, &WRITER);
     // Each table's batches, with the order each names, and how many files are then of the table's order.
     for (table, first) in [("created", &["source.ip", "host"][..]), ("given", &[])] {
         let mut d = open(
-            &polaris,
+            &catalog,
             writer.clone(),
             &namespace,
             table,
@@ -1083,13 +1088,13 @@ fn live_a_table_gets_the_sort_order_its_rows_name() {
         deliver(d.as_mut(), 1, listing(first, &["c", "a", "b"]));
         deliver(d.as_mut(), 2, listing(&["source.ip", "host"], &["f", "d", "e"]));
 
-        let metadata = polaris.table(std::slice::from_ref(&namespace), table);
+        let metadata = catalog.table(std::slice::from_ref(&namespace), table);
         let id = &metadata["metadata"]["default-sort-order-id"];
         let order = (metadata["metadata"]["sort-orders"].as_array().unwrap().iter())
             .find(|order| &order["order-id"] == id)
             .expect("the default sort order");
         assert_eq!(order["fields"].as_array().unwrap().len(), 2, "{table}: {order}");
-        let files = read_back(&polaris.s3, &metadata).files;
+        let files = read_back(&catalog.s3, &metadata).files;
         let marked = files
             .iter()
             .filter(|f| f.sort_order_id.map(i64::from) == id.as_i64())
@@ -1100,7 +1105,7 @@ fn live_a_table_gets_the_sort_order_its_rows_name() {
             "{table}"
         );
 
-        let sql = format!("SELECT host FROM iceberg.\"{namespace}\".{table} ORDER BY host");
+        let sql = format!("SELECT host FROM {} ORDER BY host", catalog.in_trino(&namespace, table));
         let read = live::trino_query(&trino, &sql).unwrap_or_else(|e| panic!("Trino reads {table}: {e}"));
         let want: Vec<_> = ["a", "b", "c", "d", "e", "f"]
             .map(|host| [serde_json::json!(host)])

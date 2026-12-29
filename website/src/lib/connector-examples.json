@@ -330,6 +330,18 @@
     "clientSecret": "CATALOG_CLIENT_SECRET",
     "scope": "PRINCIPAL_ROLE:ALL"
   },
+  "icebergLakekeeperDestination": {
+    "id": "access-log",
+    "type": "iceberg",
+    "catalog": "https://lakekeeper.example.com/catalog",
+    "warehouse": "analytics",
+    "namespace": "analytics.web",
+    "table": "access_log",
+    "clientId": "smeltr",
+    "clientSecret": "CATALOG_CLIENT_SECRET",
+    "tokenUrl": "https://keycloak.example.com/realms/example/protocol/openid-connect/token",
+    "scope": "lakekeeper"
+  },
   "icebergGlueDestination": {
     "id": "access-log",
     "type": "iceberg",
