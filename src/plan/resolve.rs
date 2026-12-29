@@ -472,7 +472,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
         ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, e.span)?,
 
         ExprKind::Check { ty, value, site, time } => {
-            check_ir(resolve(value, syms, res)?, value, ty, site, time.as_ref(), e.span, syms)?
+            check_ir(resolve(value, syms, res)?, value, ty, site, time.as_ref(), e.span)?
         }
 
         ExprKind::SetElement { array, index, value } => resolve_set_element(array, index, value, e.span, syms, res)?,
@@ -1086,15 +1086,16 @@ pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileE
     coerce_ir(ir, ty, span)
 }
 
-/// `ir` as a name of type `to` takes it, or none where only `as` or `:=` would do: a variant converts, and any other
-/// type must fit. A variant's datetimes are read as `time` says.
+/// `ir` as a name of type `to` takes it, or none where only `as` or `:=` would do. A variant's datetimes are read as
+/// `time` says.
 pub(crate) fn assign_ir(ir: Ir, to: &DataType, unnamed: Unnamed, time: Option<&TimeSource>, span: Span) -> Option<Ir> {
-    let takes = ir.ty == DataType::Variant || fits_with(&ir.ty, to, unnamed);
-    takes.then(|| coerce_read(ir, to, time, span).ok()).flatten()
+    fits_with(&ir.ty, to, unnamed)
+        .then(|| coerce_read(ir, to, time, span).ok())
+        .flatten()
 }
 
 /// `ir` where it already has `to`, the type declared at `site`: `null` takes the type at any depth, an `i64` widens to
-/// `f64`, a variant holds any value, and an object fits an object type that names each
+/// `f64`, a variant holds any value and converts to any type, and an object fits an object type that names each
 /// of its fields and takes each field's type, a field it lacks being null, where the type is open or the object
 /// closed. Any other type is a compile error naming `site`, or the argument's name where it is one. A variant's
 /// datetimes are read as `time` says.
@@ -1105,11 +1106,7 @@ fn check_ir(
     site: &Site,
     time: Option<&TimeSource>,
     span: Span,
-    syms: &SymbolTable,
 ) -> Result<Ir, CompileError> {
-    if *to != DataType::Variant && !matches!(site, Site::Declaration(_)) {
-        refuse_variant(&ir, e, syms).map_err(|err| CompileError::new(None, format!("{site}: {}", err.message)))?;
-    }
     let from = &ir.ty.clone();
     if let Some(ir) = assign_ir(ir, to, Unnamed::Refused, time, span) {
         return Ok(ir);
@@ -1162,8 +1159,8 @@ pub(crate) fn fits_with(from: &DataType, to: &DataType, unnamed: Unnamed) -> boo
     match (from, to) {
         _ if from == to => true,
         (Null, _) => true,
-        // A variant holds any value as it is.
-        (_, Variant) => true,
+        // A variant holds any value as it is, and converts to any type on each row, which raises where it does not fit.
+        (_, Variant) | (Variant, _) => true,
         (I64, F64) => true,
         (Array(f), Array(t)) => fits_with(f, t, unnamed),
         (Struct(have, open), Struct(want, wanted)) => {
