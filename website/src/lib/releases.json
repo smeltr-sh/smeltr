@@ -504,6 +504,10 @@
             "prs": [2183]
           },
           {
+            "text": "A busy destination no longer keeps another destination from sending.",
+            "prs": [2199]
+          },
+          {
             "text": "On workers with little memory, a large batch no longer becomes hundreds of tiny Parquet, Iceberg or Delta files, and is no longer refused as too large.",
             "prs": [2185]
           },

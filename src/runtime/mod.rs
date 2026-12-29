@@ -16,7 +16,7 @@ use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
 use crate::io::{BatchId, OwnedRecord, Source, SourceRecord};
-use crate::memory_bank::{MemoryGrant, TooLarge};
+use crate::memory_bank::{Claim, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
 use crate::plan::fields::{Placement, SourceMeta};
@@ -232,9 +232,12 @@ pub struct Reader {
 struct Parked {
     /// Batches a destination would not take, oldest first. Each keeps the id it was tracked under.
     retry: VecDeque<Undelivered>,
+    /// The claim of the first batch in `retry`, the only one that asks for room.
+    claim: Option<Claim>,
 }
 
 /// A batch a destination would not take, kept for a re-run.
+#[derive(Default)]
 struct Undelivered {
     batch: BatchId,
     records: Vec<SourceRecord>,
@@ -259,22 +262,6 @@ struct Undelivered {
 }
 
 impl Undelivered {
-    /// One to run again: it neither waits for room nor blocks.
-    fn new(batch: BatchId, mut records: Vec<SourceRecord>) -> Undelivered {
-        crate::io::own_rows(records.iter_mut());
-        Undelivered {
-            batch,
-            records,
-            waiting: None,
-            held: false,
-            unprocessable: false,
-            blocking: Vec::new(),
-            shown: HashSet::new(),
-            processed: None,
-            _hold: None,
-        }
-    }
-
     /// The rows of the part that waits on `w`'s destination.
     fn waiting_rows(&self, w: &Waiting) -> &[OwnedRecord] {
         let rows = (self.processed.as_ref()).and_then(|p| p.rows.get(&w.dest));
@@ -291,11 +278,10 @@ struct Processed {
 }
 
 /// A batch waiting for room on one destination's queue. The lane is skipped by the pool until the queue has room for
-/// `bytes`, so no thread runs a pipeline whose rows have nowhere to go.
+/// `rows`, so no thread runs a pipeline whose rows have nowhere to go.
 #[derive(Clone, Copy)]
 struct Waiting {
     dest: DestId,
-    bytes: usize,
     /// How many of its rows for `dest` are in the part that waits: the first that many.
     rows: usize,
     /// Since the first refusal: a re-run that is refused again keeps waiting from then, so a queue that is nearly
@@ -335,8 +321,8 @@ struct Salvage {
     /// Its refused delivery unit is reported acknowledged once every DLQ has them.
     batch: BatchId,
     rows: Vec<OwnedRecord>,
-    /// The DLQs that have not taken them yet.
-    left: Vec<DestId>,
+    /// The DLQs that have not taken them yet, each with the rows' claim there.
+    left: Vec<(DestId, Option<Claim>)>,
 }
 
 /// What reading a source's records takes, and what showing them to a capture of it takes.
@@ -352,8 +338,8 @@ pub(crate) struct SourceFacts {
 
 impl SourceFacts {
     /// Note that something here holds records of this source for a block, for as long as what it returns is kept.
-    fn holding(&self, captures: Option<&Arc<Captures>>) -> Option<Holding> {
-        Some(captures?.holding(HeldAt::Source(self.name.clone()?)))
+    fn holding(&self, captures: &Arc<Captures>) -> Option<Holding> {
+        Some(captures.holding(HeldAt::Source(self.name.clone()?)))
     }
 
     /// Show the records `blocking` gives to each capture that takes the source records a block keeps at `at`, of this
@@ -440,24 +426,25 @@ impl Lane {
     /// and so does everything behind it. A batch too large for it is taken, to be handed over in parts.
     fn take_parked(
         &self,
-        take_room: impl Fn(DestId, &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>,
+        take_room: impl Fn(DestId, &[OwnedRecord], &mut Option<Claim>) -> Result<Option<MemoryGrant>, TooLarge>,
     ) -> ParkedTake {
         let mut parked = self.parked.lock();
-        let Some(front) = parked.retry.front() else {
+        let Parked { retry, claim } = &mut *parked;
+        let Some(front) = retry.front() else {
             return ParkedTake::Nothing;
         };
         if front.held {
             return ParkedTake::Held;
         }
         let room = match front.waiting {
-            Some(w) => match take_room(w.dest, front.waiting_rows(&w)) {
+            Some(w) => match take_room(w.dest, front.waiting_rows(&w), claim) {
                 Ok(None) => return ParkedTake::Waiting(w),
-                Ok(Some(grant)) => Some(Room { bytes: w.bytes, grant }),
+                Ok(Some(grant)) => Some(Room { rows: w.rows, grant }),
                 Err(TooLarge { .. }) => None,
             },
             None => None,
         };
-        ParkedTake::Batch(Box::new(parked.retry.pop_front().expect("front was just seen")), room)
+        ParkedTake::Batch(Box::new(retry.pop_front().expect("front was just seen")), room)
     }
 
     /// Whether what the lane reads next waits on `dest`: the destination its oldest parked batch has no room at, or any
@@ -481,13 +468,25 @@ impl Lane {
         }
     }
 
+    /// Parks `undelivered` in front of the others, with its `claim`. Only the first batch asks for room, so the claim of
+    /// the one behind it is dropped.
+    fn park(&self, mut undelivered: Undelivered, claim: Option<Claim>) {
+        crate::io::own_rows(undelivered.records.iter_mut());
+        let mut parked = self.parked.lock();
+        parked.claim = claim;
+        parked.retry.push_front(undelivered);
+    }
+
     /// Kept and re-run, never dropped: the offsets are uncommitted, and a running worker must not move past data it
     /// has not delivered.
     fn park_retry(&self, batch: BatchId, records: Vec<SourceRecord>, unprocessable: bool) {
-        self.parked.lock().retry.push_front(Undelivered {
+        let undelivered = Undelivered {
+            batch,
+            records,
             unprocessable,
-            ..Undelivered::new(batch, records)
-        });
+            ..Undelivered::default()
+        };
+        self.park(undelivered, None);
         self.batches.wake().wake();
     }
 
@@ -517,12 +516,16 @@ impl Lane {
         blocking: Vec<(usize, String)>,
         captures: Option<&Arc<Captures>>,
     ) {
-        self.parked.lock().retry.push_front(Undelivered {
+        let hold = captures.and_then(|c| self.source.holding(c));
+        let undelivered = Undelivered {
+            batch,
+            records,
             held: true,
             blocking,
-            _hold: self.source.holding(captures),
-            ..Undelivered::new(batch, records)
-        });
+            _hold: hold,
+            ..Undelivered::default()
+        };
+        self.park(undelivered, None);
     }
 
     /// Kept until `waiting.dest` has room, with what its pipelines made if they ran clean. The lane waits for room: the
@@ -534,13 +537,17 @@ impl Lane {
         waiting: Waiting,
         unprocessable: bool,
         processed: Option<Processed>,
+        claim: Option<Claim>,
     ) {
-        self.parked.lock().retry.push_front(Undelivered {
+        let undelivered = Undelivered {
+            batch,
+            records,
             waiting: Some(waiting),
             unprocessable,
             processed,
-            ..Undelivered::new(batch, records)
-        });
+            ..Undelivered::default()
+        };
+        self.park(undelivered, claim);
         self.batches.wake().wait_for_room();
     }
 }
@@ -674,9 +681,9 @@ struct Turn {
     room: Option<Room>,
 }
 
-/// Room taken on a destination for a delivery unit of `bytes`.
+/// Room taken on a destination for the first `rows` rows that a batch has for it.
 struct Room {
-    bytes: usize,
+    rows: usize,
     grant: MemoryGrant,
 }
 

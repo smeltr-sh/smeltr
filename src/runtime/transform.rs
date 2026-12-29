@@ -13,7 +13,7 @@ use crate::core::time::DateTime;
 use crate::io::forms::Forms;
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::{BatchId, IoError, OwnedRecord, Rejection, RejectionKind, SalvageTarget, SourceRecord};
-use crate::memory_bank::{MemoryGrant, TooLarge};
+use crate::memory_bank::{Claim, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
 use crate::runtime::handoff::{BlockCause, Ready, Report, Returned, Taken};
@@ -132,8 +132,11 @@ impl Transform {
     /// full queue waits for room, and its reader is told once the wait has become a stall.
     fn take_from(&mut self, i: usize) -> Option<Turn> {
         let destinations = &self.destinations;
-        let take_room = |dest: DestId, rows: &[OwnedRecord]| match destinations.iter().find(|d| d.id == dest) {
-            Some(d) => d.destination.try_take(rows),
+        let take_room = |dest: DestId, rows: &[OwnedRecord], claim: &mut Option<Claim>| match destinations
+            .iter()
+            .find(|d| d.id == dest)
+        {
+            Some(d) => d.destination.try_take(rows, claim),
             None => Ok(Some(MemoryGrant::nothing())),
         };
         match self.lanes[i].take_parked(take_room) {
@@ -390,31 +393,29 @@ impl Transform {
             // parts, for the first part.
             let mut taken = room.take().filter(|_| at == 0);
             // The rows past the part handed over now, where they go in parts.
-            let mut rest: Vec<OwnedRecord> = Vec::new();
+            let mut rest = taken.as_ref().map_or(Vec::new(), |r| these.split_off(r.rows));
+            let mut claim = None;
             if these.is_empty() {
                 continue;
             }
             crate::io::own_sources(&mut these);
             loop {
-                let bytes = crate::io::held_bytes(&these);
-                let room = match taken.take_if(|r| r.bytes == bytes) {
+                let room = match taken.take() {
                     Some(r) => Ok(Some(r.grant)),
-                    None => self.destinations[i].destination.try_take(&these),
+                    None => self.destinations[i].destination.try_take(&these, &mut claim),
                 };
                 let grant = match room {
                     Ok(Some(grant)) => grant,
                     // Room is taken before `send`, so rows with no room wait for it without the pipelines running
                     // again. Every pool thread is woken when room frees, so a batch that ran its pipelines again on
-                    // each wake would run them once per thread. The rows are kept even for an unprocessable batch,
-                    // whose answer is made again, since room is measured from them.
+                    // each wake would run them once per thread.
                     Ok(None) => {
                         let part = these.len();
                         these.append(&mut rest);
-                        // The room this part needs, not the rest's too: that could be more than the destination ever
-                        // holds, and the wait would end at once.
+                        // It waits for the room this part needs, not for the rest's too: together they could be more
+                        // than the destination could ever take, and the wait would end at once.
                         let waiting = Waiting {
                             dest: dest_id,
-                            bytes,
                             rows: part,
                             since: waiting_since.unwrap_or_else(std::time::Instant::now),
                             stall_after,
@@ -426,11 +427,11 @@ impl Transform {
                             rows,
                             outcomes,
                         });
-                        self.lanes[lane].park_waiting(id, records, waiting, unprocessable, processed);
+                        self.lanes[lane].park_waiting(id, records, waiting, unprocessable, processed, claim);
                         return Ok(HandOff::Parked);
                     }
                     Err(_) if crate::io::drop_sources(&mut these) => continue,
-                    // More than the destination's account could ever take at once, so the rows are handed over in
+                    // More than the destination's account can take now, so the rows are handed over in
                     // halves, each waiting for room like any delivery unit. A half still counts the whole chunk its
                     // rows share, so rows too large because of that chunk first get a chunk of their own. Only a row
                     // too large by itself gets the `Unprocessable` answer.
@@ -627,7 +628,7 @@ impl Transform {
                     lane,
                     batch,
                     rows,
-                    left: dlqs,
+                    left: dlqs.into_iter().map(|dlq| (dlq, None)).collect(),
                 });
             }
             // A destination that holds its own refusals reports them held, not done. One that does not cannot send them
@@ -655,7 +656,7 @@ impl Transform {
         let reports = self.lanes[s.lane].reports.clone();
         let mut still = Vec::new();
         let mut left = std::mem::take(&mut s.left).into_iter();
-        while let Some(dlq) = left.next() {
+        while let Some((dlq, mut claim)) = left.next() {
             let payload = self.topology.payload(dlq);
             // Each row as this DLQ is to be sent it; a row a rule already sent here is not sent again.
             let mut rows: Vec<OwnedRecord> = Vec::new();
@@ -696,25 +697,25 @@ impl Transform {
                 continue;
             };
             let handle = &mut self.destinations[slot].destination;
-            let grant = match handle.try_take(&rows) {
+            let grant = match handle.try_take(&rows, &mut claim) {
                 Ok(Some(grant)) => grant,
                 Ok(None) => {
-                    still.push(dlq);
+                    still.push((dlq, claim));
                     continue;
                 }
                 Err(_) if crate::io::drop_sources(&mut s.rows) => {
-                    still.push(dlq);
+                    still.push((dlq, claim));
                     still.extend(left);
                     return self.offer_salvage(Salvage { left: still, ..s });
                 }
                 // Larger together than the DLQ could ever hold: each half goes on by itself to every DLQ still left.
                 Err(_) if s.rows.len() > 1 => {
                     drop(rows);
-                    still.push(dlq);
+                    still.push((dlq, claim));
                     still.extend(left);
                     let second = Salvage {
                         rows: s.rows.split_off(s.rows.len() / 2),
-                        left: still.clone(),
+                        left: still.iter().map(|&(dlq, _)| (dlq, None)).collect(),
                         ..s
                     };
                     reports.send(Report::Unit { batch: s.batch });
@@ -737,7 +738,7 @@ impl Transform {
             if handle.send(s.batch, rows, grant, &reports).is_err() {
                 // Never handed over, so nothing will acknowledge it: its report is taken back.
                 reports.send(Report::Acked { batch: s.batch });
-                still.push(dlq);
+                still.push((dlq, claim));
             }
         }
         if still.is_empty() {
@@ -1432,14 +1433,16 @@ impl Transform {
                 let mut to = targets.clone();
                 to.sort_unstable();
                 to.dedup();
-                let mut out = Output::default();
-                self.place_arrived(&mut out, &targets, &turn.records, &lane);
                 turn.unprocessable = true;
-                let processed = Processed {
-                    dests: to.clone(),
-                    rows: out.rows,
-                    outcomes: out.outcomes,
-                };
+                let processed = turn.processed.take().unwrap_or_else(|| {
+                    let mut out = Output::default();
+                    self.place_arrived(&mut out, &targets, &turn.records, &lane);
+                    Processed {
+                        dests: to.clone(),
+                        rows: out.rows,
+                        outcomes: out.outcomes,
+                    }
+                });
                 let outcomes = match self.hand_off(turn, processed) {
                     Err(e) => {
                         lane.reports.send(Report::Block(BlockCause::Waiting, undeliverable(&e)));
