@@ -1129,12 +1129,6 @@ pub trait Destination: Send + Sync {
     /// committed.
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError>;
 
-    /// How much of its egress queue's account the senders it spawned past those it started with hold, which its
-    /// delivery units cannot take. 0 for a destination that spawns none.
-    fn senders_held(&self) -> usize {
-        0
-    }
-
     /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
     /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in
     /// the delivery unit's one grant, so a delivery unit is handed over only with room for its own sending. `None` from

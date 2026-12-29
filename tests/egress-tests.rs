@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::harness::fake::{AsyncDestination, FakeDestination};
 use smeltr::io::{BatchCompletion, BatchId, Destination, IoError, Opener, OutgoingRecord, OwnedRecord, SalvageTarget};
-use smeltr::memory_bank::MemoryBank;
+use smeltr::memory_bank::{MemoryAccount, MemoryBank};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::runtime::egress::{Egress, EgressHandle};
 use smeltr::runtime::handoff::{Acks, BlockCause, Ready, Report, Reports, Returned};
@@ -27,10 +27,14 @@ fn timeout() -> Duration {
 /// Long enough for the egress thread to have acted on what it was handed.
 const SETTLED: Duration = Duration::from_millis(50);
 
+const MIB: usize = 1024 * 1024;
+
 /// One lane's handle onto an egress thread: what a transform thread hands it, and what comes back to the lane, as
 /// completions and blocks for held refusals.
 struct Handle {
     egress: EgressHandle,
+    /// The claim of the row that last found no room.
+    claim: std::cell::RefCell<Option<smeltr::memory_bank::Claim>>,
     reports: Reports,
     acks: Acks,
     /// Why egress blocked the source for rows it refused and keeps, taken off the lane while looking for completions,
@@ -46,6 +50,7 @@ impl Handle {
             smeltr::runtime::handoff::reports(smeltr::core::id::SourceId::new(0), Arc::new(Ready::new()).lane());
         Handle {
             egress: egress.handle(),
+            claim: Default::default(),
             reports,
             acks,
             held: Vec::new(),
@@ -57,7 +62,7 @@ impl Handle {
         &self,
         rows: &[OwnedRecord],
     ) -> Result<Option<smeltr::memory_bank::MemoryGrant>, smeltr::memory_bank::TooLarge> {
-        self.egress.try_take(rows)
+        self.egress.try_take(rows, &mut self.claim.borrow_mut())
     }
 
     /// Everything that came back since the last look, sorted into completions and blocks for held refusals.
@@ -2043,7 +2048,7 @@ fn a_down_destination_gives_back_what_another_waits_for() {
 
     let mut given_up = Vec::new();
     wait_until("the healthy destination to have room", GIVES_BACK, || {
-        let room = to_up.egress.try_take(&wants).unwrap();
+        let room = to_up.try_take(&wants).unwrap();
         given_up.extend(to_down.acks.drain().into_iter().filter_map(|r| match r {
             Report::GivenUp { batch, rows } => Some((batch, rows)),
             _ => None,
@@ -2094,7 +2099,7 @@ fn a_destination_that_throttles_everything_gives_back_what_another_waits_for() {
         for batch in throttling.outstanding() {
             throttling.throttle_rows(batch, vec![0], timeout());
         }
-        to_up.egress.try_take(&wants).unwrap().is_some()
+        to_up.egress.try_take(&wants, &mut None).unwrap().is_some()
     });
     let given_up = to_throttled.acks.drain().into_iter();
     assert!(given_up.filter(|r| matches!(r, Report::GivenUp { .. })).count() > 0);
@@ -2175,15 +2180,9 @@ impl smeltr::io::http::Transport for Gated {
     }
 }
 
-/// A destination that needed many senders for a moment has the memory of its idle ones back, so neither it nor
-/// another destination on its bank waits for that memory.
-#[test]
-fn senders_no_longer_needed_leave_their_memory_to_every_queue() {
-    const MIB: usize = 1024 * 1024;
-    const RESERVE: usize = 4 * MIB;
-    /// What a worker of 1.5 GiB lets its destinations borrow.
-    const SHARED: usize = 101 * MIB;
-    let config = smeltr::io::settings::HttpDestinationConfig {
+/// An HTTP destination that starts with 4 senders.
+fn http_config() -> smeltr::io::settings::HttpDestinationConfig {
+    smeltr::io::settings::HttpDestinationConfig {
         address: smeltr::io::settings::Address::new("http://search"),
         body: Default::default(),
         payload: smeltr::plan::config::Payload::Record,
@@ -2192,8 +2191,18 @@ fn senders_no_longer_needed_leave_their_memory_to_every_queue() {
         headers: Vec::new(),
         credentials: Vec::new(),
         in_flight: 4,
-        max_request_bytes: MIB,
-    };
+        max_request_bytes: 1024 * 1024,
+    }
+}
+
+/// A destination that needed many senders for a moment gets back the memory of its idle ones, so neither it nor
+/// another destination on its bank waits for that memory.
+#[test]
+fn senders_no_longer_needed_leave_their_memory_to_every_queue() {
+    const RESERVE: usize = 4 * MIB;
+    /// What a worker of 1.5 GiB lets its destinations borrow.
+    const SHARED: usize = 101 * MIB;
+    let config = http_config();
     let bank = MemoryBank::new(2 * RESERVE + SHARED);
     let accounts = [bank.open(RESERVE), bank.open(RESERVE)];
     let answers = Arc::new(AtomicBool::new(false));
@@ -2237,5 +2246,107 @@ fn senders_no_longer_needed_leave_their_memory_to_every_queue() {
     });
     wait_until("the archive to have room beside it", timeout(), || {
         has_room(&archive, 30 * MIB)
+    });
+}
+
+/// A service that takes 20 ms to answer.
+struct Slowish;
+
+impl smeltr::io::http::Transport for Slowish {
+    fn post(&mut self, _: &str, _: &[u8], _: Duration) -> Result<smeltr::io::http::Response, IoError> {
+        std::thread::sleep(Duration::from_millis(20));
+        Ok(smeltr::io::http::Response {
+            status: 200,
+            headers: Vec::new(),
+            body: Vec::new(),
+        })
+    }
+}
+
+/// Small requests to an HTTP destination, 40 of them open at a time.
+struct SteadyTraffic {
+    egress: Egress,
+    account: Arc<MemoryAccount>,
+    handle: Handle,
+    batch: u64,
+    open: u64,
+}
+
+impl SteadyTraffic {
+    /// Traffic whose extra senders have taken all the memory `account` lets them have.
+    fn start(account: Arc<MemoryAccount>) -> SteadyTraffic {
+        let config = http_config();
+        let destination = smeltr::io::http::HttpDestinationBuilder::new(smeltr::io::http_post::Post::new(&config))
+            .with_senders_from(|| Slowish, config.in_flight, &account);
+        let egress = Egress::start(
+            DestId::new(0),
+            "d",
+            Box::new(destination),
+            timeout(),
+            101 * MIB,
+            account.clone(),
+            metrics(),
+        )
+        .paced(4 * MIB);
+        let mut traffic = SteadyTraffic {
+            handle: Handle::of(&egress),
+            egress,
+            account,
+            batch: 0,
+            open: 0,
+        };
+        wait_until("the extra senders to take the memory", timeout(), || {
+            traffic.go_on();
+            traffic.account.try_take(6 * MIB).unwrap().is_none()
+        });
+        traffic
+    }
+
+    fn go_on(&mut self) {
+        while self.open < 40 && offer(&mut self.handle, self.batch, &[OutgoingRecord::new(b"one line")]) {
+            self.batch += 1;
+            self.open += 1;
+        }
+        self.open -= self.handle.poll_completions().unwrap().len() as u64;
+    }
+}
+
+/// Small requests that keep every extra sender busy do not keep a large row from its room, whether or not another
+/// destination borrows.
+#[test]
+fn a_large_row_gets_its_room_beside_steady_traffic() {
+    for neighbor_borrows in [false, true] {
+        let bank = MemoryBank::new(109 * MIB);
+        let (account, neighbor) = (bank.open(4 * MIB), bank.open(4 * MIB));
+        let _borrowed = neighbor_borrows.then(|| neighbor.try_take(5 * MIB).unwrap().expect("there is room"));
+        let mut traffic = SteadyTraffic::start(account);
+        let large = Handle::of(&traffic.egress);
+        wait_until("the large row to have room", timeout(), || {
+            traffic.go_on();
+            has_room(&large, 10 * MIB)
+        });
+    }
+}
+
+/// Nor do they keep another destination's batches from theirs.
+#[test]
+fn a_batch_gets_its_room_while_another_destinations_extra_senders_are_busy() {
+    let bank = MemoryBank::new(109 * MIB);
+    let (account, other) = (bank.open(4 * MIB), bank.open(4 * MIB));
+    let mut traffic = SteadyTraffic::start(account);
+    let destination = AsyncDestination::new();
+    let egress = Egress::start(
+        DestId::new(1),
+        "other",
+        Box::new(destination),
+        timeout(),
+        101 * MIB,
+        other,
+        metrics(),
+    );
+    let batches = Handle::of(&egress);
+    wait_until("the batch to have room", timeout(), || {
+        traffic.go_on();
+        has_room(&batches, 8 * MIB)
     });
 }
