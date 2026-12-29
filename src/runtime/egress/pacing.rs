@@ -1092,7 +1092,7 @@ pub(super) struct Pacer {
 impl Pacer {
     /// Starts a flow whose send quantum begins at one batch of `batch` bytes, and sets the queue's budget to its window.
     pub(super) fn new(batch: usize, queue: &Queue, metrics: &MetricsHandle, id: DestId) -> Pacer {
-        let model = Pacing::new(batch, queue.share(), Instant::now());
+        let model = Pacing::new(batch, queue.account.most_beside_senders(), Instant::now());
         queue.set_budget(model.window() as usize);
         note_queue_budget(metrics, id, queue);
         Pacer {
@@ -1133,7 +1133,7 @@ impl Pacer {
     fn answered(&mut self, queue: &Queue, answer: impl FnOnce(&mut Pacing, Instant)) {
         let now = Instant::now();
         let before = self.model.window();
-        let ceiling = queue.share();
+        let ceiling = queue.account.most_beside_senders();
         self.model.set_ceiling(ceiling);
         answer(&mut self.model, now);
         if self.model.window() != before {

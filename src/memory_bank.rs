@@ -24,7 +24,9 @@
 //!    reserve always finishes, whatever its account's other grants hold, and a grant waits for room only within its
 //!    reserve.
 //! 4. An account borrows at most its share: an equal part of what may be borrowed, split among the accounts that want
-//!    to borrow now, those that hold borrowed bytes or have a claim waiting. A grant past its share gets no room.
+//!    to borrow now, those that hold borrowed bytes or have a claim waiting. A grant past its share gets no room. A
+//!    destination's queue and its extra senders have one reserve and one share between them
+//!    ([`MemoryAccount::for_senders`]).
 //! 5. A grant refused room past its reserve never waits holding borrowed bytes. Its taker gives back what it holds and
 //!    takes a [`Claim`] for what it needs. A claim holds nothing of the bank until it is the oldest and the room for all
 //!    it still lacks is free, then holds that room. Claims are served oldest first, each whole. While a claim waits,
@@ -43,6 +45,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
@@ -168,13 +171,14 @@ impl BankState {
 
     /// Takes `of_reserve` of `account`'s reserve and `borrowed` of the bank. `growing` is the [`GrowingGrant`] that
     /// takes them, which gets the reserve's turn if any of the reserve is taken. It is None for bytes taken whole.
-    fn hold(&mut self, account: u64, growing: Option<u64>, of_reserve: usize, borrowed: usize) {
+    fn hold(&mut self, account: &MemoryAccount, growing: Option<u64>, of_reserve: usize, borrowed: usize) {
         self.borrowed += borrowed;
+        account.held.fetch_add(of_reserve + borrowed, Ordering::Relaxed);
         assert!(
-            self.accounts.contains_key(&account),
+            self.accounts.contains_key(&account.id),
             "an account is open while it has grants"
         );
-        self.change(account, |account| {
+        self.change(account.id, |account| {
             account.of_reserve += of_reserve;
             account.borrowed += borrowed;
             if of_reserve > 0 && growing.is_some() {
@@ -210,6 +214,8 @@ impl MemoryBank {
             bank: self.clone(),
             id,
             reserve,
+            held: AtomicUsize::new(0),
+            queue: None,
         })
     }
 
@@ -230,6 +236,10 @@ pub struct MemoryAccount {
     bank: Arc<MemoryBank>,
     id: u64,
     reserve: usize,
+    /// The bytes of its own grants.
+    held: AtomicUsize,
+    /// For the account of a destination's extra senders, the account of its queue.
+    queue: Option<Arc<MemoryAccount>>,
 }
 
 impl std::fmt::Debug for MemoryAccount {
@@ -240,6 +250,9 @@ impl std::fmt::Debug for MemoryAccount {
 
 impl Drop for MemoryAccount {
     fn drop(&mut self) {
+        if self.queue.is_some() {
+            return;
+        }
         // Every grant holds the account, so none is left to give anything back.
         let mut state = self.bank.state.lock();
         state.accounts.remove(&self.id);
@@ -297,7 +310,7 @@ impl MemoryAccount {
         let mut state = self.bank.state.lock();
         grant.of_reserve = state.of_reserve(self.id, None, bytes);
         grant.borrowed = bytes - grant.of_reserve;
-        state.hold(self.id, None, grant.of_reserve, grant.borrowed);
+        state.hold(self, None, grant.of_reserve, grant.borrowed);
         drop(state);
         grant
     }
@@ -358,10 +371,44 @@ impl MemoryAccount {
         }
     }
 
+    /// An account for the extra senders of the destination whose queue has this one. The two have one reserve and one
+    /// share between them (rule 4), and each counts what its own grants hold.
+    pub fn for_senders(self: &Arc<Self>) -> Arc<MemoryAccount> {
+        Arc::new(MemoryAccount {
+            bank: self.bank.clone(),
+            id: self.id,
+            reserve: self.reserve,
+            held: AtomicUsize::new(0),
+            queue: Some(self.clone()),
+        })
+    }
+
+    /// Whether a claim waits in its bank.
+    pub(crate) fn claimed(&self) -> bool {
+        !self.bank.state.lock().claims.is_empty()
+    }
+
+    /// Whether it has borrowed more than an equal part of what the oldest claim leaves to borrow. Once no account has,
+    /// the claim finds room.
+    pub(crate) fn blocks_claim(&self) -> bool {
+        let state = self.bank.state.lock();
+        state.claims.values().next().is_some_and(|(_, need)| {
+            state.accounts[&self.id].borrowed > state.equal_part(self.id, self.bank.capacity.saturating_sub(*need))
+        })
+    }
+
     /// Its reserve and its share (rule 4). Pacing holds a queue to it, so queues on one bank leave each other room.
     pub(crate) fn most(&self) -> usize {
         let state = self.bank.state.lock();
         self.reserve + state.equal_part(self.id, self.bank.capacity)
+    }
+
+    /// [`MemoryAccount::most`], less what its destination's extra senders use of it.
+    pub(crate) fn most_beside_senders(&self) -> usize {
+        let state = self.bank.state.lock();
+        let together = state.accounts.get(&self.id).map_or(0, |a| a.of_reserve + a.borrowed);
+        drop(state);
+        self.most().saturating_sub(together.saturating_sub(self.held()))
     }
 
     /// The most one grant of it could ever hold: its reserve and all it may borrow. Growing past it is
@@ -407,8 +454,7 @@ impl MemoryAccount {
 
     /// What its grants hold now.
     pub(crate) fn held(&self) -> usize {
-        let state = self.bank.state.lock();
-        state.accounts.get(&self.id).map_or(0, |a| a.of_reserve + a.borrowed)
+        self.held.load(Ordering::Relaxed)
     }
 }
 
@@ -484,7 +530,7 @@ impl MemoryGrant {
                 return Ok(false);
             }
         }
-        state.hold(account, growing, of_reserve, borrowed);
+        state.hold(&self.account, growing, of_reserve, borrowed);
         self.of_reserve += of_reserve;
         self.borrowed += borrowed;
         Ok(true)
@@ -636,7 +682,7 @@ impl GrowingGrant {
 
 /// A taker's place in its bank's line for room past its account's reserve (rule 5), and the room it was granted. It
 /// keeps its place while it waits again for more, and leaves the line when dropped.
-pub(crate) struct Claim {
+pub struct Claim {
     account: Arc<MemoryAccount>,
     id: u64,
     /// Granted, and not yet moved to the taker's grant.
@@ -681,7 +727,7 @@ impl Claim {
 
     /// Fills its room to `need` if it is the oldest claim waiting and there is room for it whole; otherwise it waits in
     /// line.
-    fn try_fill(&mut self, need: usize) -> Result<bool, TooLarge> {
+    pub(crate) fn try_fill(&mut self, need: usize) -> Result<bool, TooLarge> {
         let bank = &self.account.bank;
         let account = self.account.id;
         let mut state = bank.state.lock();
@@ -707,13 +753,18 @@ impl Claim {
             return Ok(false);
         }
         state.leave_line(self.id);
-        state.hold(account, None, of_reserve, borrowed);
+        state.hold(&self.account, None, of_reserve, borrowed);
         drop(state);
         self.room.of_reserve += of_reserve;
         self.room.borrowed += borrowed;
         // Others waited behind it.
         bank.freed.notify_waiters();
         Ok(true)
+    }
+
+    /// The room it was granted, for a taker that takes it all at once.
+    pub(crate) fn into_room(mut self) -> MemoryGrant {
+        self.room.split(self.room.bytes())
     }
 
     /// Puts `part` back in its room, for the taker's next read.
@@ -748,6 +799,7 @@ impl Drop for MemoryGrant {
         let bank = &self.account.bank;
         let mut state = bank.state.lock();
         state.borrowed -= self.borrowed;
+        self.account.held.fetch_sub(self.bytes(), Ordering::Relaxed);
         let (of_reserve, borrowed) = (self.of_reserve, self.borrowed);
         state.change(self.account.id, |account| {
             account.of_reserve -= of_reserve;

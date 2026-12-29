@@ -412,7 +412,7 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
         account: &Arc<crate::memory_bank::MemoryAccount>,
     ) -> HttpDestination<P, T> {
         let mut d = self.with_senders_made(crate::io::settings::MAX_SENDERS, make, start);
-        d.pool = d.pool.charging(account.clone(), crate::worker::SENDER_BYTES);
+        d.pool = d.pool.charging(account.for_senders(), crate::worker::SENDER_BYTES);
         d
     }
 
@@ -800,10 +800,6 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
     /// Requests the pool has open.
     fn concurrency(&self) -> Option<usize> {
         Some(self.pool.outstanding())
-    }
-
-    fn senders_held(&self) -> usize {
-        self.pool.senders_held()
     }
 
     /// The copies a request makes of its rows.
