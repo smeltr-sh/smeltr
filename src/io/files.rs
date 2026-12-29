@@ -2516,12 +2516,13 @@ mod tests {
         assert!(waited < MEASURE_EVERY * 3 / 4, "the writer slept {waited:?}");
     }
 
+    /// Long enough for the writer to commit what it holds.
+    const SETTLED: Duration = Duration::from_millis(1200);
+
     /// A claim keeps every other account from borrowing, so files that use the memory it waits for would never grow to
     /// their commit point. Files that leave it room wait for their interval.
     #[test]
     fn files_commit_early_only_when_they_keep_a_claim_from_its_memory() {
-        /// Long enough for the writer to commit what it holds.
-        const SETTLED: Duration = Duration::from_millis(1200);
         let bank = crate::memory_bank::MemoryBank::new(1 << 20);
         let (account, other) = (bank.open(0), bank.open(0));
         let _files = account.try_take(100 << 10).unwrap().expect("there is room");
@@ -2538,6 +2539,22 @@ mod tests {
         );
         assert_eq!(claim.try_fill(1 << 20), Ok(false));
         assert_eq!(next_commit(&destination), [1]);
+    }
+
+    /// Committing them would give a claim nothing, because a reserve is never lent.
+    #[test]
+    fn files_within_their_reserve_do_not_commit_for_a_claim() {
+        const RESERVE: usize = 200 << 10;
+        let bank = crate::memory_bank::MemoryBank::new(1 << 20);
+        let (account, other) = (bank.open(RESERVE), bank.open(0));
+        let _files = account.try_take(RESERVE / 2).unwrap().expect("there is room");
+        let _others = other.try_take(500 << 10).unwrap().expect("there is room");
+        let destination = lines_every_ten_minutes(account);
+        destination.send(1, &row()).unwrap();
+        let mut claim = other.claim();
+        assert_eq!(claim.try_fill((1 << 20) - RESERVE), Ok(false));
+        std::thread::sleep(SETTLED);
+        assert!(destination.poll_completions().unwrap().is_empty());
     }
 
     #[test]
