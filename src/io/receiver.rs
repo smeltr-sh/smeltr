@@ -399,9 +399,9 @@ pub const HEADER_READ: Duration = Duration::from_secs(30);
 
 /// Gives `server`, which closes a connection that sends no first request within `headers`. It also closes an HTTP/1
 /// connection whose client takes longer than that to send a later request's headers. The first bound is its own because
-/// hyper reads a connection's first bytes, to tell HTTP/1 from HTTP/2, under no timeout. HTTP/2 is not pinged, because a
-/// ping's answer counts as a read, so a connection that answers pings would never be idle. Eviction and the idle timeout
-/// close idle ones.
+/// the header timeout covers HTTP/1 only, so it would not close an HTTP/2 connection that sends no request. HTTP/2 is not
+/// pinged, because a ping's answer counts as a read, so a connection that answers pings would never be idle. Eviction
+/// and the idle timeout close idle ones.
 pub(crate) fn bound_wait<A>(
     mut server: axum_server::Server<SocketAddr, A>,
     headers: Duration,
