@@ -20,6 +20,55 @@ pub mod cold;
 pub mod rows;
 pub mod session;
 
+use crate::metrics::Metrics;
+use std::sync::Arc;
+
+/// Serve one capture invitation. A source this deployment already reads is tapped by the transform threads with
+/// no help from here, unless the capture reads the source itself; any other is opened on a thread of its own, which
+/// never commits. A destination is tapped by its egress thread, and one nothing here sends to is answered as such: a
+/// capture there opens nothing.
+pub(crate) fn serve(
+    captures: &Arc<session::Captures>,
+    invitation: crate::heartbeat::CaptureInvitation,
+    registry: &Arc<Metrics>,
+    secrets: &crate::io::secrets::HeldSecrets,
+) {
+    for admitted in captures.admit(std::slice::from_ref(&invitation)) {
+        if let Some(destination) = &admitted.invitation.destination {
+            if !captures.sends_to(destination) {
+                captures.fail(
+                    &admitted,
+                    format!("no deployment on this worker sends to destination {destination:?}"),
+                );
+            }
+            continue;
+        }
+        if captures.served(&admitted) {
+            continue;
+        }
+        let _about = admitted.invitation.span().entered();
+        let (captures, thread_captures, registry) = (captures.clone(), captures.clone(), registry.clone());
+        // Its own copy: a capture opens a source of its own, and a secured broker answers it no differently than
+        // it answers the deployment.
+        let secrets = secrets.clone();
+        let name = format!("smeltr-capture-{}", admitted.invitation.session);
+        let driven = admitted.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name(name)
+            .spawn(move || cold::run_cold_capture(&thread_captures, &driven, &registry, &secrets))
+        {
+            tracing::warn!(
+                name: "thread_failed", target: "captures",
+                error = %e,
+                "could not start a capture thread"
+            );
+            // Admitted above, so a repeated invitation for this session would otherwise be ignored as a
+            // duplicate forever. Reported rather than silently timing out as a quiet source.
+            captures.fail(&admitted, format!("starting a capture thread failed: {e}"));
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashSet;
