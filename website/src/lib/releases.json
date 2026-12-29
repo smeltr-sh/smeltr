@@ -320,6 +320,10 @@
           {
             "text": "The docs now have a calculator for how many workers you need and how big to make them, and pages about the Map and the AI agent.",
             "prs": [1702, 2055]
+          },
+          {
+            "text": "The docs now tell you how much CPU, memory and disk to give a leader.",
+            "prs": [2206]
           }
         ]
       },
