@@ -1319,6 +1319,7 @@ fn dropping_an_egress_ends_the_capture_at_its_destination() {
     assert!(captures.sends_to("es"));
     captures.admit(&[CaptureInvitation {
         raw: false,
+        original: false,
         session: "s1".to_string(),
         group: "g".to_string(),
         source: None,
@@ -1372,6 +1373,7 @@ fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
     .with_captures(captures.clone());
     captures.admit(&[CaptureInvitation {
         raw: false,
+        original: false,
         session: "s1".to_string(),
         group: "g".to_string(),
         source: None,

@@ -111,6 +111,17 @@
     <strong>Capture</strong>. A blocked worker shows the records holding it up with
     <code>__exception.message</code> first, and other workers still show new records.
   </p>
+  <ul>
+    <li>
+      <strong>A blocked source</strong> shows the records that its routes or pipelines blocked on. To
+      see records that a destination refused, capture that destination.
+    </li>
+    <li>
+      <strong>A blocked destination</strong> shows the records it refused, as they left your
+      pipeline. To see them as they arrived at their source, open <strong>Advanced</strong> and turn
+      on <strong>Original records</strong>.
+    </li>
+  </ul>
   <h2 id="as-sent">Capture what a receiver was sent</h2>
   <p>
     When a receiver makes no records from what arrives, capture what its senders wrote instead.

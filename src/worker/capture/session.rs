@@ -243,6 +243,15 @@ impl Session {
         self.invitation.raw && self.invitation.tapped().is_some_and(|s| s.id == source)
     }
 
+    /// Whether this session is shown the source records a block keeps at `at`: a capture of the source there, or a
+    /// capture of the original records at the destination there.
+    fn takes_held(&self, at: &HeldAt) -> bool {
+        match at {
+            HeldAt::Source(source) => self.reads(source),
+            HeldAt::Destination(destination) => self.invitation.original && self.sends(destination),
+        }
+    }
+
     /// Whether this session captures the destination named `destination`.
     fn sends(&self, destination: &str) -> bool {
         self.invitation.destination.as_deref() == Some(destination)
@@ -262,9 +271,7 @@ impl Session {
         if self.awaiting_held && !held {
             return true;
         }
-        if let Some(seen) = &mut self.seen
-            && !held
-        {
+        if let Some(seen) = &mut self.seen {
             let at = |name: &str| columns.iter().position(|c| c.name == name).map(|c| &row.values[c]);
             // An object's rows are counted from its own start, so its name is part of it.
             let identity = [
@@ -275,7 +282,7 @@ impl Session {
                 "__source.offset",
             ]
             .map(at);
-            if !seen.insert(serde_json::json!(identity).to_string()) {
+            if !seen.insert(serde_json::json!(identity).to_string()) && !held {
                 return true;
             }
         }
@@ -381,7 +388,7 @@ pub struct Captures {
     /// changes it. Kept apart so a capture of one kind costs the other kind's threads nothing.
     reading: AtomicUsize,
     at_destinations: AtomicUsize,
-    /// How many of the sessions reading a source read it as sent. What a receiver's tap asks first on every read.
+    /// How many of the sessions reading a source read it as sent. What a receiver's tap asks on every read.
     reading_raw: AtomicUsize,
     /// The names in what this worker's deployment runs. Its sources decide whether a capture is served by tapping
     /// what is already flowing or by opening a consumer of its own, and a capture of a metrics source labels by it.
@@ -534,8 +541,8 @@ impl Captures {
         self.sending.lock().contains(destination)
     }
 
-    /// Every capture at a destination still taking rows. Asked by a transform thread on every attempt, so a worker
-    /// running none answers from one atomic load and takes no lock.
+    /// Every capture of the processed records at a destination still taking rows. Asked by a transform thread on every
+    /// attempt, so a worker running none answers from one atomic load and takes no lock.
     pub fn at_destinations(&self) -> Vec<AtDestination> {
         if self.at_destinations.load(Ordering::Relaxed) == 0 {
             return Vec::new();
@@ -545,7 +552,7 @@ impl Captures {
             .iter_mut()
             .filter_map(|(id, s)| {
                 let destination = s.invitation.destination.clone()?;
-                s.open().then(|| AtDestination {
+                (s.open() && !s.invitation.original).then(|| AtDestination {
                     session: id.clone(),
                     admission: s.admission,
                     destination,
@@ -588,7 +595,7 @@ impl Captures {
         if self.at_destinations.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let owed = self.owed(shown, |s| s.sends(destination));
+        let owed = self.owed(shown, |s| s.sends(destination) && !s.invitation.original);
         if owed.is_empty() {
             return;
         }
@@ -705,25 +712,31 @@ impl Captures {
         }
     }
 
-    /// Whether a session watching `source` has an admission not in `shown`: one a block's records are still owed to.
-    pub(crate) fn owed_held(&self, source: &str, shown: &HashSet<u64>) -> bool {
-        self.reading.load(Ordering::Relaxed) > 0
-            && (self.sessions.lock().values_mut()).any(|s| s.open() && s.reads(source) && !shown.contains(&s.admission))
+    /// Whether a session that takes the source records a block keeps at `at` has an admission not in `shown`: one they
+    /// are still owed to.
+    pub(crate) fn owed_held(&self, at: &HeldAt, shown: &HashSet<u64>) -> bool {
+        let capturing = match at {
+            HeldAt::Source(_) => &self.reading,
+            HeldAt::Destination(_) => &self.at_destinations,
+        };
+        capturing.load(Ordering::Relaxed) > 0
+            && (self.sessions.lock().values_mut())
+                .any(|s| s.open() && s.takes_held(at) && !shown.contains(&s.admission))
     }
 
-    /// Offer the records a block holds on `source` to every session watching it whose admission is not in `shown`,
-    /// each keeping what its own filter matches under [`EXCEPTION_MESSAGE`], `why` of the same record, and add those
-    /// admissions to `shown`. An admission no longer open leaves `shown`.
+    /// Offer the source records a block keeps at `at` to every session that takes them and whose admission is not in
+    /// `shown`, each keeping what its own filter matches under [`EXCEPTION_MESSAGE`], `why` of the same record, and add
+    /// those admissions to `shown`. An admission no longer open leaves `shown`.
     pub(crate) fn tap_held(
         &self,
-        source: &str,
+        at: &HeldAt,
         shown: &mut HashSet<u64>,
         records: &[SourceRecord],
         meta: &SourceMeta,
         decoded: &DecodedBatch,
         why: &[Option<String>],
     ) {
-        let watching = self.owed(shown, |s| s.reads(source));
+        let watching = self.owed(shown, |s| s.takes_held(at));
         for (session, admission) in &watching {
             self.fill(session, *admission, records, meta, decoded, Some(why));
         }
@@ -778,10 +791,8 @@ impl Captures {
             if !s.open() {
                 return;
             }
-            let Some(filter) = s.filter.clone() else {
-                return;
-            };
-            filter
+            // A capture at a destination names no source, so it keeps every record as its own source declares it.
+            (s.filter.clone()).unwrap_or_else(|| Arc::new(Filter::none(meta.clone(), "")))
         };
         // A session invited with a source declaration that differs from the running one's reads the records as the
         // session's declaration has them.
@@ -1012,13 +1023,7 @@ pub(crate) struct RawCapture {
 
 impl crate::io::raw::RawTap for RawCapture {
     fn watching(&self) -> bool {
-        let captures = &self.captures;
-        captures.reading_raw.load(Ordering::Relaxed) > 0
-            && captures
-                .sessions
-                .lock()
-                .values_mut()
-                .any(|s| self.at.takes(s) && s.open())
+        self.captures.reading_raw.load(Ordering::Relaxed) > 0
     }
 
     fn offer(&self, read: crate::io::raw::RawRead<'_>) {
@@ -1039,6 +1044,7 @@ pub(crate) mod tests {
     use crate::plan::fields::SourceMeta;
     use crate::worker::capture::tests::{
         at_destination, column, invitation, kafka_source, kept, offer, records, refused, rows, syslog_receiver, tap,
+        tap_held,
     };
 
     #[test]
@@ -1081,35 +1087,6 @@ pub(crate) mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(rows(&reports[0].batches), 2, "the third was past the bound");
         assert_eq!(reports[0].finished, Some(CaptureEnd::Matches));
-    }
-
-    /// A receiver's tap stops watching once the last capture of it is full, though its report is still to be sent, so a
-    /// blocked receiver reads on only while a capture still takes records.
-    #[test]
-    fn a_tap_stops_watching_once_every_capture_of_it_is_full() {
-        use crate::io::raw::RawRead;
-        use crate::io::settings::Transport;
-
-        let captures = Arc::new(with_room());
-        for (session, most) in [("s1", 1), ("s2", 2)] {
-            let mut inv = invitation(session, most, 1_000_000, 60);
-            inv.source = Some(syslog_receiver(1514));
-            inv.raw = true;
-            captures.admit(&[inv]);
-        }
-        let tap = captures.raw_tap("sys");
-        let mut watching = Vec::new();
-        for _ in 0..2 {
-            tap.offer(RawRead {
-                remote: "192.0.2.7",
-                transport: Transport::Tcp,
-                tls: false,
-                bytes: b"<34>hi\n",
-                closed: None,
-            });
-            watching.push(tap.watching());
-        }
-        assert_eq!(watching, [true, false], "the second capture was full after two reads");
     }
 
     /// What `raws` cost a capture with no bound but its count: its batch's names once, and each row.
@@ -1278,7 +1255,6 @@ pub(crate) mod tests {
         );
         let tap = captures.raw_tap("sys");
         assert!(tap.watching());
-        assert!(!captures.raw_tap("other").watching(), "another receiver would read on");
 
         tap.offer(RawRead {
             remote: "192.0.2.7",
@@ -1415,6 +1391,20 @@ pub(crate) mod tests {
         let held = held(&captures, "s1");
         assert_eq!(rows(&held), 2, "two records, read twice");
         assert_eq!(column(&held, "__source.offset"), [7, 8]);
+    }
+
+    /// A redeploy that clears a block reads the records that blocked again. A capture shown them, each with its reason,
+    /// does not take them a second time.
+    #[test]
+    fn a_record_that_blocked_is_not_captured_again_when_it_is_read_again() {
+        let captures = Arc::new(with_room());
+        captures.admit(&[invitation("s1", 10, 1_000_000, 60)]);
+        let recs = records(7, &["one", "two"]);
+
+        tap_held(&captures, &recs[..1], &["one"], "matched no route");
+        tap(&captures, &recs, &["one", "two"]);
+
+        assert_eq!(column(&held(&captures, "s1"), "__source.offset"), [7, 8]);
     }
 
     /// A record polled before the reader knew of the capture has no headers to show, so it is not kept.

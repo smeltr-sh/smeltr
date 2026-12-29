@@ -3069,6 +3069,7 @@ mod tests {
         let supervisor = supervisor_for(temp_dir("capture-stays-admitted"));
         let invitation = crate::heartbeat::CaptureInvitation {
             raw: false,
+            original: false,
             session: "s1".to_string(),
             group: "g".to_string(),
             destination: None,

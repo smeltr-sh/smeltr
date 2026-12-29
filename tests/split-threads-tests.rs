@@ -751,6 +751,7 @@ fn capturing_routes(
 fn at_destination(filter: Option<&str>) -> smeltr::heartbeat::CaptureInvitation {
     smeltr::heartbeat::CaptureInvitation {
         raw: false,
+        original: false,
         session: "s1".to_string(),
         group: "g".to_string(),
         source: None,
@@ -935,6 +936,15 @@ fn at_source() -> smeltr::heartbeat::CaptureInvitation {
     }
 }
 
+/// A capture of the original records that blocked the destination named `destination`.
+fn original_at(destination: &str) -> smeltr::heartbeat::CaptureInvitation {
+    smeltr::heartbeat::CaptureInvitation {
+        destination: Some(destination.to_string()),
+        original: true,
+        ..at_destination(None)
+    }
+}
+
 /// One batch of `values`, each at its own offset.
 fn push_each(lane: &Lane, batch: u64, values: &[&[u8]]) {
     let records = values
@@ -1033,10 +1043,11 @@ fn of_destination(registry: &Metrics, name: &str, id: u32) -> f64 {
         .sum()
 }
 
-/// A capture opened on a source whose destination, or that destination's DLQ, refuses its records and holds them for a
-/// block is shown those records as they arrived, each once however many rows it became, with why the first was refused.
+/// A capture of the original records at a destination, or at a DLQ, that refuses records and holds them for a block is
+/// shown those records as their source read them, each once however many rows it became, with why the first was refused.
+/// A capture there of the processed records is shown the rows, and one of the source none of them.
 #[test]
-fn a_capture_of_a_source_blocked_by_refusals_is_shown_the_records_refused() {
+fn a_capture_of_original_records_is_shown_the_records_a_destination_refused() {
     for dlq_blocks in [false, true] {
         let captures = crate::harness::captures();
         let (main, dlq) = (FakeDestination::new(), FakeDestination::new());
@@ -1104,17 +1115,38 @@ fn a_capture_of_a_source_blocked_by_refusals_is_shown_the_records_refused() {
         });
         refusing.reject_next_sends(usize::MAX);
 
-        captures.admit(&[at_source()]);
+        let processed = smeltr::heartbeat::CaptureInvitation {
+            session: "processed".to_string(),
+            ..original_at(&format!("dest-{refusing_id}"))
+        };
+        captures.admit(&[
+            original_at(&format!("dest-{refusing_id}")),
+            smeltr::heartbeat::CaptureInvitation {
+                original: false,
+                ..processed
+            },
+            smeltr::heartbeat::CaptureInvitation {
+                session: "source".to_string(),
+                ..at_source()
+            },
+        ]);
         let mut shown = Vec::new();
         crate::harness::wait_until("the refused record to be shown", Duration::from_secs(5), || {
             shown.extend(captures.reports("w1"));
-            shown.iter().any(|r| !r.batches.is_empty())
+            let sessions = ["s1", "processed"];
+            (sessions.iter()).all(|s| shown.iter().any(|r| r.session == *s && !r.batches.is_empty()))
         });
         crate::harness::wait_until("the rows to be refused again", Duration::from_secs(10), || {
             metric("smeltr_rows_rejected_total") >= 4.0
         });
         shown.extend(captures.reports("w1"));
-        let column = |name| shown.iter().flat_map(|r| held_column(r, name)).collect::<Vec<_>>();
+        let of = |session: &str, name| {
+            let reports = shown.iter().filter(|r| r.session == session);
+            reports.flat_map(|r| held_column(r, name)).collect::<Vec<_>>()
+        };
+        assert_eq!(of("processed", "tags"), [1, 2].map(|tag| serde_json::json!(tag)));
+        assert!(of("source", "_raw").is_empty(), "{shown:?}");
+        let column = |name| of("s1", name);
         assert_eq!(column("_raw"), [serde_json::json!(r#"{"tags":[1,2]}"#)], "{dlq_blocks}");
         assert_eq!(column("__source.offset"), [serde_json::json!(0)]);
         assert_eq!(
@@ -1127,7 +1159,7 @@ fn a_capture_of_a_source_blocked_by_refusals_is_shown_the_records_refused() {
 /// A payload that decodes into several records, as an OTLP export does, shows only those of them that were refused, each
 /// with its own reason.
 #[test]
-fn a_capture_of_a_source_shows_only_the_refused_records_of_an_export() {
+fn a_capture_of_original_records_shows_only_the_refused_records_of_an_export() {
     use smeltr::io::settings::{Receiver, ReceiverConfig, SourceKind};
     use smeltr::plan::fields::Signal;
     use std::io::{Read, Write};
@@ -1215,13 +1247,7 @@ fn a_capture_of_a_source_shows_only_the_refused_records_of_an_export() {
     });
     dest.reject_next_sends(usize::MAX);
 
-    let declared = serde_json::json!({
-        "id": "source-0", "type": "otlpReceiver", "port": listen.port(), "signal": "logs",
-    });
-    captures.admit(&[smeltr::heartbeat::CaptureInvitation {
-        source: Some(serde_json::from_value(declared).unwrap()),
-        ..at_source()
-    }]);
+    captures.admit(&[original_at("dest-0")]);
     let mut shown = Vec::new();
     crate::harness::wait_until("the refused record to be shown", Duration::from_secs(5), || {
         shown.extend(captures.reports("w1"));

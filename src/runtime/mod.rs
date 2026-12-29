@@ -258,7 +258,7 @@ struct Undelivered {
     processed: Option<Processed>,
     /// While `held`: that this worker holds records for a capture of the source, until the batch is gone. Kept for its
     /// drop.
-    _hold: Option<crate::worker::capture::session::Holding>,
+    _hold: Option<Holding>,
 }
 
 impl Undelivered {
@@ -342,29 +342,32 @@ impl SourceFacts {
         Some(captures.holding(HeldAt::Source(self.name.clone()?)))
     }
 
-    /// Show the records `blocking` gives to each capture of this source whose admission is not in `shown`. It also gives
+    /// Show the records `blocking` gives to each capture that takes the source records a block keeps at `at`, of this
+    /// source or at a destination that refused them, and whose admission is not in `shown`. It also gives
     /// why each record decoded from them blocked, by [`DecodedBatch::place`](crate::io::DecodedBatch::place). A record
     /// with no reason is not shown. Called for as long as a block lasts, so `blocking` runs only for a capture that has
     /// not yet seen them.
     fn show_held<Why: Fn(usize, usize) -> Option<String>>(
         &self,
         captures: &Captures,
+        at: &HeldAt,
         shown: &mut HashSet<u64>,
         blocking: impl FnOnce() -> (Vec<SourceRecord>, Why),
     ) {
-        let Some(name) = self.name.as_deref().filter(|name| captures.owed_held(name, shown)) else {
+        if !captures.owed_held(at, shown) {
             return;
-        };
+        }
         let (records, why) = blocking();
+        let name = self.name.as_deref();
         let mut pool = BufferPool::new();
         let decoded = self
             .meta
-            .decode(&records, None::<&[&str]>, self.writers.as_ref(), Some(name), &mut pool);
+            .decode(&records, None::<&[&str]>, self.writers.as_ref(), name, &mut pool);
         let why: Vec<Option<String>> = (0..decoded.rows())
             .map(|row| decoded.place(row))
             .map(|(payload, nth)| why(payload, nth))
             .collect();
-        captures.tap_held(name, shown, &records, &self.meta, &decoded, &why);
+        captures.tap_held(at, shown, &records, &self.meta, &decoded, &why);
         decoded.batch.reclaim(&mut pool);
     }
 }
@@ -490,13 +493,17 @@ impl Lane {
     /// Show the records the held batch blocked on to each capture of this source that has not been shown them. Under the
     /// lock, so two threads serving this source cannot show a capture the same records twice.
     fn show_held(&self, captures: &Captures) {
+        let Some(name) = &self.source.name else {
+            return;
+        };
         if let Some(held) = self.parked.lock().retry.front_mut().filter(|u| u.held) {
-            self.source.show_held(captures, &mut held.shown, || {
-                let records = held.blocking.iter().map(|(i, _)| held.records[*i].clone());
-                (records.collect(), |payload: usize, _| {
-                    Some(held.blocking[payload].1.clone())
-                })
-            });
+            self.source
+                .show_held(captures, &HeldAt::Source(name.clone()), &mut held.shown, || {
+                    let records = held.blocking.iter().map(|(i, _)| held.records[*i].clone());
+                    (records.collect(), |payload: usize, _| {
+                        Some(held.blocking[payload].1.clone())
+                    })
+                });
         }
     }
 

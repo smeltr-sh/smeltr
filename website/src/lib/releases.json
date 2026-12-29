@@ -297,8 +297,8 @@
             "prs": [2148]
           },
           {
-            "text": "To see why a destination refuses records and blocks a source, capture the source. The capture now shows the refused records as they arrived, each with why it was refused.",
-            "prs": [2180]
+            "text": "To see the records that block a destination as they arrived at their source, capture it and turn on Original records under Advanced.",
+            "prs": [2180, 2213]
           }
         ]
       },
@@ -494,10 +494,6 @@
           {
             "text": "A live capture of a source that reads files now shows the records of every file.",
             "prs": [1698]
-          },
-          {
-            "text": "To see what still arrives over TCP at a blocked syslog, socket or S2S receiver, capture it as sent.",
-            "prs": [2173]
           },
           {
             "text": "On the Map, S3 via SQS and Azure Blob via Storage queue sources now show their lag in messages, and have a Backlog tab. Azure Event Hubs sources have one too.",
