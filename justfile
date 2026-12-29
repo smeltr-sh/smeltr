@@ -16,17 +16,22 @@ set shell := ["cmd.exe", "/c"]
 
 # The vendored C (krb5, SASL, librdkafka, AWS-LC) is written for C17, and GCC 15 defaults to C23. krb5 also promotes
 # warnings to errors, and a newer glibc raises one of them; WARN_CFLAGS stops the promotion. Linux only: Windows
-# builds with MSVC, and macOS's clang defaults to C17. The Dockerfile's builder sets the same two.
-export CFLAGS := env("CFLAGS", if os() == "linux" { "-std=gnu17" } else { "" })
-export WARN_CFLAGS := env("WARN_CFLAGS", if os() == "linux" { "-Wall" } else { "" })
+# builds with MSVC, and macOS's clang defaults to C17. Elsewhere `just` leaves both unset, because Cargo rebuilds
+# AWS-LC when CFLAGS goes from unset to empty. The Dockerfile's builder sets the same two.
+[linux]
+export CFLAGS := env("CFLAGS", "-std=gnu17")
+[linux]
+export WARN_CFLAGS := env("WARN_CFLAGS", "-Wall")
 
 # ISA-L builds on Windows with nmake, from the MSVC environment `tools/msvc-env.ps1` sets, so every recipe runs in it
 # as though from a Developer PowerShell. That environment includes VSCMD_ARG_TGT_ARCH, so a `just` that a recipe runs
-# finds it set and does not enter it again. Elsewhere each of PATH, INCLUDE, LIB, LIBPATH and VSCMD_ARG_TGT_ARCH keeps
-# its value, or is empty where it had none.
+# finds it set and does not enter it again. Cargo rebuilds AWS-LC when INCLUDE, EXTERNAL_INCLUDE or LIBPATH changes, so
+# `just` gives recipes the values that a shell has after the script. Elsewhere each of the variables below keeps its
+# value, or is empty where it had none.
 msvc := if os_family() == "windows" { `powershell -NoProfile -ExecutionPolicy Bypass -File tools\msvc-env.ps1 print` } else { "" }
 export PATH := if msvc == "" { env("PATH") } else { replace_regex(msvc, '(?s)^PATH=([^\r\n]*).*', '$1') }
 export INCLUDE := if msvc == "" { env("INCLUDE", "") } else { replace_regex(msvc, '(?s).*\nINCLUDE=([^\r\n]*).*', '$1') }
+export EXTERNAL_INCLUDE := if msvc == "" { env("EXTERNAL_INCLUDE", "") } else { replace_regex(msvc, '(?s).*\nEXTERNAL_INCLUDE=([^\r\n]*).*', '$1') }
 export LIB := if msvc == "" { env("LIB", "") } else { replace_regex(msvc, '(?s).*\nLIB=([^\r\n]*).*', '$1') }
 export LIBPATH := if msvc == "" { env("LIBPATH", "") } else { replace_regex(msvc, '(?s).*\nLIBPATH=([^\r\n]*).*', '$1') }
 export VSCMD_ARG_TGT_ARCH := if msvc == "" { env("VSCMD_ARG_TGT_ARCH", "") } else { replace_regex(msvc, '(?s).*\nVSCMD_ARG_TGT_ARCH=([^\r\n]*).*', '$1') }
@@ -231,7 +236,7 @@ image-tests image="smeltr:latest": need-docker kerberos-up tls-up
     export SMELTR_TEST_IMAGE={{image}} SMELTR_TEST_SOURCE="$PWD" SMELTR_TEST_DIR="$PWD/target/image-tests" \
         "CARGO_TARGET_$(uname -m | tr a-z A-Z)_UNKNOWN_LINUX_GNU_RUNNER=$PWD/tools/image-test-runner.sh" \
       && run="cargo nextest run --archive-file target/image-tests/tests.tar.zst --workspace-remap . --extract-to target/image-tests/archive --extract-overwrite" \
-      && $run -E 'not test(/^(bench_log|sbom)_tests::/)' \
+      && $run -E 'not test(/^(bench_log|justfile|sbom)_tests::/)' \
       && set -a && . /tmp/krb/env && . /tmp/smeltr-tls/env && set +a \
       && KRB5CCNAME=MEMORY:smeltr SMELTR_KINIT_RAN=/tmp/krb/kinit-ran SMELTR_LIVE_TESTS=required \
         $run -E 'test(/^kerberos_tests::/) | test(/^kafka_tls_tests::/)'
