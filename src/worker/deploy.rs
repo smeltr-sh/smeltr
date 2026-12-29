@@ -51,21 +51,25 @@ const MACHINE_SHARE: f64 = 0.9;
 /// The memory left to a leader in the same process: the figure on the website's "Size a leader" page.
 const LEADER_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
-/// What a leader in the same process is left of `limit` bytes: [`LEADER_BYTES`], or less where that would leave the
-/// worker under half of `limit`.
-fn left_to_leader(limit: u64) -> usize {
-    LEADER_BYTES.min((limit as f64 * (MACHINE_SHARE - 0.5)) as usize)
+/// What a leader in the same process gets of `limit` bytes: [`LEADER_BYTES`], or less where that would leave the worker
+/// under half of `limit`. Zero where no leader runs.
+fn left_to_leader(limit: u64, runs_leader: bool) -> usize {
+    let most = (limit as f64 * (MACHINE_SHARE - 0.5)) as usize;
+    if runs_leader { LEADER_BYTES.min(most) } else { 0 }
 }
 
-/// The bytes a worker sizes its deployments to: `worker.runtime.memory` when set, else [`MACHINE_SHARE`] of its
-/// container's memory limit or, with none, of the host's memory, less what is [`left_to_leader`] in this process.
-/// `None` only where neither could be read.
+/// The worker's part of `limit` bytes: [`MACHINE_SHARE`] of them, minus what [`left_to_leader`] returns.
+fn left_to_worker(limit: u64, runs_leader: bool) -> usize {
+    (limit as f64 * MACHINE_SHARE) as usize - left_to_leader(limit, runs_leader)
+}
+
+/// The bytes a worker sizes its deployments to: `worker.runtime.memory` when set. Else [`left_to_worker`] of its
+/// container's memory limit, or of the host's memory where the container has no limit. `None` only where neither could
+/// be read.
 pub fn memory_to_fit() -> Option<usize> {
-    crate::startup_config::worker_memory_bytes().or_else(|| {
-        let limit = crate::resources::memory_limit_bytes()?;
-        let runs_leader = crate::startup_config::leader_enabled();
-        Some((limit as f64 * MACHINE_SHARE) as usize - if runs_leader { left_to_leader(limit) } else { 0 })
-    })
+    let runs_leader = crate::startup_config::leader_enabled();
+    crate::startup_config::worker_memory_bytes()
+        .or_else(|| crate::resources::memory_limit_bytes().map(|limit| left_to_worker(limit, runs_leader)))
 }
 
 /// One source's reader thread.
@@ -735,10 +739,16 @@ pub(crate) fn deploy(
     registry_gauge(registry, "smeltr_worker_transform_threads", pool.len() as f64);
     registry_gauge(registry, "smeltr_worker_egress_threads", egress.len() as f64);
 
-    // A worker is two processes, its supervisor and the runtime running the deployment, as `fit` counts it.
-    let mut ceilings: Vec<memory::Part> = ["supervisor", "runtime"]
-        .map(|process| memory::Part::worker(format!("{process} process"), process, memory::BASELINE_BYTES))
-        .into();
+    // A worker is two processes: its supervisor, and the runtime that runs the deployment. `fit` counts both. A leader
+    // runs in the supervisor's process. This code runs in the runtime, which has the supervisor's environment.
+    let limit = crate::resources::memory_limit_bytes();
+    let leader = limit.map_or(0, |limit| {
+        left_to_leader(limit, crate::startup_config::leader_enabled())
+    });
+    let mut ceilings = vec![
+        memory::Part::worker("supervisor process", "supervisor", memory::BASELINE_BYTES + leader),
+        memory::Part::worker("runtime process", "runtime", memory::BASELINE_BYTES),
+    ];
     ceilings.push(memory::Part::worker("captures", "captures", memory::CAPTURE_RESERVE));
     for s in &system.topology.sources {
         if let Some(reserve) = memory::source_reserve(&s.kind) {
@@ -786,11 +796,6 @@ pub(crate) fn deploy(
         .collect();
     if let Err(e) = crate::io::receiver::delete_others(state, &receivers, registry) {
         tracing::warn!(name: "undelivered_not_deleted", target: "sources", error = %e, "the undelivered records of removed receivers could not be deleted, so they stay on the disk");
-    }
-    let limit = crate::resources::memory_limit_bytes();
-    // Added after the parts are reported: the limit covers the leader too, but the leader is no part of the worker.
-    if let Some(limit) = limit.filter(|_| crate::startup_config::leader_enabled()) {
-        ceilings.push(memory::Part::worker("leader", "leader", left_to_leader(limit)));
     }
     deployment.memory_warning = memory::check(ceilings, limit);
     Ok(deployment)
@@ -850,19 +855,25 @@ mod tests {
 
     use super::*;
 
-    /// A leader in the same process is left 2 GiB, but the worker keeps at least half of the limit.
+    /// A leader in the same process gets 2 GiB, but the worker keeps at least half of the limit. A worker without a
+    /// leader keeps 90%.
     #[test]
     fn a_worker_leaves_memory_to_a_leader_in_its_process() {
         const GIB: u64 = 1024 * 1024 * 1024;
-        for (limit, left) in [
-            (2 * GIB, 0.8),
-            (4 * GIB, 1.6),
-            (5 * GIB, 2.0),
-            (8 * GIB, 2.0),
-            (64 * GIB, 2.0),
+        for (limit, alone, beside_leader) in [
+            (2, 1.8, 1.0),
+            (4, 3.6, 2.0),
+            (5, 4.5, 2.5),
+            (8, 7.2, 5.2),
+            (16, 14.4, 12.4),
         ] {
-            let gib = left_to_leader(limit) as f64 / GIB as f64;
-            assert!((gib - left).abs() < 0.001, "{limit}: {gib}");
+            for (runs_leader, expected) in [(false, alone), (true, beside_leader)] {
+                let gib = left_to_worker(limit * GIB, runs_leader) as f64 / GIB as f64;
+                assert!(
+                    (gib - expected).abs() < 0.001,
+                    "{limit} GiB, leader {runs_leader}: {gib}"
+                );
+            }
         }
     }
 
