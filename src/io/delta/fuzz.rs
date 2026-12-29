@@ -2973,7 +2973,7 @@ impl Run {
                 for _ in 0..record_count {
                     computed
                         .iter()
-                        .try_for_each(|c| c.prepare())
+                        .try_for_each(|c| c.prepare(record_count))
                         .map_err(|e| e.to_string())?;
                     match computed.iter().try_for_each(|c| c.admit(&any)) {
                         Ok(()) => admitted += 1,

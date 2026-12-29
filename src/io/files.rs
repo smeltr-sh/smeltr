@@ -327,9 +327,9 @@ pub trait FileFormat: Send + Sync + 'static {
     /// `row`, whose partition is `partition`, as its file takes it; `Err` is why it is not.
     /// The format may move the row to another of its parts, as a widening does (`other_keys::Parts`).
     fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused>;
-    /// Does the work that `admit` of `row` leaves to it, which may wait on the network. `admit` then says whether it was
-    /// done.
-    fn prepare(&self, _row: &OwnedRecord, _partition: &Partition) -> Result<(), IoError> {
+    /// Does the work that `admit` of `row` leaves to it, which may wait on the network. `rows` is the size of the row's
+    /// batch. `admit` then says whether it was done.
+    fn prepare(&self, _row: &OwnedRecord, _partition: &Partition, _rows: u64) -> Result<(), IoError> {
         Ok(())
     }
     /// A new file's encoder for `partition`.
@@ -497,7 +497,7 @@ impl FileFormat for ParquetFormat {
         Ok(FileRow::Columns(columns.clone()))
     }
 
-    fn prepare(&self, row: &OwnedRecord, partition: &Partition) -> Result<(), IoError> {
+    fn prepare(&self, row: &OwnedRecord, partition: &Partition, rows: u64) -> Result<(), IoError> {
         let record = partition.part;
         if let (Some((widen, routes)), Some(columns)) = (&self.widen, &row.columns)
             && let Some(Some(route)) = routes.get(record)
@@ -514,7 +514,7 @@ impl FileFormat for ParquetFormat {
             })?;
         }
         match self.parts.current(record, &[]) {
-            Ok((_, schema)) => schema.prepare(),
+            Ok((_, schema)) => schema.prepare(rows),
             Err(_) => Ok(()),
         }
     }
@@ -1047,7 +1047,7 @@ impl Destination for FileDestination {
             };
             let layout = &target.layout;
             if let Ok(partition) = layout.partitioner.partition(row) {
-                layout.format.prepare(row, &partition)?;
+                layout.format.prepare(row, &partition, records.len() as u64)?;
             }
         }
         Ok(())
@@ -2211,7 +2211,7 @@ mod tests {
             path: Vec::new(),
             values: Vec::new(),
         };
-        format.prepare(&row, &partition).unwrap();
+        format.prepare(&row, &partition, 1).unwrap();
         assert!(matches!(format.admit(&row, &mut partition), Ok(FileRow::Columns(_))));
         assert_eq!(
             partition.part, 1,
@@ -2258,10 +2258,10 @@ mod tests {
         let admit = |others: &str| format.admit(&row(others), &mut partition.clone()).map(|_| ());
         let waits = |others: &str| matches!(admit(others), Err(Refused::Waits(_)));
 
-        format.prepare(&row("{}"), &partition).unwrap();
+        format.prepare(&row("{}"), &partition, 1).unwrap();
         assert!(waits(r#"{"j":3}"#));
         std::thread::scope(|scope| {
-            let prepared = scope.spawn(|| format.prepare(&row(r#"{"j":3}"#), &partition));
+            let prepared = scope.spawn(|| format.prepare(&row(r#"{"j":3}"#), &partition, 1));
             asks.recv_timeout(DEADLINE).unwrap();
             assert_eq!(admit("{}"), Ok(()), "a row with no new key");
             assert!(waits(r#"{"j":3}"#));
@@ -2270,7 +2270,7 @@ mod tests {
         });
         assert!(waits(r#"{"j":3}"#), "an outage is not remembered");
         answer.send(Err(Refused::Unfit("changed".into()))).unwrap();
-        format.prepare(&row(r#"{"j":3}"#), &partition).unwrap();
+        format.prepare(&row(r#"{"j":3}"#), &partition, 1).unwrap();
         assert_eq!(admit(r#"{"j":3}"#), Err(Refused::Unfit("changed".into())));
         assert_eq!(admit("{}"), Ok(()));
     }
