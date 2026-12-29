@@ -1408,7 +1408,7 @@ impl IcebergCommitter {
         let loaded = load(&mut self.catalog, &self.config.table)?;
         if loaded.metadata.table_uuid != self.fit.metadata.table_uuid {
             return Err(IoError::rejected(
-                "the table was replaced by another of its name; the destination restarts on it",
+                "the table was replaced by another table with the same name; the destination is restarting",
             ));
         }
         fits(&loaded.metadata, &self.config).map_err(IoError::rejected)?;

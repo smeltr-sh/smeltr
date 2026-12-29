@@ -421,7 +421,7 @@ impl Catalog {
             200 => self.keep_table_token(parse("the created table", &reply)?),
             409 => self.load_table(namespace, table)?.ok_or_else(|| {
                 IoError::transient(format!(
-                    "the table {table:?} already existed when created, and not when loaded after"
+                    "the table {table:?} already existed when created, but could not be loaded afterward"
                 ))
             }),
             _ => Err(refused(&format!("creating the table {table:?}"), &reply)),
