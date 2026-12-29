@@ -245,8 +245,8 @@ fn a_second_parser_declaring_a_bound_field_blends_it_by_presence() {
 #[test]
 fn a_bare_null_inside_a_guard_keeps_the_fields_prior_type() {
     let p = ok(vec![json("flag: bool; s: str;"), code(1, "if (flag) { s = null; }")]);
-    let s = p.provenance.iter().rfind(|o| o.name == "s").unwrap();
-    assert_eq!(s.ty, DataType::Str);
+    let s = p.tree.leaf("s").expect("the parser binds `s`");
+    assert_eq!(p.slot_layout[s], DataType::Str);
 }
 
 /// The other side of the same rule: a guarded reassignment to a genuinely incompatible type is a compile error

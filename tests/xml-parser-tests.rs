@@ -64,7 +64,7 @@ fn a_declared_type_gives_every_record_one_shape() {
 #[test]
 fn an_object_type_holds_the_text_and_the_attributes() {
     let (docs, errors) = run(
-        "Event.System.EventID: {\"#text\": i64, \"@Qualifiers\": str}; Object.assign($, xml(_raw));",
+        "Object.assign($, xml(_raw) as {Event: {System: {EventID: {\"#text\": i64, \"@Qualifiers\": str}, ...}, ...}, ...});",
         &EVENTS,
     );
     assert_eq!(docs[0]["Event"]["System"]["EventID"], json!({"#text": 4624}));
@@ -80,7 +80,7 @@ fn an_object_type_holds_the_text_and_the_attributes() {
 #[test]
 fn an_open_object_type_converts_the_text_and_keeps_the_attributes() {
     let (docs, errors) = run(
-        "Event.System.EventID: {\"#text\": i64, ...}; Object.assign($, xml(_raw)); \
+        "Object.assign($, xml(_raw) as {Event: {System: {EventID: {\"#text\": i64, ...}, ...}, ...}, ...}); \
          id = $.Event.System.EventID[\"#text\"];",
         &EVENTS,
     );

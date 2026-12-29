@@ -73,7 +73,7 @@ fn a_declared_field_that_does_not_coerce_fails_only_that_field() {
         env.errors
             .entries()
             .iter()
-            .any(|a| a.row == 0 && matches!(a.kind, ExceptionKind::UnparsableField { .. })),
+            .any(|a| a.row == 0 && matches!(a.kind, ExceptionKind::CoercionRefused { .. })),
         "{:?}",
         env.errors.entries()
     );

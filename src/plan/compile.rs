@@ -1499,7 +1499,9 @@ impl Compiler<'_> {
                     let slot = self.syms.alloc(at.to_string(), open, Origin::Temp);
                     self.computed(object, slot, here)
                 }
-                Refusal::Dropped => value,
+                Refusal::Dropped => {
+                    coerce_ir(value, &DataType::Variant, Span::default()).expect("any type converts to a variant")
+                }
             };
             let ir = Ir::new(DataType::Variant, Span::default(), IrKind::Unclaimed(Box::new(object)));
             let slot = self.syms.bind_unclaimed(at, Origin::Function(here.id));
@@ -1980,39 +1982,19 @@ impl Compiler<'_> {
             self.err(Some(id), e.message);
             return;
         }
-        match node {
-            Some(Node::Leaf(slot)) if *self.syms.type_of(slot) != DataType::Variant => {
-                let t = self.syms.type_of(slot).spell();
-                self.err(
-                    Some(id),
-                    format!("`{target}[key] = value` writes a key of an object or a position of an array, and `{target}` is {t}"),
-                );
-                return;
-            }
-            // A deleted local must not take the keys of a record field with the same name, so it starts with none.
-            None if self.syms.is_local_itself(name) => self.open_new(name, id),
-            Some(Node::Leaf(_)) | None if !name.is_empty() => {
-                self.open_path(&Place::Unclaimed(name.to_string()).to_string(), Refusal::Raised, here);
-            }
-            _ => {}
-        }
-        let held = self.syms.object(name).expect("an object, made above where it was none");
-        if held.unclaimed.is_none() {
-            let (whose, way) = match name {
-                "" => ("the record".to_string(), "a `json` parser opens it".to_string()),
-                _ => (
-                    format!("`{target}`"),
-                    format!("change its type, `{target}: {{...}} = {target} as {{...}}`"),
-                ),
-            };
-            self.err(
-                Some(id),
-                format!(
-                    "`{target}[key] = value` writes a key only the row knows, and {whose} is closed: write a field by \
-                     name, or {way}"
-                ),
+        if let Some(Node::Leaf(slot)) = node
+            && *self.syms.type_of(slot) != DataType::Variant
+        {
+            let t = self.syms.type_of(slot).spell();
+            let message = format!(
+                "`{target}[key] = value` writes a key of an object or a position of an array, and `{target}` is {t}"
             );
-            return;
+            return self.err(Some(id), message);
+        }
+        self.open_path(&Place::Unclaimed(name.to_string()).to_string(), Refusal::Raised, here);
+        // A key only the row knows opens a closed object.
+        if self.syms.object(name).is_none_or(|o| o.unclaimed.is_none()) {
+            self.open_new(name, id);
         }
         let Some(key) = self.expr_ast(index, id) else {
             return;
@@ -3723,11 +3705,10 @@ impl Compiler<'_> {
     fn start_as(&mut self, place: &Place, ty: &DataType, free: bool, id: FunctionId) {
         match (place, self.syms.node(place.name())) {
             // A trip reads what the trip before it wrote, so what was null before the loop may hold a value in it.
-            (Place::Unclaimed(_), Some(Node::Object(_))) => {
-                let (ir, held_free) = self.version(place);
-                self.bind_version(place, ir, &DataType::Variant, free || held_free, id);
+            (Place::Unclaimed(_), _) => {
+                let (ir, _) = self.version(place);
+                self.bind_version(place, ir, &DataType::Variant, false, id);
             }
-            (Place::Unclaimed(name), _) => self.open_new(name, id),
             (Place::Leaf(name), Some(Node::Object(_))) => self.flatten_object(name, id),
             (Place::Leaf(name), _) => {
                 let (ir, held_free) = self.version(place);

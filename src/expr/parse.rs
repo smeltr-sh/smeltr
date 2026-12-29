@@ -2466,7 +2466,7 @@ mod tests {
         assert!(block_err("if (c) {...a}").contains("write `Object.assign($, e)`"));
         assert_eq!(
             block("Object.assign($, json(_raw)); x = 1;"),
-            "$ = Object.assign($, json(_raw))\nx = 1\n"
+            "$ = {...$, ...json(_raw)}\nx = 1\n"
         );
         assert!(matches!(parse_block("{a: 1}").unwrap()[0], Stmt::Expr(_)));
         assert!(matches!(parse_block("{...a, b: 1}").unwrap()[0], Stmt::Expr(_)));

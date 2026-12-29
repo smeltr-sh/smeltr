@@ -143,7 +143,7 @@ fn declared_type_mismatch_marks_the_fields_own_slot_and_nulls_that_row() {
         env.errors
             .entries()
             .iter()
-            .any(|a| a.row == 1 && matches!(a.kind, ExceptionKind::UnparsableField { .. })),
+            .any(|a| a.row == 1 && matches!(a.kind, ExceptionKind::CoercionRefused { .. })),
         "{:?}",
         env.errors.entries()
     );
@@ -166,7 +166,7 @@ fn a_failed_declared_cell_is_taken_back_by_a_later_key_in_the_row() {
         .errors
         .entries()
         .iter()
-        .filter(|a| matches!(a.kind, ExceptionKind::UnparsableField { .. }))
+        .filter(|a| matches!(a.kind, ExceptionKind::CoercionRefused { .. }))
         .map(|a| a.row)
         .collect();
     assert_eq!(failed, vec![1], "{:?}", env.errors.entries());
@@ -307,7 +307,7 @@ fn a_declared_array_of_struct_field_coerces_nested_types() {
         env.errors
             .entries()
             .iter()
-            .any(|a| a.row == 1 && matches!(a.kind, ExceptionKind::UnparsableField { .. })),
+            .any(|a| a.row == 1 && matches!(a.kind, ExceptionKind::CoercionRefused { .. })),
         "{:?}",
         env.errors.entries()
     );
@@ -384,7 +384,7 @@ fn a_declared_array_i64_field_coerces_and_narrows_strictly() {
         env.errors
             .entries()
             .iter()
-            .any(|a| a.row == 1 && matches!(a.kind, ExceptionKind::UnparsableField { .. })),
+            .any(|a| a.row == 1 && matches!(a.kind, ExceptionKind::CoercionRefused { .. })),
         "{:?}",
         env.errors.entries()
     );
@@ -639,7 +639,7 @@ fn a_declared_i64_refuses_a_value_outside_its_range() {
             env.errors
                 .entries()
                 .iter()
-                .any(|a| matches!(a.kind, ExceptionKind::UnparsableField { .. })),
+                .any(|a| matches!(a.kind, ExceptionKind::CoercionRefused { .. })),
             "{raw} should record a parse failure"
         );
     }
@@ -674,7 +674,7 @@ fn a_nested_value_under_a_declared_scalar_coerces_by_the_table() {
         env.errors
             .entries()
             .iter()
-            .any(|a| matches!(a.kind, ExceptionKind::UnparsableField { .. })),
+            .any(|a| matches!(a.kind, ExceptionKind::CoercionRefused { .. })),
         "and it is recorded, not dropped silently"
     );
 }
@@ -733,8 +733,11 @@ fn a_declared_struct_keeps_the_keys_it_does_not_name() {
 
 /// A closed declared object types the keys it names and drops the rest, silently: the declaration says so.
 #[test]
-fn a_closed_declared_struct_drops_the_keys_it_does_not_name() {
-    let plan = compile_ok(vec![code(0, &json("v: {a: i64};")), code(1, "n = v.a + 1;")]);
+fn a_closed_shape_drops_the_keys_it_does_not_name() {
+    let plan = compile_ok(vec![
+        code(0, "Object.assign($, json(_raw) as {v: {a: i64}, ...});"),
+        code(1, "n = v.a + 1;"),
+    ]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &[r#"{"v":{"a":"1","zz":9},"items":[{"a":2,"k":[1]},{"a":3}]}"#]);
     let row = &rows[0];
@@ -941,7 +944,7 @@ fn a_declared_datetime_field_reads_numbers_digit_strings_and_text_stamps() {
 #[test]
 fn a_declared_datetime_field_with_a_format_reads_that_shape() {
     let (rows, env) = datetime_rows(
-        r#"ts: datetime; Object.assign($, json(_raw, {formats: {ts: "%d/%m/%Y %H:%M"}}));"#,
+        r#"Object.assign($, json(_raw, {formats: {ts: "%d/%m/%Y %H:%M"}}) as {ts: datetime, ...});"#,
         "y = year(ts); m = month(ts); d = day(ts); h = hour(ts);",
         &[r#"{"ts":"15/03/2024 07:30"}"#],
     );
@@ -976,7 +979,7 @@ fn an_empty_string_under_a_typed_field_is_null_and_clean() {
 /// space form is a shape auto knows and the `T` format does not.
 #[test]
 fn a_value_that_is_not_a_time_fails_only_its_own_row() {
-    let format = r#"ts: datetime; Object.assign($, json(_raw, {formats: {ts: "%Y-%m-%dT%H:%M:%SZ"}}));"#;
+    let format = r#"Object.assign($, json(_raw, {formats: {ts: "%Y-%m-%dT%H:%M:%SZ"}}) as {ts: datetime, ...});"#;
     for (how, want) in [(AUTO, vec![1]), (format, vec![1, 2])] {
         let (rows, env) = datetime_rows(
             how,
@@ -997,7 +1000,7 @@ fn a_value_that_is_not_a_time_fails_only_its_own_row() {
             .errors
             .entries()
             .iter()
-            .filter(|a| matches!(a.kind, ExceptionKind::UnparsableField { .. }))
+            .filter(|a| matches!(a.kind, ExceptionKind::CoercionRefused { .. }))
             .map(|a| a.row)
             .collect();
         assert_eq!(failed, want, "{how}: {:?}", env.errors.entries());
@@ -1088,19 +1091,20 @@ fn a_declared_object_that_meets_no_object_fails_its_row() {
     let rows = env.run_raw(&plan, &[r#"{"a":5,"k":1}"#, r#"{"a":{"b":"x"}}"#]);
     assert_eq!(rows[0], serde_json::json!({"_raw": r#"{"a":5,"k":1}"#, "k": 1}));
     assert!(rows[1].get("a").is_none());
-    let failed: Vec<u32> = env
+    let mut failed: Vec<u32> = env
         .errors
         .entries()
         .iter()
-        .filter(|a| matches!(a.kind, ExceptionKind::UnparsableField { .. }))
+        .filter(|a| matches!(a.kind, ExceptionKind::CoercionRefused { .. }))
         .map(|a| a.row)
         .collect();
+    failed.sort();
     assert_eq!(failed, vec![0, 1]);
     // The exception names the field by the name a failure message cites it with.
     let names = plan.slot_names();
     assert!(
         env.errors.entries().iter().any(|a| a.row == 1
-            && matches!(a.kind, ExceptionKind::UnparsableField { .. })
+            && matches!(a.kind, ExceptionKind::CoercionRefused { .. })
             && a.field.and_then(|f| names.get(&f)).map(String::as_str) == Some("a.b")),
         "{:?}",
         env.errors.entries()
@@ -1330,9 +1334,8 @@ fn undeclared_keys_are_written_as_the_parser_decodes_them() {
 /// object that does not name `#text` refuses it. A number is no text, and does not fit an object.
 #[test]
 fn text_at_a_declared_object_is_its_text() {
-    let declared =
-        r##"t: {"#text": i64, "@a": str}; o: {...}; c: {x: i64}; n: {"#text": i64}; d: {"#text": {"#text": i64}};"##;
-    let plan = compile_ok(vec![code(0, &json(declared))]);
+    let shape = r##"{t: {"#text": i64, "@a": str}, o: {...}, c: {x: i64}, n: {"#text": i64}, d: {"#text": {"#text": i64}}, ...}"##;
+    let plan = compile_ok(vec![code(0, &format!("Object.assign($, json(_raw) as {shape});"))]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &[r#"{"t":"42","o":"x","c":"y","n":7,"d":"5"}"#]);
     let doc = &rows[0];

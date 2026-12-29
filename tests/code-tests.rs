@@ -1259,7 +1259,7 @@ fn a_filter_keeps_an_element_only_where_its_predicate_is_a_true_bool() {
     let refused: Vec<u32> = errors
         .entries()
         .iter()
-        .filter(|a| matches!(a.kind, ExceptionKind::UnparsableField { .. }))
+        .filter(|a| matches!(a.kind, ExceptionKind::CoercionRefused { .. }))
         .map(|a| a.row)
         .collect();
     assert_eq!(refused, vec![1, 2], "{:?}", errors.entries());
@@ -2548,7 +2548,7 @@ fn a_guarded_loop_writing_by_key_leaves_the_name_null_on_the_rows_it_skips() {
 /// A key naming the field `z` writes the field. A row the loop does not run, masked or with an empty array, keeps the
 /// target whole. A closed target, an object literal's or one a parser declared closed, is a compile error.
 #[test]
-fn a_loop_writing_by_key_adds_to_what_an_open_target_held() {
+fn a_loop_writing_by_key_adds_to_what_its_target_held() {
     let docs = [
         r#"{"m": {"z": "0"}, "pairs": [{"key": "x", "value": "y"}]}"#,
         r#"{"m": {"z": "0"}, "pairs": [{"key": "z", "value": "new"}]}"#,
@@ -2567,7 +2567,8 @@ fn a_loop_writing_by_key_adds_to_what_an_open_target_held() {
     ];
     let opened = vec![pairs(), code(4, "m: {z: str, ...} = {z: \"0\"};")];
     let built = vec![pairs(), code(4, "m = {z: \"0\"};")];
-    for prior in [opened, declared("{z: str, ...}"), built] {
+    let bound = vec![pairs(), code(4, "m: {z: str} = {z: \"0\"};")];
+    for prior in [opened, declared("{z: str, ...}"), built, bound, declared("{z: str}")] {
         let label = format!("{prior:?}");
         let steps = prior.into_iter().chain(writes.clone()).collect();
         assert_eq!(
@@ -2580,11 +2581,6 @@ fn a_loop_writing_by_key_adds_to_what_an_open_target_held() {
             ],
             "{label}"
         );
-    }
-    let bound = vec![pairs(), code(4, "m: {z: str} = {z: \"0\"};")];
-    for prior in [bound, declared("{z: str}")] {
-        let e = err(prior.into_iter().chain(writes.clone()).collect());
-        assert!(e.contains("`m` is closed"), "{e}");
     }
 }
 
@@ -2631,14 +2627,18 @@ fn a_loop_writing_by_key_adds_to_an_open_field_of_a_declared_object() {
         let plan = ok(steps(decl, target));
         assert_eq!(cols(&run(&plan, &docs), &["m", "k"]), want, "{target}");
     }
-    let e = err(vec![
+    let closed = ok(vec![
         pairs(),
         code(
             1,
             "m: {child: {z: str}, w: str} = {child: {z: \"0\"}, w: \"1\"}; for (let p of pairs) { m.child[p.key] = p.value; }",
         ),
     ]);
-    assert!(e.contains("`m.child` is closed"), "{e}");
+    let doc = pairs_doc(&[("x", json!("y"))], json!({}));
+    assert_eq!(
+        cols(&run(&closed, &[&doc]), &["m"]),
+        rows![[{"child": {"z": "0", "x": "y"}, "w": "1"}]]
+    );
 }
 
 /// A keyed write in a loop inside another loop carries its keys from trip to trip, on a variant declared open as on a
@@ -2658,12 +2658,14 @@ fn a_keyed_write_in_a_nested_loop_carries_its_keys_from_trip_to_trip() {
     );
     let plan = ok(vec![code(0, &format!("t: {{...}} = null; {body}"))]);
     assert_eq!(cols(&run(&plan, &["{}"]), &["t"]), rows![[{"a": 1, "b": 1, "c": 1}]]);
-    for (seed, want) in [
-        ("t = o;", "`t` is a variant"),
-        ("t: {z: i64} = {z: 0};", "`t` is closed"),
-    ] {
-        let e = err(vec![pairs(), build(1, "o"), code(2, &format!("{seed} {body}"))]);
-        assert!(e.contains(want), "{seed}: {e}");
+    // Under a variant and under a closed object.
+    for (seed, z) in [("t = o;", json!("0")), ("t: {z: i64} = {z: 0};", json!(0))] {
+        let plan = ok(vec![pairs(), build(1, "o"), code(2, &format!("{seed} {body}"))]);
+        assert_eq!(
+            cols(&run(&plan, &[&doc]), &["t"]),
+            rows![[{"z": z, "a": 1, "b": 1, "c": 1}]],
+            "{seed}"
+        );
     }
 }
 
@@ -2709,8 +2711,6 @@ fn a_keyed_write_refuses_a_row_whose_field_the_value_does_not_fit() {
         .map(|a| (a.row, a.message(&plan.slot_names())))
         .collect();
     assert_eq!(refused, [(0, "5, which could not convert to bool in m.z".to_string())]);
-    let e = err(vec![pairs(), code(1, &format!("m: {{z: i64}} = {{z: 1}}; {write}"))]);
-    assert!(e.contains("`m` is closed"), "{e}");
 }
 
 /// An object keeps its type as a leaf does: a named write of a value that is no object is a compile error naming the
@@ -2907,27 +2907,20 @@ fn a_declaration_of_a_bound_object_states_its_type() {
     }
 }
 
-/// A key only the row knows reads a closed object's fields as it reads any object's, one key each, and writes no key
-/// of one: a closed object has nowhere to put a key it lacks. The record is closed where no JSON parser has run.
+/// A key only the row knows reads a closed object's fields as it reads any object's, one key each, and writes a key
+/// to one, which opens it.
 #[test]
-fn a_computed_key_reads_a_closed_object_and_writes_none() {
+fn a_computed_key_reads_and_writes_a_closed_object() {
     let plan = ok(vec![
         code(0, "k = \"a\"; p = \"b.c\";"),
         code(1, r#"o = {a: 1, b: {c: 2}, "b.c": 3}; x = o[k]; y = o[p]; z = $[p];"#),
     ]);
     assert_eq!(cols(&run(&plan, &["{}"]), &["x", "y", "z"]), rows![[1, 3, null]]);
-    for (body, hint) in [
-        ("o: {a: i64} = {a: 1}; o[k] = 2;", "`o: {...} = o as {...}`"),
-        ("$[k] = 2;", "a `json` parser"),
-    ] {
-        let e = err(vec![code(0, "k = \"a\";"), code(1, body)]);
-        assert!(e.contains("is closed") && e.contains(hint), "{body}: {e}");
-    }
-    // The hint is code that compiles.
-    ok(vec![
-        code(0, "k = \"a\";"),
-        code(1, "o = {a: 1}; o: {...} = o as {...}; o[k] = 2;"),
-    ]);
+    let write = |body: &str| ok(vec![code(0, "k = \"a\"; q = \"b.c\";"), code(1, body)]);
+    let object = write("o: {a: i64} = {a: 1}; o[k] = 2; o[q] = 3;");
+    assert_eq!(cols(&run(&object, &["{}"]), &["o"]), rows![[{"a": 2, "b.c": 3}]]);
+    let record = write("$[k] = 2; x = $.a;");
+    assert_eq!(cols(&run(&record, &["{}"]), &["a", "x"]), rows![[2, 2]]);
 }
 
 /// A key only the row knows is one key, as a key in brackets is: a dot in it is a character. It reads, writes and
@@ -5210,13 +5203,18 @@ fn a_declared_path_keeps_the_last_duplicate() {
 /// replaces it, and where it is one, its other keys stay. A whole read of the name is its leaves and those keys. A
 /// path written under a step's scalar is a compile error.
 #[test]
-fn a_path_written_under_a_records_scalar_replaces_it() {
+fn a_path_written_under_a_records_scalar_raises_and_makes_an_object() {
     let e = err(vec![code(0, &json("flag: bool;")), code(1, "s = 5; s.b = 1;")]);
     assert!(e.contains("function 1: `s` is i64 and has no fields"), "{e}");
 
     let plan = ok(vec![code(0, &json("flag: bool;")), code(1, "o.a = 9; whole = o;")]);
     // One record per batch: a scalar and an object under one name across rows would render as text.
-    let rows = run(&plan, &[r#"{"flag":true,"o":5}"#]);
+    let mut rows = run(&plan, &[r#"{"flag":true,"o":5}"#]);
+    let refused = rows[0].as_object_mut().unwrap().remove("smeltr").unwrap();
+    assert_eq!(
+        refused["exception"]["exceptions"][0]["message"],
+        "5, which could not convert to {...} in o"
+    );
     assert_eq!(
         fields(&rows[0]),
         json!({"flag": true, "o": {"a": 9}, "whole": {"a": 9}})
@@ -5503,7 +5501,7 @@ fn contradicting_keys_keep_one_and_carry_an_error() {
     assert_eq!(count(&whole, r#"{"o":{"a":{"c":1}},"o.a":5}"#), 0);
     // Inside an array element, and inside a value a declared name takes whole, unless its closed type drops the key.
     assert_eq!(count(&whole, r#"{"a":[{"k":1,"k":2}]}"#), 1);
-    let leaf = ok(vec![code(0, &json("o: {x: i64};"))]);
+    let leaf = ok(vec![code(0, "Object.assign($, json(_raw) as {o: {x: i64}, ...});")]);
     assert_eq!(count(&leaf, r#"{"o":{"x":1,"x":2}}"#), 1);
     assert_eq!(count(&leaf, r#"{"o":{"x":1,"y":1,"y":2}}"#), 0);
     let plan = ok(vec![code(0, JSON_SPLIT)]);
@@ -5576,7 +5574,14 @@ fn keys_a_closed_object_drops_contradict_nothing() {
             .count()
     };
     let doc = r#"{"k":{"ns":"shop","labels":{"app":"cart","app.kubernetes.io/name":"cart"}}}"#;
-    let dropped = ok(vec![code(0, &json_split("k: {ns: str};"))]);
+    let split = |shape: &str| {
+        let call = "json(_raw, {splitDots: true})";
+        ok(vec![code(
+            0,
+            &format!("Object.assign($, {call} as {{k: {shape}, ...}});"),
+        )])
+    };
+    let dropped = split("{ns: str}");
     assert_eq!(count(&dropped, doc), 0);
     let kept_fields = "k: {ns: str, labels: {...}};";
     let kept = ok(vec![code(0, &json_split(kept_fields))]);
@@ -5609,52 +5614,14 @@ fn a_text_parsers_keys_replace_and_contradict_as_jsons_do() {
     assert_eq!(contradicted, vec![0, 1]);
 }
 
-/// A path under a variant reads the row's member there. A write under a variant is a compile error of the step that
-/// makes it, whatever the step: an assignment, guarded or not, or a rename out of the variant, within it or into it.
+/// A path under a variant reads the row's member there.
 #[test]
-fn a_write_under_a_variant_is_a_compile_error() {
+fn a_variant_reads_as_the_object_it_holds() {
     let plan = ok(vec![pairs(), build(1, "o"), code(2, "q = o; out = q.a; whole = q;")]);
     let doc = pairs_doc(&[("a", json!("c"))], json!({}));
     let rows = run(&plan, &[&doc]);
     assert_eq!(rows[0]["out"], "c");
     assert_eq!(rows[0]["whole"], json!({"a": "c"}));
-
-    // Step 3 after `q`, a copy of the variant `o`.
-    let after_copy = |step: Step| {
-        vec![
-            code(0, &json("pairs: array<{key: str, value: str}>; r: i64;")),
-            build(1, "o"),
-            code(2, "q = o;"),
-            step,
-        ]
-    };
-    let cases: Vec<(Vec<Step>, FunctionId)> = vec![
-        (
-            vec![pairs(), build(1, "o"), code(2, "q = o; q.a = 9;")],
-            FunctionId::new(2),
-        ),
-        (
-            vec![pairs(), build(1, "o"), code(2, "q = o; q.a.b: i64 = null;")],
-            FunctionId::new(2),
-        ),
-        (after_copy(code(3, "move(q.a, x);")), FunctionId::new(3)),
-        (after_copy(code(3, "move(q.a, q);")), FunctionId::new(3)),
-        (
-            after_copy(code(3, "move(q.a, q.a.b); move(q.b, q.c);")),
-            FunctionId::new(3),
-        ),
-        (after_copy(code(3, "move(r, q.a);")), FunctionId::new(3)),
-    ];
-    for (steps, id) in cases {
-        let label = format!("{steps:?}");
-        let e = err(steps);
-        let step = format!("function {id}: ");
-        assert!(
-            e.split("; ")
-                .any(|m| m.starts_with(&step) && m.contains("a write under a variant is refused")),
-            "{label}\n  got: {e}"
-        );
-    }
 }
 
 /// A declared struct's dotted field is one key, and a path bound under its head is another beside it.
@@ -6334,11 +6301,8 @@ fn a_spread_of_anything_else_is_refused() {
 #[test]
 fn a_spread_of_a_name_nothing_binds_is_a_compile_error() {
     let csv = r#"Object.assign($, csv(_raw, ["a"]));"#;
-    for (first, body, name) in [
-        (csv, "t = {...d, k: 1};", "d"),
-        (JSON, "Object.assign(t, {k: 1});", "t"),
-    ] {
-        let e = err(vec![code(0, first), code(1, body)]);
+    for (body, name) in [("t = {...d, k: 1};", "d"), ("Object.assign(t, {k: 1});", "t")] {
+        let e = err(vec![code(0, csv), code(1, body)]);
         assert!(
             e.contains(&format!("function 1: `{name}` is not a field")),
             "{body}: {e}"
@@ -6405,7 +6369,7 @@ fn a_declaration_coerces_the_record() {
     let refused: Vec<u32> = errors
         .entries()
         .iter()
-        .filter(|a| matches!(a.kind, ExceptionKind::UnparsableField { .. }))
+        .filter(|a| matches!(a.kind, ExceptionKind::CoercionRefused { .. }))
         .map(|a| a.row)
         .collect();
     assert_eq!(refused, vec![1], "{:?}", errors.entries());
@@ -7826,7 +7790,7 @@ fn bytes_and_text_convert_through_base64() {
     assert_eq!(row["bad"], Value::Null, "{row}");
     let refusals = row["smeltr"]["exception"]["exceptions"].to_string();
     assert!(
-        refusals.contains("as bytes in bad") && refusals.contains("to bytes in refused"),
+        refusals.contains("to bytes in bad") && refusals.contains("to bytes in refused"),
         "{row}"
     );
 }
