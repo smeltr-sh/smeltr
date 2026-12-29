@@ -2623,15 +2623,11 @@ impl Compiler<'_> {
             r => self.resolved_ir(r),
         };
         let null = self.is_null_ir(&ir);
-        // The version from before the block, which this write keeps on every row the block does not run on. A second
-        // write in the block keeps the same one.
+        // The version this write replaces, whose value every row the block does not run on keeps.
         let version = matches!(place, Place::Leaf(_)).then(|| self.version(place).0);
         let before = version.and_then(|version| match version.kind {
             IrKind::Literal(Value::Null) => Some(None),
-            IrKind::Field(s) if version.ty == ir.ty => Some(match self.kept.get(&s) {
-                Some(&(rows, before)) if Some(rows) == guard => before,
-                _ => Some(s),
-            }),
+            IrKind::Field(s) if version.ty == ir.ty => Some(Some(s)),
             _ => None,
         });
         // What runs, runs only on the rows of its path, so no other row takes an exception from it.

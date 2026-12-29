@@ -1424,6 +1424,67 @@ cases! {
         [r#"{"v": 1}"#, r#"{"v": 2.5}"#], Rows(&[(r#"{"v": 1, "n": 1}"#, None), (r#"{"v": 2.5, "n": 3}"#, None)]);
 }
 
+/// `Object.assign(l, a)` gives what `l = {...l, ...a}` gives, whatever `l` and `a` are and wherever the merge runs.
+#[test]
+fn both_forms_of_a_merge_give_the_same() {
+    let targets = [
+        "l = {s: 1, t: \"x\"};",
+        "l: {s: i64, o: {p: str, ...}, ...} = {s: 1, o: {p: \"x\"}};",
+        "l = json(_raw);",
+        "l = json(_raw) as {s: i64, o: {p: str}};",
+        "let l = {s: 1, o: {p: \"x\"}};",
+        "l = {};",
+        "l = null;",
+        "l = 5;",
+        "",
+    ];
+    let values = [
+        "{s: 2, o: {q: 3}}",
+        "{s: null, o: null, k: null}",
+        "{s: $.v}",
+        "{o: $.v}",
+        "v",
+        "json($.m as str)",
+        "json($.m as str) as {s: i64, ...}",
+        "none",
+        "five",
+    ];
+    let places = ["MERGE", "if (n > 1) { MERGE }", "for (let i of [1, 2]) { MERGE }", "try { MERGE } catch (e) { c = 1; }"];
+    let input = [
+        r#"{"s":1,"o":{"p":"a"},"v":{"s":"7","o":{"p":"b"}},"m":"{\"s\":\"x\",\"o\":{\"r\":1}}"}"#,
+        r#"{"s":"y","o":[1],"v":[1],"m":"{\"s\":3,\"z\":null}"}"#,
+        r#"{"o":{},"v":"text","m":"[1]"}"#,
+        "{}",
+    ];
+    let mut compiled = 0;
+    for (target, value, place) in (targets.iter()).flat_map(|t| values.iter().flat_map(move |v| places.map(|p| (t, v, p)))) {
+        let with = |merge: &str| {
+            let code = format!(
+                "n = length(_raw); $ = {{...$, ...json(_raw)}}; let v = $.v; let none = null; let five = 5; {target} {}",
+                place.replace("MERGE", merge)
+            );
+            (run(&code, &input), code)
+        };
+        let (assigned, code) = with(&format!("Object.assign(l, {value});"));
+        // A spread takes a name or a literal.
+        let (spread, _) = match !value.starts_with("json") {
+            true => with(&format!("l = {{...l, ...{value}}};")),
+            false => with(&format!("let w = {value}; l = {{...l, ...w}};")),
+        };
+        match (assigned, spread) {
+            (Ok(assigned), Ok(mut spread)) => {
+                // An exception names what the code names.
+                (spread.iter_mut()).for_each(|(_, exceptions)| *exceptions = exceptions.replace(" in w", " in l"));
+                assert_eq!(assigned, spread, "{code}");
+                compiled += 1;
+            }
+            (Err(_), Err(_)) => {}
+            (assigned, spread) => panic!("`{code}` gives {assigned:?}, and as a spread {spread:?}"),
+        }
+    }
+    assert!(compiled > 0, "no case compiled");
+}
+
 /// `Object.assign` merges an object into the object of its name and lays no null, whatever gives the object, wherever
 /// the merge stands and wherever it writes. A record the merge skips keeps what it held.
 #[test]
