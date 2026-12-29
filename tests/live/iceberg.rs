@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use smeltr::io::http::percent_encode;
 use smeltr::io::settings::{CatalogSignIn, SecretRef};
+use smeltr::sync::Mutex;
 
 /// What a destination names as its `warehouse` in either catalog.
 pub const WAREHOUSE: &str = "smeltr";
@@ -120,7 +121,10 @@ fn lakekeeper(test_name: &str) -> Option<Catalog> {
         s3,
     };
     super::bucket(&lakekeeper.s3, BUCKET);
-    // The first to do this administers Lakekeeper, and every test does it as the same principal.
+    // The first to do this administers Lakekeeper, and every test does it as the same principal. One at a time: the
+    // others are told it is done before the first may make the warehouse.
+    static SETTING_UP: Mutex<()> = Mutex::new(());
+    let setting_up = SETTING_UP.lock();
     lakekeeper.manage("POST", "bootstrap", json!({"accept-terms-of-use": true}));
     lakekeeper.manage(
         "POST",
@@ -147,6 +151,7 @@ fn lakekeeper(test_name: &str) -> Option<Catalog> {
             "delete-profile": {"type": "hard"},
         }),
     );
+    drop(setting_up);
     let (status, config) = lakekeeper.send("GET", &format!("catalog/v1/config?warehouse={WAREHOUSE}"), Value::Null);
     assert_eq!(status, 200, "Lakekeeper's config: {config}");
     lakekeeper.prefix = config["defaults"]["prefix"].as_str().expect("a prefix").to_string();
@@ -270,11 +275,7 @@ impl Catalog {
         };
         let (status, answer) = self.send(method, &format!("{base}/v1/{path}"), body);
         // Lakekeeper answers these with a 400.
-        let made_before = [
-            "CatalogAlreadyBootstrapped",
-            "ConcurrentBootstrap",
-            "CreateWarehouseStorageProfileOverlap",
-        ];
+        let made_before = ["CatalogAlreadyBootstrapped", "CreateWarehouseStorageProfileOverlap"];
         let exists = status == 409 || made_before.iter().any(|kind| answer["error"]["type"] == *kind);
         assert!(
             status < 300 || exists,
@@ -309,6 +310,7 @@ impl Catalog {
             .read_json()
             .unwrap();
         let user = format!("oidc~{}", account["id"].as_str().expect("an id"));
+        // The prefix Lakekeeper gives a warehouse is the warehouse's id.
         self.manage(
             "POST",
             &format!("permissions/warehouse/{}/assignments", self.prefix),

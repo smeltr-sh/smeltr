@@ -13,11 +13,11 @@ pub fn maintain(maintenance: smeltr::io::table::Maintenance) {
     maintain_in("", maintenance);
 }
 
-/// [`maintain`], on the tables whose location names `namespace` alone: tests that run beside this one have tables open
+/// [`maintain`], only on the tables whose location contains `place`: tests that run beside this one have tables open
 /// too, and may count on nothing else changing them.
-pub fn maintain_in(namespace: &str, maintenance: smeltr::io::table::Maintenance) {
+pub fn maintain_in(place: &str, maintenance: smeltr::io::table::Maintenance) {
     let memory = smeltr::memory_bank::MemoryBank::new(1 << 30).open(0);
-    smeltr::io::table::maintain_now(maintenance, namespace, &memory);
+    smeltr::io::table::maintain_now(maintenance, place, &memory);
 }
 
 /// The address of a live Kafka broker, or `None` to skip this test.
@@ -70,7 +70,8 @@ pub fn bucket(s3: &str, bucket: &str) {
     }
 }
 
-/// The base URL of a live Trino, which reads the Iceberg tables in either catalog and the Delta tables in SeaweedFS, or `None` to
+/// The base URL of a live Trino, which reads the Iceberg tables in either catalog and the Delta tables in SeaweedFS, or
+/// `None` to
 /// skip this test.
 pub fn trino(test_name: &str) -> Option<String> {
     service(test_name, "TRINO_TEST_URL", "Trino (`just live-up`)")

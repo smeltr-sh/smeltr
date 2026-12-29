@@ -2955,8 +2955,9 @@ mod s3 {
         polaris.make_namespace(&[ICEBERG_NAMESPACE.to_string()]);
         Some(with_keys(
             json!({"id": "out", "type": "iceberg", "catalog": polaris.uri(), "warehouse": live::iceberg::WAREHOUSE,
-                   "clientId": live::iceberg::POLARIS_ROOT.0, "clientSecret": "SM_POLARIS_SECRET", "scope": live::iceberg::POLARIS_SCOPE,
-                   "namespace": ICEBERG_NAMESPACE, "table": underscored(run), "fileIntervalSecs": FILE_SECS}),
+                   "clientId": live::iceberg::POLARIS_ROOT.0, "clientSecret": "SM_POLARIS_SECRET",
+                   "scope": live::iceberg::POLARIS_SCOPE, "namespace": ICEBERG_NAMESPACE,
+                   "table": underscored(run), "fileIntervalSecs": FILE_SECS}),
             &polaris.s3,
         ))
     }

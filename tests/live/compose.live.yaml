@@ -296,7 +296,8 @@ services:
       timeout: 5s
       retries: 60
 
-  # What each of Lakekeeper's principals may do, kept in memory.
+  # What each of Lakekeeper's principals may do, kept in memory. After Docker restarts, run `just down` first, because
+  # Lakekeeper then has no administrator.
   openfga:
     image: openfga/openfga:v1.14
     command: ["run"]
