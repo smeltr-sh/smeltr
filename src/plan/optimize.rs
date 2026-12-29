@@ -246,7 +246,7 @@ fn parse_into_types(plan: &mut Plan) {
 }
 
 /// Calls `f` for each parse in `instrs`, inside loops too, with the instructions it is among and its position there.
-fn every_parse(instrs: &mut Vec<Instr>, f: &mut impl FnMut(&mut [Instr], usize)) {
+fn every_parse(instrs: &mut [Instr], f: &mut impl FnMut(&mut [Instr], usize)) {
     for at in 0..instrs.len() {
         match &mut instrs[at].op {
             Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_parse(body, f),
@@ -273,7 +273,10 @@ fn conversion_on_every_row(ir: &mut Ir, guard: Option<SlotId>, column: SlotId) -
     }
     let find = |ir| conversion_on_every_row(ir, guard, column);
     match &mut ir.kind {
-        IrKind::Binary { op, .. } if matches!(op, BinOp::And | BinOp::Or | BinOp::Coalesce) => None,
+        IrKind::Binary {
+            op: BinOp::And | BinOp::Or | BinOp::Coalesce,
+            ..
+        } => None,
         IrKind::Binary { lhs, rhs, .. } => find(lhs).or_else(|| find(rhs)),
         IrKind::Unary { operand, .. } => find(operand),
         IrKind::Coerce { value, .. } => find(value),

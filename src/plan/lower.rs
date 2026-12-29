@@ -307,7 +307,7 @@ pub(crate) fn lookup(step: &LookupStep, outputs: &[LookupOutput], held: impl Fn(
 
 /// `Object.assign(into, parse as T)`, or `into := parse as T` where `into` is unbound: `T` is an open object of
 /// `fields`, and the parse's `formats` reads each formatted `datetime`. A field the record may hold already is converted
-/// after it, so it has its type on every row. One an object above it has no key for is made first, null.
+/// after it, so it has its type on every row.
 fn assign<'f>(
     into: &str,
     fields: impl Iterator<Item = (&'f str, DataType, Option<&'f TimeSource>)>,
@@ -327,10 +327,6 @@ fn assign<'f>(
                 name_span: Span::default(),
                 ty: ty.clone(),
             }),
-            Held::Free if tree::ancestors(&name).any(|above| matches!(held(above), Held::Bound(_))) => {
-                let null = declared(&name, Some(ty.clone()), null());
-                lowered.body.push(Stmt::typed(name, null));
-            }
             Held::Free => {}
             Held::Key => {
                 // Whole, as a variant, so an object converts with every field in it.
