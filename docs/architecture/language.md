@@ -544,9 +544,9 @@ switch (c) { case "a": x = 1; break; default: x = 0; }
 - `o.b = null` over the object `o.b` nulls each of its fields and keeps
   them at their types, so `o.b.c` reads null and a whole read of `o` still
   has a type. The encoder leaves the empty object out.
-- `move(from, to)` is `let t = from; delete(from); to = t;`. At the top level
-  it rebinds and emits nothing, as a Rename does. Inside an `if` it clears a
-  bound `from` on the records selected.
+- `move(from, to)` is `let t = from; delete(from); to := t;`, as a Rename is. So
+  `to` takes the type of `from`. Outside a loop it moves no data: `to` takes the
+  version `from` had.
 - `drop()` ends the record on the records its `if` selects. It is refused in a loop.
 - `unroll(field, keep)` gives one record per element of `field`, which becomes
   the element. With `keep` false every other field leaves the record, one a

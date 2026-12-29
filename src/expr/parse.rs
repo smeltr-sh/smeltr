@@ -311,7 +311,7 @@ pub(crate) fn parse_type(src: &str) -> Result<DataType, ParseError> {
     Ok(ty)
 }
 
-/// `move(from, to)`: `let #move{n} = from; delete(from); to = #move{n};`, `n` unique in its block.
+/// `move(from, to)`: `let #move{n} = from; delete(from); to := #move{n};`, `n` unique in its block.
 pub(crate) fn move_stmts(from: &str, to: &str, n: usize, span: Span) -> [Stmt; 3] {
     let tmp = format!("{MOVE_TEMP}{n}");
     [
@@ -320,7 +320,7 @@ pub(crate) fn move_stmts(from: &str, to: &str, n: usize, span: Span) -> [Stmt; 3
             names: vec![(from.to_string(), span)],
             span,
         },
-        Stmt::write(to.to_string(), Expr::new(span, ExprKind::Field(tmp))),
+        Stmt::typed(to.to_string(), Expr::new(span, ExprKind::Field(tmp))),
     ]
 }
 

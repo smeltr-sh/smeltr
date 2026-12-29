@@ -361,6 +361,12 @@ cases! {
         ["{}"], Rows(&[(r#"{"x": 5}"#, None)]);
     a_null_that_no_write_types_is_left_out: "x = null; y = x; o = {a: null, b: 1}; let l = null;",
         ["{}"], Rows(&[(r#"{"o": {"b": 1}}"#, None)]);
+    a_move_in_an_if_changes_the_type: r#"f = _raw != "x"; a = 1; b = "x"; if (f) { move(a, b); c = b + 1; }"#,
+        ["{}"], Rows(&[(r#"{"f": true, "b": 1, "c": 2}"#, None)]);
+    a_move_of_an_object_over_a_value_in_an_if: r#"f = _raw == "x"; a = {p: 1}; b = "x"; if (f) { move(a, b); }"#,
+        ["{}", "x"], Rows(&[(r#"{"f": false, "a": {"p": 1}, "b": "x"}"#, None), (r#"{"f": true, "b": {"p": 1}}"#, None)]);
+    a_move_in_a_loop_changes_the_type: r#"a = 1; b = "x"; for (let i of [1]) { move(a, b); }"#,
+        ["{}"], Rows(&[(r#"{"b": 1}"#, None)]);
     an_empty_array_that_no_write_types_is_written: "x = []; y = x; o = {a: []}; let l = []; z = [null];",
         ["{}"], Rows(&[(r#"{"x": [], "y": [], "o": {"a": []}, "z": [null]}"#, None)]);
     a_write_after_null_or_an_empty_array_gives_the_type: "x = null; x = 1; n = x + 1; xs = []; xs = push(xs, 2); m = xs[0] + 1;",

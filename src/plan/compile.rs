@@ -2067,7 +2067,7 @@ impl Compiler<'_> {
     /// `plan::binding::writes` gives. Every place resolves before anything binds, so a place may read what the same
     /// assignment replaces.
     fn assign(&mut self, target: &str, value: &Expr, declares: bool, typed: bool, here: Here) {
-        let Here { guard, id } = here;
+        let Here { id, .. } = here;
         if let ExprKind::Call { name, args } = &value.kind
             && name == "Object.assign"
             && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Field(p)) if p == target)
@@ -2107,15 +2107,6 @@ impl Compiler<'_> {
         }
         if target == tree::ROOT {
             return self.assign_root(value, typed, here);
-        }
-        // `move`'s write replaces what `to` held, whatever its type, as a Rename does.
-        if let ExprKind::Field(from) = &value.kind
-            && crate::expr::inline::user_names(from).starts_with(crate::expr::parse::MOVE_TEMP)
-            && guard.is_none()
-            && !self.in_loop()
-            && self.syms.node(target).is_some()
-        {
-            self.delete(target, Here { guard: None, ..here });
         }
         let Some(writes) = self.resolve_writes(target, value, id) else {
             return;
