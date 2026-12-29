@@ -1583,7 +1583,10 @@ pub(crate) mod tests {
         let columns: Vec<String> = (0..100).map(|c| format!("c{c}")).collect();
         let field = |name| json!({"name": name, "type": "long", "nullable": true, "metadata": {}});
         let fields: Vec<Value> = columns.iter().map(field).collect();
-        let mut metadata = metadata_json(&[("delta.checkpoint.writeStatsAsStruct", "true")]);
+        let mut metadata = metadata_json(&[
+            ("delta.checkpoint.writeStatsAsStruct", "true"),
+            ("delta.dataSkippingNumIndexedCols", "-1"),
+        ]);
         metadata["schemaString"] = json!(json!({"type": "struct", "fields": fields}).to_string());
         let ones: BTreeMap<&String, i64> = columns.iter().map(|name| (name, 1)).collect();
         let mut added = add("a0");
@@ -2202,6 +2205,33 @@ pub(crate) mod tests {
             .map(|s| s.name().as_str())
             .collect();
         assert_eq!(of_ok, ["nullCount"]);
+    }
+
+    /// `day` partitions the table, so it is not one of the two columns indexed.
+    #[test]
+    fn typed_statistics_are_of_the_columns_that_take_statistics() {
+        for (config, expected) in [
+            (("delta.dataSkippingNumIndexedCols", "2"), vec!["col-n", "col-at"]),
+            (("delta.dataSkippingStatsColumns", "s"), vec!["col-s"]),
+            (
+                ("smeltr.sortOrder", r#"[["col-ok"]]"#),
+                vec!["col-n", "col-at", "col-price", "col-ok", "col-s"],
+            ),
+        ] {
+            let (_, log) = table();
+            create_typed(&log, &[config], &[]);
+            let fields = schema::typed_fields(&load(&log)).unwrap();
+            let statistics = fields.last().unwrap().data_type();
+            let Arrow::Struct(statistics) = statistics else {
+                panic!("the statistics are a struct")
+            };
+            let (_, counts) = statistics.find("nullCount").unwrap();
+            let Arrow::Struct(counts) = counts.data_type() else {
+                panic!("the null counts are a struct")
+            };
+            let names: Vec<&str> = counts.iter().map(|count| count.name().as_str()).collect();
+            assert_eq!(names, expected, "{config:?}");
+        }
     }
 
     #[test]

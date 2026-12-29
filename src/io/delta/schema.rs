@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 
 use super::default::{self, CURRENT_DEFAULT};
 use super::log::{Metadata, Protocol, Snapshot, uuid};
+use super::table::{ordered, stats_columns};
 use crate::core::column::DataType;
 use crate::io::compact;
 use crate::io::parquet::{at, columns, other_keys_columns, variant_group, written_type};
@@ -484,7 +485,8 @@ fn primitive_arrow(p: &str) -> Option<Arrow> {
 }
 
 /// The typed fields a checkpoint's `add` may have: `partitionValues_parsed`, when the table is partitioned, and then
-/// `stats_parsed`. Each column goes by its physical name, and has the type it has in a data file.
+/// `stats_parsed`, of the columns that take statistics. Each column goes by its physical name, and has the type it has in
+/// a data file.
 pub(crate) fn typed_fields(snapshot: &Snapshot) -> Result<Vec<Field>, String> {
     let schema = StructType::of(&snapshot.protocol, &snapshot.metadata)?;
     let typed = |ty: &Type| match ty {
@@ -495,32 +497,42 @@ pub(crate) fn typed_fields(snapshot: &Snapshot) -> Result<Vec<Field>, String> {
         }),
         _ => None,
     };
-    let bound = |ty: &Type| typed(ty).filter(|_| matches!(ty, Type::Primitive(p) if has_bounds(p)));
+    let columns = stats_columns(&schema, &snapshot.metadata, &ordered(snapshot)?);
+    let bound = |path: &[String], ty: &Type| {
+        typed(ty).filter(|_| matches!(ty, Type::Primitive(p) if has_bounds(p)) && columns.contains(path))
+    };
+    let count = |path: &[String], _: &Type| columns.contains(path).then_some(Arrow::Int64);
     let (partitions, data): (Vec<_>, Vec<_>) =
         (schema.fields.iter()).partition(|field| snapshot.metadata.partition_columns.contains(&field.name));
     let named = |(name, ty): (&str, Option<Arrow>)| Some(Field::new(name, ty?, true));
     let statistics = [
         ("numRecords", Some(Arrow::Int64)),
         ("tightBounds", Some(Arrow::Boolean)),
-        ("minValues", nested(&data, &bound)),
-        ("maxValues", nested(&data, &bound)),
-        ("nullCount", nested(&data, &|_| Some(Arrow::Int64))),
+        ("minValues", nested(&data, &[], &bound)),
+        ("maxValues", nested(&data, &[], &bound)),
+        ("nullCount", nested(&data, &[], &count)),
     ];
     let statistics = Arrow::Struct(statistics.into_iter().filter_map(named).collect());
     let fields = [
-        ("partitionValues_parsed", nested(&partitions, &typed)),
+        ("partitionValues_parsed", nested(&partitions, &[], &|_, ty| typed(ty))),
         ("stats_parsed", Some(statistics)),
     ];
     Ok(fields.into_iter().filter_map(named).collect())
 }
 
-/// A struct of `fields` by their physical names, each a struct of its own fields or what `leaf` types it as. A field
-/// `leaf` has no type for is left out. None when no field is left.
-fn nested(fields: &[&StructField], leaf: &impl Fn(&Type) -> Option<Arrow>) -> Option<Arrow> {
+/// A struct of `fields`, which are at the physical path `above`, by their physical names. Each is a struct of its own
+/// fields or what `leaf` types its path and type as. A field `leaf` has no type for is left out. None when no field is
+/// left.
+fn nested(
+    fields: &[&StructField],
+    above: &[String],
+    leaf: &impl Fn(&[String], &Type) -> Option<Arrow>,
+) -> Option<Arrow> {
     let typed = |field: &&StructField| {
+        let path = [above, &[field.physical_name().to_string()]].concat();
         let ty = match &field.data_type {
-            Type::Struct(s) => nested(&s.fields.iter().collect::<Vec<_>>(), leaf),
-            other => leaf(other),
+            Type::Struct(s) => nested(&s.fields.iter().collect::<Vec<_>>(), &path, leaf),
+            other => leaf(&path, other),
         };
         Some(Field::new(field.physical_name(), ty?, true))
     };

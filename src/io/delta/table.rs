@@ -865,9 +865,8 @@ fn add_action(
         "dataChange": data_change,
     });
     if let Some(metadata) = file.metadata.as_deref() {
-        // A sort order that cannot be read asks for no statistics. Clustering columns that cannot be read are an error.
-        let ordered = sort::columns(snapshot).or_else(|_| clustering_columns(snapshot))?;
-        let stats = stats(metadata, schema, &snapshot.metadata, &ordered, file.record_count);
+        let columns = stats_columns(schema, &snapshot.metadata, &ordered(snapshot)?);
+        let stats = stats(metadata, schema, &columns, file.record_count);
         action["stats"] = json!(stats.to_string());
     }
     if let Some(order) = file.sort_order.as_ref().filter(|order| order.declared_id().is_some()) {
@@ -1653,29 +1652,16 @@ pub(super) fn clustering_columns(snapshot: &Snapshot) -> Result<Vec<Vec<String>>
     Ok(domain.map_or_else(Vec::new, |c| c.clustering_columns))
 }
 
-/// A data file's statistics as an add action carries them: its row count, and each leaf column's null count and
-/// bounds, keyed by physical names. A leaf inside an array or a map has none, nor one past the table's indexed columns
-/// unless it is one of `ordered`, the columns the table is clustered by, for which the protocol asks for statistics, and
-/// those it is sorted by.
-fn stats(
-    file: &ParquetMetaData,
-    schema: &StructType,
-    metadata: &Metadata,
-    ordered: &[Vec<String>],
-    rows: u64,
-) -> Value {
-    let indexed = match metadata
-        .property("delta.dataSkippingNumIndexedCols")
-        .map(str::parse::<i64>)
-    {
-        Some(Ok(n)) if n < 0 => usize::MAX,
-        Some(Ok(n)) => n as usize,
-        _ => INDEXED_COLUMNS,
-    };
-    let named: Option<Vec<String>> = metadata
-        .property("delta.dataSkippingStatsColumns")
-        .map(|v| v.split(',').map(|c| c.trim().to_string()).collect());
-    let indexed = indexed_columns(schema, &metadata.partition_columns, indexed);
+/// The physical paths of the columns whose statistics help a reader wherever they are in the table: those it is clustered
+/// by, for which the protocol asks for statistics, and those it is sorted by.
+pub(super) fn ordered(snapshot: &Snapshot) -> Result<Vec<Vec<String>>, String> {
+    // A sort order that cannot be read asks for no statistics. Clustering columns that cannot be read are an error.
+    sort::columns(snapshot).or_else(|_| clustering_columns(snapshot))
+}
+
+/// A data file's statistics as an add action carries them: its row count, and the null count and bounds of each of
+/// `columns`, keyed by physical names. A column that is an array or a map has none.
+fn stats(file: &ParquetMetaData, schema: &StructType, columns: &BTreeSet<Vec<String>>, rows: u64) -> Value {
     let (mut nulls, mut mins, mut maxes) = (Map::new(), Map::new(), Map::new());
     let descr = file.file_metadata().schema_descr();
     for i in 0..descr.num_columns() {
@@ -1685,22 +1671,10 @@ fn stats(
         if variant {
             parts.pop();
         }
-        let Some((names, kind)) = leaf(schema, &parts) else {
-            continue;
-        };
-        // A partition column's value is in the add's partition values, so it takes no stats nor an indexed place.
-        if names.len() == 1 && metadata.partition_columns.contains(&names[0]) {
+        if !columns.contains(&parts) {
             continue;
         }
-        let taken = match &named {
-            Some(named) => named
-                .iter()
-                .any(|n| *n == names.join(".") || names.join(".").starts_with(&format!("{n}."))),
-            None => indexed.contains(&names),
-        } || ordered.contains(&parts);
-        if !taken {
-            continue;
-        }
+        let kind = bounded_kind(schema, &parts);
         let stats = column_stats(file, i, kind.as_ref());
         if let Some(n) = stats.nulls {
             insert(&mut nulls, &parts, json!(n));
@@ -1727,44 +1701,55 @@ fn stats(
     })
 }
 
-/// The first `n` columns of the table's, by logical names, as Delta counts them for stats: in the schema's order, a
-/// struct's fields one by one and any other column, an array or a map too, as one; a partition column, whose value is
-/// in the add's partition values, not at all.
-fn indexed_columns(schema: &StructType, partition_columns: &[String], n: usize) -> Vec<Vec<String>> {
-    fn walk(fields: &[StructField], path: &[String], left: &mut usize, out: &mut Vec<Vec<String>>) {
+/// The physical paths of the columns that take statistics: those the table names, or else its first ones, as many as it
+/// says, and `ordered`. Delta counts them in the schema's order, a struct's fields one by one and any other column, an
+/// array or a map too, as one. A partition column takes none and is not counted, as its value is in the add's partition
+/// values.
+pub(super) fn stats_columns(
+    schema: &StructType,
+    metadata: &Metadata,
+    ordered: &[Vec<String>],
+) -> BTreeSet<Vec<String>> {
+    /// Adds each leaf under `fields` to `out`, as the fields on the way to it from the table.
+    fn leaves<'a>(fields: &'a [StructField], above: &[&'a StructField], out: &mut Vec<Vec<&'a StructField>>) {
         for field in fields {
-            if *left == 0 {
-                return;
-            }
-            let path = [path, std::slice::from_ref(&field.name)].concat();
+            let path = [above, &[field]].concat();
             match &field.data_type {
-                Type::Struct(s) => walk(&s.fields, &path, left, out),
-                _ => {
-                    *left -= 1;
-                    out.push(path);
-                }
+                Type::Struct(s) => leaves(&s.fields, &path, out),
+                _ => out.push(path),
             }
         }
     }
-    let data: Vec<StructField> = (schema.fields.iter())
-        .filter(|f| !partition_columns.contains(&f.name))
-        .cloned()
-        .collect();
-    let mut out = Vec::new();
-    let mut left = n;
-    walk(&data, &[], &mut left, &mut out);
-    out
+    let indexed = match (metadata.property("delta.dataSkippingNumIndexedCols")).map(str::parse::<i64>) {
+        Some(Ok(n)) => usize::try_from(n).unwrap_or(usize::MAX),
+        _ => INDEXED_COLUMNS,
+    };
+    let named: Option<Vec<&str>> =
+        (metadata.property("delta.dataSkippingStatsColumns")).map(|v| v.split(',').map(str::trim).collect());
+    let mut columns = Vec::new();
+    leaves(&schema.fields, &[], &mut columns);
+    (columns.into_iter())
+        .filter(|path| !metadata.partition_columns.contains(&path[0].name))
+        .enumerate()
+        .filter_map(|(at, path)| {
+            let name = path.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(".");
+            let physical: Vec<String> = path.iter().map(|f| f.physical_name().to_string()).collect();
+            let taken = match &named {
+                Some(named) => (named.iter()).any(|n| name == *n || name.starts_with(&format!("{n}."))),
+                None => at < indexed,
+            };
+            (taken || ordered.contains(&physical)).then_some(physical)
+        })
+        .collect()
 }
 
-/// The table column at physical path `parts`: its logical names, and its kind when it takes bounds. None when it is
-/// no column of the table's, or is within an array or a map.
-fn leaf(schema: &StructType, parts: &[String]) -> Option<(Vec<String>, Option<Kind>)> {
+/// The kind of the table column at physical path `parts`, when it takes bounds.
+fn bounded_kind(schema: &StructType, parts: &[String]) -> Option<Kind> {
     let fields = schema.path(parts.iter().map(String::as_str), StructField::physical_name)?;
-    let Type::Primitive(primitive) = &fields.last()?.data_type else {
-        return None;
-    };
-    let kind = schema::kind(primitive).filter(|_| schema::has_bounds(primitive));
-    Some((fields.iter().map(|field| field.name.clone()).collect(), kind))
+    match &fields.last()?.data_type {
+        Type::Primitive(primitive) => schema::kind(primitive).filter(|_| schema::has_bounds(primitive)),
+        _ => None,
+    }
 }
 
 /// Whether the leaf at `parts` of a data file is the metadata of one of the table's variant columns.
@@ -6662,6 +6647,17 @@ mod tests {
         (schema, footer(fields, columns))
     }
 
+    /// The statistics of `file`, in a table of `schema` and `metadata` ordered by `ordered`.
+    fn stats_of(
+        file: &ParquetMetaData,
+        schema: &StructType,
+        metadata: &Metadata,
+        ordered: &[Vec<String>],
+        rows: u64,
+    ) -> Value {
+        stats(file, schema, &stats_columns(schema, metadata, ordered), rows)
+    }
+
     #[test]
     fn a_files_stats_hold_its_rows_null_counts_and_bounds_by_physical_names() {
         let (schema, file) = stats_file();
@@ -6671,7 +6667,7 @@ mod tests {
         };
         let status = physical(http, "status");
 
-        let got = stats(&file, &schema, &metadata(&schema, &[], &[]), &[], 2);
+        let got = stats_of(&file, &schema, &metadata(&schema, &[], &[]), &[], 2);
         assert_eq!(
             got,
             json!({
@@ -6718,7 +6714,7 @@ mod tests {
             let schema = new_schema(&st(&[("c", ty.clone())]));
             let name = physical(&schema, "c");
             let file = footer(vec![Field::new(&name, column.data_type().clone(), true)], vec![column]);
-            let stats = stats(&file, &schema, &metadata(&schema, &[], &[]), &[], 1);
+            let stats = stats_of(&file, &schema, &metadata(&schema, &[], &[]), &[], 1);
             for bounds in ["minValues", "maxValues"] {
                 let has = stats[bounds].get(&name).is_some();
                 assert_eq!(has, schema::has_bounds(schema::primitive(&ty)), "{ty:?}: {stats}");
@@ -6737,7 +6733,7 @@ mod tests {
         let rows = encoded(&[r#"{"n": 5, "s": "b"}"#, r#"{"n": 1, "s": "a"}"#]);
         let file = variant_file(field, &[], &rows, 100);
 
-        let stats = stats(&file, &schema, &metadata(&schema, &[], &[]), &[], 2);
+        let stats = stats_of(&file, &schema, &metadata(&schema, &[], &[]), &[], 2);
 
         assert_eq!(stats["nullCount"], json!({ &name: 0 }));
         let bounds = |of: &str| read_bounds(&checkpoint::z85(stats[of][&name].as_str().unwrap()).unwrap());
@@ -6764,7 +6760,7 @@ mod tests {
         let (schema, file) = stats_file();
         let p = |name| physical(&schema, name);
         let meta = metadata(&schema, &[("delta.dataSkippingNumIndexedCols", "2")], &[]);
-        let got = stats(&file, &schema, &meta, &[], 2);
+        let got = stats_of(&file, &schema, &meta, &[], 2);
         assert_eq!(got["nullCount"], json!({p("ts"): 0, p("host"): 0}));
         assert_eq!(
             got["minValues"],
@@ -6789,7 +6785,7 @@ mod tests {
             },
         );
         let meta = metadata(&schema, &[("delta.dataSkippingNumIndexedCols", "3")], &[]);
-        let got = stats(&file, &schema, &meta, &[], 2);
+        let got = stats_of(&file, &schema, &meta, &[], 2);
         assert_eq!(got["nullCount"], json!({p(&schema, "n"): 1, p(&schema, "ts"): 0}));
     }
 
@@ -6798,7 +6794,7 @@ mod tests {
         let (schema, file) = stats_file();
         let p = |name| physical(&schema, name);
         let meta = metadata(&schema, &[("delta.dataSkippingNumIndexedCols", "1")], &[]);
-        let got = stats(&file, &schema, &meta, &[vec![p("n")]], 2);
+        let got = stats_of(&file, &schema, &meta, &[vec![p("n")]], 2);
         assert_eq!(got["nullCount"], json!({p("ts"): 0, p("n"): 1}));
     }
 
@@ -6807,7 +6803,7 @@ mod tests {
         let (schema, file) = stats_file();
         let p = |name| physical(&schema, name);
         let meta = metadata(&schema, &[("delta.dataSkippingNumIndexedCols", "2")], &["host"]);
-        let got = stats(&file, &schema, &meta, &[], 2);
+        let got = stats_of(&file, &schema, &meta, &[], 2);
         assert_eq!(got["nullCount"], json!({p("ts"): 0, p("msg"): 0}));
     }
 }
