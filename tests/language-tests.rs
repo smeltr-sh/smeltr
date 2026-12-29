@@ -887,6 +887,36 @@ cases! {
     a_parse_into_an_object_keeps_a_key_that_was_an_object: r#"s: str; Object.assign($, json(_raw)); q = {in: {b: 6}}; q = json(s); delete(s);"#,
         [r#"{"s": "{\"in\": {\"b\": 2, \"c\": 3}}"}"#],
         Rows(&[(r#"{"q": {"in": {"b": 2, "c": 3}}}"#, None)]);
+    a_condition_reads_the_value_its_branches_replace: r#"Object.assign($, json(_raw)); if ((sev as str) == "high") { sev = 3; } else { sev = 0; } next = sev + 1;"#,
+        [r#"{"sev": "high"}"#],
+        Rows(&[(r#"{"sev": 3, "next": 4}"#, None)]);
+    a_catch_replaces_a_value_that_does_not_parse: r#"Object.assign($, json(_raw)); try { sev = parseInt(sev as str); } catch { sev = 0; } next = sev + 1;"#,
+        [r#"{"sev": "high"}"#],
+        Rows(&[(r#"{"sev": 0, "next": 1}"#, None)]);
+    a_catch_reads_the_value_that_failed: r#"Object.assign($, json(_raw)); try { sev = sev as i64; } catch { bad = sev; sev = 0; }"#,
+        [r#"{"sev": "high"}"#],
+        Rows(&[(r#"{"bad": "high", "sev": 0}"#, None)]);
+    a_branch_reads_the_value_it_replaces: r#"f: bool; Object.assign($, json(_raw)); if (f) { bad = n; n = 1; } else { n = 2; } delete(f);"#,
+        [r#"{"f": true, "n": "hello"}"#],
+        Rows(&[(r#"{"bad": "hello", "n": 1}"#, None)]);
+    a_value_every_branch_replaces_raises_no_exception: r#"f: bool; Object.assign($, json(_raw)); if (f) { n = 1; } else { n = 2; } delete(f);"#,
+        [r#"{"f": true, "n": "hello"}"#],
+        Rows(&[(r#"{"n": 1}"#, None)]);
+    a_write_after_an_early_return_skips_the_records_that_returned: r#"s: str; Object.assign($, json(_raw)); function tag(s: str) { if (s == "x") { return 0; } n = 1; return 0; } tag(s);"#,
+        [r#"{"s": "x", "n": "hello"}"#],
+        Rows(&[(r#"{"s": "x", "n": "hello"}"#, None)]);
+    a_return_out_of_two_loops_keeps_what_each_trip_wrote: r#"function g(a: i64): i64 { for (let i of [1, 2, 3]) { for (let j of [1, 2]) { n = i * 10 + j; if (n == a) { return n; } } } n = 0; return 0; } r = g(21); m = n; q = g(5);"#,
+        [r#"{}"#],
+        Rows(&[(r#"{"r": 21, "m": 21, "q": 0, "n": 0}"#, None)]);
+    a_finally_writes_after_a_return: r#"function g(): i64 { try { n = 1; return 5; } finally { n = 2; } } r = g();"#,
+        [r#"{}"#],
+        Rows(&[(r#"{"n": 2, "r": 5}"#, None)]);
+    a_catch_reads_what_the_trip_before_the_exception_wrote: r#"try { for (let i of ["1", "2", "x", "4"]) { n = i; k = parseInt(i); } } catch { m = n; }"#,
+        [r#"{}"#],
+        Rows(&[(r#"{"k": 2, "n": "x", "m": "x"}"#, None)]);
+    a_catch_that_throws_again_keeps_its_writes: r#"try { try { n = 1; q = parseInt("x"); } catch (e) { n = 2; throw e; } } catch { m = n; }"#,
+        [r#"{}"#],
+        Rows(&[(r#"{"n": 2, "m": 2}"#, None)]);
     an_object_that_every_branch_writes_over_a_value: r#"f: bool; Object.assign($, json(_raw)); o = 1; if (f) { o := {a: 1}; } else { o := {a: 2}; } x = o.a + 1; o.b = 3; delete(f);"#,
         [r#"{"f": true}"#, r#"{"f": false}"#],
         Rows(&[(r#"{"o": {"a": 1, "b": 3}, "x": 2}"#, None), (r#"{"o": {"a": 2, "b": 3}, "x": 3}"#, None)]);

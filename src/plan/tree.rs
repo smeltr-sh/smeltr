@@ -3,6 +3,7 @@
 //! tree to the serializer, which writes at every object its fields, then its unclaimed fields a field does not name.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use crate::core::column::DataType;
 use crate::core::id::SlotId;
@@ -524,6 +525,16 @@ impl Object {
     /// Every slot the tree names.
     pub(crate) fn slots(&self) -> Vec<SlotId> {
         self.places().into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Every key whose node here is not its node in `other`.
+    pub(crate) fn unlike(&self, other: &Object) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        for (one, two) in [(self, other), (other, self)] {
+            let differs = |(key, node): &(&String, &Node)| two.fields.get(*key) != Some(*node);
+            keys.extend(one.fields.iter().filter(differs).map(|(key, _)| key.clone()));
+        }
+        keys
     }
 
     /// The slot at `place`.

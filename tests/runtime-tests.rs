@@ -928,8 +928,8 @@ fn an_ifs_else_guard_is_counted_under_the_if() {
     let calls = |f: &str| counter(&w, "smeltr_function_calls_total", &[("pipeline", "0"), ("function", f)]);
     assert_eq!(
         calls("2"),
-        Some(5),
-        "the condition, then each branch's region, opened and closed"
+        Some(6),
+        "the condition, each branch's region, opened and closed, and `one` where the branches meet"
     );
     assert_eq!(calls("0"), None);
     let errored = |f: &str| counter(&w, "smeltr_rows_errored_total", &[("pipeline", "0"), ("function", f)]);

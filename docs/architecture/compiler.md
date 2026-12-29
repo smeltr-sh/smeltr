@@ -53,15 +53,13 @@ name to it.
 
 - Reassigning a field never changes a value an earlier step read from it.
   After `y = x; x = x + 1`, `y` holds the old `x`.
-- A name resolves to one slot for every row. A write under a guard goes to a
-  fresh slot and is blended into the name's prior value. A guarded parser
-  parses into fresh slots and blends each the same way.
-- A slot holds the values of every path, so its type may be wider than the type a
-  path wrote: an `i64` blended with what a record arrived with is a variant
-  column. The compiler keeps the type of each name's version on the path it is
-  compiling, and a read converts the slot to it, which no value there refuses.
-  Where paths meet, it meets their versions as the
-  [language](language.md#a-field-is-declared) says.
+- Each path through the code keeps its own slots. A write in an `if` binds the
+  name to a fresh slot on that path alone, with the type the path gave it. What
+  the path computes, it computes for the rows that take it.
+- Where paths meet, a name they bound to different slots gets one more. It takes
+  each row's value from the path the row took, and its type is the one the
+  [language](language.md#a-field-is-declared) gives versions that meet. A name
+  that every path left alone keeps its slot.
 - A loop is compiled again until each name starts a trip with the version that
   the trip before it can end with.
 - Slots with the same values may share one column. A blend that changes no row
@@ -107,10 +105,8 @@ Resolution walks the tree: `a.b.c` is the leaf `c` under the object `a.b`.
 
 A parser's slots are its declared fields, and a declared object's slots are its
 leaves. A parser that discovers keys lays every other key into the unclaimed
-fields of the deepest object at its name. A write under a guard reaches the
-unclaimed fields as it reaches a leaf: it goes to a fresh slot and is blended
-into the prior value. So a parse, or any other object, merges on the rows the
-guard takes.
+fields of the deepest object at its name. An object's unclaimed fields have a
+slot on each path, and meet where paths meet, as a leaf's do.
 
 The plan carries the tree to the encoder, which writes each object's fields
 over its unclaimed fields. So a step that writes a name claims the record's

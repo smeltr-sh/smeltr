@@ -1535,9 +1535,10 @@ impl Compiler<'_> {
         if let Some((tree, _)) = paths.next() {
             self.syms.root = tree;
             self.reached = true;
-            for (place, _) in self.syms.root.places() {
-                if self.is_closed_local(place.name()) {
-                    self.syms.unbind(tree::head(place.name()));
+            let names: Vec<String> = self.syms.root.fields.keys().cloned().collect();
+            for name in names {
+                if self.is_closed_local(&name) {
+                    self.syms.unbind(&name);
                 }
             }
         }
@@ -1617,18 +1618,22 @@ impl Compiler<'_> {
         }
     }
 
-    /// Every place at or under `name` in `tree` or the name tree, but those of locals whose block has ended.
+    /// Every place at or under `name` where `tree` and the name tree may differ, but those of locals whose block has
+    /// ended.
     fn places_of(&self, tree: &Object, name: &str) -> BTreeSet<Place> {
-        let places = self
-            .syms
-            .root
-            .places()
-            .into_iter()
-            .chain(tree.places())
-            .map(|(place, _)| place);
+        let mut places = BTreeSet::from([Place::Unclaimed(String::new())]);
+        for key in self.syms.root.unlike(tree) {
+            let top = tree::child("", &key);
+            for node in [self.syms.root.fields.get(&key), tree.fields.get(&key)] {
+                match node {
+                    Some(Node::Object(o)) => places.extend(o.places().into_iter().map(|(p, _)| p.under(&top))),
+                    Some(Node::Leaf(_)) => _ = places.insert(Place::Leaf(top.clone())),
+                    None => {}
+                }
+            }
+        }
+        places.retain(|p| binding::at_or_under(p.name(), name) && !self.is_closed_local(p.name()));
         places
-            .filter(|p| binding::at_or_under(p.name(), name) && !self.is_closed_local(p.name()))
-            .collect()
     }
 
     /// Whether `name` is a local's whose block has ended.
@@ -1639,14 +1644,10 @@ impl Compiler<'_> {
     /// Makes a name on the way to or under `name` an object in both `tree` and the name tree, or in neither, from the
     /// object `at`, which both hold. A name that holds a value in one and an object in the other is one value in both.
     fn align(&mut self, tree: &mut Object, at: &str, name: &str, id: FunctionId) {
-        let keys = |o: &Object| {
-            o.object(at)
-                .into_iter()
-                .flat_map(|o| o.fields.keys().cloned())
-                .collect::<Vec<_>>()
+        let (Some(ours), Some(theirs)) = (self.syms.object(at), tree.object(at)) else {
+            return;
         };
-        let keys: BTreeSet<String> = keys(&self.syms.root).into_iter().chain(keys(tree)).collect();
-        for key in keys {
+        for key in ours.unlike(theirs) {
             let child = tree::child(at, &key);
             if !name.is_empty() && !tree::overlaps(&child, name) || self.is_closed_local(&child) {
                 continue;

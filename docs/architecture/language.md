@@ -248,7 +248,7 @@ written over an object may gain fields and lose them, and each field that both
 have keeps its type: after `o = {a: 1}`, `o = {b: "x"}` compiles, `o = {a: "x"}`
 does not, and `o := {a: "x"}` does.
 
-`null` and `[]` have no type of their own. A name first written either takes the
+`null` and `[]` have no type of their own. A name first written with one takes the
 type of the first write after it that has one, so `let out = []; for (let x of
 xs) { out = push(out, x * 2); }` makes `out` an `array<i64>`. With no such write,
 the first write names the type: `x: i64 = null`, `xs: array<str> = []`.
@@ -267,13 +267,13 @@ versions they bring:
 - Versions of one type keep it, and `i64` with `f64` is `f64`.
 - Versions of any other two types make a variant, and so does a typed version with
   what the record arrived with. No type is kept then, so the next write may give
-  any.
+  any type.
 - A path that wrote nothing, where the record can hold no key of the name, brings
   null, which has every type.
 
-So a type given on some paths holds on those paths. After `if (c) { n: i64 = 1; }`,
-`n` is a variant that holds what each skipped record arrived with, and `n: i64 =
-n;` gives it a type on every record. Where every path writes an `i64`, `n` is an
+So a type given on some paths applies only on those paths. After `if (c) { n: i64 =
+1; }`, `n` is a variant that keeps what each skipped record arrived with, and
+`n: i64 = n;` gives it a type on every record. Where every path writes an `i64`, `n` is an
 `i64`. A read inside an `if` or a loop that comes before every write there reads
 null, which compiles with a warning. `let` binds the body's own names.
 
@@ -618,7 +618,7 @@ variant or a scalar is a compile error: convert the variant to an object first,
 `p.key = value` would. Where both hold an object under a key, it does the same
 with that object's keys. `{...p, ...a}` makes a new object by the same rule.
 
-- A key of `p` with no type is one no value of `a` converts: a record where the
+- No value of `a` converts a key of `p` that has no type: a record where the
   value written is null keeps what it arrived with. The key is a variant, unless
   no record can write null there.
 - A value that does not fit its field's type is a compile error. So is a scalar

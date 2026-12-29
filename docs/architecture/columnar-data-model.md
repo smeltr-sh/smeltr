@@ -108,9 +108,9 @@ Three rules bound what a step may be:
 
 ## Selection blends
 
-Selection blends, it does not mask: a guarded step computes for the full batch
-and selects per row between the new and prior value. Every step blends, a
-parser and a rename included.
+Each path through the code writes columns of its own, as long as the batch. Where
+paths meet, a blend selects each row's value from the path the row took, so
+nothing reads what a path's column holds on a row that did not take the path.
 
 Unroll is the one exception. It changes how many rows there are, and a row the
 guard does not take would have no element for the field it unrolls. So an
@@ -119,7 +119,7 @@ unroll is a compile error under a guard, in a loop or in a `try`.
 When no row of the batch takes a side of a guard, neither of these is computed:
 
 - The side itself.
-- What a guarded step computes ahead of its blend, including parses unless
+- What a guarded step computes ahead of a blend, including parses unless
   they merge into an object's unclaimed fields.
 
 Two things skip a masked row:
@@ -152,8 +152,8 @@ it leaves:
 | `return` | the body |
 | an exception | the nearest `try` with a `catch`, or with none the outermost `try` |
 
-A row that left blends its prior value for every later write, as a row the
-guard never took does. A `finally` runs on every row that entered its `try`.
+A row that left keeps the values it left with. They meet the others where the
+region it left ends. A `finally` runs on every row that entered its `try`.
 
 A `while` tests its condition before the loop and at the end of each trip,
 outside the trip. So a row the test fails takes no further trip, and a
