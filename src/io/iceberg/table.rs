@@ -1189,10 +1189,10 @@ impl IcebergCommitter {
             .with_sorted(&self.fit.order)
     }
 
-    /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table
-    /// holds a column for each key. Err when the table is gone, replaced, or no longer fits (`fits`), or cannot take a
-    /// key's column. Err with `Refused::Unfit` when the table may take the key later: its catalog could not be reached,
-    /// or another writer changed its partition spec.
+    /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table has a
+    /// column for each key. Err with `Refused::Row` when the table cannot take a key's column, or its catalog refuses to
+    /// add it. Err with `Refused::Unfit` when the table cannot be read, is gone, replaced, or no longer fits (`fits`),
+    /// when its catalog cannot be reached, or when another writer changed its partition spec.
     fn widen(
         &mut self,
         config: &IcebergDestinationConfig,
@@ -1744,8 +1744,8 @@ impl Fit {
         self.set(catalog, config, &updates)
     }
 
-    /// Commits `updates`. Pass only updates that do no harm when committed twice, because this tries again after any
-    /// failure, including one whose answer was lost.
+    /// Commits `updates`. Pass only updates that do no harm when committed twice, because this tries again when a
+    /// commit's answer was lost.
     fn set(
         &mut self,
         catalog: &mut Catalog,
