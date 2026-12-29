@@ -283,7 +283,7 @@ impl Queue {
     /// passes the budget: a delivery unit larger than it goes in alone, and the budget stops a second joining it. A
     /// closed queue needs no room: it gives an empty grant, so the hand-over reaches the refusal that says so.
     /// `TooLarge` means one row that can never fit in its account, or several rows to hand over in parts: together they
-    /// fit neither beside the extra senders nor in what a claim can take now.
+    /// are more than the queue's reserve and share, or more than both its reserve and what a claim can take now.
     ///
     /// Rows refused room because extra senders or another queue have it wait with a `claim`, which the caller keeps for
     /// as long as they ask for room. Until the claim is served or dropped, extra senders end and no other queue on the
@@ -301,7 +301,7 @@ impl Queue {
         let largest = account.largest();
         let borrowable = largest - account.reserve();
         let beside = account.most_beside_senders();
-        // Several rows are split until they fit the share, and either the reserve or a claim can take them.
+        // Several rows are split until they fit the reserve and share, and either the reserve or a claim can take them.
         let most = if rows.len() > 1 {
             account.most().min(borrowable.max(account.reserve()))
         } else {
