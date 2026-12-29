@@ -350,7 +350,8 @@ queues, so a source never stops a queue from draining.
   takes what idle ones leave.
 - A delivery unit that is refused room because extra senders or another queue
   have it claims its room. While the claim waits, extra senders end after their
-  current request, and no other queue borrows from the bank. A delivery unit
+  current request, and no other queue borrows from the bank. A file destination
+  whose files use memory the claim needs commits them at once. A delivery unit
   makes no claim in three cases:
   - Its destination is down.
   - It waits only for its own queue's earlier delivery units.

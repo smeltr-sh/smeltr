@@ -28,8 +28,9 @@
 //!
 //! Every open file closes at the commit, so the batches a commit completes are exactly the ones delivered before it
 //! began. The commit happens when the interval has passed since the last one, when the egress queue's account reaches
-//! [`commit_at`], or once the destination is told to finish. The account still counts a commit's batches until egress
-//! releases them, so until then it does not bring on the next commit. The first interval is shorter by
+//! [`commit_at`], when its files keep a claim from the memory it waits for ([`MemoryAccount::blocks_claim`]), or once
+//! the destination is told to finish. The account still counts a commit's batches until egress releases them, so until
+//! then it does not bring on the next commit. The first interval is shorter by
 //! [`FileConfig::head_start`].
 
 use crate::io::ListedColumns;
@@ -1259,7 +1260,8 @@ impl Writer {
             // longer has the released batches.
             unreleased = self.shared.unreleased.load(Ordering::Relaxed) > 0;
             let (held, bound) = (self.shared.account.held(), self.shared.bound());
-            let full = held >= commit_at(bound) && !unreleased && !self.holds_nothing();
+            let due_for_room = held >= commit_at(bound) || self.shared.account.blocks_claim();
+            let full = due_for_room && !unreleased && !self.holds_nothing();
             let mut due = full || finishing || Instant::now() >= self.next_commit;
             // What is already queued is counted in the account, so the writer takes it before the commit, and it lands
             // with this commit rather than in one of its own.
@@ -1268,7 +1270,7 @@ impl Writer {
                 due = false;
             }
             if due && full && !finishing && Instant::now() < self.next_commit {
-                tracing::debug!(name: "committed_for_room", target: "destinations", destination = %self.shared.subject, held, bound, "the records held reached the commit point, below what the destination may hold, so its files were committed before the interval");
+                tracing::debug!(name: "committed_for_room", target: "destinations", destination = %self.shared.subject, held, bound, "the files were committed before the interval, because their records reached the commit point, which is below what the destination may use, or because a claim waited for their memory");
             }
             if due {
                 if self.holds_nothing() {
@@ -2512,6 +2514,30 @@ mod tests {
         assert_eq!(next_commit(&destination), [2]);
         let waited = released.elapsed();
         assert!(waited < MEASURE_EVERY * 3 / 4, "the writer slept {waited:?}");
+    }
+
+    /// A claim keeps every other account from borrowing, so files that use the memory it waits for would never grow to
+    /// their commit point. Files that leave it room wait for their interval.
+    #[test]
+    fn files_commit_early_only_when_they_keep_a_claim_from_its_memory() {
+        /// Long enough for the writer to commit what it holds.
+        const SETTLED: Duration = Duration::from_millis(1200);
+        let bank = crate::memory_bank::MemoryBank::new(1 << 20);
+        let (account, other) = (bank.open(0), bank.open(0));
+        let _files = account.try_take(100 << 10).unwrap().expect("there is room");
+        let _others = other.try_take(500 << 10).unwrap().expect("there is room");
+        let destination = lines_every_ten_minutes(account);
+        destination.send(1, &row()).unwrap();
+        let mut claim = other.claim();
+        assert_eq!(claim.try_fill(500 << 10), Ok(false));
+        std::thread::sleep(SETTLED);
+        let done = destination.poll_completions().unwrap();
+        assert!(
+            done.is_empty(),
+            "the claim has room once the other's own memory comes back"
+        );
+        assert_eq!(claim.try_fill(1 << 20), Ok(false));
+        assert_eq!(next_commit(&destination), [1]);
     }
 
     #[test]

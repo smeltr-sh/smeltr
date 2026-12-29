@@ -388,6 +388,15 @@ impl MemoryAccount {
         !self.bank.state.lock().claims.is_empty()
     }
 
+    /// Whether it has borrowed more than an equal part of what the oldest claim leaves to borrow. Once no account has,
+    /// the claim finds room.
+    pub(crate) fn blocks_claim(&self) -> bool {
+        let state = self.bank.state.lock();
+        state.claims.values().next().is_some_and(|(_, need)| {
+            state.accounts[&self.id].borrowed > state.equal_part(self.id, self.bank.capacity.saturating_sub(*need))
+        })
+    }
+
     /// Its reserve and its share (rule 4). Pacing holds a queue to it, so queues on one bank leave each other room.
     pub(crate) fn most(&self) -> usize {
         let state = self.bank.state.lock();
