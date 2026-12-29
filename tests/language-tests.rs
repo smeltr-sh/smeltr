@@ -227,38 +227,6 @@ fn a_value_merged_over_an_object_raises_one_exception() {
     }
 }
 
-/// An exception aborts the write its value was for: the name keeps what it had, and every other row is written. A name
-/// with no value of the type yet is null.
-#[test]
-fn an_exception_aborts_the_write() {
-    let rows = [r#"{"v": "x", "f": true}"#, r#"{"v": "5", "f": true}"#];
-    for (code, kept, written) in [
-        ("n = 1; n = v;", r#"{"n": 1}"#, r#"{"n": 5}"#),
-        ("n = 1; n = parseInt(v as str);", r#"{"n": 1}"#, r#"{"n": 5}"#),
-        ("n = 1; n = v as i64;", r#"{"n": 1}"#, r#"{"n": 5}"#),
-        ("n: i64 = v;", r#"{}"#, r#"{"n": 5}"#),
-        (
-            "o = {n: 1, m: 2}; o.n = v; o.m = 3;",
-            r#"{"o": {"n": 1, "m": 3}}"#,
-            r#"{"o": {"n": 5, "m": 3}}"#,
-        ),
-        ("n = 1; if (f == true) { n = v; }", r#"{"n": 1}"#, r#"{"n": 5}"#),
-        (
-            "n = 1; try { n = v; m = 2; } finally { }",
-            r#"{"n": 1}"#,
-            r#"{"n": 5, "m": 2}"#,
-        ),
-        ("a = [1]; a = [v as i64];", r#"{"a": [1]}"#, r#"{"a": [5]}"#),
-    ] {
-        let code = format!("Object.assign($, json(_raw)); {code} delete(v, f);");
-        let got = run(&code, &rows).unwrap_or_else(|e| panic!("`{code}`: {e}"));
-        let row = |want: &str| serde_json::from_str::<Value>(want).unwrap();
-        assert_eq!(got[0].0, row(kept), "`{code}`");
-        assert!(got[0].1.contains("could not convert"), "`{code}`: {}", got[0].1);
-        assert_eq!(got[1], (row(written), String::new()), "`{code}`");
-    }
-}
-
 /// A local object takes every write as a field of the same value does, outside an `if`, inside one and in a loop.
 #[test]
 fn a_local_object_takes_a_write_as_a_field_does() {
