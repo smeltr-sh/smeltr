@@ -221,9 +221,9 @@ pub enum CommitError {
     /// for it. Retried as `Transient`; the committer looks for it in the table before committing again. A destination
     /// that gives up after one keeps its files, which the table may name.
     Unknown(String),
-    /// Another writer changed the table so these files do not fit it. Never retried: the file writer sends the rows
-    /// again, in the layout [`FileConfig::reopen`] returns, and deletes the files, unless an earlier try of the commit
-    /// was `Unknown`, when the table may name them.
+    /// The commit would be refused again, as when another writer changed the table so these files do not fit it. Never
+    /// retried: the file writer sends the rows again, in the layout [`FileConfig::reopen`] returns, and deletes the
+    /// files, unless an earlier try of the commit was `Unknown`, because then the table may name them.
     Unfit(String),
 }
 
@@ -232,6 +232,15 @@ impl std::fmt::Display for CommitError {
         match self {
             CommitError::Conflict => f.write_str("other writers committed first"),
             CommitError::Transient(why) | CommitError::Unknown(why) | CommitError::Unfit(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<IoError> for CommitError {
+    fn from(e: IoError) -> CommitError {
+        match e.is_rejection() {
+            true => CommitError::Unfit(e.to_string()),
+            false => CommitError::Transient(e.to_string()),
         }
     }
 }
@@ -290,6 +299,16 @@ pub enum Refused {
 impl From<String> for Refused {
     fn from(why: String) -> Refused {
         Refused::Row(why)
+    }
+}
+
+/// Only a rejection is about the row. After any other failure, the table may take the row the next time it is asked.
+impl From<IoError> for Refused {
+    fn from(e: IoError) -> Refused {
+        match e.is_rejection() {
+            true => Refused::Row(e.to_string()),
+            false => Refused::Unfit(e.to_string()),
+        }
     }
 }
 
@@ -1873,8 +1892,22 @@ impl Retry {
         }
     }
 
+    /// Makes `attempt` until it succeeds, and waits after each failure (`again`). Err is why it was given up.
+    pub(crate) fn run<T>(
+        stall_after: Duration,
+        mut attempt: impl FnMut() -> Result<T, CommitError>,
+    ) -> Result<T, IoError> {
+        let mut retry = Retry::new(Instant::now(), stall_after);
+        loop {
+            match attempt() {
+                Ok(done) => return Ok(done),
+                Err(error) => retry.again(error)?,
+            }
+        }
+    }
+
     /// How long to wait before the next attempt, or `None` to give up.
-    pub(crate) fn next(&mut self, error: &CommitError, now: Instant) -> Option<Duration> {
+    fn next(&mut self, error: &CommitError, now: Instant) -> Option<Duration> {
         self.failed += 1;
         if now >= self.deadline {
             return None;
@@ -1889,11 +1922,21 @@ impl Retry {
         }
     }
 
-    /// The error of a commit given up on, when every attempt was a `Conflict`.
-    pub(crate) fn conflicted(&self) -> String {
+    /// Waits until the next attempt. Err is why there is none.
+    pub(crate) fn again(&mut self, error: CommitError) -> Result<(), IoError> {
+        if let Some(wait) = self.next(&error, Instant::now()) {
+            std::thread::sleep(wait);
+            return Ok(());
+        }
         let (within, failed) = (self.stall_after, self.failed);
         let times = if failed == 1 { "time" } else { "times" };
-        format!("commit did not land within {within:?}: other writer commits interrupted the write {failed} {times}")
+        Err(match error {
+            CommitError::Conflict => IoError::transient(format!(
+                "commit did not land within {within:?}: other writer commits interrupted the write {failed} {times}"
+            )),
+            CommitError::Transient(why) | CommitError::Unknown(why) => IoError::transient(why),
+            CommitError::Unfit(why) => IoError::rejected(why),
+        })
     }
 }
 

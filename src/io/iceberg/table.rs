@@ -38,7 +38,7 @@ use object_store::gcp::GcpCredential;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
-use super::catalog::{Auth, Catalog, CommitFailure, Loaded, Requirement, Signer, StorageCredential, Update};
+use super::catalog::{Auth, Catalog, Loaded, Requirement, Signer, StorageCredential, Update};
 use super::expiry::{Expiry, gc_enabled};
 use super::manifest::{self, DataFileEntry, FileContent, ManifestFile, Metrics, Status};
 use super::metadata::{
@@ -648,21 +648,35 @@ const RESPECIFIED: &str = "another writer changed the table's partition spec";
 /// Adds the record's new columns to the table, and gives its `unknown` columns the record's types, so every file is
 /// written with ids that the table has. Returns what `build` makes of the table and its schema for the record. Before
 /// the table is changed, `build` is called for the table as the change would leave it. A table that `build` refuses is
-/// left unchanged. Err when `build` refuses the table, or when the table has a column of another type than the record's
-/// or keeps changing.
+/// left unchanged. Err when `build` refuses the table, when the table has a column of another type than the record's or
+/// keeps changing, or when the catalog refuses the columns or cannot be reached.
 fn evolve<T>(
     catalog: &mut Catalog,
     subject: &str,
     config: &IcebergDestinationConfig,
     record: &DataType,
-    mut loaded: Loaded,
+    loaded: Loaded,
     build: impl Fn(Catalog, Loaded, Schema) -> Result<T, IoError>,
 ) -> Result<T, IoError> {
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
     let failed = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table.name));
     let mut retry = Retry::new(Instant::now(), catalog.stall_after());
     let mut landed = false;
+    let mut read = Ok(loaded);
     loop {
+        let mut loaded = match read {
+            Ok(loaded) => loaded,
+            // Another writer changed the table, or the change's answer was lost: the table as it is now says which.
+            Err(error) => {
+                let changing = format!(
+                    "iceberg table {}: changing the schema for the record",
+                    config.table.name
+                );
+                retry.again(error).map_err(|e| e.prefixed(&changing))?;
+                read = load(catalog, &config.table).map_err(CommitError::from);
+                continue;
+            }
+        };
         let table = &loaded.metadata;
         let current = table.schema();
         let mut evolution = table_schema(
@@ -708,28 +722,14 @@ fn evolve<T>(
             Update::SetCurrentSchema(-1),
         ];
         updates.extend(mapping.map(|m| Update::SetProperties(BTreeMap::from([(NAME_MAPPING.to_string(), m)]))));
-        let error = match catalog.commit(&config.table.namespace, &config.table.name, &requirements, &updates) {
-            Ok(committed) => {
-                tracing::info!(name: "schema_evolved", target: "destinations", destination = subject, table = %config.table.name, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
-                loaded.metadata = committed.metadata;
-                loaded.metadata_location = Some(committed.metadata_location);
-                landed = true;
-                continue;
-            }
-            Err(CommitFailure::Conflict) => CommitError::Conflict,
-            Err(CommitFailure::Unknown(why)) => CommitError::Unknown(why),
-            Err(CommitFailure::Failed(why)) => {
-                return Err(failed(format!("changing the schema for the record: {why}")));
-            }
-        };
-        let Some(wait) = retry.next(&error, Instant::now()) else {
-            return Err(failed(format!("changing the schema for the record: {error}")));
-        };
-        std::thread::sleep(wait);
-        // Another writer changed the table, or the change's answer was lost: the table as it is now says which.
-        loaded = catalog
-            .load_table(&config.table.namespace, &config.table.name)?
-            .ok_or_else(|| failed("the table was dropped while its schema was changed".into()))?;
+        let committed = catalog.commit(&config.table.namespace, &config.table.name, &requirements, &updates);
+        read = committed.map(|committed| {
+            tracing::info!(name: "schema_evolved", target: "destinations", destination = subject, table = %config.table.name, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
+            loaded.metadata = committed.metadata;
+            loaded.metadata_location = Some(committed.metadata_location);
+            landed = true;
+            loaded
+        });
     }
 }
 
@@ -1191,7 +1191,8 @@ impl IcebergCommitter {
 
     /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table
     /// holds a column for each key. Err when the table is gone, replaced, or no longer fits (`fits`), or cannot take a
-    /// key's column. Err with `Refused::Unfit` when another writer changed the table's partition spec.
+    /// key's column. Err with `Refused::Unfit` when the table may take the key later: its catalog could not be reached,
+    /// or another writer changed its partition spec.
     fn widen(
         &mut self,
         config: &IcebergDestinationConfig,
@@ -1199,7 +1200,7 @@ impl IcebergCommitter {
         widened: &DataType,
     ) -> Result<parquet::Schema, Refused> {
         let schema = parquet::Schema::route(record)?.with_keys(widened)?;
-        let loaded = self.load()?;
+        let loaded = self.load().map_err(|e| Refused::Unfit(e.to_string()))?;
         if loaded.metadata.default_spec_id != self.fit.spec.spec_id {
             return Err(Refused::Unfit(RESPECIFIED.into()));
         }
@@ -1208,8 +1209,7 @@ impl IcebergCommitter {
             partition_types(&fit.spec, &table, &loaded.metadata.schemas).map_err(IoError::rejected)?;
             Ok((loaded, table))
         };
-        let evolved = evolve(&mut self.catalog, &self.subject, config, widened, loaded, build);
-        let (loaded, table) = evolved.map_err(|e| e.to_string())?;
+        let (loaded, table) = evolve(&mut self.catalog, &self.subject, config, widened, loaded, build)?;
         fit.metadata = loaded.metadata;
         fit.metadata_location = loaded.metadata_location;
         fit.metrics = Metrics::of(&fit.metadata.properties, &table, &self.config.table.name);
@@ -1341,8 +1341,7 @@ impl IcebergCommitter {
         if needed(&self.fit.metadata).is_none() {
             return Ok(false);
         }
-        let mut retry = Retry::new(Instant::now(), self.catalog.stall_after());
-        loop {
+        let changed = Retry::run(self.catalog.stall_after(), || {
             // Another writer may have changed the table since it was last read, or an answer was lost.
             self.reload()?;
             let Some((mut requirements, updates)) = needed(&self.fit.metadata) else {
@@ -1350,19 +1349,12 @@ impl IcebergCommitter {
             };
             requirements.push(Requirement::TableUuid(self.fit.metadata.table_uuid.clone()));
             let table = &self.config.table;
-            let error = match (self.catalog).commit(&table.namespace, &table.name, &requirements, &updates) {
-                Ok(committed) => {
-                    self.fit.metadata = committed.metadata;
-                    self.fit.metadata_location = Some(committed.metadata_location);
-                    return Ok(true);
-                }
-                Err(CommitFailure::Failed(why)) => return Err(why),
-                Err(CommitFailure::Conflict) => CommitError::Conflict,
-                Err(CommitFailure::Unknown(why)) => CommitError::Unknown(why),
-            };
-            let wait = retry.next(&error, Instant::now()).ok_or_else(|| error.to_string())?;
-            std::thread::sleep(wait);
-        }
+            let committed = (self.catalog).commit(&table.namespace, &table.name, &requirements, &updates)?;
+            self.fit.metadata = committed.metadata;
+            self.fit.metadata_location = Some(committed.metadata_location);
+            Ok(true)
+        })?;
+        Ok(changed)
     }
 
     /// Commits `added`, whose data files are `files`, on the table's newest snapshot, unless an earlier try did.
@@ -1372,7 +1364,7 @@ impl IcebergCommitter {
         let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
         // Other writers may have committed since the table was last read, and a commit lands only on its newest
         // snapshot.
-        self.reload().map_err(CommitError::Transient)?;
+        self.reload().map_err(|e| CommitError::Transient(e.to_string()))?;
         if self.landed(added) {
             tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.config.table.name, "a commit whose answer was lost had landed");
             return Ok(());
@@ -1391,9 +1383,7 @@ impl IcebergCommitter {
         })
         .map_err(CommitError::Transient)?;
         match (self.fit).commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
-            Ok(()) => Ok(()),
-            Err(CommitFailure::Conflict) => Err(CommitError::Conflict),
-            Err(CommitFailure::Unknown(why)) => {
+            Err(CommitError::Unknown(why)) => {
                 if self.reload().is_ok() && self.landed(added) {
                     return Ok(());
                 }
@@ -1401,7 +1391,9 @@ impl IcebergCommitter {
                     "the commit's answer was lost, and the table is checked before committing again: {why}"
                 )))
             }
-            Err(CommitFailure::Failed(why)) => Err(CommitError::Transient(why)),
+            // The catalog refused the commit, but the files still fit the table.
+            Err(CommitError::Unfit(why)) => Err(CommitError::Transient(why)),
+            landed_or_not => landed_or_not,
         }
     }
 
@@ -1412,17 +1404,19 @@ impl IcebergCommitter {
 
     /// Returns the table as it is now. Err when the table is gone, replaced, or no longer fits (`fits`). No commit gets
     /// past any of these.
-    fn load(&mut self) -> Result<Loaded, String> {
+    fn load(&mut self) -> Result<Loaded, IoError> {
         let loaded = load(&mut self.catalog, &self.config.table)?;
         if loaded.metadata.table_uuid != self.fit.metadata.table_uuid {
-            return Err("the table was replaced by another of its name; the destination restarts on it".into());
+            return Err(IoError::rejected(
+                "the table was replaced by another of its name; the destination restarts on it",
+            ));
         }
-        fits(&loaded.metadata, &self.config)?;
+        fits(&loaded.metadata, &self.config).map_err(IoError::rejected)?;
         Ok(loaded)
     }
 
     /// Reads the table again (`load`).
-    fn reload(&mut self) -> Result<(), String> {
+    fn reload(&mut self) -> Result<(), IoError> {
         let loaded = self.load()?;
         self.fit.metadata = loaded.metadata;
         self.fit.metadata_location = loaded.metadata_location;
@@ -1476,8 +1470,8 @@ impl IcebergMaintainer {
             &updates,
         ) {
             Ok(committed) => committed,
-            Err(CommitFailure::Conflict) => return Ok(()),
-            Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
+            Err(CommitError::Conflict) => return Ok(()),
+            Err(e) => return Err(e.to_string()),
         };
         fit.metadata = committed.metadata;
         fit.metadata_location = Some(committed.metadata_location);
@@ -1684,7 +1678,7 @@ impl Fit {
         config: &IcebergDestinationConfig,
         snapshot: Snapshot,
         statistics: Option<Statistics>,
-    ) -> Result<(), CommitFailure> {
+    ) -> Result<(), CommitError> {
         let id = snapshot.snapshot_id;
         let requirements = [
             Requirement::TableUuid(self.metadata.table_uuid.clone()),
@@ -1759,20 +1753,12 @@ impl Fit {
         updates: &[Update],
     ) -> Result<(), String> {
         let requirements = [Requirement::TableUuid(self.metadata.table_uuid.clone())];
-        let mut retry = Retry::new(Instant::now(), catalog.stall_after());
-        loop {
-            let error = match catalog.commit(&config.table.namespace, &config.table.name, &requirements, updates) {
-                Ok(committed) => {
-                    self.metadata = committed.metadata;
-                    self.metadata_location = Some(committed.metadata_location);
-                    return Ok(());
-                }
-                Err(CommitFailure::Conflict) => CommitError::Conflict,
-                Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => CommitError::Transient(why),
-            };
-            let wait = retry.next(&error, Instant::now()).ok_or_else(|| error.to_string())?;
-            std::thread::sleep(wait);
-        }
+        let committed = Retry::run(catalog.stall_after(), || {
+            catalog.commit(&config.table.namespace, &config.table.name, &requirements, updates)
+        })?;
+        self.metadata = committed.metadata;
+        self.metadata_location = Some(committed.metadata_location);
+        Ok(())
     }
 
     /// Writes the manifest of `files`, for a snapshot with a new id to add.
@@ -2068,10 +2054,8 @@ impl Fit {
 }
 
 /// `table`, as its catalog has it now. Err when it is gone.
-pub(super) fn load(catalog: &mut Catalog, table: &IcebergTable) -> Result<Loaded, String> {
-    (catalog.load_table(&table.namespace, &table.name))
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "the table was dropped".into())
+pub(super) fn load(catalog: &mut Catalog, table: &IcebergTable) -> Result<Loaded, IoError> {
+    (catalog.load_table(&table.namespace, &table.name))?.ok_or_else(|| IoError::rejected("the table was dropped"))
 }
 
 /// How old a file nothing reaches must be before orphan-file removal deletes it: Iceberg's default, as a younger one
@@ -2140,6 +2124,8 @@ mod tests {
         Refused,
         /// The answer is a 403, and the commit never lands.
         Denied,
+        /// The answer is a 429, the commit never lands, and the next read of the table is answered with a 503.
+        Down,
         /// The commit is answered as landed, with the table as it was before.
         Ignored,
         /// The answer is a 409: another writer moved the table to Google Cloud Storage first.
@@ -2151,6 +2137,8 @@ mod tests {
         pub(super) table: Option<TableMetadata>,
         pub(super) faults: Vec<Fault>,
         pub(super) commits: usize,
+        /// Whether the next read of the table is answered with a 503.
+        unread: bool,
         /// A `Late` commit, landed before the next commit is answered when its requirements still hold.
         late: Option<Value>,
         /// The `Authorization` header of each call for the table.
@@ -2282,6 +2270,7 @@ mod tests {
             .collect();
         match (method, shape.join("/").as_str()) {
             ("GET", "/v1/config") => (200, json!({})),
+            ("GET", "/v1/namespaces/*/tables/*") if std::mem::take(&mut fake.unread) => (503, json!({})),
             ("GET", "/v1/namespaces/*/tables/*") => match &fake.table {
                 Some(table) => (200, loaded(fake.metadata_location(), table)),
                 None => (404, json!({})),
@@ -2352,6 +2341,10 @@ mod tests {
                 };
                 match fault {
                     Some(Fault::Dropped) => return (503, json!({})),
+                    Some(Fault::Down) => {
+                        fake.unread = true;
+                        return (429, json!({}));
+                    }
                     Some(Fault::Refused) => return (409, json!({"error": {"message": "another commit came first"}})),
                     Some(Fault::Moved) => {
                         fake.table.as_mut().unwrap().location = "gs://bucket/moved".into();
@@ -3229,6 +3222,7 @@ mod tests {
         for (fault, event) in [
             (Fault::Denied, "comments_not_added"),
             (Fault::Refused, "comments_added"),
+            (Fault::Down, "comments_added"),
         ] {
             let fake = Arc::new(Mutex::new(Fake::default()));
             let url = serve(fake.clone());
@@ -3277,7 +3271,7 @@ mod tests {
 
     /// Both are asked for past a conflict and a lost answer, and files are written without one the catalog denies.
     #[test]
-    fn what_rows_list_is_added_past_a_conflict_and_files_are_written_without_what_the_catalog_denies() {
+    fn what_rows_list_is_added_past_a_conflict_or_an_outage_and_files_are_written_without_what_the_catalog_denies() {
         let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
         let filtered_by_a = ListedColumns {
             bloom_filters: vec!["a".into()],
@@ -3289,6 +3283,7 @@ mod tests {
         ] {
             for (fault, event) in [
                 (Fault::Refused, Some(added)),
+                (Fault::Down, Some(added)),
                 (Fault::Lost, None),
                 (Fault::Denied, Some(denied)),
             ] {
@@ -3731,6 +3726,39 @@ mod tests {
         assert!(why.contains("the transform zorder cannot be applied"), "{why}");
     }
 
+    /// A catalog that cannot be reached says nothing about the record. Its key gets a column once the catalog answers.
+    #[test]
+    fn a_key_whose_column_the_catalog_refuses_is_refused_and_one_it_cannot_add_yet_waits() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&url, &[])
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+
+        fake.lock().faults.push(Fault::Denied);
+        let refused = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(
+            matches!(&refused, Refused::Row(why) if why.contains("not allowed")),
+            "{refused:?}"
+        );
+        fake.lock().faults = vec![Fault::Dropped; 10_000];
+        let refused = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(matches!(&refused, Refused::Unfit(_)), "{refused:?}");
+        fake.lock().faults.clear();
+        let table = fake.lock().table.take();
+        let refused = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(matches!(&refused, Refused::Unfit(_)), "{refused:?}");
+
+        fake.lock().table = table;
+        fake.lock().faults.push(Fault::Down);
+        committer.widen(&config, &route, &widened).unwrap();
+        assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 2);
+    }
+
     #[test]
     fn a_key_whose_column_the_table_holds_as_another_type_is_refused() {
         let fake = Arc::new(Mutex::new(Fake::default()));
@@ -3749,8 +3777,11 @@ mod tests {
         let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
         let mut committer = committer(&url, &config, &route, &store);
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
-        let why = String::from(committer.widen(&config, &route, &widened).unwrap_err());
-        assert!(why.contains('k'), "{why}");
+        let refused = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(
+            matches!(&refused, Refused::Row(why) if why.contains('k')),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -3899,8 +3930,32 @@ mod tests {
         };
 
         assert!(started.elapsed() >= stall_after, "{:?}", started.elapsed());
-        assert!(e.message.contains("other writers committed first"), "{e}");
+        assert!(e.message.contains("other writer commits interrupted the write"), "{e}");
         assert!(!e.is_rejection(), "{e}");
+    }
+
+    #[test]
+    fn a_table_whose_new_column_the_catalog_refuses_is_refused_at_once() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = config(&url, &[]);
+        let mut catalog = client(&url);
+        open(&mut catalog, "d", &config, &st(&[("a", DataType::Str)])).unwrap();
+        let wider = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+
+        fake.lock().faults = vec![Fault::Denied; 2];
+        let Err(e) = open(&mut catalog, "d", &config, &wider) else {
+            panic!("the catalog let no column be added");
+        };
+        assert!(e.message.contains("not allowed") && e.is_rejection(), "{e}");
+        assert_eq!(
+            fake.lock().faults,
+            [Fault::Denied],
+            "a refused commit is not made again"
+        );
+
+        fake.lock().faults = vec![Fault::Down];
+        open(&mut catalog, "d", &config, &wider).unwrap();
     }
 
     #[test]
@@ -4598,7 +4653,7 @@ mod tests {
         }
 
         let why = committer.reload().unwrap_err();
-        assert!(why.contains("encrypted"), "{why}");
+        assert!(why.to_string().contains("encrypted"), "{why}");
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
         let why = String::from(committer.widen(&config, &route, &widened).unwrap_err());
         assert!(why.contains("encrypted"), "{why}");

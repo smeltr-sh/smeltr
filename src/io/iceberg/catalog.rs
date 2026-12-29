@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use super::metadata::{PartitionSpec, Schema, Snapshot, SnapshotRef, TableMetadata};
 use crate::io::IoError;
 use crate::io::client_credentials::{ClientCredentials, HoldsToken};
+use crate::io::files::CommitError;
 use crate::io::http::percent_encode;
 use crate::sync::Mutex;
 
@@ -217,18 +218,6 @@ impl Serialize for Update {
         }
         .serialize(serializer)
     }
-}
-
-/// Why a commit did not land, as far as the caller can know.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum CommitFailure {
-    /// A requirement did not hold (409): another writer committed first. Load the table and commit again.
-    Conflict,
-    /// The commit may have landed (500, 502, 503, 504, or no answer after the request was sent): the spec's
-    /// CommitStateUnknown. Load the table to learn whether it did before committing again.
-    Unknown(String),
-    /// The commit did not land and was refused, or never reached the catalog.
-    Failed(String),
 }
 
 /// A blocking client of one REST catalog.
@@ -479,10 +468,8 @@ impl Catalog {
         table: &str,
         requirements: &[Requirement],
         updates: &[Update],
-    ) -> Result<Committed, CommitFailure> {
-        let url = self
-            .table_url(namespace, table)
-            .map_err(|e| CommitFailure::Failed(e.to_string()))?;
+    ) -> Result<Committed, CommitError> {
+        let url = self.table_url(namespace, table)?;
         let body = json!({
             "identifier": {"namespace": namespace, "name": table},
             "requirements": requirements,
@@ -490,18 +477,17 @@ impl Catalog {
         });
         let reply = match self.call(Method::Post, &url, Some(&body), false) {
             Ok(reply) => reply,
-            Err(Unanswered::NotSent(e)) => return Err(CommitFailure::Failed(e.to_string())),
-            Err(Unanswered::Lost(e)) => return Err(CommitFailure::Unknown(e.to_string())),
+            Err(Unanswered::NotSent(e)) => return Err(e.into()),
+            Err(Unanswered::Lost(e)) => return Err(CommitError::Unknown(e.to_string())),
         };
         let what = format!("committing to the table {table:?}");
         match reply.status {
-            200 => parse("the committed table", &reply).map_err(|e| {
-                // It landed; only its answer is unreadable.
-                CommitFailure::Unknown(e.to_string())
-            }),
-            409 => Err(CommitFailure::Conflict),
-            500 | 502 | 503 | 504 => Err(CommitFailure::Unknown(refused(&what, &reply).to_string())),
-            _ => Err(CommitFailure::Failed(refused(&what, &reply).to_string())),
+            // It landed; only its answer is unreadable.
+            200 => parse("the committed table", &reply).map_err(|e| CommitError::Unknown(e.to_string())),
+            409 => Err(CommitError::Conflict),
+            // The spec calls these CommitStateUnknown.
+            500 | 502 | 503 | 504 => Err(CommitError::Unknown(refused(&what, &reply).to_string())),
+            _ => Err(refused(&what, &reply).into()),
         }
     }
 
@@ -1176,7 +1162,7 @@ mod tests {
         }
     }
 
-    fn commit(answer: (u16, String)) -> (Result<Committed, CommitFailure>, Arc<Mutex<Vec<Request>>>) {
+    fn commit(answer: (u16, String)) -> (Result<Committed, CommitError>, Arc<Mutex<Vec<Request>>>) {
         let (url, seen) = serve(vec![config("p"), answer]);
         let result = catalog_of(&url).commit(
             &ns(),
@@ -1256,11 +1242,11 @@ mod tests {
         let error = |kind: &str| json!({"error": {"message": "m", "type": kind, "code": 0}}).to_string();
         assert_eq!(
             commit((409, error("CommitFailedException"))).0,
-            Err(CommitFailure::Conflict)
+            Err(CommitError::Conflict)
         );
         for status in [500, 502, 503, 504] {
             match commit((status, error("CommitStateUnknownException"))).0 {
-                Err(CommitFailure::Unknown(why)) => {
+                Err(CommitError::Unknown(why)) => {
                     assert!(why.contains("CommitStateUnknownException: m"), "{why}")
                 }
                 other => panic!("{status}: {other:?}"),
@@ -1268,7 +1254,11 @@ mod tests {
         }
         assert!(matches!(
             commit((400, error("BadRequestException"))).0,
-            Err(CommitFailure::Failed(_))
+            Err(CommitError::Unfit(_))
+        ));
+        assert!(matches!(
+            commit((429, error("TooManyRequestsException"))).0,
+            Err(CommitError::Transient(_))
         ));
     }
 
@@ -1300,7 +1290,7 @@ mod tests {
         catalog.stall_after = Duration::from_millis(300);
         assert!(matches!(
             catalog.commit(&ns(), "logs", &[], &[]),
-            Err(CommitFailure::Unknown(_))
+            Err(CommitError::Unknown(_))
         ));
     }
 }

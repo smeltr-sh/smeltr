@@ -21,7 +21,6 @@ use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
@@ -258,27 +257,16 @@ impl Sequences {
 
     /// Reserves a block for each column low on values, in a commit of its own on the table as the log has it now.
     fn reserve(&self) -> Result<(), String> {
-        let mut retry = Retry::new(Instant::now(), self.log.stall_after());
-        loop {
+        let reserved = Retry::run(self.log.stall_after(), || {
             // Rare enough to read the log whole, from its last checkpoint.
-            let error = match Snapshot::load(&self.log, "") {
-                Err(why) => CommitError::Transient(why),
-                Ok(None) => CommitError::Transient("the table's log has no commit".to_string()),
-                Ok(Some(snapshot)) => {
-                    let Some(raised) = self.raised(&snapshot.metadata)? else {
-                        return Ok(());
-                    };
-                    match self.commit(&snapshot, raised) {
-                        Ok(()) => return Ok(()),
-                        Err(e) => e,
-                    }
-                }
-            };
-            match retry.next(&error, Instant::now()) {
-                Some(wait) => std::thread::sleep(wait),
-                None => return Err(format!("no identity values could be reserved: {error}")),
+            let snapshot = (Snapshot::load(&self.log, "").map_err(CommitError::Transient)?)
+                .ok_or_else(|| CommitError::Transient("the table's log has no commit".to_string()))?;
+            match self.raised(&snapshot.metadata).map_err(CommitError::Unfit)? {
+                Some(raised) => self.commit(&snapshot, raised),
+                None => Ok(()),
             }
-        }
+        });
+        Ok(reserved.map_err(|e| e.prefixed("no identity values could be reserved"))?)
     }
 
     fn commit(&self, snapshot: &Snapshot, raised: Raised) -> Result<(), CommitError> {
