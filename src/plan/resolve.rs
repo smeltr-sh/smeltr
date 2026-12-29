@@ -1086,12 +1086,31 @@ pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileE
     coerce_ir(ir, ty, span)
 }
 
-/// `ir` as a name of type `to` takes it, or none where only `as` or `:=` would do. A variant's datetimes are read as
-/// `time` says.
+/// `ir` as a name of type `to` takes it, or none where only `as` or `:=` would do: a variant converts, and any other
+/// type must fit. Each side of a choice is taken on its own, as an `if` and its `else` would assign it. A variant's
+/// datetimes are read as `time` says.
 pub(crate) fn assign_ir(ir: Ir, to: &DataType, unnamed: Unnamed, time: Option<&TimeSource>, span: Span) -> Option<Ir> {
-    fits_with(&ir.ty, to, unnamed)
-        .then(|| coerce_read(ir, to, time, span).ok())
-        .flatten()
+    let mut sides = vec![&ir];
+    while let Some(side) = sides.pop() {
+        match &side.kind {
+            IrKind::Ternary { then, else_, .. } => sides.extend([&**then, &**else_]),
+            IrKind::Binary {
+                op: BinOp::Coalesce,
+                lhs,
+                rhs,
+            } => sides.extend([&**lhs, &**rhs]),
+            IrKind::CoalesceN(values) => sides.extend(values),
+            // Two sides that do not meet are each held as a variant, and the type of each is still known.
+            IrKind::Coerce {
+                to: DataType::Variant,
+                value,
+                ..
+            } => sides.push(value),
+            _ if side.ty == DataType::Variant || fits_with(&side.ty, to, unnamed) => {}
+            _ => return None,
+        }
+    }
+    coerce_read(ir, to, time, span).ok()
 }
 
 /// `ir` where it already has `to`, the type declared at `site`: `null` takes the type at any depth, an `i64` widens to
@@ -1159,8 +1178,8 @@ pub(crate) fn fits_with(from: &DataType, to: &DataType, unnamed: Unnamed) -> boo
     match (from, to) {
         _ if from == to => true,
         (Null, _) => true,
-        // A variant holds any value as it is, and converts to any type on each row, which raises where it does not fit.
-        (_, Variant) | (Variant, _) => true,
+        // A variant holds any value as it is.
+        (_, Variant) => true,
         (I64, F64) => true,
         (Array(f), Array(t)) => fits_with(f, t, unnamed),
         (Struct(have, open), Struct(want, wanted)) => {

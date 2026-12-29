@@ -1449,6 +1449,15 @@ cases! {
         [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"f": true, "v": "a"}"#, None), (r#"{"f": false, "v": 1}"#, None)]);
     a_blend_into_a_typed_name_is_a_compile_error: r#"f: bool; Object.assign($, json(_raw)) v: str = ""; v = f ? "a" : 1;"#,
         [r#"{"f": true}"#], Error(&["`v`"]);
+    a_choice_checks_each_side_where_a_name_is_declared: r#"f: bool; Object.assign($, json(_raw)) v: str = f ? "a" : 1;"#,
+        [r#"{"f": true}"#], Error(&["`v`"]);
+    a_choice_of_two_types_makes_a_new_name_a_variant: r#"f: bool; Object.assign($, json(_raw)) v = f ? "a" : 1;"#,
+        [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"f": true, "v": "a"}"#, None), (r#"{"f": false, "v": 1}"#, None)]);
+    a_default_of_another_type_is_a_compile_error: r#"Object.assign($, json(_raw)) n: i64 = 0; n = $.v ?? "none";"#,
+        [r#"{"v": 1}"#], Error(&["`n`"]);
+    a_default_of_the_names_type_converts_the_variant_beside_it: "Object.assign($, json(_raw)) n: i64 = 0; n = $.v ?? 7;",
+        [r#"{"v": "5"}"#, "{}", r#"{"v": "a"}"#],
+        Rows(&[(r#"{"v": "5", "n": 5}"#, None), (r#"{"n": 7}"#, None), (r#"{"v": "a"}"#, Some("could not convert to i64 in n"))]);
     a_name_may_be_declared_variant: r#"f: bool; Object.assign($, json(_raw)) v: variant = null; v = f ? "a" : 1;"#,
         [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"f": true, "v": "a"}"#, None), (r#"{"f": false, "v": 1}"#, None)]);
     v4_mixed_numbers_are_a_variant: r#"v: variant; Object.assign($, json(_raw)) n: i64 = v;"#,
