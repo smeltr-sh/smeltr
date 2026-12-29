@@ -307,7 +307,7 @@ fn a_sender_past_the_start_waits_for_room_in_the_queues_account() {
         pool.submit(b, vec![()]);
     }
     assert_eq!(pool.spawned(), 3, "the two it started with, and the one given");
-    assert_eq!(pool.senders_held(), 6, "the one given holds its 6");
+    assert!(bank.open(0).try_take(1).unwrap().is_none(), "the one given holds its 6");
     pool.submit(3, vec![()]);
     assert_eq!(
         pool.spawned(),
@@ -342,17 +342,14 @@ fn an_idle_sender_past_the_start_ends_and_gives_its_memory_back() {
         for b in 0..3u64 {
             pool.submit(3 * burst + b, vec![()]);
         }
-        assert_eq!(
-            (pool.spawned(), pool.senders_held()),
-            (3, 6),
-            "one more than it started with"
-        );
+        assert_eq!(pool.spawned(), 3, "one more than it started with");
         assert!(other.try_take(6).unwrap().is_none(), "its memory is not free");
         gate.store(true, Ordering::SeqCst);
         answered(&pool, 3).unwrap();
-        wait_until("the idle sender to end", WITHIN, || pool.senders_held() == 0);
+        wait_until("the idle sender's memory to be free", WITHIN, || {
+            other.try_take(6).unwrap().is_some()
+        });
         assert_eq!(pool.spawned(), 2, "the two it started with");
-        assert!(other.try_take(6).unwrap().is_some(), "its memory is free");
     }
 }
 
@@ -368,7 +365,7 @@ fn steady_traffic_keeps_no_sender_it_does_not_need() {
     for b in 0..4u64 {
         pool.submit(b, vec![()]);
     }
-    assert_eq!(pool.senders_held(), 3, "three more than it started with");
+    assert_eq!(pool.spawned(), 4, "three more than it started with");
     gate.store(true, Ordering::SeqCst);
     answered(&pool, 4).unwrap();
     let mut b = 4;
@@ -377,7 +374,7 @@ fn steady_traffic_keeps_no_sender_it_does_not_need() {
         b += 1;
         std::thread::sleep(BETWEEN);
         pool.poll().unwrap();
-        pool.senders_held() == 0
+        pool.spawned() == 1
     });
 }
 

@@ -1,7 +1,6 @@
 //! The runtime over fakes: `FakeSource` in, through routing and a compiled
 //! pipeline, out through a fake destination, driven by `TickDriver::tick`.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,8 +11,7 @@ use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::format::encoding::Encoding;
 use smeltr::io::settings::SourceMetas;
 use smeltr::io::{
-    BatchCompletion, BatchId, Destination, IoError, ListedColumns, OwnedRecord, PartitionLag, Rejection, Source,
-    SourceRecord, TopicPartition, Unsent,
+    BatchId, Destination, IoError, ListedColumns, PartitionLag, Rejection, Source, SourceRecord, TopicPartition,
 };
 use smeltr::memory_bank::MemoryBank;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
@@ -2700,6 +2698,44 @@ fn an_unprocessable_destination_that_fails_holds_the_commit_until_it_takes_the_b
     assert_eq!(counter_total(&w, "smeltr_rows_dropped_total"), 0, "nothing lost");
 }
 
+/// A batch that waits for room at one of the destinations it is delivered to goes once to each.
+#[test]
+fn a_poison_batch_that_waits_for_room_goes_once_to_each_destination() {
+    let src = FakeSource::new([record(r#"{"a":1}"#, 0, 0)]);
+    let mut w = worker(
+        plain_route(),
+        vec![pipeline(0, vec![code(0, "Object.assign($, json(_raw));")])],
+        &src,
+    );
+    let (first, full) = (FakeDestination::new(), FakeDestination::new());
+    w.add_destination(target(DestId::new(0), FakeDestination::new()));
+    poison(&mut w);
+    w.add_destination(target(DestId::new(1), first.clone()));
+    let account = MemoryBank::new(1 << 20).open(0);
+    let others = account.try_take(1 << 20).unwrap().expect("room for other records");
+    let stage = Egress::start(
+        DestId::new(2),
+        "d",
+        Box::new(full.clone()),
+        Duration::from_secs(5),
+        2 * (1 << 20),
+        account,
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    w.add_destination(Target::of(DestId::new(2), stage));
+    set_unprocessable(&mut w, deliver(&[DestId::new(1), DestId::new(2)]));
+
+    turn(&mut w).unwrap();
+    assert_eq!(
+        (first.sent().len(), full.sent().len()),
+        (1, 0),
+        "it waits at the second"
+    );
+    drop(others);
+    settle_until(&mut w, "the second to have it", || full.sent().len() == 1);
+    assert_eq!(first.sent().len(), 1);
+}
+
 /// An unprocessable destination answers for what it refuses with its own reject policy, as any destination does. The
 /// DLQ takes the row, and the commit waits for it.
 #[test]
@@ -4080,31 +4116,17 @@ fn a_dlq_without_room_holds_the_refusing_destinations_acknowledgment() {
     assert_eq!(src.committed().last(), Some(&[(tp(0), 11i64)].into_iter().collect()));
 }
 
-/// A destination whose extra senders use so many bytes of its account.
-struct WithSenders(AsyncDestination, Arc<AtomicUsize>);
-
-impl Destination for WithSenders {
-    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
-        self.0.send(batch, rows)
-    }
-
-    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
-        self.0.poll_completions()
-    }
-
-    fn senders_held(&self) -> usize {
-        self.1.load(Ordering::Relaxed)
-    }
-}
-
 /// A refused row that does not fit beside its DLQ's extra senders has a claim until the DLQ takes it.
 #[test]
 fn a_large_refused_row_claims_its_room_at_a_dlq() {
     let row = salvaged_unit_bytes("a");
     let bank = MemoryBank::new(2 * row);
     let (account, neighbor) = (bank.open(0), bank.open(0));
-    let senders = account.try_take(2 * row - 1).unwrap().expect("room for the senders");
-    let held = Arc::new(AtomicUsize::new(2 * row - 1));
+    let senders = account
+        .for_senders()
+        .try_take(2 * row - 1)
+        .unwrap()
+        .expect("room for the senders");
     let borrows = || neighbor.try_take(1).unwrap().is_some();
 
     let src = FakeSource::new([record("a", 10, 0)]);
@@ -4114,7 +4136,7 @@ fn a_large_refused_row_claims_its_room_at_a_dlq() {
     let stage = Egress::start(
         DestId::new(1),
         "d",
-        Box::new(WithSenders(dlq.clone(), held.clone())),
+        Box::new(dlq.clone()),
         Duration::from_secs(5),
         2 * row,
         account,
@@ -4132,7 +4154,6 @@ fn a_large_refused_row_claims_its_room_at_a_dlq() {
     assert!(dlq.units().is_empty(), "the senders still use the memory");
 
     drop(senders);
-    held.store(0, Ordering::Relaxed);
     settle_until(&mut w, "the refused row to reach the DLQ", || !dlq.units().is_empty());
     assert!(borrows(), "the claim ended");
 }
@@ -4330,20 +4351,20 @@ fn a_batch_handed_over_in_parts_waits_for_room_for_its_next_part() {
     );
 }
 
-/// The room that a part waited for is that part's, even once the whole batch could fit beside the extra senders. The
-/// whole batch would wait for more room than the part got.
+/// A part waits for its own room, even once the whole batch would fit in the queue's share. If the whole batch asked for
+/// room instead, it would give up the part's room and wait again.
 #[test]
 fn a_part_of_a_batch_uses_the_room_it_waited_for() {
     let row = unit_bytes(&["a"]);
-    let account = MemoryBank::new(2 * row).open(0);
-    let senders = account.try_take(row).unwrap().expect("room for the senders");
+    let bank = MemoryBank::new(2 * row);
+    let (account, neighbor) = (bank.open(0), bank.open(0));
     let _others = account.try_take(row).unwrap().expect("room for other records");
-    let held = Arc::new(AtomicUsize::new(row));
+    let borrowed = neighbor.try_take(row).unwrap().expect("room for the neighbor");
     let dest = AsyncDestination::new();
     let stage = Egress::start(
         DestId::new(0),
         "d",
-        Box::new(WithSenders(dest.clone(), held.clone())),
+        Box::new(dest.clone()),
         Duration::from_secs(5),
         2 * row,
         account,
@@ -4355,8 +4376,7 @@ fn a_part_of_a_batch_uses_the_room_it_waited_for() {
     turn(&mut w).unwrap();
     assert_eq!(dest.sent(), 0, "the first part waits");
 
-    held.store(0, Ordering::Relaxed);
-    drop(senders);
+    drop(borrowed);
     settle_until(&mut w, "the first part to be sent", || dest.sent() == 1);
 }
 

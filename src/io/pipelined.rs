@@ -13,7 +13,7 @@
 //! asked for, so egress sends them again after it and the model counts them lost within the round trip that drew it.
 //! Not for Kafka: librdkafka pipelines on its own threads.
 
-use crate::memory_bank::{MemoryAccount, MemoryGrant};
+use crate::memory_bank::MemoryAccount;
 use crate::sync::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -93,7 +93,7 @@ impl<J> Jobs<J> {
         let mut released = false;
         loop {
             let idle = since.elapsed();
-            let claimed = charge.is_some_and(|c| c.held.lock().claimed());
+            let claimed = charge.is_some_and(|c| c.account.claimed());
             let mut state = self.0.lock();
             if !state.waiting.is_empty() || state.closed || claimed || (extra && idle >= EXTRA_IDLE) {
                 state.idle.retain(|(sender, _)| sender.id() != me.id());
@@ -125,20 +125,12 @@ pub struct Pool<S: Sender> {
     charge: Option<Charge>,
 }
 
-/// Where a sender spawned past those spawned at the start takes its memory: `bytes` of an account, kept until the
-/// sender ends.
+/// Where a sender spawned past those spawned at the start takes its memory: `bytes` of `account`, kept until the sender
+/// ends.
 #[derive(Clone)]
 struct Charge {
+    account: Arc<MemoryAccount>,
     bytes: usize,
-    /// The memory all of them use.
-    held: Arc<Mutex<MemoryGrant>>,
-}
-
-impl Charge {
-    /// Takes what one more sender holds, if the account has room for it now.
-    fn take(&self) -> bool {
-        matches!(self.held.lock().try_take_more(self.bytes), Ok(true))
-    }
 }
 
 /// What submitting and polling change.
@@ -211,16 +203,8 @@ impl<S: Sender> Pool<S> {
     /// The pool, each sender it spawns past those spawned at the start taking `bytes` of `account` first. Such a sender
     /// ends once it is idle for `EXTRA_IDLE` or a claim waits in the account's bank, and gives them back.
     pub fn charging(mut self, account: Arc<MemoryAccount>, bytes: usize) -> Pool<S> {
-        self.charge = Some(Charge {
-            bytes,
-            held: Arc::new(Mutex::new(account.grant())),
-        });
+        self.charge = Some(Charge { account, bytes });
         self
-    }
-
-    /// What the senders spawned past those spawned at the start hold of the account they are charged to.
-    pub fn senders_held(&self) -> usize {
-        self.charge.as_ref().map_or(0, |c| c.held.lock().bytes())
     }
 
     /// Senders with a thread now.
@@ -272,7 +256,11 @@ impl<S: Sender> PoolState<S> {
     /// Makes one more sender and gives it its thread, taking from `jobs`, if the pool may have one more and `charge`,
     /// if there is one, is taken.
     fn spawn_one(&mut self, jobs: &Arc<Jobs<S::Job>>, charge: Option<&Charge>) {
-        if jobs.0.lock().senders >= self.most || charge.is_some_and(|c| !c.take()) {
+        if jobs.0.lock().senders >= self.most {
+            return;
+        }
+        let grant = charge.map(|c| c.account.try_take(c.bytes));
+        if matches!(grant, Some(Ok(None) | Err(_))) {
             return;
         }
         jobs.0.lock().senders += 1;
@@ -287,10 +275,9 @@ impl<S: Sender> PoolState<S> {
                         break;
                     }
                 }
+                // What it has is freed before its grant.
                 drop(s);
-                if let Some(charge) = charge {
-                    drop(charge.held.lock().split(charge.bytes));
-                }
+                drop(grant);
             })
             .expect("spawn destination sender"),
         );

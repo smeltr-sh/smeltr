@@ -408,8 +408,7 @@ impl Transform {
                     Ok(Some(grant)) => grant,
                     // Room is taken before `send`, so rows with no room wait for it without the pipelines running
                     // again. Every pool thread is woken when room frees, so a batch that ran its pipelines again on
-                    // each wake would run them once per thread. The rows are kept even for an unprocessable batch,
-                    // whose answer is made again, since room is measured from them.
+                    // each wake would run them once per thread.
                     Ok(None) => {
                         let part = these.len();
                         these.append(&mut rest);
@@ -432,7 +431,7 @@ impl Transform {
                         return Ok(HandOff::Parked);
                     }
                     Err(_) if crate::io::drop_sources(&mut these) => continue,
-                    // More than the destination's account could ever take at once, so the rows are handed over in
+                    // More than the destination's account can take now, so the rows are handed over in
                     // halves, each waiting for room like any delivery unit. A half still counts the whole chunk its
                     // rows share, so rows too large because of that chunk first get a chunk of their own. Only a row
                     // too large by itself gets the `Unprocessable` answer.
@@ -1434,14 +1433,16 @@ impl Transform {
                 let mut to = targets.clone();
                 to.sort_unstable();
                 to.dedup();
-                let mut out = Output::default();
-                self.place_arrived(&mut out, &targets, &turn.records, &lane);
                 turn.unprocessable = true;
-                let processed = Processed {
-                    dests: to.clone(),
-                    rows: out.rows,
-                    outcomes: out.outcomes,
-                };
+                let processed = turn.processed.take().unwrap_or_else(|| {
+                    let mut out = Output::default();
+                    self.place_arrived(&mut out, &targets, &turn.records, &lane);
+                    Processed {
+                        dests: to.clone(),
+                        rows: out.rows,
+                        outcomes: out.outcomes,
+                    }
+                });
                 let outcomes = match self.hand_off(turn, processed) {
                     Err(e) => {
                         lane.reports.send(Report::Block(BlockCause::Waiting, undeliverable(&e)));

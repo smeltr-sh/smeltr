@@ -268,11 +268,6 @@ impl Queue {
         }
     }
 
-    /// The part of the queue's account that the destination's senders use.
-    fn senders_held(&self) -> usize {
-        self.opened.get().map_or(0, |o| o.destination.senders_held())
-    }
-
     /// What `rows` hold of the queue's account: their bytes, and what sending them holds beside them.
     fn charged(&self, rows: &[OwnedRecord]) -> usize {
         crate::io::held_bytes(rows) + (self.opened.get().and_then(|o| o.sending.as_ref())).map_or(0, |cost| cost(rows))
@@ -287,26 +282,31 @@ impl Queue {
     /// is none: the destination has not opened, the pacing budget is full, or the account has no room. An empty queue
     /// passes the budget: a delivery unit larger than it goes in alone, and the budget stops a second joining it. A
     /// closed queue needs no room: it gives an empty grant, so the hand-over reaches the refusal that says so.
-    /// `TooLarge` means the delivery unit can never fit in its account, or that it has several rows and does not fit
-    /// beside the extra senders.
+    /// `TooLarge` means one row that can never fit in its account, or several rows to hand over in parts: together they
+    /// fit neither beside the extra senders nor in what a claim can take now.
     ///
-    /// One row that does not fit beside the extra senders waits with a `claim`, which the caller keeps for as long as
-    /// the row asks for room. No other queue on the bank borrows until the claim is served or dropped.
+    /// Rows refused room because extra senders or another queue have it wait with a `claim`, which the caller keeps for
+    /// as long as they ask for room. Until the claim is served or dropped, extra senders end and no other queue on the
+    /// bank borrows.
     ///
     /// While the destination is down, the queue's reserve is its budget.
     fn try_take(&self, rows: &[OwnedRecord], claim: &mut Option<Claim>) -> Result<Option<MemoryGrant>, TooLarge> {
         let account = &self.account;
-        // Dropped unless the row still waits.
+        // Dropped unless the rows still wait.
         let waiting = claim.take();
         if self.opened.get().is_none() {
             return Ok((self.phase() == Phase::Closed).then(|| account.grant()));
         }
         let charged = self.charged(rows);
-        // Several rows are split to fit beside the senders. One row cannot be split, so it claims its room, and the
-        // extra senders end for it.
         let largest = account.largest();
-        let beside = self.share();
-        let most = if rows.len() > 1 { beside } else { largest };
+        let borrowable = largest - account.reserve();
+        let beside = account.most_beside_senders();
+        // Several rows are split until they fit beside the extra senders or a claim can make room for them.
+        let most = if rows.len() > 1 {
+            beside.max(borrowable.min(account.most()))
+        } else {
+            largest
+        };
         if charged > most {
             return Err(TooLarge { bytes: charged, most });
         }
@@ -317,11 +317,9 @@ impl Queue {
         if *phase == Phase::Closed {
             return Ok(Some(account.grant()));
         }
-        let held = self.units_held();
-        let budget = match self.is_down() {
-            true => self.budget().min(account.reserve()),
-            false => self.budget(),
-        };
+        let held = account.held();
+        let down = self.is_down();
+        let budget = self.budget().min(if down { account.reserve() } else { beside });
         let over = held > 0 && held + charged > budget;
         let taken = match over {
             true => Ok(None),
@@ -332,10 +330,10 @@ impl Queue {
         }
         self.denied.store(true, Ordering::Relaxed);
         // While the destination is down, no sender ends soon, and a claim would only keep others from borrowing. A
-        // claim for a row that needs the reserve too would do the same: the queue's other rows keep using the reserve,
-        // so the claim may never be served.
-        let borrowable = largest - account.reserve();
-        if self.is_down() || charged > borrowable || (waiting.is_none() && charged <= beside) {
+        // claim that needs the reserve too would do the same: the queue's other rows keep using the reserve, so the
+        // claim may never be served. Rows that wait only for the queue's own delivery units need no claim.
+        let own = over && charged <= beside;
+        if down || charged > borrowable || (waiting.is_none() && own) {
             return Ok(None);
         }
         let mut waiting = waiting.unwrap_or_else(|| account.claim());
@@ -344,17 +342,6 @@ impl Queue {
         }
         *claim = Some(waiting);
         Ok(None)
-    }
-
-    /// What the delivery units hold of the queue's account: all its grants hold, less what the senders hold of it.
-    fn units_held(&self) -> usize {
-        self.account.held().saturating_sub(self.senders_held())
-    }
-
-    /// The most a paced budget may be: what its account may hold now, less what its senders hold. A hint: only a take
-    /// decides.
-    fn share(&self) -> usize {
-        self.account.most().saturating_sub(self.senders_held())
     }
 
     /// Bytes this queue may hold now.
@@ -612,7 +599,6 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
     // The rows refused and kept, written on change.
     let mut kept_reported: Option<u64> = None;
     let mut open_reported: Option<usize> = None;
-    let mut senders_held = 0;
     // Held while any are kept, so a capture at this destination waits to be shown them.
     let mut holding: Option<crate::worker::capture::session::Holding> = None;
     let mut phase = Phase::Running;
@@ -786,10 +772,9 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
             &mut cut_off,
             &mut backoff,
         );
-        // A sender that ended gave back its memory. This wakes a lane waiting for that memory at once, without it waiting
-        // for the next regular look at every lane.
-        let senders_held_before = std::mem::replace(&mut senders_held, queue.senders_held());
-        if senders_held < senders_held_before {
+        // A sender that ends gives back its memory, and wakes no lane. This has a lane with a claim look again at once,
+        // without it waiting for the next regular look at every lane.
+        if queue.account.claimed() {
             queue.wake_for_room();
         }
         note_concurrency(metrics, id, destination.concurrency(), &mut reported);
@@ -1254,7 +1239,7 @@ fn note_queue(metrics: &MetricsHandle, id: DestId, queue: &Queue, last: &mut Opt
         return;
     }
     *at = Instant::now();
-    let held = queue.units_held();
+    let held = queue.account.held();
     if *last == Some(held) {
         return;
     }
@@ -1329,8 +1314,8 @@ pub struct EgressHandle {
 
 impl EgressHandle {
     /// Room for a delivery unit of `rows`, with what sending them holds, taken now, or `None` while there is none: the
-    /// rows wait for room, which is asked for again once it is given back. `TooLarge` is a delivery unit that could
-    /// never fit: the caller hands it over in parts that do. `claim` is as in [`Queue::try_take`].
+    /// rows wait for room, which is asked for again once it is given back. `TooLarge` is one
+    /// row that could never fit, or several that the caller hands over in parts. `claim` is as in [`Queue::try_take`].
     pub fn try_take(&self, rows: &[OwnedRecord], claim: &mut Option<Claim>) -> Result<Option<MemoryGrant>, TooLarge> {
         self.queue.try_take(rows, claim)
     }
@@ -1543,10 +1528,10 @@ mod tests {
         let greedy = queue(100, &bank, 0);
         let other = queue(100, &bank, 0);
         queued(&greedy, 16);
-        assert_eq!(greedy.share(), 20 * ROW, "the only one borrowing");
-        assert_eq!(other.share(), 10 * ROW);
+        assert_eq!(greedy.account.most(), 20 * ROW, "the only one borrowing");
+        assert_eq!(other.account.most(), 10 * ROW);
         queued(&other, 1);
-        assert_eq!(greedy.share(), 10 * ROW);
+        assert_eq!(greedy.account.most(), 10 * ROW);
         assert!(!room(&other, 6), "the bank has 3 left");
         assert!(!room(&greedy, 1), "above its share, it takes nothing");
         acknowledge(&greedy);
@@ -1610,27 +1595,10 @@ mod tests {
         );
     }
 
-    /// A destination whose senders hold the given bytes of its queue's account.
-    struct Senders(Arc<AtomicUsize>);
-
-    impl Senders {
-        fn holding(bytes: usize) -> Senders {
-            Senders(Arc::new(AtomicUsize::new(bytes)))
-        }
-    }
-
-    impl Destination for Senders {
-        fn send(&self, _: BatchId, _: &[OwnedRecord]) -> Result<Vec<crate::io::Rejection>, crate::io::Unsent> {
-            Ok(Vec::new())
-        }
-
-        fn poll_completions(&self) -> Result<Vec<crate::io::BatchCompletion>, crate::io::IoError> {
-            Ok(Vec::new())
-        }
-
-        fn senders_held(&self) -> usize {
-            self.0.load(Ordering::Relaxed)
-        }
+    /// What extra senders of `queue`'s destination use: `count` of `rows`.
+    fn extra_senders(queue: &Queue, count: usize) -> MemoryGrant {
+        let held = queue.account.for_senders().try_take(count * ROW).unwrap();
+        held.expect("room for the senders")
     }
 
     /// A destination that writes files, which refuses a row only as it is handed over.
@@ -1735,11 +1703,11 @@ mod tests {
     fn what_the_senders_hold_narrows_the_share() {
         let bank = bank(4 + 16);
         let account = bank.open(4 * ROW);
-        let senders = account.try_take(12 * ROW).unwrap().expect("room for two senders");
+        let queue = opened(100, account, fake());
+        let senders = extra_senders(&queue, 12);
         assert_eq!(bank.borrowed(), (12 - 4) * ROW, "the reserve first");
-        let queue = opened(100, account, Box::new(Senders::holding(12 * ROW)));
         assert_eq!(
-            queue.share(),
+            queue.account.most_beside_senders(),
             (20 - 12) * ROW,
             "what the senders hold is not the queue's to hold"
         );
@@ -1789,13 +1757,13 @@ mod tests {
         queue.set_budget(8 * ROW);
         queued(&queue, 2);
         assert_eq!(
-            queue.units_held(),
+            queue.account.held(),
             8 * ROW,
             "the budget counts its 2 rows and the 6 their sending holds"
         );
         assert!(!room(&queue, 1), "2 rows and their sending fill the budget of 8");
         acknowledge(&queue);
-        assert_eq!(queue.units_held(), 0);
+        assert_eq!(queue.account.held(), 0);
     }
 
     #[test]
@@ -1821,39 +1789,25 @@ mod tests {
         );
     }
 
-    /// Traffic can keep the extra senders busy, so several rows that do not fit beside them count as too large, and go
-    /// in parts. A single row cannot be split, so it waits until the extra senders end.
+    /// Several rows wait for the extra senders to end, as one row does. They are split only when they are more than a
+    /// claim can make room for.
     #[test]
-    fn only_a_single_row_waits_for_the_senders_to_end() {
+    fn rows_wait_for_the_senders_to_end_and_are_split_only_past_what_may_be_borrowed() {
         let bank = bank(4 + 16);
         let account = bank.open(4 * ROW);
-        let sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
-        let held = Arc::new(AtomicUsize::new(6 * ROW));
-        let queue = opened(100, account, Box::new(Senders(held.clone())));
+        let queue = opened(100, account, fake());
+        let senders = extra_senders(&queue, 20);
         assert_eq!(
-            queue.try_take(&rows(15), &mut None).map(|g| g.is_some()),
+            queue.try_take(&rows(17), &mut None).map(|g| g.is_some()),
             Err(TooLarge {
-                bytes: 15 * ROW,
-                most: 14 * ROW
-            }),
-            "the sender has 6 of the 20"
+                bytes: 17 * ROW,
+                most: 16 * ROW
+            })
         );
-        assert!(room(&queue, 14), "what fits beside the sender goes at once");
-        let more = queue
-            .account
-            .try_take(14 * ROW)
-            .unwrap()
-            .expect("room for more senders");
-        held.store(20 * ROW, Ordering::Relaxed);
-        assert!(
-            queue.try_take(&rows(2), &mut None).is_err(),
-            "two rows can go one at a time"
-        );
-        assert!(matches!(queue.try_take(&rows(1), &mut None), Ok(None)), "one row waits");
-        drop((sender, more));
-        held.store(0, Ordering::Relaxed);
-        assert!(room(&queue, 1), "the senders ended");
-        assert!(room(&queue, 15), "and left all their room");
+        assert!(matches!(queue.try_take(&rows(16), &mut None), Ok(None)));
+        assert!(matches!(queue.try_take(&rows(1), &mut None), Ok(None)));
+        drop(senders);
+        assert!(room(&queue, 16), "the senders ended");
     }
 
     /// While a row's claim waits, no other queue borrows. The claim ends once the row has its room.
@@ -1862,14 +1816,13 @@ mod tests {
         let mut claim = None;
         let bank = bank(20);
         let (account, neighbor) = (bank.open(0), queue(100, &bank, 0));
-        let sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
-        let held = Arc::new(AtomicUsize::new(6 * ROW));
-        let queue = opened(100, account, Box::new(Senders(held.clone())));
+        let queue = opened(100, account, fake());
+        let sender = extra_senders(&queue, 6);
         assert!(
             matches!(queue.try_take(&large_row(15), &mut claim), Ok(None)),
             "14 are free"
         );
-        assert!(sender.claimed(), "so the sender ends");
+        assert!(queue.account.claimed(), "so the sender ends");
         assert!(!room(&neighbor, 1), "nobody else borrows");
         assert!(!room(&queue, 1), "nor does the queue's other traffic");
         assert!(
@@ -1877,7 +1830,6 @@ mod tests {
             "it waits on"
         );
         drop(sender);
-        held.store(0, Ordering::Relaxed);
         assert!(
             matches!(queue.try_take(&large_row(15), &mut claim), Ok(Some(_))),
             "the sender ended"
@@ -1934,35 +1886,48 @@ mod tests {
     fn a_batch_parked_in_front_of_a_large_row_goes_first_and_the_row_after_it() {
         let bank = bank(20);
         let (account, neighbor) = (bank.open(0), queue(100, &bank, 0));
-        let sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
-        let held = Arc::new(AtomicUsize::new(6 * ROW));
-        let queue = opened(100, account, Box::new(Senders(held.clone())));
+        let queue = opened(100, account, fake());
+        let sender = extra_senders(&queue, 6);
         let lane = lane();
         park(&lane, &queue, 1, large_row(15).to_vec());
         assert!(!room(&neighbor, 1), "its claim waits");
         park(&lane, &queue, 2, rows(2));
-        assert!(room(&neighbor, 1), "its claim ended");
-        drop(sender);
-        held.store(0, Ordering::Relaxed);
         assert_eq!(handed_over(&lane, &queue), Some(2));
+        assert!(room(&neighbor, 1), "no claim waits");
+        drop(sender);
         assert_eq!(handed_over(&lane, &queue), Some(1));
         assert_eq!(handed_over(&lane, &queue), None, "both are handed over");
     }
 
-    /// Other queues that borrow leave this one its share, so its rows must fit in what the extra senders leave of that.
+    /// The senders of a queue keep what they took when another queue starts to borrow, which can be more than the
+    /// queue's share by then. Its rows claim their room rather than go one at a time.
     #[test]
-    fn rows_that_do_not_fit_beside_the_senders_in_the_queues_share_are_split_or_claim_their_room() {
-        let mut claim = None;
+    fn senders_that_hold_more_than_the_share_do_not_split_the_rows() {
         let bank = bank(20);
         let (account, neighbor) = (bank.open(0), queue(100, &bank, 0));
-        let _sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
-        let queue = opened(100, account, Box::new(Senders(Arc::new(AtomicUsize::new(6 * ROW)))));
+        let queue = opened(100, account, fake());
+        let _senders = extra_senders(&queue, 12);
         let _borrowed = neighbor.try_take(&rows(1), &mut None).unwrap().expect("there is room");
-        assert!(queue.try_take(&rows(5), &mut None).is_err(), "4 of its 10 are left");
-        assert!(
-            matches!(queue.try_take(&large_row(5), &mut claim), Ok(Some(_))),
-            "its claim takes it past the share"
-        );
+        assert!(room(&queue, 5), "past its share of 10");
+        assert!(queue.try_take(&rows(11), &mut None).is_err(), "more than its share");
+    }
+
+    /// Another queue's senders can hold the whole bank, so rows within their own queue's share claim their room. Rows
+    /// that wait only for their own queue's delivery units do not.
+    #[test]
+    fn rows_claim_the_room_that_another_queues_senders_hold() {
+        let bank = bank(20);
+        let (busy, queue) = (bank.open(0), queue(8, &bank, 0));
+        let mut senders = busy.try_take(20 * ROW).unwrap().expect("room for the senders");
+        let mut claim = None;
+        assert!(matches!(queue.try_take(&rows(2), &mut claim), Ok(None)));
+        assert!(queue.account.claimed(), "so those senders end");
+        let _left = senders.split(12 * ROW);
+        drop(senders);
+        assert!(matches!(queue.try_take(&rows(2), &mut claim), Ok(Some(_))));
+        queued(&queue, 6);
+        assert!(matches!(queue.try_take(&rows(3), &mut claim), Ok(None)));
+        assert!(claim.is_none(), "the budget of 8 is the queue's own");
     }
 
     /// A row that needs its queue's reserve as well as all that may be borrowed makes no claim: the queue's other rows
@@ -1972,8 +1937,8 @@ mod tests {
         let mut claim = None;
         let bank = bank(4 + 16);
         let (account, neighbor) = (bank.open(4 * ROW), queue(100, &bank, 0));
-        let _sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
-        let queue = opened(100, account, Box::new(Senders(Arc::new(AtomicUsize::new(6 * ROW)))));
+        let queue = opened(100, account, fake());
+        let _sender = extra_senders(&queue, 6);
         assert!(matches!(queue.try_take(&large_row(14), &mut claim), Ok(None)));
         assert!(claim.is_none() && room(&neighbor, 1));
     }
@@ -1983,8 +1948,8 @@ mod tests {
         let mut claim = None;
         let bank = bank(20);
         let (account, neighbor) = (bank.open(0), queue(100, &bank, 0));
-        let _sender = account.try_take(6 * ROW).unwrap().expect("room for a sender");
-        let queue = opened(100, account, Box::new(Senders(Arc::new(AtomicUsize::new(6 * ROW)))));
+        let queue = opened(100, account, fake());
+        let _sender = extra_senders(&queue, 6);
         assert!(matches!(queue.try_take(&large_row(15), &mut claim), Ok(None)));
         assert!(!room(&neighbor, 1), "its claim waits");
         take_down(&queue);
@@ -1995,27 +1960,22 @@ mod tests {
         assert!(room(&neighbor, 1), "its claim does not");
     }
 
-    /// Nothing is acknowledged as a sender ends, so its queue wakes the lanes that wait for the memory it gave back.
+    /// Nothing is acknowledged as a sender ends, so a queue wakes the waiting lanes for as long as a claim waits.
     #[test]
-    fn a_sender_that_ends_wakes_a_lane_waiting_for_room() {
+    fn a_lane_with_a_claim_looks_again_though_nothing_is_acknowledged() {
         const WITHIN: Duration = Duration::from_secs(5);
         let ready = Arc::new(Ready::new());
-        let held = Arc::new(AtomicUsize::new(ROW));
-        let _egress = Egress::start(
-            DestId::new(0),
-            "d",
-            Box::new(Senders(held.clone())),
-            STALL_AFTER,
-            ROW,
-            bank(1).open(0),
-            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test"),
-        )
-        .with_pool(ready.clone());
+        let account = bank(1).open(0);
+        let _senders = account.for_senders().try_take(ROW).unwrap().expect("room for a sender");
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test");
+        let egress =
+            Egress::start(DestId::new(0), "d", fake(), STALL_AFTER, ROW, account, metrics).with_pool(ready.clone());
         let waiting = ready.lane();
         while ready.next(SETTLED).is_some() {}
         waiting.wait_for_room();
-        assert_eq!(ready.next(SETTLED), None, "the sender still holds its memory");
-        held.store(0, Ordering::Relaxed);
+        assert_eq!(ready.next(SETTLED), None, "no claim waits");
+        let mut claim = None;
+        assert!(matches!(egress.handle().try_take(&rows(1), &mut claim), Ok(None)));
         assert_eq!(ready.next(WITHIN), Some(waiting.lane()));
     }
 

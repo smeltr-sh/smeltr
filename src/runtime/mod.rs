@@ -237,6 +237,7 @@ struct Parked {
 }
 
 /// A batch a destination would not take, kept for a re-run.
+#[derive(Default)]
 struct Undelivered {
     batch: BatchId,
     records: Vec<SourceRecord>,
@@ -466,7 +467,8 @@ impl Lane {
 
     /// Parks `undelivered` in front of the others, with its `claim`. Only the first batch asks for room, so the claim of
     /// the one behind it is dropped.
-    fn park(&self, undelivered: Undelivered, claim: Option<Claim>) {
+    fn park(&self, mut undelivered: Undelivered, claim: Option<Claim>) {
+        crate::io::own_rows(undelivered.records.iter_mut());
         let mut parked = self.parked.lock();
         parked.claim = claim;
         parked.retry.push_front(undelivered);
@@ -474,18 +476,12 @@ impl Lane {
 
     /// Kept and re-run, never dropped: the offsets are uncommitted, and a running worker must not move past data it
     /// has not delivered.
-    fn park_retry(&self, batch: BatchId, mut records: Vec<SourceRecord>, unprocessable: bool) {
-        crate::io::own_rows(records.iter_mut());
+    fn park_retry(&self, batch: BatchId, records: Vec<SourceRecord>, unprocessable: bool) {
         let undelivered = Undelivered {
             batch,
             records,
-            waiting: None,
-            held: false,
             unprocessable,
-            blocking: Vec::new(),
-            shown: HashSet::new(),
-            processed: None,
-            _hold: None,
+            ..Undelivered::default()
         };
         self.park(undelivered, None);
         self.batches.wake().wake();
@@ -509,22 +505,18 @@ impl Lane {
     fn park_held(
         &self,
         batch: BatchId,
-        mut records: Vec<SourceRecord>,
+        records: Vec<SourceRecord>,
         blocking: Vec<(usize, String)>,
         captures: Option<&Arc<Captures>>,
     ) {
-        crate::io::own_rows(records.iter_mut());
         let hold = captures.and_then(|c| self.source.holding(c));
         let undelivered = Undelivered {
             batch,
             records,
-            waiting: None,
             held: true,
-            unprocessable: false,
             blocking,
-            shown: HashSet::new(),
-            processed: None,
             _hold: hold,
+            ..Undelivered::default()
         };
         self.park(undelivered, None);
     }
@@ -534,23 +526,19 @@ impl Lane {
     fn park_waiting(
         &self,
         batch: BatchId,
-        mut records: Vec<SourceRecord>,
+        records: Vec<SourceRecord>,
         waiting: Waiting,
         unprocessable: bool,
         processed: Option<Processed>,
         claim: Option<Claim>,
     ) {
-        crate::io::own_rows(records.iter_mut());
         let undelivered = Undelivered {
             batch,
             records,
             waiting: Some(waiting),
-            held: false,
             unprocessable,
-            blocking: Vec::new(),
-            shown: HashSet::new(),
             processed,
-            _hold: None,
+            ..Undelivered::default()
         };
         self.park(undelivered, claim);
         self.batches.wake().wait_for_room();

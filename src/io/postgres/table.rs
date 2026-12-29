@@ -125,7 +125,7 @@ pub(crate) fn destination(
         catalog: Mutex::new(Shell::new(opening)),
         shape,
         pool: Pool::made(crate::io::settings::MAX_SENDERS, make, config.in_flight)
-            .charging(account.clone(), crate::worker::SENDER_BYTES),
+            .charging(account.for_senders(), crate::worker::SENDER_BYTES),
         ready: Mutex::new(Vec::new()),
     })
 }
@@ -342,10 +342,6 @@ impl Destination for PostgresTable {
         let mut done = std::mem::take(&mut *self.ready.lock());
         done.extend(self.pool.poll()?);
         Ok(done)
-    }
-
-    fn senders_held(&self) -> usize {
-        self.pool.senders_held()
     }
 
     fn concurrency(&self) -> Option<usize> {
