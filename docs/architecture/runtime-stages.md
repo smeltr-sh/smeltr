@@ -342,11 +342,21 @@ queues, so a source never stops a queue from draining.
   account. A file destination refuses rows only upon intake, keeping only the
   source records of the refused rows.
 - A destination that sends many requests at once starts extra senders, and
-  each takes memory from the destination's account. An extra sender that
+  each takes memory from an account of the extra senders. That account and the
+  queue's have one reserve and one share between them. An extra sender that
   goes idle ends and gives its memory back. Requests use the destination's
   initial senders before extra ones, so unneeded extra senders go idle.
 - Pacing keeps each queue to its share of its bank, so a busy destination
   takes what idle ones leave.
+- A delivery unit that is refused room because extra senders or another queue
+  have it claims its room. While the claim waits, extra senders end after their
+  current request, and no other queue borrows from the bank. A file destination
+  immediately commits files that use memory needed by a claim. A delivery unit
+  makes no claim in three cases:
+  - Its destination is down.
+  - It waits only for its own queue's earlier delivery units.
+  - It is one record that needs its queue's reserve as well as all that may be
+    borrowed.
 - A delivery unit too large for its account goes in parts that fit. A record
   too large alone meets the `Unprocessable` answer. A refused record too large
   alone for its DLQ is lost, logged and counted.
