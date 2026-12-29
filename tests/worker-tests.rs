@@ -361,6 +361,20 @@ fn commit_reported(workers: &serde_json::Value) -> Option<String> {
     (crate::harness::threads(workers).iter()).find_map(|t| t["commit"].as_str().map(str::to_string))
 }
 
+/// The most memory the supervisor's process may use, as a worker in `workers`, an answer of `/api/workers`, reports it.
+fn supervisor_memory_part(workers: &serde_json::Value) -> Option<f64> {
+    let supervisor = serde_json::json!(["part", "supervisor"]);
+    (crate::harness::threads(workers).iter())
+        .flat_map(|t| t["metrics"].as_array().into_iter().flatten())
+        .find(|m| {
+            m["metric"] == "smeltr_memory_part_bytes"
+                && m["labels"]
+                    .as_array()
+                    .is_some_and(|labels| labels.contains(&supervisor))
+        })
+        .and_then(|m| m["value"]["value"].as_f64())
+}
+
 /// Whether a worker of the leader at `base` reports running `commit`.
 fn runs(agent: &ureq::Agent, base: &str, commit: &str) -> bool {
     let Some(workers) = agent
@@ -933,6 +947,8 @@ fn standalone_enrolls_its_own_worker() {
 /// The commit on a heartbeat is the worker's own answer to what it is running, and it can only give one by having
 /// fetched `main` and deployed what it found. Since those are three separate threads now, a worker reporting a
 /// commit is the three of them having agreed without any of them waiting on the others.
+///
+/// The deployment counts the leader in the memory of the supervisor's process, which they share.
 #[test]
 fn a_worker_discovers_main_and_reports_the_commit_it_deployed() {
     let data_dir = temp_dir("standalone-discovers");
@@ -990,7 +1006,11 @@ fn a_worker_discovers_main_and_reports_the_commit_it_deployed() {
             last_seen = parsed.clone();
             let commit = commit_reported(&parsed)?;
             let deployed = read("/api/main/history?limit=1").unwrap_or_default();
-            Some((commit, deployed["deployed"].as_str().unwrap_or_default().to_string()))
+            Some((
+                commit,
+                deployed["deployed"].as_str().unwrap_or_default().to_string(),
+                supervisor_memory_part(&parsed)?,
+            ))
         },
     )
     .ok();
@@ -1001,7 +1021,12 @@ fn a_worker_discovers_main_and_reports_the_commit_it_deployed() {
         eprintln!("last /api/workers: {last_seen:#}");
         eprintln!("smeltr standalone console:\n{}", console.lock());
     }
-    let (commit, deployed) = reported.expect("the worker should fetch main and report the commit it deployed");
+    let (commit, deployed, supervisor) =
+        reported.expect("the worker should fetch main and report the commit it deployed");
+    assert!(
+        supervisor > smeltr::worker::BASELINE_BYTES as f64,
+        "the leader is counted in its process: {supervisor}"
+    );
     assert_eq!(commit.len(), 40, "a full commit id, not a ref name: {commit}");
     // What the worker says it runs is what the leader says `main` holds: discovery found it and the deployment
     // took it, on two schedules neither of which is the one that heartbeats.

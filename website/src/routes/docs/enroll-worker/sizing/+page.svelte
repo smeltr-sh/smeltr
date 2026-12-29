@@ -99,11 +99,12 @@
 
   <h2 id="memory">Memory</h2>
   <p>
-    A worker uses 90% of its container's memory limit or host memory by default.
-    <code>worker.runtime.memory</code> overrides the default to set the exact amount to use instead. The
-    worker sets aside a minimum for each part below, and they can grow to share the rest up to the worker
-    limit. More memory holds more data in flight, with no change to the configuration. A busy destination
-    takes the room that idle ones leave.
+    A worker uses 90% of its container's memory limit or host memory by default. If a leader runs in
+    the same service, the worker leaves 2 GiB of that to the leader, but always uses at least half
+    of the limit or host memory. <code>worker.runtime.memory</code> overrides the default to set the exact
+    amount to use instead. The worker sets aside a minimum for each part below, and they can grow to share
+    the rest up to the worker limit. More memory holds more data in flight, with no change to the configuration.
+    A busy destination takes the room that idle ones leave.
   </p>
   <p>
     Give a worker at least the sum of the parts below for the sources and destinations its group

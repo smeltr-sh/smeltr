@@ -297,8 +297,8 @@
             "prs": [2148]
           },
           {
-            "text": "To see why a destination refuses records and blocks a source, capture the source. The capture now shows the refused records as they arrived, each with why it was refused.",
-            "prs": [2180]
+            "text": "To see the records that block a destination as they arrived at their source, capture it and turn on Original records under Advanced.",
+            "prs": [2180, 2213]
           }
         ]
       },
@@ -496,10 +496,6 @@
             "prs": [1698]
           },
           {
-            "text": "To see what still arrives over TCP at a blocked syslog, socket or S2S receiver, capture it as sent.",
-            "prs": [2173]
-          },
-          {
             "text": "On the Map, S3 via SQS and Azure Blob via Storage queue sources now show their lag in messages, and have a Backlog tab. Azure Event Hubs sources have one too.",
             "prs": [1698]
           },
@@ -567,6 +563,10 @@
           {
             "text": "On a large fleet, alerts and the Issues page no longer stall each hour.",
             "prs": [2216]
+          },
+          {
+            "text": "A worker that runs in the same service as the leader now leaves the leader up to 2 GiB of memory, so the service is less likely to run out.",
+            "prs": [2217]
           },
           {
             "text": "A worker with too much to report no longer shows as silent until it restarts.",

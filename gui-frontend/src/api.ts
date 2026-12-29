@@ -3439,6 +3439,8 @@ export function startCapture(
           destination: string;
           /** Reads the row as its pipeline finished it: the fields the pipeline writes. */
           filter?: string;
+          /** Captures the records that blocked it, as their sources read them. Takes no filter. */
+          original?: boolean;
         }
     ),
 ): Promise<StartCaptureResult> {

@@ -367,8 +367,8 @@ impl Handoff {
 #[derive(Clone)]
 pub struct Reports {
     source: SourceId,
-    /// How the source's records are read, for egress to show a capture of it the ones a destination refused. `None`
-    /// where nothing captures it.
+    /// How the source's records are read, so egress can show the records its destination refused to a capture of
+    /// original records. `None` where nothing captures them.
     pub(crate) facts: Option<Arc<SourceFacts>>,
     tx: Sender<Report>,
     returned: Arc<ReturnedUnits>,

@@ -202,7 +202,7 @@
     {
       "key": "worker.runtime.memory",
       "env": "SMELTR_WORKER_MEMORY",
-      "default": "90% of the container's memory limit, or of the host's memory without one",
+      "default": "90% of the container's memory limit, or of the host's memory without one. If a leader runs in the same service, up to 2 GiB less",
       "examples": ["4GiB", "16 GB"],
       "what": "The maximum memory the worker may use. The worker sizes its buffers to fit this amount."
     },
