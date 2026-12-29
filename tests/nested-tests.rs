@@ -179,18 +179,16 @@ fn a_null_condition_takes_the_else_array_branch() {
     assert_eq!(rows[0]["picked"], serde_json::json!([3, 4]));
 }
 
-/// `[]` has no element to take a type from: its name takes the type the writes after it give, and with none it is
-/// refused with the typed write to add. Given its type, the array holds what is pushed to it.
+/// `[]` has no element to take a type from: its name takes the type a write after it gives. Given a type, the array holds
+/// what is pushed to it.
 #[test]
-fn an_empty_array_literal_is_refused_until_it_is_given_a_type() {
-    let plan = compile_ok(vec![code(0, "x = []; x = push(x, 7);")]);
+fn an_empty_array_literal_takes_the_type_a_write_gives() {
+    let plan = compile_ok(vec![code(0, "x = []; x = push(x, 7); y = [];")]);
     let mut env = Env::new();
-    assert_eq!(env.run_raw(&plan, &[""])[0]["x"], serde_json::json!([7]));
-    let errs = compile_err(vec![code(0, "x = []; y = x;")]);
-    assert!(
-        errs.iter()
-            .any(|e| e.to_string().contains("`x` has no type") && e.to_string().contains("`x: type = []`")),
-        "{errs:?}"
+    let row = &env.run_raw(&plan, &[""])[0];
+    assert_eq!(
+        (&row["x"], &row["y"]),
+        (&serde_json::json!([7]), &serde_json::json!([]))
     );
 
     for (ty, value, want) in [

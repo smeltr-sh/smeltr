@@ -359,8 +359,14 @@ cases! {
         ["{}"], Rows(&[(r#"{"total": 1.5}"#, None)]);
     a_null_first_write_takes_the_type_of_the_writes_after: "x = null; x = 5;",
         ["{}"], Rows(&[(r#"{"x": 5}"#, None)]);
-    a_null_first_write_no_write_types_is_a_compile_error: "x = null; y = x;",
-        ["{}"], Error(&["`x`", "`x: type = null`"]);
+    a_null_that_no_write_types_is_left_out: "x = null; y = x; o = {a: null, b: 1}; let l = null;",
+        ["{}"], Rows(&[(r#"{"o": {"b": 1}}"#, None)]);
+    an_empty_array_that_no_write_types_is_written: "x = []; y = x; o = {a: []}; let l = []; z = [null];",
+        ["{}"], Rows(&[(r#"{"x": [], "y": [], "o": {"a": []}, "z": [null]}"#, None)]);
+    a_write_after_null_or_an_empty_array_gives_the_type: "x = null; x = 1; n = x + 1; xs = []; xs = push(xs, 2); m = xs[0] + 1;",
+        ["{}"], Rows(&[(r#"{"x": 1, "n": 2, "xs": [2], "m": 3}"#, None)]);
+    a_null_by_key_on_a_name_nothing_binds: r#"k = "a"; o[k] = null; o.b = 1;"#,
+        ["{}"], Rows(&[(r#"{"k": "a", "o": {"b": 1}}"#, None)]);
     a_scalar_does_not_become_an_object: "x = 1; x = {a: 1};",
         ["{}"], Error(&["`x`"]);
 

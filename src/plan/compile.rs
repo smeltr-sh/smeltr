@@ -496,9 +496,6 @@ struct Compiler<'p> {
     /// The regions open where the compiler is, innermost last: what a `drop()`, a `break`, a `continue` or a `return`
     /// can leave.
     regions: Vec<Region>,
-    /// The names the step first wrote `null` or `[]`, which have no type of their own, each with the error it is unless a
-    /// later write gives it one.
-    typeless: Vec<(String, CompileError)>,
     /// The vectorized loops being compiled, innermost last (`array_fold`).
     folding: Vec<Folding>,
     /// What `type_at` asks: the type of an expression where a step begins.
@@ -598,7 +595,6 @@ impl<'p> Compiler<'p> {
             listed_columns: BTreeSet::new(),
             column_descriptions: BTreeMap::new(),
             regions: vec![Region::Pipeline],
-            typeless: Vec::new(),
             folding: Vec::new(),
             syms: SymbolTable::new(ingest),
             res: ResourceBuilder::default(),
@@ -1935,13 +1931,6 @@ impl Compiler<'_> {
                 }
             },
             None if !name.is_empty() => {
-                // A first write names a type (Language), and `null` has none.
-                if matches!(value.kind, ExprKind::Literal(Value::Null)) {
-                    return self.err(
-                        Some(id),
-                        format!("`{target}` has no type: `null` is null; write `{target}: {{...}} = null` before it"),
-                    );
-                }
                 // A deleted local must not take the keys of a record field with the same name, so it starts with none.
                 if self.syms.is_local_itself(name) {
                     self.open_new(name, id);
@@ -2131,37 +2120,6 @@ impl Compiler<'_> {
         let Some(writes) = self.resolve_writes(target, value, id) else {
             return;
         };
-        // A first write binds the name to its value's type (Language); `null` and `[]` have none. A `null`
-        // over a key the record may hold takes that key out. A `let` is a first write, whatever it shadows.
-        if (declares || self.syms.node(target).is_none())
-            && let Some((place, ty)) = writes
-                .iter()
-                .filter(|(p, _)| matches!(p, Place::Leaf(_)))
-                .map(|(p, r)| (p, self.resolved_ty(r)))
-                .find(|(_, t)| holds_null(t))
-            && !(ty == DataType::Null && self.record_key(target, Span::default()).is_some())
-        {
-            let whole = place.name() == target;
-            let shown = describe_expr(value);
-            // An expression with no short spelling is "the value".
-            let (what, written) = match shown.as_str() {
-                "the value" => (shown.clone(), "…".to_string()),
-                _ => (format!("`{shown}`"), shown.clone()),
-            };
-            let message = if whole {
-                format!(
-                    "`{target}` has no type: {what} is {}; write `{target}: type = {written}`",
-                    ty.spell()
-                )
-            } else {
-                format!("`{place}` has no type in {what}; write `{target}: type = {written}`, naming its type")
-            };
-            if !whole {
-                return self.err(Some(id), message);
-            }
-            self.typeless
-                .push((target.to_string(), CompileError::new(Some(id), message)));
-        }
         let writes = match typed {
             true => writes,
             false => match self.keep_types(target, writes, value, here) {
@@ -3677,7 +3635,6 @@ impl Compiler<'_> {
             self.statement(stmt, here);
         }
         for scope in scopes.iter().rev() {
-            self.report_typeless(&scope.name);
             self.syms.close_scope(scope);
         }
     }
@@ -3687,12 +3644,7 @@ impl Compiler<'_> {
         let before = self.errors.len();
         self.statement_parts(stmt, here);
         if let Some(head) = stmt.head_span() {
-            let typeless = self.typeless.iter_mut().map(|(_, e)| e);
-            for e in self.errors[before..]
-                .iter_mut()
-                .chain(typeless)
-                .filter(|e| e.span.is_none())
-            {
+            for e in self.errors[before..].iter_mut().filter(|e| e.span.is_none()) {
                 e.span = Some(head);
             }
         }
@@ -4485,7 +4437,6 @@ impl Compiler<'_> {
         };
         self.code_block(&body, here);
         self.code_block(&after, Here { guard: outer, ..here });
-        self.report_typeless("");
         self.chosen.clear();
     }
 
@@ -4495,24 +4446,10 @@ impl Compiler<'_> {
         match crate::expr::inline::expand(stmts) {
             Ok(stmts) => {
                 self.code_block(&stmts, here);
-                self.report_typeless("");
             }
             Err(e) => self
                 .errors
                 .push(CompileError::new(Some(id), e.message).at(Some(e.span))),
-        }
-    }
-
-    /// Reports each name at or under `at`, `""` for the record, that no write gave a type. Its writes are compiled.
-    fn report_typeless(&mut self, at: &str) {
-        for (name, error) in self.typeless.extract_if(.., |(name, _)| binding::at_or_under(name, at)) {
-            if self
-                .syms
-                .node(&name)
-                .is_some_and(|node| holds_null(&node_type(&self.syms, node)))
-            {
-                self.errors.push(error);
-            }
         }
     }
 
@@ -5655,7 +5592,6 @@ mod tests {
             body[span.start as usize..span.end as usize].to_string()
         };
         for (body, fault) in [
-            ("x = null;", "x"),
             ("y = 1;\ny = \"s\";", "y"),
             ("let a = 1;\nlet a = 2;", "a"),
             ("if (1) { y = 1; }", "1"),

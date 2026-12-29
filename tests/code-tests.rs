@@ -333,8 +333,11 @@ fn a_write_before_a_shadowing_let_writes_the_field() {
 /// A `let` types its local by its own value, whatever field it shadows: `[]` has no type there as anywhere.
 #[test]
 fn a_shadowing_let_takes_no_type_from_the_field() {
-    let e = err(vec![code(0, &json("u: str;")), code(1, "let u = [];")]);
-    assert!(e.contains("`u` has no type"), "{e}");
+    let plan = ok(vec![
+        code(0, &json("u: str;")),
+        code(1, "let u = []; u = push(u, 1); m = u;"),
+    ]);
+    assert_eq!(run(&plan, &["{}"])[0]["m"], json!([1]));
 }
 
 /// A `[]` takes its type from the writes to its own binding: a local of the same name, inside its block or after it,
@@ -348,14 +351,8 @@ fn an_untyped_local_takes_its_type_from_its_own_binding() {
         let plan = ok(vec![code(0, body)]);
         assert_eq!(run(&plan, &["{}"])[0]["m"], json!([1]), "{body}");
     }
-    for body in [
-        "if (true) { let u = []; } let u = [1]; n = length(u);",
-        "if (true) { let u = []; } u = \"x\";",
-        "for (let x of [1]) { let u = []; } for (let y of [2]) { let u = 1; u = 2; }",
-    ] {
-        let e = err(vec![code(0, body)]);
-        assert!(e.contains("`u` has no type"), "{body}: {e}");
-    }
+    let plan = ok(vec![code(0, "if (true) { let u = []; } let u = [1]; n = length(u);")]);
+    assert_eq!(run(&plan, &["{}"])[0]["n"], json!(1));
 }
 
 /// A trip reads the keys the trips before it wrote, whatever reads them and however the loop is written.
@@ -2421,7 +2418,7 @@ fn a_null_position_stays_where_it_is() {
 }
 
 /// A value of type `null` holds nothing, wherever a kernel makes it: an element read of `[]` or `[null]`, a slice, a
-/// map or a loop over `[]`. It has no type of its own, so a first write of it names one.
+/// map or a loop over `[]`.
 #[test]
 fn a_null_typed_result_holds_nothing() {
     let plan = ok(vec![code(
@@ -4392,30 +4389,9 @@ fn each_block_types_its_own_name_first_written_empty() {
     assert_eq!(cols(&rows, &["x", "y"]), rows![[[1], null], [null, [2.5]]]);
 }
 
-/// A first write binds a name to its value's type, and `null` and `[]` have none: a first write of a value that holds
-/// null at any depth is a compile error naming the typed assignment, bound by `let` or not. The typed assignment
-/// binds the name, and a guarded write of null to it is fine.
+/// A name that holds null has no type to keep, so a write on some paths gives it one, and null meets it as that type.
 #[test]
-fn a_first_write_of_null_names_the_type() {
-    for (body, want) in [
-        ("x = null;", "`x` has no type: `null` is null; write `x: type = null`"),
-        (
-            "let x = null;",
-            "`x` has no type: `null` is null; write `x: type = null`",
-        ),
-        (
-            "xs = [];",
-            "`xs` has no type: `[]` is array<null>; write `xs: type = []`",
-        ),
-        (
-            "o = {name: null};",
-            "`o.name` has no type in `{name: null}`; write `o: type = {name: null}`, naming its type",
-        ),
-    ] {
-        let e = err(vec![code(0, body)]);
-        assert!(e.contains("has no type"), "{body}: {e}");
-        assert!(e.contains(want), "{body}\n  expected `{want}`, got: {e}");
-    }
+fn a_null_takes_the_type_of_the_writes_that_meet_it() {
     let plan = ok(vec![
         code(0, &json("flag: bool;")),
         code(
@@ -7933,8 +7909,6 @@ fn a_first_write_in_a_construct_binds_the_name_at_the_top_level() {
         ("x = 1; if (c) { x = \"a\"; }", "`\"a\"` is str, not i64"),
         ("if (c) { x = 1; x = \"a\"; }", "`\"a\"` is str, not i64"),
         ("if (c) { x: str = \"1\"; x = 1; }", "`1` is i64, not str"),
-        ("if (c) { x = null; }", "`x` has no type"),
-        ("if (c) { x = []; }", "`x` has no type"),
     ] {
         let e = err(vec![code(0, seed), code(1, body)]);
         assert!(e.contains(want), "{body}\n  got: {e}");
