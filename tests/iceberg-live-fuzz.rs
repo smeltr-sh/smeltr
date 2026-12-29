@@ -1,5 +1,5 @@
-//! Generated cases against the Iceberg destination, through Apache Polaris keeping its tables in SeaweedFS's S3, as
-//! `just live-up` runs them.
+//! Generated cases against the Iceberg destination, through Apache Polaris or Lakekeeper, keeping its tables in
+//! SeaweedFS's S3, as `just live-up` runs them.
 //!
 //! Each seed draws a record, a partitioning, a namespace and table name, what signs for storage, the file settings and
 //! the batches, and maybe a table an earlier record made. One or two destinations write the batches at once, so their
@@ -14,7 +14,8 @@
 //! Unless the case expires snapshots, an Iceberg source reads the table from its first commit on, beside the writers
 //! and the maintenance. It must send each delivered row once, with the values it was delivered with.
 //!
-//! Point it at `POLARIS_TEST_URL` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
+//! `ICEBERG_TEST_CATALOG` names the catalog. Point it at `SEAWEEDFS_TEST_ENDPOINT`, `TRINO_TEST_URL`, and
+//! `POLARIS_TEST_URL` or `LAKEKEEPER_TEST_URL` with `KEYCLOAK_TEST_ISSUER`. Under `SMELTR_LIVE_TESTS=required` a missing one
 //! fails rather than skips.
 
 use crate::harness;
@@ -37,15 +38,15 @@ use smeltr::io::iceberg::transform::{partition_name, partition_term};
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AwsSignIn, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, IcebergTable,
-    S3Access, SecretRef, TableChanges,
+    AccessKey, AwsSignIn, Compression, DestinationKind, IcebergDestinationConfig, IcebergTable, S3Access, SecretRef,
+    TableChanges,
 };
 use smeltr::io::table::Maintenance;
 use smeltr::io::{Destination, OwnedRecord};
 use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
 use tokio_util::bytes::Bytes;
 
-use live::{POLARIS_BUCKET as BUCKET, Polaris};
+use live::iceberg::{BUCKET, Catalog, Kind, WAREHOUSE, WRITER};
 
 /// Each seed makes a table and writes a few commits to it; this many run in under two minutes against Polaris.
 const SEEDS: std::ops::Range<u64> = 0..64;
@@ -221,7 +222,7 @@ struct Case {
     /// The columns of an earlier record that made the table, and the batch it wrote.
     earlier: Option<(Vec<(&'static str, &'static str)>, Batch)>,
     compression: Compression,
-    /// Whether the destination names its storage keys, rather than writing with the credentials Polaris vends.
+    /// Whether the destination names its storage keys, rather than writing with the credentials the catalog vends.
     names_keys: bool,
     in_flight: usize,
     max_object_bytes: usize,
@@ -513,14 +514,14 @@ struct Seen {
 #[test]
 fn live_generated_tables_hold_every_row_once() {
     let name = "live_generated_tables_hold_every_row_once";
-    let Some(polaris) = live::polaris(name) else {
+    let Some(catalog) = live::iceberg::catalog(name) else {
         return;
     };
     let Some(trino) = live::trino(name) else {
         return;
     };
     // Every seed's tables are written as one principal, which may do no more than a writer needs to.
-    let principal = polaris.principal(&harness::unique("fuzz"), &live::POLARIS_WRITER);
+    let principal = catalog.principal(&harness::unique("fuzz"), &WRITER);
     let mut expected: Vec<String> = COLUMNS.iter().map(|(n, _)| format!("column {n}")).collect();
     expected.extend(NAMES.iter().map(|n| format!("table {n}")));
     expected.extend(COMPRESSIONS.iter().map(|(_, c)| format!("compression {c}")));
@@ -581,9 +582,12 @@ fn live_generated_tables_hold_every_row_once() {
         let mut rng = Rng::seeded(seed);
         // Drawn apart, so the seeds reach what they reached before tables had sort orders.
         let mut orders = Rng::seeded(!seed);
-        let case = case(&mut rng, &mut orders, &mut coverage);
+        let mut case = case(&mut rng, &mut orders, &mut coverage);
+        if matches!(catalog.kind, Kind::Lakekeeper { .. }) {
+            keep_one_time_partition(&mut case.partition_by);
+        }
         let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(&polaris, &principal, &trino, seed, &case)
+            run(&catalog, &principal, &trino, seed, &case)
         }))
         .map_err(|panic| {
             let why = (panic.downcast_ref::<String>().cloned())
@@ -632,26 +636,21 @@ fn stored(name: &str) -> SecretRef {
 }
 
 /// Writes `case` to a new table and checks what the catalog and the bucket then hold.
-fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, case: &Case) -> Seen {
-    let s3 = polaris.s3.as_str();
+fn run(catalog: &Catalog, principal: &(String, String), trino: &str, seed: u64, case: &Case) -> Seen {
+    let s3 = catalog.s3.as_str();
     // A namespace no earlier run used, its levels made one by one.
     let mut namespace = vec![harness::unique(&format!("fuzz{seed}"))];
     namespace.extend(case.namespace.iter().cloned());
     for depth in 1..=namespace.len() {
-        polaris.make_namespace(&namespace[..depth]);
+        catalog.make_namespace(&namespace[..depth]);
     }
 
     let config = IcebergDestinationConfig {
         other_keys: Default::default(),
         table: IcebergTable {
-            catalog: polaris.catalog(),
-            warehouse: Some(live::POLARIS_CATALOG.to_string()),
-            sign_in: CatalogSignIn::ClientCredentials {
-                token_url: None,
-                client_id: principal.0.clone(),
-                client_secret: stored("client-secret"),
-                scope: Some(live::POLARIS_SCOPE.to_string()),
-            },
+            catalog: catalog.uri(),
+            warehouse: Some(WAREHOUSE.to_string()),
+            sign_in: catalog.sign_in(principal.0.clone(), stored("client-secret")),
             namespace: namespace.clone(),
             name: case.table.clone(),
             storage: case.names_keys.then(|| S3Access {
@@ -734,7 +733,7 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
         sent.extend(batch.rows.iter().map(|r| (id_of(r), r.clone())));
     }
     // The columns the earlier table lacks are not there to sort by yet, so such an order is set beside the writers.
-    let ordered = case.order.is_empty() || set_sort_order(polaris, &namespace, &case.table, &case.order);
+    let ordered = case.order.is_empty() || set_sort_order(catalog, &namespace, &case.table, &case.order);
     for batch in case.writers.iter().flatten() {
         sent.extend(batch.rows.iter().map(|r| (id_of(r), r.clone())));
     }
@@ -752,8 +751,8 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
                 if written.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
-                retention_set = retention_set || keep_two_snapshots(polaris, &namespace, &case.table);
-                ordered = ordered || set_sort_order(polaris, &namespace, &case.table, &case.order);
+                retention_set = retention_set || keep_two_snapshots(catalog, &namespace, &case.table);
+                ordered = ordered || set_sort_order(catalog, &namespace, &case.table, &case.order);
                 live::maintain(if run % 2 == 0 {
                     Maintenance::Hourly
                 } else {
@@ -761,11 +760,11 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
                 });
                 std::thread::sleep(live::MAINTAIN_EVERY);
             }
-            retention_set || keep_two_snapshots(polaris, &namespace, &case.table)
+            retention_set || keep_two_snapshots(catalog, &namespace, &case.table)
         });
         // A source stops when a snapshot it has yet to read has expired.
         let reading = (!case.expire).then(|| {
-            let table = polaris.source(&principal.0, &namespace, &case.table);
+            let table = catalog.source(&principal.0, &namespace, &case.table);
             let table = if case.names_keys {
                 table_source::with_keys(s3, table)
             } else {
@@ -786,7 +785,7 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
     });
     // With the writers still open, so the table is listed: every file is days younger than orphan removal's margin, so
     // nothing in the bucket may go, the table's or not.
-    let root = table_root(polaris, &namespace, &case.table);
+    let root = catalog.table_root(&namespace, &case.table);
     let planted = [
         format!("{root}2/data/x.parquet"),
         format!("{root}/data2/x.parquet"),
@@ -810,26 +809,26 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
     for key in &planted {
         delete(s3, key);
     }
-    let seen = verify(polaris, &namespace, case, &sent);
+    let seen = verify(catalog, &namespace, case, &sent);
     // Trino 484 refuses LZ4_RAW pages: "Codec not supported in Parquet: LZ4_RAW".
     if !matches!(case.compression, Compression::Lz4(_)) {
-        read_by_trino(trino, &namespace, &case.table, &sent);
+        read_by_trino(catalog, trino, &namespace, &case.table, &sent);
     }
     let reopened = || {
         let (d, plan) = build(&config, &case.columns);
         let mut rows = handed(&plan, has_tags(&case.columns), &case.writers[0][0]);
         rows[0].table_description = Some("Rows of one kind".into());
         d.prepare(&rows).expect("opened");
-        comments(polaris, &namespace, &case.table)
+        comments(catalog, &namespace, &case.table)
     };
     let given: BTreeMap<String, String> = (leaves(&case.columns).into_iter())
         .map(|(leaf, _)| (leaf.clone(), format!("the {leaf} of a row")))
         .collect();
     let table_comment = || {
-        let metadata = &polaris.table(&namespace, &case.table)["metadata"];
+        let metadata = &catalog.table(&namespace, &case.table)["metadata"];
         metadata["properties"]["comment"].as_str().map(str::to_string)
     };
-    let before = comments(polaris, &namespace, &case.table);
+    let before = comments(catalog, &namespace, &case.table);
     let after = reopened();
     let table_given = case.changes.evolve_schema.then(|| "Rows of one kind".to_string());
     assert_eq!(table_comment(), table_given, "the table's comment");
@@ -840,13 +839,13 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
             .iter()
             .find(|(name, _)| given.contains_key(*name))
             .unwrap_or(&("id", "i64"));
-        let table = quoted_table(&namespace, &case.table);
+        let table = catalog.in_trino(&namespace.join("."), &case.table);
         live::trino_query(trino, &format!("COMMENT ON COLUMN {table}.\"{name}\" IS NULL"))
             .unwrap_or_else(|e| panic!("Trino clears a comment: {e}"));
         live::trino_query(trino, &format!("COMMENT ON TABLE {table} IS NULL"))
             .unwrap_or_else(|e| panic!("Trino clears the table's comment: {e}"));
         assert_eq!(table_comment(), None);
-        assert!(!comments(polaris, &namespace, &case.table).contains_key(*name));
+        assert!(!comments(catalog, &namespace, &case.table).contains_key(*name));
         assert_eq!(reopened(), given, "the comments given again");
         assert_eq!(table_comment(), table_given, "the table's comment given again");
     } else {
@@ -855,21 +854,39 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
     seen
 }
 
+/// Keeps the first term of `partition_by` that partitions each column by time. Lakekeeper refuses a table that has two
+/// for one column, such as `year(ts)` and `day(ts)`.
+fn keep_one_time_partition(partition_by: &mut Vec<String>) {
+    let mut held = Vec::new();
+    partition_by.retain(|term| {
+        let (transform, path) = partition_term(term).unwrap();
+        if !["year", "month", "day", "hour"].contains(&transform.to_string().as_str()) {
+            return true;
+        }
+        let first = !held.contains(&path);
+        held.push(path);
+        first
+    });
+}
+
 /// Sets the table to keep 2 snapshots and let any older one go, as another engine would. False while the table is not
 /// made yet, or when another commit took the catalog's version first.
-fn keep_two_snapshots(polaris: &Polaris, namespace: &[String], table: &str) -> bool {
+fn keep_two_snapshots(catalog: &Catalog, namespace: &[String], table: &str) -> bool {
     let updates = json!({"requirements": [], "updates": [{"action": "set-properties", "updates": {
         "history.expire.max-snapshot-age-ms": "1",
         "history.expire.min-snapshots-to-keep": "2",
     }}]});
-    polaris.call("POST", &live::table_path(namespace, table), updates).0 == 200
+    catalog
+        .call("POST", &live::iceberg::table_path(namespace, table), updates)
+        .0
+        == 200
 }
 
 /// Gives the table the sort order `order`, as another engine would. False while the table is not made yet or lacks a
 /// column of it, or when another commit took the catalog's version first.
-fn set_sort_order(polaris: &Polaris, namespace: &[String], table: &str, order: &[SortTerm]) -> bool {
-    let path = live::table_path(namespace, table);
-    let (200, answer) = polaris.call("GET", &path, Value::Null) else {
+fn set_sort_order(catalog: &Catalog, namespace: &[String], table: &str, order: &[SortTerm]) -> bool {
+    let path = live::iceberg::table_path(namespace, table);
+    let (200, answer) = catalog.call("GET", &path, Value::Null) else {
         return false;
     };
     let current = &answer["metadata"]["current-schema-id"];
@@ -900,26 +917,11 @@ fn set_sort_order(polaris: &Polaris, namespace: &[String], table: &str, order: &
         {"action": "add-sort-order", "sort-order": {"order-id": 1, "fields": fields}},
         {"action": "set-default-sort-order", "sort-order-id": -1},
     ]});
-    polaris.call("POST", &path, updates).0 == 200
-}
-
-/// The key of the table's location in the bucket.
-fn table_root(polaris: &Polaris, namespace: &[String], table: &str) -> String {
-    let answer = polaris.table(namespace, table);
-    let location = answer["metadata"]["location"].as_str().expect("the table's location");
-    (location.trim_end_matches('/').strip_prefix(&format!("s3://{BUCKET}/")))
-        .unwrap_or_else(|| panic!("{location} is outside the bucket"))
-        .to_string()
-}
-
-/// The table's name in Trino's SQL.
-fn quoted_table(namespace: &[String], table: &str) -> String {
-    let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
-    format!("iceberg.{}.{}", quoted(&namespace.join(".")), quoted(table))
+    catalog.call("POST", &path, updates).0 == 200
 }
 
 /// The comment of each of the table's columns that has one, at any depth, by the column's path.
-fn comments(polaris: &Polaris, namespace: &[String], table: &str) -> BTreeMap<String, String> {
+fn comments(catalog: &Catalog, namespace: &[String], table: &str) -> BTreeMap<String, String> {
     fn walk(of: &Value, path: &str, out: &mut BTreeMap<String, String>) {
         for field in of["fields"].as_array().into_iter().flatten() {
             let path = format!("{path}{}", field["name"].as_str().expect("a field has a name"));
@@ -927,7 +929,7 @@ fn comments(polaris: &Polaris, namespace: &[String], table: &str) -> BTreeMap<St
             walk(&field["type"], &format!("{path}."), out);
         }
     }
-    let metadata = &polaris.table(namespace, table)["metadata"];
+    let metadata = &catalog.table(namespace, table)["metadata"];
     let schemas = metadata["schemas"].as_array().expect("schemas");
     let current = (schemas.iter().find(|s| s["schema-id"] == metadata["current-schema-id"])).expect("a current schema");
     let mut found = BTreeMap::new();
@@ -936,8 +938,14 @@ fn comments(polaris: &Polaris, namespace: &[String], table: &str) -> BTreeMap<St
 }
 
 /// Trino reads the table through the catalog, and finds each row sent once.
-fn read_by_trino(trino: &str, namespace: &[String], table: &str, sent: &BTreeMap<i64, BTreeMap<String, Val>>) {
-    let sql = format!("SELECT id FROM {}", quoted_table(namespace, table));
+fn read_by_trino(
+    catalog: &Catalog,
+    trino: &str,
+    namespace: &[String],
+    table: &str,
+    sent: &BTreeMap<i64, BTreeMap<String, Val>>,
+) {
+    let sql = format!("SELECT id FROM {}", catalog.in_trino(&namespace.join("."), table));
     let rows = live::trino_query(trino, &sql).unwrap_or_else(|e| panic!("Trino reads the table: {e}"));
     let mut ids: Vec<i64> = rows.iter().map(|r| r[0].as_i64().expect("an id")).collect();
     ids.sort();
@@ -1099,10 +1107,10 @@ fn read_cell(columns: &StructArray, path: &str, kind: &str, row: usize) -> Val {
 }
 
 /// The table read back from the catalog and the bucket, against the rows sent.
-fn verify(polaris: &Polaris, namespace: &[String], case: &Case, sent: &BTreeMap<i64, BTreeMap<String, Val>>) -> Seen {
+fn verify(catalog: &Catalog, namespace: &[String], case: &Case, sent: &BTreeMap<i64, BTreeMap<String, Val>>) -> Seen {
     let mut seen = Seen::default();
-    let s3 = polaris.s3.as_str();
-    let answer = polaris.table(namespace, &case.table);
+    let s3 = catalog.s3.as_str();
+    let answer = catalog.table(namespace, &case.table);
     let location = answer["metadata"]["location"].as_str().expect("the table's location");
     let location = location.trim_end_matches('/').to_string();
     let prefix = format!("s3://{BUCKET}/");

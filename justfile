@@ -574,7 +574,7 @@ website: need-node
 # Every one names its file. `compose.yaml` is a deployment, and `down -v`
 # aimed at that would take an operator's volumes with it.
 
-# Start Kafka, Elasticsearch, Splunk, the S3, GCS, Azure and Event Hubs emulators, Polaris, SFTP and PostgreSQL for the live tests.
+# Start Kafka, Elasticsearch, Splunk, the S3, GCS, Azure and Event Hubs emulators, Polaris, Lakekeeper, SFTP and PostgreSQL for the live tests.
 [private]
 live-up: need-docker
     # What the universal forwarder reads, made before compose mounts it.
@@ -619,6 +619,7 @@ check-live: check-all live-tests
 [env("S3_TEST_ENDPOINT", "http://localhost:4566")]
 [env("SEAWEEDFS_TEST_ENDPOINT", "http://localhost:8333")]
 [env("POLARIS_TEST_URL", "http://localhost:8181")]
+[env("LAKEKEEPER_TEST_URL", "http://localhost:8183")]
 [env("TRINO_TEST_URL", "http://localhost:8095")]
 [env("SCHEMA_REGISTRY_TEST_URL", "http://localhost:8082/apis/ccompat/v7")]
 [env("GCS_TEST_ENDPOINT", "http://localhost:4443")]
@@ -672,7 +673,9 @@ live-tests: need-docker
     t cargo test --test integration objects_fuzz::live_ -- --test-threads=4
     t cargo test --test integration object_source_fuzz::live_ -- --test-threads=7
     t cargo test --test integration iceberg_live_tests::
+    t env ICEBERG_TEST_CATALOG=lakekeeper cargo test --test integration iceberg_live_tests::
     t cargo test --test integration iceberg_live_fuzz::
+    t env ICEBERG_TEST_CATALOG=lakekeeper cargo test --test integration iceberg_live_fuzz::
     t cargo test --test integration delta_live_tests::
     t cargo test --test integration delta_live_fuzz::
     t cargo test --test integration event_hubs_live_fuzz::

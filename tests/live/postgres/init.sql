@@ -9,3 +9,6 @@ INSERT INTO plan_big SELECT i, i, i FROM generate_series(1, 1000000) AS i;
 CREATE INDEX plan_big_indexed ON plan_big (indexed);
 ANALYZE plan_big;
 GRANT SELECT ON plan_big TO smeltr_reader;
+
+-- Lakekeeper's own database.
+CREATE DATABASE lakekeeper;

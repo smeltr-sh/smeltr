@@ -50,6 +50,26 @@
           }
         }
       ]
+    },
+    {
+      "clientId": "lakekeeper-root",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "smeltr-live-1",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "attributes": { "access.token.lifespan": "36000" },
+      "protocolMappers": [
+        {
+          "name": "audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": { "included.custom.audience": "lakekeeper", "access.token.claim": "true", "id.token.claim": "false" }
+        }
+      ]
     }
   ]
 }

@@ -1690,7 +1690,7 @@ pub const SECRETS: &[(&str, &str)] = &[
         "SM_GCS_KEY",
         r#"{"private_key":"","private_key_id":"","client_email":"","disable_oauth":true}"#,
     ),
-    ("SM_POLARIS_SECRET", live::POLARIS_ROOT.1),
+    ("SM_POLARIS_SECRET", live::iceberg::POLARIS_ROOT.1),
     ("SM_AZ_KEY", azure::KEY),
     ("SM_SFTP_PW", "smeltr-live-1"),
     ("SM_SQL_PW", "smeltr-live-1"),
@@ -2610,8 +2610,8 @@ fn remove(services: &[&str], run: &str) {
                 }
             }
             "polaris" => {
-                if let Some(polaris) = live::polaris(&name) {
-                    let path = live::table_path(&[ICEBERG_NAMESPACE.to_string()], &table);
+                if let Some(polaris) = live::iceberg::polaris(&name) {
+                    let path = live::iceberg::table_path(&[ICEBERG_NAMESPACE.to_string()], &table);
                     polaris.call("DELETE", &format!("{path}?purgeRequested=true"), Value::Null);
                 }
             }
@@ -2951,11 +2951,11 @@ mod s3 {
     }
 
     pub fn iceberg(run: &str) -> Option<Value> {
-        let polaris = live::polaris(&named(run))?;
+        let polaris = live::iceberg::polaris(&named(run))?;
         polaris.make_namespace(&[ICEBERG_NAMESPACE.to_string()]);
         Some(with_keys(
-            json!({"id": "out", "type": "iceberg", "catalog": polaris.catalog(), "warehouse": live::POLARIS_CATALOG,
-                   "clientId": live::POLARIS_ROOT.0, "clientSecret": "SM_POLARIS_SECRET", "scope": live::POLARIS_SCOPE,
+            json!({"id": "out", "type": "iceberg", "catalog": polaris.uri(), "warehouse": live::iceberg::WAREHOUSE,
+                   "clientId": live::iceberg::POLARIS_ROOT.0, "clientSecret": "SM_POLARIS_SECRET", "scope": live::iceberg::POLARIS_SCOPE,
                    "namespace": ICEBERG_NAMESPACE, "table": underscored(run), "fileIntervalSecs": FILE_SECS}),
             &polaris.s3,
         ))
@@ -3624,13 +3624,13 @@ mod tables {
     }
 
     pub fn iceberg(name: &str, rows: u64) -> Option<(Value, u64)> {
-        let polaris = live::polaris(&named(name))?;
+        let polaris = live::iceberg::polaris(&named(name))?;
         let namespace = [ICEBERG_NAMESPACE.to_string()];
         polaris.make_namespace(&namespace);
-        let at = format!("{}/{ICEBERG_NAMESPACE}/{name}", live::POLARIS_BUCKET);
+        let at = format!("{}/{ICEBERG_NAMESPACE}/{name}", live::iceberg::BUCKET);
         let with = ", target_max_file_size = '16MB'";
         let holds = grow(name, &format!("iceberg.{ICEBERG_NAMESPACE}"), &at, with, rows)?;
-        let mut decl = source(polaris.source(live::POLARIS_ROOT.0, &namespace, &underscored(name)));
+        let mut decl = source(polaris.source(live::iceberg::POLARIS_ROOT.0, &namespace, &underscored(name)));
         decl["clientSecret"] = "SM_POLARIS_SECRET".into();
         Some((s3::with_keys(decl, &polaris.s3), holds))
     }
