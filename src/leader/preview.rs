@@ -2346,13 +2346,13 @@ mod tests {
             assert_eq!(refused, parser, "{body}: {}", rows[1]["exceptions"]);
             let sample = previewed.body.as_sample.unwrap();
             let first = |path: &str| cell(&sample, 0, path);
-            let time = if parser {
-                serde_json::json!(42)
-            } else {
-                serde_json::json!("42")
+            // Only the schemas make `time` an i64 and `user.name` a string.
+            let (time, name) = match parser {
+                true => (serde_json::json!(42), serde_json::json!("7")),
+                false => (serde_json::json!("42"), serde_json::json!(7)),
             };
             assert_eq!(first("time"), time, "{body}");
-            assert_eq!(first("user.name"), serde_json::json!("7"), "{body}");
+            assert_eq!(first("user.name"), name, "{body}");
             assert_eq!(first("other"), serde_json::json!("5"), "{body}: no schema types it");
             assert_eq!(cell(&sample, 1, "time").is_null(), parser, "{body}");
         }

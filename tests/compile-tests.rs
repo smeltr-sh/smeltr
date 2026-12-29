@@ -184,6 +184,17 @@ fn guarded_assignment_desugars_to_ternary_retain() {
     assert_eq!(p.tree.leaf("x"), Some(blend.out));
 }
 
+/// A name written in an `if` costs one instruction, whose value is already the one after the `if`.
+#[test]
+fn a_write_in_an_if_is_one_instruction() {
+    let evals = |body: &str| {
+        let p = ok(vec![json("flag: bool; x: i64; y: i64;"), code(1, body)]);
+        p.instrs.iter().filter(|i| matches!(i.op, Op::Eval { .. })).count()
+    };
+    let one = evals("if (flag) { x = x + 1; }");
+    assert_eq!(evals("if (flag) { x = x + 1; y = y + 2; }"), one + 1);
+}
+
 /// A step's own `filter` is a guard, and a static parser may run under a guard.
 #[test]
 fn a_parser_carrying_a_filter_compiles() {

@@ -27,6 +27,7 @@ use crate::plan::config::{
 };
 use crate::plan::fields::{COLUMN_DESCRIPTIONS, ColumnList, Placement, SourceMeta};
 use crate::plan::lower;
+use crate::plan::optimize;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
     Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, Unnamed, bind_element, binop_result, blend, coerce_ir,
@@ -175,6 +176,9 @@ pub struct Output {
     pub(crate) ty: DataType,
     /// `Some` only for a declared `datetime`: how its text reads.
     pub(crate) time_source: Option<TimeSource>,
+    /// Whether it is a key of the parse's unclaimed fields that code reads (`optimize::parse_into_columns`), whose
+    /// value is what they would have, converted.
+    pub(crate) unclaimed: bool,
 }
 
 /// An object a dynamic parser lays the keys it does not declare into. Each key goes to the deepest object at its
@@ -693,15 +697,6 @@ pub(crate) fn compile_steps(
         Err(e) => return Err(vec![e]),
     };
 
-    // Top-level instructions only; a nested loop has no top-level index.
-    let barriers = c
-        .instrs
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| matches!(i.op, Op::Loop(_)))
-        .map(|(idx, _)| idx)
-        .collect();
-
     // A copy shares the source's slot, so a field the serializer writes can be one of these under another name.
     let reads_meta = meta
         .source_fields()
@@ -736,7 +731,7 @@ pub(crate) fn compile_steps(
                 (path.join("."), description)
             })
             .collect(),
-        barriers,
+        barriers: Vec::new(),
         tree,
         reads_meta,
         ingest_slots: ingest.len(),
@@ -781,6 +776,12 @@ pub(crate) fn compile_steps(
     // A function's code is compiled at each call, which repeats a warning about it.
     let mut seen = HashSet::new();
     plan.warnings.retain(|w| seen.insert(w.clone()));
+    optimize::optimize(&mut plan);
+    // Top-level instructions only; a nested loop has no top-level index.
+    plan.barriers = (plan.instrs.iter().enumerate())
+        .filter(|(_, i)| matches!(i.op, Op::Loop(_)))
+        .map(|(idx, _)| idx)
+        .collect();
     liveness(&mut plan);
     Ok(plan)
 }
@@ -970,7 +971,7 @@ fn unread_writes(
 }
 
 /// Every slot `instrs` read, those inside a loop's body and those a loop reads back between its trips included.
-fn every_read(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
+pub(super) fn every_read(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
     for instr in instrs {
         instr.reads(f);
         match &instr.op {
@@ -1017,7 +1018,7 @@ pub(crate) fn every_lookup<'i>(instrs: &'i [Instr], f: &mut impl FnMut(&'i crate
 }
 
 /// How a field of type `ty` reads time text: a `datetime` reads any format the automatic reading knows.
-fn auto_time(ty: &DataType) -> Option<TimeSource> {
+pub(super) fn auto_time(ty: &DataType) -> Option<TimeSource> {
     (*ty == DataType::DateTime).then_some(TimeSource::Auto)
 }
 
@@ -2830,6 +2831,7 @@ impl Compiler<'_> {
                 slot: self.syms.alloc(d.name.clone(), d.ty.clone(), Origin::Function(id)),
                 ty: d.ty.clone(),
                 time_source: d.time_source.clone(),
+                unclaimed: false,
             })
             .collect();
         let schema = match kind {
@@ -3512,6 +3514,7 @@ impl Compiler<'_> {
                     slot: self.syms.alloc(o.field.clone(), out_ty, Origin::Function(id)),
                     ty: o.ty.clone(),
                     time_source: o.time_source.clone(),
+                    unclaimed: false,
                 }
             })
             .collect();

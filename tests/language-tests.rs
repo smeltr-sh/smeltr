@@ -1750,3 +1750,42 @@ fn a_value_over_an_object_is_refused() {
         );
     }
 }
+
+/// After an `if` a name has the value of the records' own path, where a record leaves the path after the write and where
+/// a write reads another.
+#[test]
+fn a_name_written_in_an_if_has_its_own_paths_value() {
+    for (code, a, b) in [
+        ("x = 1; if (f) { x = 2; }", r#"{"x": 2}"#, r#"{"x": 1}"#),
+        (
+            "x = 1; y = 5; if (f) { x = y; y = x + 1; }",
+            r#"{"x": 5, "y": 6}"#,
+            r#"{"x": 1, "y": 5}"#,
+        ),
+        ("x = 1; if (f) { x = 2; } else { x = 3; }", r#"{"x": 2}"#, r#"{"x": 3}"#),
+        (
+            "x = 1; if (f) { x = 2; if (n > 1) { x = 4; } }",
+            r#"{"x": 4}"#,
+            r#"{"x": 1}"#,
+        ),
+        (
+            "x = 1; try { if (f) { x = 2; z = parseInt(\"no\"); } } catch { y = x; }",
+            r#"{"x": 2, "y": 2}"#,
+            r#"{"x": 1}"#,
+        ),
+        (
+            "x = 1; for (let i of [1, 2, 3]) { if (f) { x = i; if (i == n) { break; } x = 10; } }",
+            r#"{"x": 2}"#,
+            r#"{"x": 1}"#,
+        ),
+        (
+            "function g(f, n) { let x = 1; if (f) { x = 2; if (n > 1) { return x; } x = 3; } return x; } x = g(f, n);",
+            r#"{"x": 2}"#,
+            r#"{"x": 1}"#,
+        ),
+    ] {
+        let code = format!("let r = json(_raw); let f: bool = r.f; let n: i64 = r.n; {code}");
+        let rows = [r#"{"f": true, "n": 2}"#, r#"{"f": false, "n": 2}"#];
+        case(&code, &rows, Rows(&[(a, None), (b, None)]));
+    }
+}

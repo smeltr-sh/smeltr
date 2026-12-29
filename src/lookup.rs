@@ -1298,6 +1298,7 @@ mod tests {
                 slot,
                 ty: DataType::Str,
                 time_source: None,
+                unclaimed: false,
             })
             .collect();
         run(SLOT_RAW, &lookup, &outputs, &vec![true; batch.rows()], batch, pool);

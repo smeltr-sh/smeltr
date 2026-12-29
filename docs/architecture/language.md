@@ -342,10 +342,10 @@ A parse gives an object, and the name it is written to changes nothing in it. A
 write of one, a merge and a declared type follow the rules of any other value, so
 `$ := json(_raw)` takes `:=`.
 
-`as` gives a parse its shape. `json(text) as {n: i64, ...}` fills a column of
-`i64` with `n` as it reads the text, and a value that does not convert is null
-and raises its exception there. `x: {n: i64, ...} = json(text)` gives the parse
-the same shape.
+`as` gives a parse its shape. `json(text) as {n: i64, ...}` writes `n` to an
+`i64` column as it reads the text. A value that does not convert is null, and
+its record carries an exception. `x: {n: i64, ...} = json(text)` gives the
+parse the same shape.
 
 What a parse gives a key that no shape names depends on who names the key:
 
@@ -364,14 +364,14 @@ is `str`.
 So `n: i64; Object.assign($, grok(…))` is a compile error where the pattern makes
 `n` a `str`, and `grok(…) as {n: i64, ...}` is the fix.
 
-A Parser step is `Object.assign(into, f(…) as {…})`, its fields the shape. It also
-gives its parse the types of the schemas the pipeline produces, for each key the
-step does not type: where the schemas that name the key agree, on `str`, `i64`,
-`f64`, `bool` or `datetime`. A CSV column or a grok capture has that type. A key
-only the record names is converted as it is laid into the unclaimed fields, and
-stays a variant to the steps after the parse, so a step that reads one by name
-declares it. A pattern's `datetime` keeps its format where the schemas also say
-`datetime`.
+A Parser step is `Object.assign(into, f(…) as {…})`, with the step's fields as
+the shape. It also types each key that the step does not type, from the schemas
+the pipeline produces. This happens where the schemas that name the key agree
+on `str`, `i64`, `f64`, `bool` or `datetime`. A CSV column or a grok capture
+has that type. A key only the record names is converted to that type as it is
+laid into the unclaimed fields, and stays a variant to the steps after the
+parse, so a step that reads one by name declares it. A pattern's `datetime`
+keeps its format where the schemas also say `datetime`.
 
 `grok`'s built-in patterns include whole lines, a syslog line or a web access
 log line, and each of those names its own fields as the Elastic Common Schema
@@ -438,11 +438,11 @@ field that is not a `datetime` the call writes, or gives a field a value not
 shaped as the field is.
 
 A Lookup step is `Object.assign(into, lookup(…) as {…})`, as a Parser step is.
-Two filtered parsers may name one field, and a field the name holds at another
-type is a compile error on the step. A `datetime` field with a format is read in it through `formats`, so two
-filtered parsers may read one field in two formats. A key the record may hold
-that no step has typed yet is converted to the field's declared type, its
-datetimes read in their formats, at any depth.
+Two filtered parsers may name one field. Giving a field another type than it
+has is a compile error on the step. A `datetime` field with a format is read in
+it through `formats`, so two filtered parsers may read one field in two
+formats. A key the record may have that no step has typed yet is converted to
+the field's declared type, its datetimes read in their formats, at any depth.
 
 A lookup's `fields` maps each output to its column, or to its column and its
 default, and an object there holds outputs under its key: `fields: {geo:

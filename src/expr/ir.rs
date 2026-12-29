@@ -143,7 +143,7 @@ impl Layer {
 }
 
 /// `kind` with `f` applied to each direct child.
-fn map_children(kind: IrKind, f: &mut impl FnMut(Ir) -> Ir) -> IrKind {
+pub(crate) fn map_children(kind: IrKind, f: &mut impl FnMut(Ir) -> Ir) -> IrKind {
     let mut b = |x: Box<Ir>| Box::new(f(*x));
     match kind {
         IrKind::Literal(_) | IrKind::Field(_) | IrKind::Regex(_) => kind,

@@ -218,6 +218,10 @@ pub(crate) struct Spread<'d> {
     not_objects: Vec<(usize, usize, String, Option<String>)>,
     /// Rows whose keys contradict, with the later key of each pair. Marked at `collapse`.
     contradictions: Vec<(usize, String)>,
+    /// Whether each of `fields` is `Output::unclaimed`.
+    unclaimed: Vec<bool>,
+    /// The values the row laid at such a field, each a range of the arena.
+    laid: Vec<(usize, Range<usize>)>,
     /// Kept only for a preview.
     discovered: Option<Discovered>,
     /// Whether the parse's values are text. A preview reads them as `sniff_scalar` does, to suggest a type.
@@ -263,6 +267,8 @@ impl<'d> Spread<'d> {
             out: Vec::new(),
             not_objects: Vec::new(),
             contradictions: Vec::new(),
+            unclaimed: Vec::with_capacity(fields.len()),
+            laid: Vec::new(),
             discovered: ctx.fields.is_some().then(Discovered::default),
             sniffs: false,
             lost: Lost::default(),
@@ -279,6 +285,7 @@ impl<'d> Spread<'d> {
             s.nodes[n].leaf = Some(i);
             let builder = TypedBuilder::new(&f.ty, f.time_source.as_ref(), ctx.now.as_micros(), rows, ctx.pool);
             s.fields.push((f.slot, f.ty.clone(), f.name.clone(), builder));
+            s.unclaimed.push(f.unclaimed);
         }
         for (i, o) in objects.iter().enumerate() {
             let n = s.node_at(&o.name);
@@ -440,8 +447,12 @@ impl<'d> Spread<'d> {
         let f = *self.frames.last().expect("a key was entered");
         if let Some(n) = f.node {
             let node = &self.nodes[n];
-            if node.leaf.is_some() {
-                return Step::Whole;
+            if let Some(i) = node.leaf {
+                // A preview tallies the key as the unclaimed fields' own.
+                return match self.unclaimed[i] && self.discovered.is_some() {
+                    true => Step::Copy,
+                    false => Step::Whole,
+                };
             }
             if object {
                 return Step::Into;
@@ -565,6 +576,11 @@ impl<'d> Spread<'d> {
         }
         if f.tally_only {
             self.arena.truncate(range.start);
+            return;
+        }
+        if f.node.is_some_and(|n| self.nodes[n].leaf.is_some()) {
+            let i = self.stamped();
+            self.laid.push((i, range));
             return;
         }
         let range = match f.schema.and_then(|n| self.schema.as_ref()?.nodes[n].1.clone()) {
@@ -710,6 +726,10 @@ impl<'d> Spread<'d> {
 
     /// Write the row's unclaimed fields, one object per row, and clear them for the next.
     fn flush(&mut self, pool: &mut BufferPool) {
+        for (i, range) in self.laid.drain(..) {
+            let value = Encoded::check(&self.arena[range]);
+            tag::emit(value, &mut Slot::new(&mut self.fields[i].3, self.row, pool));
+        }
         for o in &mut self.objects {
             self.out.clear();
             if o.stage.write(&self.arena, &mut self.out) > 0 {
@@ -756,15 +776,19 @@ impl<'d> Spread<'d> {
         }
         let (rows, read) = (self.rows, self.read as u32);
         let mut out: Vec<(SlotId, Column)> = Vec::with_capacity(self.fields.len() + self.objects.len());
-        for (slot, pinned, name, stage) in self.fields {
+        for ((slot, pinned, name, stage), unclaimed) in self.fields.into_iter().zip(self.unclaimed) {
             let counts = stage.counts();
             let (col, failed) = stage.finish(rows, ctx.pool);
             let n = failed.len() as u32;
             for (row, value) in failed {
-                let kind = ExceptionKind::UnparsableField { to: pinned.clone() };
+                let to = pinned.clone();
+                let kind = match unclaimed {
+                    true => ExceptionKind::CoercionRefused { to },
+                    false => ExceptionKind::UnparsableField { to },
+                };
                 ctx.raise_at(row, slot, kind).read = vec![Read::new(Some((input, name.clone())), value)];
             }
-            if let Some(tally) = ctx.fields.as_deref_mut() {
+            if let (Some(tally), false) = (ctx.fields.as_deref_mut(), unclaimed) {
                 tally.saw(FieldSeen {
                     name,
                     declared: true,
