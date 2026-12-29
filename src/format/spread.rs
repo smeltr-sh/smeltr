@@ -114,7 +114,8 @@ struct Frame {
     home_depth: usize,
     /// The value is copied only for a preview's tally: its object is closed and drops it.
     tally_only: bool,
-    /// The declared leaf at or above the key whose value is laid (`Spread::laid`), and how many keys lead to it.
+    /// Set where the key is at or under a declared field whose value for the row is built in `Spread::laid`: that field,
+    /// and how many keys lead to it.
     laid: Option<(usize, usize)>,
     /// The name in `Spread::schema` the walk is at, where it names one.
     schema: Option<usize>,
@@ -222,9 +223,9 @@ pub(crate) struct Spread<'d> {
     contradictions: Vec<(usize, String)>,
     /// Whether each of `fields` is `Output::unclaimed`.
     unclaimed: Vec<bool>,
-    /// The row's values at declared leaves that an object arrived at, each laid as the unclaimed fields' are, so that two
-    /// objects at one key join. Each goes to its leaf when the row ends. A preview lays every value of an `unclaimed`
-    /// leaf, which it tallies as the unclaimed fields' own.
+    /// The row's value for each declared field that an object arrived at, by its position in `fields`. It is built as
+    /// the unclaimed fields are, so two objects at one key join. It goes to its field when the row ends. A preview
+    /// builds the value of every `unclaimed` field here, to tally the keys in it.
     laid: Vec<(usize, Held<'d>)>,
     /// Kept only for a preview.
     discovered: Option<Discovered>,
@@ -977,8 +978,8 @@ enum Held<'d> {
 }
 
 impl<'d> Held<'d> {
-    /// Lay `value` at `path` under this, in its place with no path. Whether that contradicts it, as `Stage::insert`
-    /// says.
+    /// Lay `value` at `path` under this. An empty `path` replaces this. Returns whether `value` contradicts what was
+    /// there (`Stage::insert`).
     fn insert(&mut self, path: &[Cow<'d, str>], value: Range<usize>, arena: &[u8]) -> bool {
         if path.is_empty() {
             *self = Held::Value(value);

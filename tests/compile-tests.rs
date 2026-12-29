@@ -5,7 +5,8 @@
 
 use smeltr::core::column::DataType;
 use smeltr::core::id::FunctionId;
-use smeltr::plan::compile::{Op, Plan, compile};
+use smeltr::expr::ir::IrKind;
+use smeltr::plan::compile::{Instr, Op, Plan, compile};
 use smeltr::plan::config::{DeclaredField, FunctionKind, ParserKind, PipelineConfig, Step};
 
 use crate::harness;
@@ -168,7 +169,6 @@ fn if_else_produces_two_guards() {
 
 #[test]
 fn guarded_assignment_desugars_to_ternary_retain() {
-    use smeltr::expr::ir::IrKind;
     let p = ok(vec![
         json("flag: bool; x: i64;"),
         Step::If {
@@ -199,14 +199,14 @@ fn a_write_in_an_if_is_one_instruction() {
 /// the instruction that read it is gone.
 #[test]
 fn a_parse_fills_the_keys_code_reads_from_it() {
-    let evals = |body: &str| {
+    let conversions = |body: &str| {
         let p = ok(vec![code(0, body)]);
-        p.instrs.iter().filter(|i| matches!(i.op, Op::Eval { .. })).count()
+        let converts = |i: &&Instr| matches!(&i.op, Op::Eval { ir } if matches!(ir.kind, IrKind::Coerce { .. }));
+        p.instrs.iter().filter(converts).count()
     };
-    let shaped = evals("let o = json(_raw) as {n: i64, ...}; x = o.n;");
-    assert_eq!(evals("let o = json(_raw); x: i64 = o.n;"), shaped);
+    assert_eq!(conversions("let o = json(_raw); x: i64 = o.n;"), 0);
     // `keys` reads the whole object, so the parse builds it and the conversion stays.
-    assert!(evals("let o = json(_raw); x: i64 = o.n; k = keys(o);") > shaped);
+    assert_eq!(conversions("let o = json(_raw); x: i64 = o.n; k = keys(o);"), 1);
 }
 
 /// A step's own `filter` is a guard, and a static parser may run under a guard.

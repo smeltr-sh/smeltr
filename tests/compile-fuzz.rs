@@ -2286,7 +2286,7 @@ impl Writer<'_> {
                 // What `plan::lower` writes for an object the open record may hold as a key: it, converted to an
                 // object, before the fields that convert under it.
                 if let Some(into) = p.into.as_ref().filter(|_| !p.into_bound) {
-                    out.push_str(&format!("{into}: {{...}} = {into}; "));
+                    Self::open(into, out);
                 }
                 if p.into_closed {
                     for &(id, _) in &p.declared {
@@ -2374,6 +2374,11 @@ impl Writer<'_> {
         }
     }
 
+    /// `into`, which a step writes keys into and no step has written, as the open object the step makes of it.
+    fn open(into: &str, out: &mut String) {
+        out.push_str(&format!("{into}: {{...}} = {into}; "));
+    }
+
     /// The open object type of `fields`, each with its name there: what a step gives its parse as its shape.
     fn shape(&self, fields: impl IntoIterator<Item = (usize, String)>) -> String {
         fn nest(shape: &mut DataType, name: &str, ty: DataType) {
@@ -2381,6 +2386,8 @@ impl Writer<'_> {
                 unreachable!("a field is no object of fields")
             };
             let Some((key, rest)) = name.split_once('.') else {
+                // A step may declare a field twice, which a type may not.
+                fields.retain(|(k, _)| k != name);
                 return fields.push((name.to_string(), ty));
             };
             let at = fields.iter().position(|(k, _)| k == key).unwrap_or_else(|| {

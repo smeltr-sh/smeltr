@@ -504,8 +504,8 @@ struct Compiler<'p> {
     folding: Vec<Folding>,
     /// What `type_at` asks: the type of an expression where a step begins.
     probe: Option<std::rc::Rc<Probe>>,
-    /// Each version a block writes that has, on the rows the block does not take, the version it replaced: the block's
-    /// mask and that version.
+    /// The versions a block wrote that have the value from before the block on every row the block does not run on. Each
+    /// maps to the block's mask and the version from before the block.
     kept: HashMap<SlotId, (SlotId, SlotId)>,
     /// What the Parser step being compiled gives its parse. Empty where code calls one.
     parser: ParserStep<'p>,
@@ -1610,8 +1610,9 @@ impl Compiler<'_> {
         }
     }
 
-    /// Whether `version`, a path's, is already `before` on the rows of every other path: each write that led from one to
-    /// the other keeps what it replaced there, and is the path's own, made after `rows`, the path's mask.
+    /// Whether `version`, which a block wrote, already has the value of `before` on every row the block does not run on.
+    /// Then nothing is written where the paths meet. `rows` is the block's mask, which was made before anything the
+    /// block wrote.
     fn keeps(&self, version: SlotId, before: SlotId, rows: SlotId) -> bool {
         let made = std::iter::successors(Some(version), |s| self.kept.get(s).map(|&(_, before)| before));
         (made.take_while(|&s| s > rows)).any(|s| self.kept.get(&s).is_some_and(|&(_, replaced)| replaced == before))
@@ -2739,8 +2740,8 @@ impl Compiler<'_> {
             r => self.resolved_ir(r),
         };
         let null = self.is_null_ir(&ir);
-        // The version a write in a block replaces, which the write keeps on the rows of every other path. A second
-        // write in the block keeps the one before the block.
+        // The version from before the block, which this write keeps on every row the block does not run on. A second
+        // write in the block keeps the same one.
         let before = (held.filter(|&s| matches!(place, Place::Leaf(_)) && *self.syms.type_of(s) == ir.ty)).map(|s| {
             self.kept
                 .get(&s)
