@@ -469,7 +469,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
             ));
         }
 
-        ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, e.span)?,
+        ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, None, e.span)?,
 
         ExprKind::Check { ty, value, site, time } => {
             assign_ir(resolve(value, syms, res)?, ty, site, time.as_ref(), e.span)?
@@ -712,7 +712,7 @@ fn resolve_object_op(
 /// `o` less `keys`: `o[k] = null` for each, as `lay_key` writes it.
 fn omit_ir(o: Ir, keys: &[Ir], span: Span) -> Ir {
     let null = Ir::new(DataType::Null, span, IrKind::Literal(Value::Null));
-    let mut fit = |_: &str, ty: &DataType, _: &Ir| coerce_ir(null.clone(), ty, span);
+    let mut fit = |_: &str, ty: &DataType, _: &Ir| coerce_ir(null.clone(), ty, None, span);
     keys.iter().fold(o, |o, k| {
         lay_key(o, k, &null, span, &mut fit).expect("null fits every type")
     })
@@ -1046,35 +1046,26 @@ pub(crate) fn describe_expr(e: &Expr) -> String {
     }
 }
 
-/// `ir` coerced to `to` by the coercion table, or `ir` itself where it is that type already. A pair the table has
-/// no row for is a compile error.
-pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
-    coerce_read(ir, to, None, span)
-}
-
-/// Like `coerce_ir`, but a variant's datetimes are read as `time` says.
-fn coerce_read(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: Span) -> Result<Ir, CompileError> {
-    let ty = match &ir.ty {
-        from if from == to => return Ok(ir),
-        DataType::Null => return Ok(Ir::new(to.clone(), span, IrKind::Literal(Value::Null))),
-        DataType::Variant => to.clone(),
-        from => {
-            if !coercible(from, to) {
-                let (from, to) = (from.spell(), to.spell());
-                return Err(CompileError::new(None, format!("cannot coerce {from} to {to}")));
-            }
-            to.clone()
-        }
-    };
-    Ok(Ir::new(
-        ty,
-        span,
-        IrKind::Coerce {
+/// Converts `ir` to the type `to`, as `as` does: every row of the result has the type, and a row whose value does not
+/// convert is null, with an exception. Two types with no conversion between them are a compile error. `time` says how a
+/// variant's datetimes are read.
+pub(crate) fn coerce_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: Span) -> Result<Ir, CompileError> {
+    if ir.ty == *to {
+        return Ok(ir);
+    }
+    if !coercible(&ir.ty, to) {
+        let message = format!("cannot coerce {} to {}", ir.ty.spell(), to.spell());
+        return Err(CompileError::new(None, message));
+    }
+    let kind = match ir.ty {
+        DataType::Null => IrKind::Literal(Value::Null),
+        _ => IrKind::Coerce {
             to: to.clone(),
             value: Box::new(ir),
             time: time.cloned(),
         },
-    ))
+    };
+    Ok(Ir::new(to.clone(), span, kind))
 }
 
 /// `ir` widened to `ty` where its type meets `ty` as the narrower: the `i64` side of a blend, an `i64` element
@@ -1083,7 +1074,7 @@ pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileE
     if ir.ty == *ty || ir.ty == DataType::Null || !fits(&ir.ty, ty) {
         return Ok(ir);
     }
-    coerce_ir(ir, ty, span)
+    coerce_ir(ir, ty, None, span)
 }
 
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
@@ -1100,7 +1091,7 @@ pub(crate) fn assign_ir(
         let message = format!("{site} is {}, not {}", ir.ty.spell(), to.spell());
         return Err(CompileError::new(None, message));
     }
-    coerce_read(ir, to, time, span)
+    coerce_ir(ir, to, time, span)
 }
 
 /// Whether a value of type `from` may be assigned where the type is `to` without an `as`, because nothing in the value
@@ -1366,7 +1357,7 @@ pub(crate) fn source_ir(
         Source::Over(top, beneath) => {
             let (mut laid, held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
             if matches!(**top, Source::Member(..)) && held.ty != DataType::Null {
-                laid = coerce_ir(laid, &held.ty, span)?;
+                laid = coerce_ir(laid, &held.ty, None, span)?;
             }
             lay_ir(laid, held)?
         }
@@ -1394,7 +1385,7 @@ pub(crate) fn source_ir(
         }
         Source::Whole(draft) => {
             let object = part_ir(Part::Object(draft.clone()), "", span, syms, res)?;
-            coerce_ir(object, &DataType::Variant, span)?
+            coerce_ir(object, &DataType::Variant, None, span)?
         }
     })
 }
@@ -1412,7 +1403,7 @@ pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
         return Ok(top);
     }
     if may_be_object(&top) && may_be_object(&beneath) {
-        let args = [beneath, top].map(|ir| coerce_ir(ir, &DataType::Variant, span));
+        let args = [beneath, top].map(|ir| coerce_ir(ir, &DataType::Variant, None, span));
         let args = args.into_iter().collect::<Result<_, _>>()?;
         let op = ObjectOp::Lay;
         return Ok(Ir::new(DataType::Variant, span, IrKind::ObjectOp { op, args }));
@@ -1425,7 +1416,7 @@ pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
 fn keys_ir(source: &Source, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Option<Ir>, CompileError> {
     let ir = source_ir(source, syms, res)?;
     may_be_object(&ir)
-        .then(|| coerce_ir(ir, &DataType::Variant, Span::default()))
+        .then(|| coerce_ir(ir, &DataType::Variant, None, Span::default()))
         .transpose()
 }
 
@@ -1545,7 +1536,7 @@ fn computed_key_read(object: Ir, key: Ir, key_expr: &Expr, syms: &SymbolTable, s
 /// unclaimed fields read where no field has it.
 fn read_key(o: Ir, key: &Ir, span: Span) -> Ir {
     let (fields, unclaimed) = object_parts(o);
-    let variant = |ir: Ir| coerce_ir(ir, &DataType::Variant, span).expect("every value is a variant");
+    let variant = |ir: Ir| coerce_ir(ir, &DataType::Variant, None, span).expect("every value is a variant");
     let named: Vec<Ir> = fields.iter().map(|(name, _)| key_names(key, name, span)).collect();
     let mut out = match unclaimed {
         None => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),

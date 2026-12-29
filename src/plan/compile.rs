@@ -1470,13 +1470,14 @@ impl Compiler<'_> {
             let object = match refusal {
                 Refusal::Raised => {
                     let open = DataType::Struct(Vec::new(), true);
-                    let object = coerce_ir(value, &open, Span::default()).expect("a variant converts to an object");
+                    let object =
+                        coerce_ir(value, &open, None, Span::default()).expect("a variant converts to an object");
                     // The exception names what is converted.
                     let slot = self.syms.alloc(at.to_string(), open, Origin::Temp);
                     self.computed(object, slot, here)
                 }
                 Refusal::Dropped => {
-                    coerce_ir(value, &DataType::Variant, Span::default()).expect("any type converts to a variant")
+                    coerce_ir(value, &DataType::Variant, None, Span::default()).expect("any type converts to a variant")
                 }
             };
             let ir = Ir::new(DataType::Variant, Span::default(), IrKind::Unclaimed(Box::new(object)));
@@ -1630,7 +1631,7 @@ impl Compiler<'_> {
 
     /// Binds `place` to `ir`, as `ty`, on every row.
     fn bind_version(&mut self, place: &Place, ir: Ir, ty: &DataType, free: bool, id: FunctionId) {
-        let ir = flatten(coerce_ir(ir, ty, Span::default()).expect("a type takes what meets it"));
+        let ir = flatten(coerce_ir(ir, ty, None, Span::default()).expect("a type takes what meets it"));
         let slot = self.syms.bind_place(place, ty.clone(), Origin::Temp);
         self.emit(Op::Eval { ir }, slot, ty.clone(), id);
         if free {
@@ -1982,8 +1983,14 @@ impl Compiler<'_> {
                 return Ok(value.clone());
             }
             // A pair the table lacks goes through a variant, which refuses each row the key names.
-            let coerced = coerce_ir(value.clone(), ty, span)
-                .or_else(|_| coerce_ir(coerce_ir(value.clone(), &DataType::Variant, span)?, ty, span))?;
+            let coerced = coerce_ir(value.clone(), ty, None, span).or_else(|_| {
+                coerce_ir(
+                    coerce_ir(value.clone(), &DataType::Variant, None, span)?,
+                    ty,
+                    None,
+                    span,
+                )
+            })?;
             if coerced.ty == value.ty {
                 return Ok(coerced);
             }
