@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A frontend build, as `tools/frontends.json` names it. `just` runs it before cargo (`tools/build-if-stale.mjs`), so
-/// its output is never older than its sources.
+/// A frontend build, as `tools/frontends.json` names it. `just build` and `just build-dev` run it before cargo
+/// (`tools/build-if-stale.mjs`), so the binaries they build embed no stale output.
 #[derive(serde::Deserialize)]
 struct Frontend {
     #[serde(skip)]
