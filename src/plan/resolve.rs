@@ -451,17 +451,13 @@ impl SymbolTable {
         CompileError::new(None, format!("`{name}` is not a field"))
     }
 
-    /// Why a write at `name` is refused, where a leaf stands above it: a path under a variant or a scalar is no place
-    /// to write. A leaf that holds nothing, `null`, gives way to the object.
+    /// Why a write at `name` is refused, where a leaf stands above it: a path under a scalar or an array is no
+    /// place to write. A leaf that holds nothing, `null`, gives way to the object, and a variant converts to one.
     pub(crate) fn write_refused(&self, name: &str) -> Option<CompileError> {
         let (above, slot) = self.leaf_above(name)?;
         let ty = self.type_of(slot);
         let message = match ty {
-            DataType::Null => return None,
-            DataType::Variant => format!(
-                "`{name}` is a path under `{above}`, a variant, and a write under a variant is refused: \
-                 `{above}: {{...}} = {above}` makes it an object first"
-            ),
+            DataType::Null | DataType::Variant => return None,
             ty => format!("`{above}` is {} and has no fields", ty.spell()),
         };
         Some(CompileError::new(None, message))

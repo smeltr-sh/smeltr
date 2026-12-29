@@ -746,6 +746,10 @@ impl Inliner {
             ExprKind::Call { name, args } if PARSE_FNS.contains(&name.as_str()) => {
                 args.iter_mut().try_for_each(|arg| self.rewrite(arg, out))
             }
+            ExprKind::Object(entries) => entries.iter_mut().try_for_each(|(key, value)| match key {
+                None => self.written(value, out),
+                Some(_) => self.rewrite(value, out),
+            }),
             _ => self.rewrite(e, out),
         }
     }

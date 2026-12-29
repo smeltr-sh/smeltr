@@ -404,7 +404,7 @@ fn nest(object: &mut DataType, path: &str, leaf: DataType) {
     }
 }
 
-fn call(name: &str, args: Vec<Expr>) -> Expr {
+pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     let kind = ExprKind::Call {
         name: name.to_string(),
         args,
@@ -412,11 +412,11 @@ fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::new(Span::default(), kind)
 }
 
-fn field(name: &str) -> Expr {
+pub(crate) fn field(name: &str) -> Expr {
     Expr::new(Span::default(), ExprKind::Field(name.to_string()))
 }
 
-fn string(s: &str) -> Expr {
+pub(crate) fn string(s: &str) -> Expr {
     Expr::new(Span::default(), ExprKind::Literal(Value::Str(s.to_string())))
 }
 

@@ -14,6 +14,7 @@ use crate::core::batch::Batch;
 use crate::core::bits;
 use crate::core::column::{Column, DataType, Scalar, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
+use crate::core::error::ExceptionKind;
 use crate::core::error::Read;
 use crate::expr::ast::Value;
 use crate::expr::ir::{Ir, IrKind, Layer};
@@ -286,30 +287,27 @@ fn eval_array(items: &[Ir], ty: &DataType, batch: &Batch, ctx: &mut Ctx, rows: u
     Column::list_from_parts(offsets, child, validity, rows)
 }
 
-/// `IrKind::Unclaimed`: a struct's unclaimed fields, or a variant's value on each row where it is an object.
+/// `IrKind::Unclaimed`: the unclaimed fields of a struct, or of the object a variant converts to on each row. A value that
+/// cannot be an object has none.
 fn unclaimed_of(col: &Column, rows: usize, ctx: &mut Ctx) -> Column {
     if let Some(u) = col.unclaimed_fields() {
         return u.deep_copy(ctx.pool);
     }
-    let Ok(v) = col.variant() else {
+    if col.data_type() != DataType::Variant {
         return Column::empty(DataType::Variant, rows);
-    };
-    let mut b = StrBuilder::new(ctx.pool, VarType::Variant, rows);
-    for row in 0..rows {
-        match v.validity.is_valid(row).then(|| v.get(row)) {
-            Some(v) if crate::core::variant::is_object(v) => b.push_encoded(ctx.pool, v),
-            _ => b.push_null(),
-        }
     }
-    b.finish()
+    let (object, _) = convert::coerce_with_refusals(ctx, col, &DataType::Struct(Vec::new(), true), None);
+    let unclaimed = unclaimed_of(&object, rows, ctx);
+    object.reclaim(ctx.pool);
+    unclaimed
 }
 
 /// `IrKind::Merge`: each row's object is built from the layers in order. A key lays its value at its name, replacing
 /// everything under it, and a null there removes it; a key the row gives as null lays nothing. A spread lays each key
 /// of the object the row holds. An object is laid over the object of the same name. A row whose object ends up empty is
-/// null.
+/// null. A spread that is no object lays nothing and raises an exception.
 fn eval_merge<'a>(layers: &[Layer], batch: &'a Batch, ctx: &mut Ctx, rows: usize) -> Val<'a> {
-    use crate::core::variant::{Encoded, Laid};
+    use crate::core::variant::{self, Encoded, Laid};
     use crate::format::tag::{self, Tag};
     // Each key only the row knows, and each layer's value.
     let mut cols: Vec<(Option<Column>, Val)> = (layers.iter())
@@ -318,7 +316,18 @@ fn eval_merge<'a>(layers: &[Layer], batch: &'a Batch, ctx: &mut Ctx, rows: usize
                 l.name().is_none().then(|| eval(key, batch, ctx)),
                 eval_val(ir, batch, ctx),
             ),
-            Layer::Spread(ir) => (None, eval_val(ir, batch, ctx)),
+            Layer::Spread(ir) => {
+                let value = eval_val(ir, batch, ctx);
+                let start = ctx.errors.len();
+                for row in 0..rows {
+                    if tag::row_encoded(value.as_col(), row).is_some_and(|v| !variant::is_object(v)) {
+                        let to = DataType::Struct(Vec::new(), true);
+                        ctx.raise(row, ExceptionKind::CoercionRefused { to });
+                    }
+                }
+                name_reads(ctx, start, "", &[ir], &[value.as_col()]);
+                (None, value)
+            }
         })
         .collect();
     let out = match merged_whole(layers, &cols, rows) {

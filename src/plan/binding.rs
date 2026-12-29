@@ -172,7 +172,17 @@ fn spread<'e>(
         }
     }
     match part(value, draft.record, syms, res)? {
-        Part::Object(over) => draft.lay(over, syms, res),
+        Part::Object(mut over) => {
+            // `$` leaves `__destination` out, and a merge into the record reaches it.
+            if draft.record
+                && matches!(&value.kind, ExprKind::Field(name) if name == tree::ROOT)
+                && let Some(Node::Object(o)) = syms.node(tree::DESTINATION)
+            {
+                over.fields
+                    .insert(tree::DESTINATION.to_string(), Part::Object(copied(o)));
+            }
+            draft.lay(over, syms, res)
+        }
         Part::Leaf(over) => match over.ty(syms, res)? {
             DataType::Variant => {
                 draft.lay_keys(over, &[]);
@@ -303,7 +313,7 @@ impl<'e> Draft<'e> {
             unclaimed: self
                 .unclaimed
                 .iter()
-                .filter(|_| !(self.record && tree::is_destination(key)))
+                .filter(|_| takes(self.record, key))
                 .map(|u| Source::Member(Box::new(u.clone()), key.to_string()))
                 .collect(),
             built: self.built,
@@ -313,10 +323,10 @@ impl<'e> Draft<'e> {
 
     /// Lay `value`, a variant, over this object: each field takes the value's key of its name on the rows the value
     /// holds one, and the value's keys are laid over the unclaimed fields. A key in `named` is not taken from the
-    /// value.
+    /// value. The unclaimed fields always take the whole value, so one that is no object raises one exception, there.
     fn lay_keys(&mut self, value: Source<'e>, named: &[String]) {
         for (key, part) in &mut self.fields {
-            if !(self.record && tree::is_destination(key)) && !named.contains(key) {
+            if !named.contains(key) && takes(self.record, key) {
                 part.lay(Source::Member(Box::new(value.clone()), key.clone()));
             }
         }
@@ -337,7 +347,21 @@ impl<'e> Part<'e> {
     }
 }
 
+/// Whether an object, the record or another, takes `key` from data. The record's `__destination` is only the code's.
+fn takes(record: bool, key: &str) -> bool {
+    !(record && tree::is_destination(key))
+}
+
 impl Source<'_> {
+    /// Whether it is a key that a spread value may have, or the keys left over, which the code does not name.
+    pub(crate) fn is_merged(&self) -> bool {
+        match self {
+            Source::Over(top, _) => matches!(**top, Source::Member(..)),
+            Source::Layers(_) => true,
+            _ => false,
+        }
+    }
+
     /// The type of its value.
     fn ty(&self, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<DataType, String> {
         source_ir(self, syms, res).map(|ir| ir.ty).map_err(|e| e.message)
