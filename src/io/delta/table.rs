@@ -1284,6 +1284,8 @@ fn create(record: &DataType, config: &DeltaDestinationConfig) -> Result<String, 
         created_time: Some(now),
         configuration: (sorted.iter())
             .map(|paths| (sort::SORT_ORDER.to_string(), json!(paths).to_string()))
+            // A query engine plans faster from a checkpoint with typed statistics than from one with JSON alone.
+            .chain([("delta.checkpoint.writeStatsAsStruct".to_string(), "true".to_string())])
             .collect(),
         rest: Map::new(),
     };
