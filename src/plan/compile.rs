@@ -1325,9 +1325,11 @@ fn field_type_kept(target: &str, value: &Expr, field: &str, made: String, held: 
 /// `to` does not name: only `as` drops keys. `Err` is the message.
 fn keep_ir(target: &str, value: &Expr, ir: Ir, to: &DataType) -> Result<Ir, String> {
     let from = ir.ty.clone();
-    let opened = (from == DataType::Variant).then(|| opened(to));
-    let kept = opened.as_ref().unwrap_or(to);
-    assign_ir(ir, kept, Unnamed::JoinsUnclaimed, None, value.span).ok_or_else(|| type_kept(target, value, &from, to))
+    let to = match from {
+        DataType::Variant => &opened(to),
+        _ => to,
+    };
+    assign_ir(ir, to, Unnamed::JoinsUnclaimed, None, value.span).ok_or_else(|| type_kept(target, value, &from, to))
 }
 
 /// `ty`, open at every depth where it is an object.
