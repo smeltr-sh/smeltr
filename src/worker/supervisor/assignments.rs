@@ -215,7 +215,7 @@ impl Assignments {
 impl State {
     /// What a frame would carry now, or `None` when the runtime has been told all there is: every listed source,
     /// each with what it asks. A source is granted when it is new to this runtime, or when a grant the runtime has
-    /// applied did not take and its backoff has run. `holding` and `applied` are the runtime's latest report.
+    /// applied did not take and its backoff has run. `granted` and `applied` are the runtime's latest report.
     fn plan(
         &self,
         granted: &[heartbeat::SourceKey],

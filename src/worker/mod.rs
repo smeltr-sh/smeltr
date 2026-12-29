@@ -231,6 +231,7 @@ pub(crate) mod tests {
     use crate::metrics::Metrics;
 
     use crate::worker::deploy::Deployment;
+    use crate::worker::deploy::start_deployment;
     use crate::worker::report::COUNTERS_BYTES_PER_HEARTBEAT;
     use crate::worker::report::Reporting;
     use crate::worker::report::Window;
@@ -238,7 +239,6 @@ pub(crate) mod tests {
     use crate::worker::report::record_log_counts;
     use crate::worker::report::record_memory_gauge;
     use crate::worker::report::take_window;
-    use crate::worker::supervisor::start_deployment;
 
     use super::*;
     use std::process::Command;

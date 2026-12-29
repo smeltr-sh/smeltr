@@ -1575,7 +1575,7 @@ pub(crate) mod tests {
     fn a_capture_at_a_destination_not_sent_to_here_answers_so() {
         let captures = std::sync::Arc::new(with_room());
         let registry = std::sync::Arc::new(crate::metrics::Metrics::default());
-        crate::worker::supervisor::serve_capture(
+        crate::worker::capture::serve(
             &captures,
             at_destination("s1", "es", 10),
             &registry,

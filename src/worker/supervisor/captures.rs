@@ -1,13 +1,13 @@
 //! The captures the leader asks of this worker: served here while no runtime runs, handed to the runtime while one does,
 //! and their reports sent to the leader.
 
-use super::{IDLE_POLL, backoff, child, serve_capture};
+use super::{IDLE_POLL, backoff, child};
 use crate::heartbeat::HeartbeatClient;
 use crate::io::secrets::HeldSecrets;
 use crate::memory_bank::MemoryBank;
 use crate::metrics::{Metrics, Subjects};
 use crate::sync::Mutex;
-use crate::worker::capture::session::Captures;
+use crate::worker::capture::{self, session::Captures};
 use crate::worker::memory::BASELINE_BYTES;
 use crate::worker::outbox::Outbox;
 use std::collections::HashSet;
@@ -60,7 +60,7 @@ impl Invitations {
 }
 
 impl CaptureSessions {
-    /// Charged to the `memory` a runtime would otherwise be sized to, which is idle while none runs.
+    /// No captures yet. Those served here are charged to `memory`, which is idle while no runtime runs.
     pub(super) fn new(worker_id: String, memory: usize) -> CaptureSessions {
         let serving = Captures::default();
         serving.charge_to(&MemoryBank::new(memory.saturating_sub(2 * BASELINE_BYTES)), 0);
@@ -72,7 +72,7 @@ impl CaptureSessions {
         }
     }
 
-    /// Say which sources the running runtime reads, none where none runs. This process opens no capture against one.
+    /// Set the sources the running runtime reads, or none when no runtime runs. This process opens no capture on them.
     pub(super) fn set_deployed(&self, sources: Vec<String>) {
         self.serving.set_deployed(&Arc::new(Subjects {
             sources,
@@ -219,7 +219,7 @@ impl CaptureSessions {
                 }
                 None => {
                     let secrets = secrets.lock().clone();
-                    serve_capture(&self.serving, invitation, registry, &secrets);
+                    capture::serve(&self.serving, invitation, registry, &secrets);
                 }
             }
         }
@@ -378,7 +378,7 @@ mod tests {
         CaptureSessions::new("w1".to_string(), 4 << 30)
     }
 
-    /// Routes as a worker that holds no credential does.
+    /// Routes as a worker that has no credential does.
     fn route(captures: &CaptureSessions, running: Option<&mut child::RuntimeHandle>) -> bool {
         captures.route(running, &Arc::new(Metrics::new()), &Mutex::default())
     }

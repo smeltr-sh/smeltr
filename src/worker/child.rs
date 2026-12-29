@@ -585,7 +585,7 @@ pub fn run_runtime_child() -> ! {
     }
 
     let out = std::io::stdout();
-    let deployment = match super::supervisor::start_deployment(&spec, &runtime) {
+    let deployment = match super::deploy::start_deployment(&spec, &runtime) {
         Ok(d) => d,
         Err(reason) => {
             let _ = send(&mut out.lock(), &FromRuntime::Failed { reason });
@@ -713,7 +713,7 @@ fn obey(frame: ToRuntime, runtime: &Runtime) -> bool {
             tracing::info!(name: "stopping", target: "processes", "the supervisor asked the runtime to stop");
             return false;
         }
-        ToRuntime::Capture(invitation) => super::supervisor::serve_capture(captures, *invitation, registry, secrets),
+        ToRuntime::Capture(invitation) => super::capture::serve(captures, *invitation, registry, secrets),
         ToRuntime::Listed { sessions } => captures.drop_unlisted(&sessions.into_iter().collect()),
         ToRuntime::Mirror { samples, logs } => {
             registry.mirror(samples.into_iter().filter_map(MetricSampleDto::into_sample));
