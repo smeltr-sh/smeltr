@@ -223,6 +223,10 @@ fn parse_into_types(plan: &mut Plan) {
             if instr.function != parse.function || instr.guard != *guard {
                 break;
             }
+            // The parse would raise the exception, and the write that it aborts would not see it.
+            if instr.prior.is_some() {
+                continue;
+            }
             for output in outputs
                 .iter_mut()
                 .filter(|o| o.unclaimed && reads.get(&o.slot) == Some(&1))

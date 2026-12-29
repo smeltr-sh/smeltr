@@ -1,6 +1,7 @@
 //! The executor: run a compiled `Plan` against a `Batch`. Every slot an instruction reads is baked into its `Ir`, so an
 //! instruction is a direct call into `expr::eval`.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::core::batch::{Batch, SLOT_LIVE};
@@ -16,6 +17,7 @@ use crate::format::{csv_parse, grok_parse, json_parse, kv_parse, spread, xml_sca
 use crate::lookup;
 use crate::metrics::MetricsHandle;
 use crate::ops::convert;
+use crate::ops::logic::take_met;
 use crate::ops::pieces::{Piece, build_from_pieces};
 use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, TryStep};
 use crate::plan::config::{ParserKind, TimeSource};
@@ -121,6 +123,12 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
     match &instr.op {
         Op::Eval { ir } => {
             let col = eval_for_slot(ir, batch, ctx, instr.constant_ok);
+            let col = match instr.prior {
+                Some(prior) if ctx.errors.len() > err_start => {
+                    Arc::new(keep_prior(col, batch.peek(prior), err_start, ctx))
+                }
+                _ => col,
+            };
             batch.put(instr.out, col, ctx.pool);
         }
         Op::Call {
@@ -421,6 +429,20 @@ fn convert_text(ctx: &mut Ctx, text: &Column, ty: &DataType, time_source: Option
         },
         _ => unreachable!("an output staged as text is a scalar"),
     }
+}
+
+/// `written`, with the value of `prior` on each row that has an exception since `start`: an exception aborts the write.
+fn keep_prior(written: Arc<Column>, prior: &Column, start: usize, ctx: &mut Ctx) -> Column {
+    let len = written.len();
+    let mut aborted = vec![0; bits::words_for(len)];
+    for exception in ctx.errors.entries()[start..].iter().filter(|e| e.kind.caught()) {
+        bits::set_row(&mut aborted, exception.row as usize, true);
+    }
+    let mut done = vec![0; aborted.len()];
+    bits::not_into(&mut done, &aborted, len);
+    let kept = take_met(ctx, &[&written, prior], &[&done, &aborted], len);
+    Column::release(written, ctx.pool);
+    kept
 }
 
 /// What an instruction under a guard noted on a masked row is not the row's: the instruction ran on every row, and

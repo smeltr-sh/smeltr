@@ -84,6 +84,8 @@ pub struct Instr {
     /// it (`plan::exec::retract_masked`). Set on a row barrier and on an instruction lifted ahead of the guarded
     /// expression that reads it; only that expression reads it, so where the guard takes no row it is not computed.
     pub(crate) guard: Option<SlotId>,
+    /// The version a write replaces. A row whose value raises an exception is not written: it keeps this one's value.
+    pub(crate) prior: Option<SlotId>,
     /// Filled by liveness: this slot is dead, so reuse its buffers.
     pub reuse: Option<SlotId>,
     /// Filled by liveness: no instruction reads this instruction's output, so a bare literal may stay a constant
@@ -101,16 +103,17 @@ impl Instr {
             out,
             out_ty,
             guard,
+            prior: None,
             reuse: None,
             constant_ok: false,
             function,
         }
     }
 
-    /// Every slot this instruction reads from the batch it runs on, its guard included, a slot possibly more than
-    /// once. A loop's body runs on the loop's wave, so what it reads counts here, less the slots the loop fills itself.
+    /// Every slot this instruction reads from the batch it runs on, its guard and prior included, a slot possibly more
+    /// than once. A loop's body runs on the loop's wave, so what it reads counts here, less the slots the loop fills itself.
     fn reads(&self, f: &mut impl FnMut(SlotId)) {
-        self.guard.iter().copied().for_each(&mut *f);
+        self.guard.iter().chain(&self.prior).copied().for_each(&mut *f);
         match &self.op {
             Op::Eval { ir } => walk_slots(ir, f),
             Op::Call { input, guard, .. } => {
@@ -2599,7 +2602,13 @@ impl Compiler<'_> {
         if let (Some(rows), Some(before)) = (guard, before) {
             self.kept.insert(out, (rows, before));
         }
-        self.emit(Op::Eval { ir }, out, ty, id);
+        // A literal and a read raise no exception.
+        let raises = !matches!(ir.kind, IrKind::Literal(_) | IrKind::Field(_));
+        let prior = before.flatten().filter(|_| raises);
+        self.instrs.push(Instr {
+            prior,
+            ..Instr::new(Op::Eval { ir }, out, ty, None, id)
+        });
     }
 
     /// Whether `ir` is null on every row: the literal, or a copy of a slot that is.
@@ -4262,7 +4271,7 @@ fn liveness(plan: &mut Plan) {
     // batch must mark here. The text slots the runtime reads, each `Placement` and `__destination.id`, take a
     // constant as the value in every row.
     for instr in &mut plan.instrs {
-        instr.constant_ok = last_read[instr.out] == usize::MAX;
+        instr.constant_ok = last_read[instr.out] == usize::MAX && instr.prior.is_none();
     }
 
     // `__source.bytes` is the record as read, as large as the record. A destination reads it from the record a row
