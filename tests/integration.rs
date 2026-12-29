@@ -89,6 +89,8 @@ mod iceberg_live_fuzz;
 mod iceberg_live_tests;
 #[path = "json-parser-tests.rs"]
 mod json_parser_tests;
+#[path = "justfile-tests.rs"]
+mod justfile_tests;
 #[path = "kafka-avro-fuzz.rs"]
 mod kafka_avro_fuzz;
 #[path = "kafka-destination-fuzz.rs"]
