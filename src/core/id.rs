@@ -51,11 +51,6 @@ impl<I: Id, T> ById<I, T> {
         &self.entries
     }
 
-    /// The entries from the one `id` reads, on, in order.
-    pub(crate) fn starting_at(&self, id: I) -> &[T] {
-        &self.entries[id.index()..]
-    }
-
     /// Every id that reads an entry, in order.
     pub(crate) fn ids(&self) -> impl DoubleEndedIterator<Item = I> + ExactSizeIterator + use<I, T> {
         (0..self.entries.len()).map(I::at)

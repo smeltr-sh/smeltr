@@ -878,6 +878,15 @@ cases! {
     an_object_over_a_value_in_an_if: r#"f: bool; Object.assign($, json(_raw)); o = {a: 1}; p = {a: {b: 1}}; if (f) { o := {a: {b: 2}}; x = o.a.b + 1; p := {a: 3}; y = p.a + 1; } delete(f);"#,
         [r#"{"f": true}"#, r#"{"f": false}"#],
         Rows(&[(r#"{"o": {"a": {"b": 2}}, "p": {"a": 3}, "x": 3, "y": 4}"#, None), (r#"{"o": {"a": 1}, "p": {"a": {"b": 1}}}"#, None)]);
+    a_field_of_an_object_over_a_value_in_an_if: r#"f: bool; Object.assign($, json(_raw)); o = 1; k = "c"; if (f) { o := {a: 1}; o.b = 2; o[k] = 3; Object.assign(o, {d: 4}); delete(o.a); x = o.b + 1; } delete(f, k);"#,
+        [r#"{"f": true}"#, r#"{"f": false}"#],
+        Rows(&[(r#"{"o": {"b": 2, "c": 3, "d": 4}, "x": 3}"#, None), (r#"{"o": 1}"#, None)]);
+    a_parse_over_an_object_keeps_a_key_that_was_an_object: r#"s: str; Object.assign($, json(_raw)); q = {in: {b: 6}}; q = json(s); p = {b: 6}; $ = json(s);"#,
+        [r#"{"s": "{\"in\": {\"b\": 2, \"c\": 3}, \"p\": {\"b\": 1}}"}"#],
+        Rows(&[(r#"{"in": {"b": 2, "c": 3}, "p": {"b": 1}}"#, None)]);
+    a_parse_into_an_object_keeps_a_key_that_was_an_object: r#"s: str; Object.assign($, json(_raw)); q = {in: {b: 6}}; q = json(s); delete(s);"#,
+        [r#"{"s": "{\"in\": {\"b\": 2, \"c\": 3}}"}"#],
+        Rows(&[(r#"{"q": {"in": {"b": 2, "c": 3}}}"#, None)]);
     an_object_that_every_branch_writes_over_a_value: r#"f: bool; Object.assign($, json(_raw)); o = 1; if (f) { o := {a: 1}; } else { o := {a: 2}; } x = o.a + 1; o.b = 3; delete(f);"#,
         [r#"{"f": true}"#, r#"{"f": false}"#],
         Rows(&[(r#"{"o": {"a": 1, "b": 3}, "x": 2}"#, None), (r#"{"o": {"a": 2, "b": 3}, "x": 3}"#, None)]);

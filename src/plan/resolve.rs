@@ -10,7 +10,7 @@
 //! operator's type comes from its operands'.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::core::column::DataType;
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
@@ -66,7 +66,8 @@ impl ResourceBuilder {
 /// The heart of resolution.
 #[derive(Clone, Default)]
 pub struct SymbolTable {
-    root: Object,
+    /// The versions on the path being compiled, by name.
+    pub(crate) root: Object,
     pub(crate) layout: Slots<DataType>,
     pub(crate) origins: Slots<SlotOrigin>,
     pub(crate) warnings: Vec<CompileError>,
@@ -88,22 +89,16 @@ pub struct SymbolTable {
     under: Object,
     /// Nothing may be bound here (`over_plan_output`), so a variant takes a type with `as`, never a declaration.
     reads_only: bool,
-    /// What each place that a construct wrote is on the rows that reach here: the type it was last written with, which a
-    /// write keeps unless it states another (Language), or `None` where the paths that met brought no one type. Its slot
-    /// may have a wider type. `None` where no row arrives.
-    pub(crate) versions: Option<Versions>,
-    /// What each place that the constructs being compiled write was before them: nothing yet, `null`, or what the record
-    /// arrived with, `None`.
-    pub(crate) before: Versions,
-    /// How many constructs, an `if`, a loop, a `try` or a step with a filter, are being compiled.
-    pub(crate) constructs: usize,
+    /// The slots whose type the next write need not keep: what the record arrived with, and a variant that versions of
+    /// more than one type met as.
+    pub(crate) free: HashSet<SlotId>,
+    /// The slots a name read ahead of its first write starts as, null.
+    pub(crate) unwritten: HashSet<SlotId>,
     /// The names read where nothing bound them.
     pub(crate) unbound: Vec<String>,
     /// The names read ahead of any write on the way here, since the compiler last took them.
     pub(crate) read_unwritten: Vec<String>,
 }
-
-pub(crate) type Versions = std::collections::BTreeMap<Place, Option<DataType>>;
 
 /// A local's binding, opened before the local is bound and closed when its block ends. A local's name is its own
 /// (`inline::lexical`), so nothing outside the block is bound at it.
@@ -113,55 +108,19 @@ pub struct Scope {
 }
 
 impl SymbolTable {
-    /// The version at `place` on the rows that reach here, where a construct being compiled writes it.
-    pub(crate) fn version(&self, place: &Place) -> Option<&Option<DataType>> {
-        let here = self.versions.as_ref().and_then(|v| v.get(place));
-        here.or_else(|| self.before.get(place))
-    }
-
-    /// The type of what `slot` holds on the rows that reach here.
-    pub(crate) fn known_type(&self, slot: SlotId) -> &DataType {
-        let places = self.versions.iter().flat_map(|v| v.keys()).chain(self.before.keys());
-        let mut at = places.filter(|p| matches!(p, Place::Leaf(_)) && self.slot_of(p) == Some(slot));
-        match at.next().and_then(|p| self.version(p)) {
-            Some(Some(ty)) if *ty != DataType::Null => ty,
-            _ => self.type_of(slot),
-        }
-    }
-
-    /// Whether the next write may give `name` any type: the paths that reach here brought no one type, or none wrote it.
+    /// Whether the next write may give `name` any type: no write gave it one, or the paths that reach here brought more
+    /// than one.
     pub(crate) fn is_free(&self, name: &str) -> bool {
-        let place = match self.node(name) {
-            Some(Node::Object(_)) => Place::Unclaimed(name.to_string()),
-            _ => Place::Leaf(name.to_string()),
-        };
-        matches!(self.version(&place), Some(None | Some(DataType::Null)))
-    }
-
-    /// Whether the slot of `name` has a wider type than `name` has here.
-    pub(crate) fn is_narrowed(&self, name: &str) -> bool {
-        self.lookup(name).is_some_and(|s| self.known_type(s) != self.type_of(s))
-    }
-
-    /// Notes a write on every row to `target`, whose slots then have its types.
-    pub(crate) fn settle_versions(&mut self, target: &str) {
-        if let Some(versions) = &mut self.versions {
-            versions.retain(|p, _| !binding::at_or_under(p.name(), target));
+        match self.node(name) {
+            Some(Node::Leaf(slot)) => *self.type_of(*slot) == DataType::Null || self.free.contains(slot),
+            Some(Node::Object(o)) => o.unclaimed.is_some_and(|u| self.free.contains(&u)),
+            None => false,
         }
     }
 
-    /// The versions where `paths` meet: at each place, the type that the types they bring blend to, or `None` where that
-    /// is no one type. A path no row takes to its end brings nothing.
-    pub(crate) fn meet(&self, paths: impl IntoIterator<Item = Option<Versions>>) -> Option<Versions> {
-        paths.into_iter().flatten().reduce(|a, b| {
-            let at = |path: &Versions, p: &Place| path.get(p).or_else(|| self.before.get(p)).cloned().flatten();
-            let places: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).cloned().collect();
-            let meet = |p: Place| {
-                let (x, y) = (at(&a, &p)?, at(&b, &p)?);
-                x.unify(&y).filter(|ty| x == y || *ty != DataType::Variant)
-            };
-            places.into_iter().map(|p| (p.clone(), meet(p))).collect()
-        })
+    /// Whether no write on the way here filled `slot`, so it is null.
+    pub(crate) fn is_unwritten(&self, slot: SlotId) -> bool {
+        self.unwritten.contains(&slot)
     }
 
     /// Notes a read of `name`: one that nothing binds, or one that is null, because no write on the way here reached it.
@@ -170,16 +129,13 @@ impl SymbolTable {
         if self.node(name).is_none() && !self.is_local(name) {
             self.unbound.push(name.to_string());
         }
-        let unwritten = |p: &Place, before: &Option<DataType>| {
-            matches!(p, Place::Leaf(_))
-                && *before == Some(DataType::Null)
-                && tree::overlaps(p.name(), name)
-                && !self.is_local(p.name())
-                && self.versions.as_ref().is_some_and(|v| !v.contains_key(p))
-        };
-        let first = self.before.iter().find(|(p, before)| unwritten(p, before));
-        let first = first.map(|(p, _)| p.name().to_string());
-        if let Some(name) = first.filter(|n| !self.read_unwritten.contains(n)) {
+        if self.unwritten.is_empty() {
+            return;
+        }
+        let read = |(at, slot): &(String, SlotId)| self.unwritten.contains(slot) && tree::overlaps(at, name);
+        if let Some((name, _)) = self.root.leaves().into_iter().find(read)
+            && !self.read_unwritten.contains(&name)
+        {
             self.read_unwritten.push(name);
         }
     }
@@ -236,10 +192,7 @@ impl SymbolTable {
     }
 
     pub(crate) fn new(ingest: &[(Place, DataType)]) -> SymbolTable {
-        let mut t = SymbolTable {
-            versions: Some(Versions::new()),
-            ..Default::default()
-        };
+        let mut t = SymbolTable::default();
         for (i, (place, ty)) in ingest.iter().enumerate() {
             let slot = t.layout.push(ty.clone());
             match place {
@@ -431,43 +384,6 @@ impl SymbolTable {
     /// The slot the next allocation takes.
     pub(crate) fn next_slot(&self) -> SlotId {
         self.layout.next_id()
-    }
-
-    /// Every slot the tree names right now, by its place. What `rebound_since` compares against.
-    pub(crate) fn bindings(&self) -> HashMap<Place, SlotId> {
-        self.root.places().into_iter().collect()
-    }
-
-    /// Every place bound by an assignment to a slot made since `before` was taken, when `first` was the next slot, with
-    /// its slot then and now: what a loop body compiled in between assigned. In the order the places first bound,
-    /// which is the order the body assigns them.
-    pub(crate) fn rebound_since(
-        &self,
-        before: &HashMap<Place, SlotId>,
-        first: SlotId,
-    ) -> Vec<(Place, Option<SlotId>, SlotId)> {
-        let assigned = |o: &SlotOrigin| matches!(o.origin, Origin::Function(_));
-        let mut rebound: Vec<(SlotId, Place, Option<SlotId>, SlotId)> = self
-            .bindings()
-            .into_iter()
-            .filter(|&(_, slot)| slot >= first && assigned(&self.origins[slot]))
-            .map(|(place, slot)| {
-                let name = place.to_string();
-                let first_bound = self
-                    .origins
-                    .starting_at(first)
-                    .iter()
-                    .find(|o| o.name == name && assigned(o))
-                    .map_or(slot, |o| o.slot);
-                let then = before.get(&place).copied();
-                (first_bound, place, then, slot)
-            })
-            .collect();
-        rebound.sort();
-        rebound
-            .into_iter()
-            .map(|(_, place, then, now)| (place, then, now))
-            .collect()
     }
 
     /// Bind a name to a **fresh** slot.
@@ -1854,10 +1770,9 @@ fn unclaimed_less(unclaimed: Ir, keys: &[String], span: Span) -> Ir {
     Ir::new(DataType::Variant, span, IrKind::Merge(layers))
 }
 
-/// A read of a slot, at the type it is known to hold here.
+/// A plain slot reference, typed as the slot is.
 pub(crate) fn field_ir(slot: SlotId, span: Span, syms: &SymbolTable) -> Ir {
-    let held = Ir::new(syms.type_of(slot).clone(), span, IrKind::Field(slot));
-    coerce_ir(held, syms.known_type(slot), span).expect("a variant takes any type")
+    Ir::new(syms.type_of(slot).clone(), span, IrKind::Field(slot))
 }
 
 /// `name` read through the leaf a path meets on its way to it: a variant gives a member, a variant, where the row's

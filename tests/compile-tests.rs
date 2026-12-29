@@ -178,15 +178,10 @@ fn guarded_assignment_desugars_to_ternary_retain() {
             else_: vec![],
         },
     ]);
-    let assign = p.instrs.iter().find(|i| i.function == FunctionId::new(1)).unwrap();
-    match &assign.op {
-        // `x = flag ? 999 : x` — the blend the ternary already required.
-        Op::Eval { ir } => assert!(
-            matches!(ir.kind, IrKind::Ternary { .. }),
-            "guarded assignment must retain the prior value"
-        ),
-        other => panic!("got {other:?}"),
-    }
+    // `x = flag ? 999 : x`, where the rows the `if` takes and those it skips meet.
+    let blends = |op: &Op| matches!(op, Op::Eval { ir } if matches!(ir.kind, IrKind::Ternary { .. }));
+    let blend = p.instrs.iter().rfind(|i| blends(&i.op)).expect("the two meet");
+    assert_eq!(p.tree.leaf("x"), Some(blend.out));
 }
 
 /// A step's own `filter` is a guard, and a static parser may run under a guard.
