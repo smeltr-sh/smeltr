@@ -75,7 +75,7 @@ const TOP_LEVEL: [&str; 6] = [
 
 /// A row group of a checkpoint is written, and uploaded, once it is this large. A sidecar ends when its row
 /// group does.
-const ROW_GROUP_BYTES: usize = 32 * 1024 * 1024;
+const ROW_GROUP_BYTES: usize = 8 * 1024 * 1024;
 
 /// The level a checkpoint is compressed at, whatever the destination's: a zstd codec holds megabytes at a high one, and
 /// a checkpoint has a codec for each of its columns.

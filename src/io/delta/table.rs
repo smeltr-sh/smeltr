@@ -2104,7 +2104,7 @@ mod tests {
         let meta = action(&actions, "metaData");
         assert_eq!(meta["format"]["provider"], "parquet");
         assert_eq!(meta["partitionColumns"], json!(["host"]));
-        assert_eq!(meta["configuration"], json!({"delta.checkpoint.writeStatsAsStruct": "true"}));
+        assert_eq!(meta["configuration"], created_configuration(None));
 
         let schema = StructType::parse(meta["schemaString"].as_str().unwrap()).unwrap();
         assert_eq!(
@@ -5553,6 +5553,15 @@ mod tests {
         json!(committer.snapshot.metadata.configuration)
     }
 
+    /// The configuration of a table this writer created, in the sort order `order`, a list of paths as JSON, if any.
+    fn created_configuration(order: Option<&str>) -> Value {
+        let mut configuration = json!({"delta.checkpoint.writeStatsAsStruct": "true"});
+        if let Some(order) = order {
+            configuration["smeltr.sortOrder"] = json!(order);
+        }
+        configuration
+    }
+
     /// The data file that the destination of `committer` writes for `rows` of text columns, in partition `p` when it is
     /// given.
     fn destination_file<const N: usize>(
@@ -5654,7 +5663,7 @@ mod tests {
             let table = Table::new();
             let config = may_change(sorted_config(&["p"], &["source.ip", "a"]));
             let mut created = table.open_as(&record, &config).unwrap();
-            let property = json!({"smeltr.sortOrder": r#"[["source","ip"],["a"]]"#});
+            let property = created_configuration(Some(r#"[["source","ip"],["a"]]"#));
             let metadata = |version| action(&table.commit(version).unwrap(), "metaData").clone();
             assert_eq!(metadata(0)["configuration"], property);
             assert!(asked(&mut created, &["source.ip", "a"]).is_empty(), "it has that order");
@@ -5663,7 +5672,7 @@ mod tests {
 
             let table = Table::new();
             let mut open = table.open_as(&record, &may_change(super::tests::config(&[]))).unwrap();
-            assert_eq!(configuration(&open), json!({}));
+            assert_eq!(configuration(&open), created_configuration(None));
             if !evolve_schema {
                 assert_eq!(asked(&mut open, &["a"]), ["sort_order_kept"]);
                 assert!(table.commit(1).is_none());
@@ -5671,7 +5680,7 @@ mod tests {
             }
             assert_eq!(asked(&mut open, &["a"]), ["sort_order_set"]);
             let mut expected = action(&table.commit(0).unwrap(), "metaData").clone();
-            expected["configuration"] = json!({"smeltr.sortOrder": r#"[["a"]]"#});
+            expected["configuration"] = created_configuration(Some(r#"[["a"]]"#));
             let actions = table.commit(1).unwrap();
             assert_eq!(
                 *action(&actions, "metaData"),
@@ -5727,7 +5736,10 @@ mod tests {
             json!({"domain": "delta.clustering", "configuration": format!(r#"{{"clusteringColumns":{paths}}}"#),
                    "removed": false})
         );
-        assert_eq!(action(&actions, "metaData")["configuration"], json!({}));
+        assert_eq!(
+            action(&actions, "metaData")["configuration"],
+            created_configuration(None)
+        );
         assert_eq!(committer.order.keys.len(), 5);
         assert!(asked(&mut committer, &columns).is_empty(), "it has that order");
 
@@ -5739,7 +5751,7 @@ mod tests {
         assert!(actions.iter().all(|a| a.get("domainMetadata").is_none()));
         assert_eq!(
             action(&actions, "metaData")["configuration"],
-            json!({"smeltr.sortOrder": paths})
+            created_configuration(Some(paths))
         );
     }
 
@@ -5754,7 +5766,7 @@ mod tests {
         metadata.configuration.remove("smeltr.sortOrder");
         table.put(2, &[json!({"metaData": metadata})]);
         assert_eq!(asked(&mut committer, &["b"]), ["sort_order_set"]);
-        assert_eq!(configuration(&committer), json!({"smeltr.sortOrder": r#"[["b"]]"#}));
+        assert_eq!(configuration(&committer), created_configuration(Some(r#"[["b"]]"#)));
         assert_eq!(committer.order.keys[0].names, ["b"]);
     }
 
@@ -5765,7 +5777,7 @@ mod tests {
         let mut committer = table
             .open_as(&st(&[("a", DataType::Str)]), &sorted_config(&[], &["a", "b"]))
             .unwrap();
-        assert_eq!(configuration(&committer), json!({}));
+        assert_eq!(configuration(&committer), created_configuration(None));
         assert_eq!(asked(&mut committer, &["a", "b"]), ["sort_order_not_set"]);
         assert!(table.commit(1).is_none());
     }
@@ -5786,7 +5798,7 @@ mod tests {
                 fault => table.arm(fault),
             }
             assert_eq!(asked(&mut committer, &["a"]), Vec::from_iter(event), "{fault:?}");
-            assert_eq!(configuration(&committer), json!({"smeltr.sortOrder": r#"[["a"]]"#}));
+            assert_eq!(configuration(&committer), created_configuration(Some(r#"[["a"]]"#)));
         }
     }
 
