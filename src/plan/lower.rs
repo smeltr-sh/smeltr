@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use crate::core::column::DataType;
-use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
+use crate::expr::ast::{Expr, ExprKind, Retypes, Span, Stmt, Value};
 use crate::expr::parse::{declared, move_stmts, parse_type, read_as};
 use crate::plan::binding::is_under;
 use crate::plan::config::{
@@ -114,7 +114,10 @@ pub(crate) fn assignment(target: &str, value: Expr) -> Result<Stmt, String> {
     };
     // An empty span, which no part of the expression has: an error at it is the target's.
     Ok(Stmt::Assign {
-        typed: ty.is_some(),
+        retypes: match ty {
+            Some(_) => Retypes::Path,
+            None => Retypes::Nothing,
+        },
         value: declared(&target, ty, value),
         target,
         target_span: Span::default(),

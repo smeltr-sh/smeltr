@@ -615,8 +615,8 @@ fn a_realistic_pipeline_compiles() {
     ]);
 
     // The rename is the write `source.ip = srcip`. `source` is a key of the record's unclaimed fields, so the write
-    // splits it into an object that keeps the key's other keys (rule 3): that split is the rename's one instruction.
-    // The name it leaves costs nothing (rule 6).
+    // converts it to an object and splits that, which keeps the key's other keys (rule 3): those are the rename's two
+    // instructions. The name it leaves costs nothing (rule 6).
     let source = p.tree.object("source").and_then(|o| o.unclaimed);
     let split: Vec<_> = p
         .instrs
@@ -625,9 +625,9 @@ fn a_realistic_pipeline_compiles() {
         .map(|i| i.out)
         .collect();
     assert_eq!(
-        split,
-        source.into_iter().collect::<Vec<_>>(),
-        "the rename emits only the split of `source`"
+        (split.len(), split.last().copied()),
+        (2, source),
+        "the rename emits only the conversion and the split of `source`"
     );
     assert!(!p.instrs.is_empty());
 }

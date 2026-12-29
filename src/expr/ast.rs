@@ -265,17 +265,27 @@ pub enum Region {
 /// takes every kind), and its body.
 pub(crate) type Catch = (Option<(String, Span)>, Vec<usize>, Vec<Stmt>);
 
+/// Which names an assignment gives a new type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Retypes {
+    /// None: `name = value`.
+    Nothing,
+    /// The name, as `move(from, name)` does. A name above it is written under as `name = value` writes under it.
+    Name,
+    /// The name and each name above it: `name := value` and `name: type = value`.
+    Path,
+}
+
 /// A statement in a `Code` block. Structural restrictions (where `return`, `break` and `target[index] = v` may appear)
 /// are checked by `expr::inline` and `plan::compile`, not by the parser. A statement that names something carries
 /// where that name is written, so an error about the name points at it.
 #[derive(Clone, Debug)]
 pub(crate) enum Stmt {
-    /// `typed` for `name: type = value`, the one write that changes a bound name's type.
     Assign {
         target: String,
         target_span: Span,
         value: Expr,
-        typed: bool,
+        retypes: Retypes,
     },
     /// A block-scoped local, never a field.
     Let {
@@ -379,7 +389,7 @@ impl Stmt {
             target,
             target_span: value.span,
             value,
-            typed: false,
+            retypes: Retypes::Nothing,
         }
     }
 
@@ -390,7 +400,7 @@ impl Stmt {
             target,
             target_span: value.span,
             value,
-            typed: true,
+            retypes: Retypes::Path,
         }
     }
 

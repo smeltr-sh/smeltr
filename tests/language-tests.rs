@@ -1059,6 +1059,9 @@ cases! {
         ]);
     a_merge_after_a_skipped_write_under_a_variant_keeps_it: "f: bool; Object.assign($, json(_raw)); if (f) { q.k = 9; } Object.assign($, {n: 1}); delete(f);",
         [r#"{"f": false, "q": [1]}"#], Rows(&[(r#"{"q": [1], "n": 1}"#, None)]);
+    a_move_under_a_variant_converts_it_and_raises: "Object.assign($, json(_raw)); y = \"nine\"; move(y, q.k);",
+        [r#"{"q": [1]}"#, r#"{"q": {"z": 1, "k": 9}}"#],
+        Rows(&[(r#"{"q": {"k": "nine"}}"#, Some("[1], which could not convert to {...} in q")), (r#"{"q": {"z": 1, "k": "nine"}}"#, None)]);
     a_write_under_a_copy_of_a_variant_leaves_the_first: "Object.assign($, json(_raw)); let v = $.q; v.k = 9; w = v;",
         [r#"{"q": {"z": 1}}"#, r#"{"q": [1]}"#],
         Rows(&[

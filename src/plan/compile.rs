@@ -14,7 +14,7 @@ use crate::core::batch::SLOT_LIVE;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
-use crate::expr::ast::{Catch, Expr, ExprKind, Region, Span, Stmt, Value};
+use crate::expr::ast::{Catch, Expr, ExprKind, Region, Retypes, Span, Stmt, Value};
 use crate::expr::inline::{PRELUDE_FUNCTIONS, is_parsed, is_reserved, reserved, typed_null};
 use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::parse_block_shaped;
@@ -1144,7 +1144,7 @@ fn independent<'a>(body: &'a [Stmt], var: &'a str, syms: &SymbolTable) -> Option
                 Stmt::Assign {
                     target,
                     value,
-                    typed: false,
+                    retypes: Retypes::Nothing,
                     ..
                 } if !nested => {
                     read(fold_shape(target, value)?.1, w);
@@ -1954,7 +1954,7 @@ impl Compiler<'_> {
                 (_, "", _) => {
                     // Nothing holds the name yet: it is null, of its type, until a value is assigned.
                     let null = typed_null(to, Span::default());
-                    self.assign(name, &null, false, true, Here { guard: None, id });
+                    self.assign(name, &null, false, Retypes::Path, Here { guard: None, id });
                     return;
                 }
                 // `o.b: str` under `o: {a: i64}` names `o: {a: i64, b: str}`.
@@ -2116,9 +2116,7 @@ impl Compiler<'_> {
     /// Bind `target` to `value`: every `let`, assignment and `Eval` step lands here, and binds the places
     /// `plan::binding::writes` gives. Every place resolves before anything binds, so a place may read what the same
     /// assignment replaces.
-    fn assign(&mut self, target: &str, value: &Expr, declares: bool, typed: bool, here: Here) {
-        // A `let` and `name: type = e` are the writes that give a name a type of their own.
-        let typed = declares || typed;
+    fn assign(&mut self, target: &str, value: &Expr, declares: bool, retypes: Retypes, here: Here) {
         // Every parse is the whole value of a local (`inline::PARSE_PREFIX`).
         if let Some((call, shape)) = ParseCall::shaped(value) {
             let open = DataType::Struct(Vec::new(), true);
@@ -2130,19 +2128,19 @@ impl Compiler<'_> {
             return;
         }
         if target == tree::ROOT {
-            return self.assign_root(value, typed, here);
+            return self.assign_root(value, retypes, here);
         }
         let Some(writes) = self.resolve_writes(target, value, here) else {
             return;
         };
-        let writes = match typed {
-            true => writes,
-            false => match self.keep_types(target, writes, value, here) {
+        let writes = match retypes {
+            Retypes::Name | Retypes::Path => writes,
+            Retypes::Nothing => match self.keep_types(target, writes, value, here) {
                 Some(writes) => writes,
                 None => return,
             },
         };
-        if typed && !declares {
+        if retypes == Retypes::Path {
             self.open_path(target, Refusal::Dropped, here);
         }
         self.bind_writes(target, writes, declares, here);
@@ -2150,7 +2148,7 @@ impl Compiler<'_> {
 
     /// `$ = value`: `value` replaces the record. The engine's own `__` fields and the locals stay. Under a guard or in a
     /// loop it replaces the record on the rows it runs on, as any write does.
-    fn assign_root(&mut self, value: &Expr, typed: bool, here: Here) {
+    fn assign_root(&mut self, value: &Expr, retypes: Retypes, here: Here) {
         let Some(mut writes) = self.resolve_writes("", value, here) else {
             return;
         };
@@ -2164,7 +2162,7 @@ impl Compiler<'_> {
                 format!("`$` is the record, an object, and `{e}` is {ty}; write `r: {{...}} = {e}; $ = r;`"),
             );
         }
-        if !typed {
+        if retypes == Retypes::Nothing {
             writes = match self.keep_types(tree::ROOT, writes, value, here) {
                 Some(writes) => writes,
                 None => return,
@@ -3572,13 +3570,13 @@ impl Compiler<'_> {
                 }
                 // A `let` puts the name's own binding from before it out of reach, whatever its value binds. The scope
                 // puts it back when the block ends.
-                Stmt::Let { name, value, .. } => self.assign(name, value, true, true, here),
+                Stmt::Let { name, value, .. } => self.assign(name, value, true, Retypes::Name, here),
                 Stmt::Assign { target, value, .. } if self.folding.last().is_some_and(|f| f.accs.contains(target)) => {
                     self.fold_write(target, value, here)
                 }
                 Stmt::Assign {
-                    target, value, typed, ..
-                } => self.assign(target, value, false, *typed, here),
+                    target, value, retypes, ..
+                } => self.assign(target, value, false, *retypes, here),
                 Stmt::Declare { name, ty, .. } => self.declare(name, ty, id),
                 // Checked, then discarded: there are no side effects.
                 Stmt::Expr(e) => {
@@ -3596,7 +3594,7 @@ impl Compiler<'_> {
                             index: Box::new(index.clone()),
                             value: Box::new(value.clone()),
                         };
-                        self.assign(target, &Expr::new(value.span, write), false, false, here);
+                        self.assign(target, &Expr::new(value.span, write), false, Retypes::Nothing, here);
                     } else {
                         self.keyed_write(target, index, value, here);
                     }

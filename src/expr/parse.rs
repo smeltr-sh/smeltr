@@ -2,7 +2,9 @@
 //! right` is left-associative, `left > right` right-associative.
 
 use crate::core::column::DataType;
-use crate::expr::ast::{Catch, Expr, ExprKind, Function, Parameter, PatternSrc, Region, Site, Span, Stmt, Value};
+use crate::expr::ast::{
+    Catch, Expr, ExprKind, Function, Parameter, PatternSrc, Region, Retypes, Site, Span, Stmt, Value,
+};
 use crate::expr::lex::{Keyword, Lexer, Punct, Spanned, TemplatePart, Token};
 use crate::ops::{BinOp, UnOp};
 use crate::plan::config::TimeSource;
@@ -128,7 +130,7 @@ impl AssignTarget {
                 target,
                 target_span,
                 value,
-                typed: false,
+                retypes: Retypes::Nothing,
             },
             AssignTarget::Index { target, index } => Stmt::IndexAssign {
                 target,
@@ -311,7 +313,8 @@ pub(crate) fn parse_type(src: &str) -> Result<DataType, ParseError> {
     Ok(ty)
 }
 
-/// `move(from, to)`: `let #move{n} = from; delete(from); to := #move{n};`, `n` unique in its block.
+/// `move(from, to)`: `let #move{n} = from; delete(from); to = #move{n};`, where `to` takes the type of `from`. `n` is
+/// unique in its block.
 pub(crate) fn move_stmts(from: &str, to: &str, n: usize, span: Span) -> [Stmt; 3] {
     let tmp = format!("{MOVE_TEMP}{n}");
     [
@@ -320,7 +323,12 @@ pub(crate) fn move_stmts(from: &str, to: &str, n: usize, span: Span) -> [Stmt; 3
             names: vec![(from.to_string(), span)],
             span,
         },
-        Stmt::typed(to.to_string(), Expr::new(span, ExprKind::Field(tmp))),
+        Stmt::Assign {
+            target: to.to_string(),
+            target_span: span,
+            value: Expr::new(span, ExprKind::Field(tmp)),
+            retypes: Retypes::Name,
+        },
     ]
 }
 
@@ -710,7 +718,7 @@ impl<'s> Parser<'s> {
                     value: declared(&name, ty, self.deeper_by(1, |p| p.expr_bp(0))?),
                     target: name,
                     target_span: e.span,
-                    typed: true,
+                    retypes: Retypes::Path,
                 },
             });
         }
