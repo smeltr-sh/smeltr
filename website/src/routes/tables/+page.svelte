@@ -223,8 +223,8 @@
       <article>
         <h3>Save-time validation</h3>
         <p>
-          Conflicting record types across routes or invalid <code>partitionBy</code> transforms are
-          caught when you save the configuration, before deployment ever touches a worker.
+          Conflicting record types across routes or invalid <code>partitionBy</code> transforms are caught
+          when you save the configuration, before deployment ever touches a worker.
         </p>
       </article>
       <article>
@@ -255,25 +255,24 @@
       <article>
         <h3>Hilbert clustering + KLL sketches</h3>
         <p>
-          Tables with two or more sort columns cluster rows along a Hilbert curve using 32
-          equal-row quantile ranges learned from compact Karnin–Lang–Liberty (KLL) sketches in
-          Parquet footers, so queries filtering on any sort column skip non-matching files.
+          Tables with two or more sort columns cluster rows along a Hilbert curve using 32 equal-row
+          quantile ranges learned from compact Karnin–Lang–Liberty (KLL) sketches in Parquet
+          footers, so queries filtering on any sort column skip non-matching files.
         </p>
       </article>
       <article>
         <h3>Parquet Bloom filters</h3>
         <p>
           Add Split Block Bloom Filters to high-cardinality columns such as <code>trace_id</code> or
-          <code>user_id</code> so point lookups skip row groups in O(1) even when min/max ranges
-          overlap.
+          <code>user_id</code> so point lookups skip row groups in O(1) even when min/max ranges overlap.
         </p>
       </article>
       <article>
         <h3>Puffin distinct-value stats</h3>
         <p>
           For Iceberg tables, Smeltr unions compact Apache DataSketches Theta Sketches across
-          writers into standard <code>.puffin</code> statistics files so query planners get accurate
-          Number of Distinct Values (NDV) estimates.
+          writers into standard <code>.puffin</code> statistics files so query planners get accurate Number
+          of Distinct Values (NDV) estimates.
         </p>
       </article>
       <article>
@@ -298,9 +297,9 @@
     <p>
       Smeltr does not stop at writing tables. Its
       <a href="/docs/sources/iceberg">Apache Iceberg</a> and
-      <a href="/docs/sources/delta">Delta Lake</a> sources read a table's existing rows and then
-      stream every new commit as it lands — letting you replay historical security data into a SIEM,
-      feed downstream services, or bridge Iceberg and Delta tables with the same pipelines.
+      <a href="/docs/sources/delta">Delta Lake</a> sources read a table's existing rows and then stream
+      every new commit as it lands — letting you replay historical security data into a SIEM, feed downstream
+      services, or bridge Iceberg and Delta tables with the same pipelines.
     </p>
     <p>
       <a href="/docs/destinations/iceberg">Apache Iceberg destination →</a> ·

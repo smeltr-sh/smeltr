@@ -36,7 +36,9 @@
     <SiemCutExample />
   </section>
   <section aria-labelledby="copy-heading">
-    <h2 id="copy-heading">Trim it for the SIEM.<br />Keep it whole in open tables or object storage.</h2>
+    <h2 id="copy-heading">
+      Trim it for the SIEM.<br />Keep it whole in open tables or object storage.
+    </h2>
     <p>
       Send raw copies to object storage, or write the full stream into
       <a href="/tables">Apache Iceberg or Delta Lake tables</a> — compacted, sorted and ready to query

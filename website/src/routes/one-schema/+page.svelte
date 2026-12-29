@@ -69,10 +69,13 @@
     />
     <p>
       The same typed schema and field descriptions also flow straight into
-      <a href="/tables">Apache Iceberg and Delta Lake tables</a> — auto-creating columns, carrying
-      column comments into your catalog, and catching type conflicts when you save.
+      <a href="/tables">Apache Iceberg and Delta Lake tables</a> — auto-creating columns, carrying column
+      comments into your catalog, and catching type conflicts when you save.
     </p>
-    <p><a href="/how-it-works">How it works →</a> · <a href="/tables">Iceberg &amp; Delta tables →</a></p>
+    <p>
+      <a href="/how-it-works">How it works →</a> ·
+      <a href="/tables">Iceberg &amp; Delta tables →</a>
+    </p>
   </section>
   <section class="next-step">
     <h2>Start with two sources.</h2>
