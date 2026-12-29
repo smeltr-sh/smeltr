@@ -2627,12 +2627,14 @@ mod tests {
         let mut committer = table.open(&record, &[]).unwrap();
         let schema = committer.file_schema().unwrap();
         let rows = host_rows(&schema, 3);
-        assert!(table.commit(1).is_none(), "nothing is reserved before a row needs it");
+        assert_eq!(schema.admit(&rows[0]), Err(Refused::Waits));
+        assert!(table.commit(1).is_none(), "admitting a row does not write the log");
+        schema.prepare();
         for row in &rows {
             schema.admit(row).unwrap();
         }
 
-        // The first row reserved a block in a commit of its own.
+        // `prepare` reserved a block in a commit of its own.
         let reserved = table.commit(1).unwrap();
         assert_eq!(action(&reserved, "commitInfo")["operation"], "CHANGE COLUMN");
         let mark = 9 + identity::BLOCK as i64 * 2;
@@ -2676,6 +2678,8 @@ mod tests {
         for _ in 0..claims {
             schema.admit(&rows[0]).unwrap();
         }
+        schema.prepare();
+        assert!(table.commit(3).is_none(), "values are left, so `prepare` reserves none");
         committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
         assert_eq!(
             identity_field(&table, 3).metadata["delta.identity.highWaterMark"],
@@ -2694,6 +2698,7 @@ mod tests {
             .unwrap()
             .with_computed(committer.sequences.computed(&committer.schema));
         let rows = host_rows(&schema, 3);
+        schema.prepare();
         schema.admit(&rows[0]).unwrap();
         schema.admit(&rows[1]).unwrap();
         let refused = schema.admit(&rows[2]).unwrap_err();
@@ -2739,12 +2744,17 @@ mod tests {
         for _ in 0..10_000 {
             table.arm(Fault::Dropped);
         }
+        assert_eq!(open.format.admit(&row, &mut partition).map(|_| ()), Err(Refused::Waits));
+        open.format.prepare(&row, &partition);
         let down = open.format.admit(&row, &mut partition).map(|_| ());
         assert!(
             matches!(&down, Err(Refused::Unfit(why)) if why.contains("no identity values could be reserved")),
             "{down:?}"
         );
         table.store.faults.lock().clear();
+        committer.lock().reopen().unwrap();
+        let open = layout(&committer, &record, &config(&[])).unwrap();
+        open.format.prepare(&row, &partition);
         assert!(open.format.admit(&row, &mut partition).is_ok(), "the store is back");
 
         // Another writer changes the column before a row needs a value.
@@ -2754,6 +2764,7 @@ mod tests {
         let schema = meta["schemaString"].as_str().unwrap();
         meta["schemaString"] = json!(schema.replace("\"delta.identity.step\":1", "\"delta.identity.step\":3"));
         table.put(2, &[json!({"metaData": meta})]);
+        open.format.prepare(&row, &partition);
         let changed = open.format.admit(&row, &mut partition).map(|_| ());
         assert!(
             matches!(&changed, Err(Refused::Unfit(why)) if why.contains("changed the identity column id")),
@@ -2761,6 +2772,7 @@ mod tests {
         );
         committer.lock().reopen().unwrap();
         let open = layout(&committer, &record, &config(&[])).unwrap();
+        open.format.prepare(&row, &partition);
         assert!(
             open.format.admit(&row, &mut partition).is_ok(),
             "the table is read again"

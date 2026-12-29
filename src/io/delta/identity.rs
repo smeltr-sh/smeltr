@@ -4,15 +4,18 @@
 //! Values are reserved ahead in the log. A commit raises a column's high-water mark by a block, and the values up to
 //! it are this writer's alone, since every writer gives out only values beyond the mark it read. Each row admitted
 //! sets a value aside, so a row that would take one past a long's range is refused alone; a file's rows take theirs
-//! as they are written.
+//! as they are written. A row that finds none left waits until the egress thread has reserved a block.
 //!
 //! ```mermaid
 //! sequenceDiagram
-//!   participant E as egress: admit
+//!   participant T as transform thread
+//!   participant E as egress thread
 //!   participant W as writer thread
 //!   participant S as _delta_log
-//!   E->>E: set a value aside for the row
-//!   E->>S: none left: a commit of its own raises the mark a block
+//!   T->>T: admit: set a value aside for the row
+//!   T->>E: none left: the row waits
+//!   E->>S: prepare: a commit of its own raises the mark a block
+//!   E->>E: admit the row again
 //!   W->>W: each row written takes a value set aside
 //!   W->>S: a data commit raises the mark a block when what is left runs low
 //! ```
@@ -138,14 +141,16 @@ struct Reserve {
     blocks: VecDeque<Block>,
     /// Values in `blocks` no admitted row has set aside.
     free: u64,
+    /// Why no more could be reserved. A row is refused with it once no value is free.
+    ended: Option<Refused>,
 }
 
-/// The identity columns this writer generates, the values each has reserved, and how a row admitted reserves more.
+/// The identity columns this writer generates, the values each has reserved, and how it reserves more.
 #[derive(Debug)]
 pub(crate) struct Sequences {
     columns: Vec<Identity>,
     reserves: Mutex<Vec<Reserve>>,
-    /// Where a row admitted when none is left reserves a block.
+    /// Where a block is reserved.
     log: Log,
 }
 
@@ -156,8 +161,8 @@ pub(crate) struct Raised {
 }
 
 impl Sequences {
-    /// The sequences of `columns`, none reserved yet. A row admitted when none is left reserves a block in `log`,
-    /// trying again until the log's stall threshold.
+    /// The sequences of `columns`, none reserved yet. `prepare` reserves a block in `log`, trying again until the log's
+    /// stall threshold.
     pub(crate) fn new(columns: Vec<Identity>, log: Log) -> Sequences {
         Sequences {
             reserves: Mutex::new(columns.iter().map(|_| Reserve::default()).collect()),
@@ -206,10 +211,13 @@ impl Sequences {
             if Identity::of(field)?.as_ref() != Some(column) {
                 return Err(changed());
             }
-            if let Some(block) = column.block(mark(field)?, BLOCK) {
-                let last = block.next + (block.left as i128 - 1) * column.step as i128;
-                field.metadata.insert(HIGH_WATER_MARK.into(), json!(last as i64));
-                blocks.push((i, block));
+            match column.block(mark(field)?, BLOCK) {
+                Some(block) => {
+                    let last = block.next + (block.left as i128 - 1) * column.step as i128;
+                    field.metadata.insert(HIGH_WATER_MARK.into(), json!(last as i64));
+                    blocks.push((i, block));
+                }
+                None => self.reserves.lock()[i].ended = Some(self.spent(i)),
             }
         }
         if blocks.is_empty() {
@@ -225,33 +233,45 @@ impl Sequences {
         let mut reserves = self.reserves.lock();
         for (i, block) in raised.blocks {
             reserves[i].free += block.left;
+            // A block is short only at the end of a long's range.
+            if block.left < BLOCK {
+                reserves[i].ended = Some(self.spent(i));
+            }
             reserves[i].blocks.push_back(block);
         }
     }
 
-    /// Sets a value of column `i` aside for a row, reserving a block first when none is left. Err is `Refused::Row`
-    /// when the column has no value left in a long's range. It is `Refused::Unfit` when another writer changed the
-    /// table's identity columns, or a block could not be reserved within `stallAfterSecs`.
-    fn claim(&self, i: usize) -> Result<(), Refused> {
-        if self.take_free(i) {
-            return Ok(());
-        }
-        self.reserve().map_err(Refused::Unfit)?;
-        if self.take_free(i) {
-            return Ok(());
-        }
-        Err(Refused::Row(format!(
+    fn spent(&self, i: usize) -> Refused {
+        Refused::Row(format!(
             "the identity column {} has no value left in a long's range",
             self.columns[i].name
-        )))
+        ))
     }
 
-    fn take_free(&self, i: usize) -> bool {
-        let mut reserves = self.reserves.lock();
-        let free = &mut reserves[i].free;
-        *free > 0 && {
-            *free -= 1;
-            true
+    /// Sets a value of column `i` aside for a row. Err is `Refused::Waits` when none is left until `prepare` has
+    /// reserved a block. It is `Refused::Row` when the column has no value left in a long's range, and
+    /// `Refused::Unfit` when `prepare` could not reserve a block.
+    fn claim(&self, i: usize) -> Result<(), Refused> {
+        let reserve = &mut self.reserves.lock()[i];
+        if reserve.free == 0 {
+            return Err(reserve.ended.clone().unwrap_or(Refused::Waits));
+        }
+        reserve.free -= 1;
+        Ok(())
+    }
+
+    /// Reserves a block when a column has no value left for `claim`. When another writer changed the table's identity
+    /// columns, or no block could be reserved within `stallAfterSecs`, `claim` refuses a row with the reason once no
+    /// value is free.
+    fn prepare(&self) {
+        let waits = |reserve: &Reserve| reserve.free == 0 && reserve.ended.is_none();
+        if !self.reserves.lock().iter().any(waits) {
+            return;
+        }
+        if let Err(why) = self.reserve() {
+            for reserve in self.reserves.lock().iter_mut().filter(|r| waits(r)) {
+                reserve.ended = Some(Refused::Unfit(why.clone()));
+            }
         }
     }
 
@@ -321,6 +341,10 @@ impl Computed for Generated {
 
     fn admit(&self, _columns: &Columns) -> Result<(), Refused> {
         self.sequences.claim(self.column)
+    }
+
+    fn prepare(&self) {
+        self.sequences.prepare();
     }
 
     fn fill(&self, batch: &RecordBatch) -> ArrayRef {

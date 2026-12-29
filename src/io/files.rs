@@ -294,7 +294,8 @@ pub enum Refused {
     /// No row can be written until the table is read again, because another writer changed the table or it could not
     /// be reached. The batch is sent again.
     Unfit(String),
-    /// There is no column yet for a key of the row. [`FileFormat::prepare`] adds it.
+    /// There is no column yet for a key of the row, or no value reserved for one of its columns.
+    /// [`FileFormat::prepare`] adds the column or reserves the value.
     Waits,
 }
 
@@ -318,7 +319,7 @@ impl From<Refused> for String {
     fn from(refused: Refused) -> String {
         match refused {
             Refused::Row(why) | Refused::Unfit(why) => why,
-            Refused::Waits => "there is no column yet for a key of the row".to_string(),
+            Refused::Waits => "the row waits for a column or a value".to_string(),
         }
     }
 }
@@ -511,6 +512,9 @@ impl FileFormat for ParquetFormat {
                     );
                 })
             });
+        }
+        if let Ok((_, schema)) = self.parts.place(record, &[], |_| Err(Refused::Waits)) {
+            schema.prepare();
         }
     }
 
