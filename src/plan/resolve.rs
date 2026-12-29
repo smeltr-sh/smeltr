@@ -1100,12 +1100,12 @@ pub(crate) fn assign_ir(ir: Ir, to: &DataType, unnamed: Unnamed, time: Option<&T
                 rhs,
             } => sides.extend([&**lhs, &**rhs]),
             IrKind::CoalesceN(values) => sides.extend(values),
-            // Two sides that do not meet are each held as a variant, and the type of each is still known.
+            // `blend` makes a variant of each side where the two do not meet. The type of each is still known.
             IrKind::Coerce {
                 to: DataType::Variant,
                 value,
                 ..
-            } => sides.push(value),
+            } if !std::ptr::eq(side, &ir) => sides.push(value),
             _ if side.ty == DataType::Variant || fits_with(&side.ty, to, unnamed) => {}
             _ => return None,
         }

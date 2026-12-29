@@ -1450,7 +1450,7 @@ cases! {
     a_blend_into_a_typed_name_is_a_compile_error: r#"f: bool; Object.assign($, json(_raw)) v: str = ""; v = f ? "a" : 1;"#,
         [r#"{"f": true}"#], Error(&["`v`"]);
     a_choice_checks_each_side_where_a_name_is_declared: r#"f: bool; Object.assign($, json(_raw)) v: str = f ? "a" : 1;"#,
-        [r#"{"f": true}"#], Error(&["`v`"]);
+        [r#"{"f": true}"#], Error(&["is variant, not str"]);
     a_choice_of_two_types_makes_a_new_name_a_variant: r#"f: bool; Object.assign($, json(_raw)) v = f ? "a" : 1;"#,
         [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"f": true, "v": "a"}"#, None), (r#"{"f": false, "v": 1}"#, None)]);
     a_default_of_another_type_is_a_compile_error: r#"Object.assign($, json(_raw)) n: i64 = 0; n = $.v ?? "none";"#,
