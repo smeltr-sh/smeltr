@@ -1105,7 +1105,7 @@ pub(crate) fn assign_ir(
 
 /// Whether a value of type `from` may be assigned where the type is `to` without an `as`, because nothing in the value
 /// is lost. An object type gives the types of the keys it names. It does not say which keys an object has, so an extra
-/// key or a missing one is no misfit.
+/// key or a missing one is allowed.
 fn fits(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     match (from, to) {
