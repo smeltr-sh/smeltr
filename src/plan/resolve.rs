@@ -1113,11 +1113,7 @@ pub(crate) fn assign_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: 
     coerce_read(ir, to, time, span).ok()
 }
 
-/// `ir` where it already has `to`, the type declared at `site`: `null` takes the type at any depth, an `i64` widens to
-/// `f64`, a variant holds any value and converts to any type, and an object fits an object type that names each
-/// of its fields and takes each field's type, a field it lacks being null, where the type is open or the object
-/// closed. Any other type is a compile error naming `site`, or the argument's name where it is one. A variant's
-/// datetimes are read as `time` says.
+/// "ir as assign_ir gives it, or a compile error naming site."
 fn check_ir(
     ir: Ir,
     e: &Expr,
@@ -1130,25 +1126,13 @@ fn check_ir(
     if let Some(ir) = assign_ir(ir, to, time, span) {
         return Ok(ir);
     }
-    let named = named_expr(e).filter(|n| !crate::expr::inline::is_temporary(n));
     let (from_s, to_s) = (from.spell(), to.spell());
-    let message = match (site, named) {
-        (Site::Declaration(name), _) => {
-            let shown = describe_expr(e);
-            match coercible(from, to) {
-                true => format!(
-                    "`{shown}` is {from_s}, not {to_s}; to convert the value, write `{name}: {to_s} = {shown} as {to_s}`"
-                ),
-                false => format!("`{shown}` is {from_s}, not {to_s}"),
-            }
-        }
-        _ => format!("{site} is {from_s}, not {to_s}"),
-    };
+    let message = format!("{site} is {from_s}, not {to_s}");
     Err(CompileError::new(None, message))
 }
 
-/// Whether a value of type `from` may be written where the type is `to`, without a conversion. An object type names the
-/// keys an object must have, and the object may have others.
+/// Whether a value of type `from` may be written where the type is `to`, without a conversion. Two objects fit where
+/// each key they both have fits: `to` may lack a key of `from`, and a key that `from` lacks is null.
 pub(crate) fn fits(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     match (from, to) {
