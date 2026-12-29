@@ -1087,9 +1087,8 @@ pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileE
 }
 
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
-/// refuses it. Every assignment to a typed name goes through here, an argument's and a return's included, so all follow
-/// one rule: a value whose type is known keeps it, and a variant, whose type is not, converts. `time` says how a
-/// variant's datetimes are read.
+/// refuses it. The compiler knows the type of any value but a variant, so a wrong type is an error here, and only a
+/// variant is converted, on each row. `time` says how a variant's datetimes are read.
 pub(crate) fn assign_ir(
     ir: Ir,
     to: &DataType,
@@ -1104,9 +1103,9 @@ pub(crate) fn assign_ir(
     coerce_read(ir, to, time, span)
 }
 
-/// Whether a value of type `from` may be assigned where the type is `to` with no conversion, which the code must ask for
-/// with `as`. An object type says what type each key it names has where the object has that key. It does not say which
-/// keys the object has.
+/// Whether a value of type `from` may be assigned where the type is `to` without an `as`, because nothing in the value
+/// is lost. An object type gives the types of the keys it names. It does not say which keys an object has, so an extra
+/// key or a missing one is no misfit.
 fn fits(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     match (from, to) {
