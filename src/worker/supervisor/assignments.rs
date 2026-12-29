@@ -106,7 +106,7 @@ impl Assignments {
     /// not make is due again ([`State::plan`]). A frame that grants a source waits for a thread of its own to
     /// fetch its ledger, and is sent on the first turn after; one that grants none goes at once.
     ///
-    /// `true` is a control pipe that would not take the frame, as for `Supervisor::route_invitations`.
+    /// `true` is a control pipe that would not take the frame, as for `CaptureSessions::route`.
     pub(super) fn route(
         &self,
         handle: &mut child::RuntimeHandle,
