@@ -30,7 +30,7 @@ use crate::plan::lower;
 use crate::plan::optimize;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
-    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, Unnamed, assign_ir, bind_element, binop_result, blend,
+    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, bind_element, binop_result, blend,
     coerce_ir, coercible, describe_expr, field_ir, holds_null, is_builtin, is_condition, lay_key, member_ir,
     object_key, path_under, refuse_variant, resolve, source_ir, split_struct, undeclared_use, variant_use, widen_to,
 };
@@ -1329,7 +1329,7 @@ fn keep_ir(target: &str, value: &Expr, ir: Ir, to: &DataType) -> Result<Ir, Stri
         DataType::Variant => &opened(to),
         _ => to,
     };
-    assign_ir(ir, to, Unnamed::JoinsUnclaimed, None, value.span).ok_or_else(|| type_kept(target, value, &from, to))
+    assign_ir(ir, to, None, value.span).ok_or_else(|| type_kept(target, value, &from, to))
 }
 
 /// `ty`, open at every depth where it is an object.

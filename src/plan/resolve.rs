@@ -1089,7 +1089,7 @@ pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileE
 /// `ir` as a name of type `to` takes it, or none where only `as` or `:=` would do: a variant converts, and any other
 /// type must fit. Each side of a choice is taken on its own, as an `if` and its `else` would assign it. A variant's
 /// datetimes are read as `time` says.
-pub(crate) fn assign_ir(ir: Ir, to: &DataType, unnamed: Unnamed, time: Option<&TimeSource>, span: Span) -> Option<Ir> {
+pub(crate) fn assign_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: Span) -> Option<Ir> {
     let mut sides = vec![&ir];
     while let Some(side) = sides.pop() {
         match &side.kind {
@@ -1106,7 +1106,7 @@ pub(crate) fn assign_ir(ir: Ir, to: &DataType, unnamed: Unnamed, time: Option<&T
                 value,
                 ..
             } if !std::ptr::eq(side, &ir) => sides.push(value),
-            _ if side.ty == DataType::Variant || fits_with(&side.ty, to, unnamed) => {}
+            _ if side.ty == DataType::Variant || fits(&side.ty, to) => {}
             _ => return None,
         }
     }
@@ -1127,22 +1127,12 @@ fn check_ir(
     span: Span,
 ) -> Result<Ir, CompileError> {
     let from = &ir.ty.clone();
-    if let Some(ir) = assign_ir(ir, to, Unnamed::Refused, time, span) {
+    if let Some(ir) = assign_ir(ir, to, time, span) {
         return Ok(ir);
     }
     let named = named_expr(e).filter(|n| !crate::expr::inline::is_temporary(n));
     let (from_s, to_s) = (from.spell(), to.spell());
     let message = match (site, named) {
-        (Site::Argument { function, .. }, Some(name)) => {
-            // An open object fits a closed type once it drops its other keys.
-            let drops =
-                matches!(from, DataType::Struct(fields, true) if fits(&DataType::Struct(fields.clone(), false), to));
-            let hint = match drops {
-                true => format!(". To drop `{name}`'s other keys, write `{function}({name} as {to_s})`"),
-                false => String::new(),
-            };
-            format!("`{name}` is {from_s}, but `{function}` takes {to_s}{hint}")
-        }
         (Site::Declaration(name), _) => {
             let shown = describe_expr(e);
             match coercible(from, to) {
@@ -1157,39 +1147,20 @@ fn check_ir(
     Err(CompileError::new(None, message))
 }
 
-/// Whether a value of `from` may stand where `to` is declared, by `check_ir`'s rule. A closed value has no unclaimed
-/// fields, so it fits an open object, which may have some; an open one does not fit a closed object.
+/// Whether a value of type `from` may be written where the type is `to`, without a conversion. An object type names the
+/// keys an object must have, and the object may have others.
 pub(crate) fn fits(from: &DataType, to: &DataType) -> bool {
-    fits_with(from, to, Unnamed::Refused)
-}
-
-/// What [`fits_with`] does with a field of `from` that `to` has no name for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Unnamed {
-    /// `from` does not fit `to`.
-    Refused,
-    /// The field joins the unclaimed fields of `to`, an open object.
-    JoinsUnclaimed,
-}
-
-/// [`fits`], where `unnamed` decides what happens to a field of `from` that `to` has no name for.
-pub(crate) fn fits_with(from: &DataType, to: &DataType, unnamed: Unnamed) -> bool {
     use DataType::*;
     match (from, to) {
-        _ if from == to => true,
-        (Null, _) => true,
-        // A variant holds any value as it is.
-        (_, Variant) => true,
-        (I64, F64) => true,
-        (Array(f), Array(t)) => fits_with(f, t, unnamed),
-        (Struct(have, open), Struct(want, wanted)) => {
-            (!*open || *wanted)
-                && have.iter().all(|(n, f)| match want.iter().find(|(m, _)| m == n) {
-                    Some((_, t)) => fits_with(f, t, unnamed),
-                    None => *wanted && unnamed == Unnamed::JoinsUnclaimed,
-                })
-        }
-        _ => false,
+        (Null, _) | (_, Variant) | (I64, F64) => true,
+        (Array(from), Array(to)) => fits(from, to),
+        (Struct(from_fields, _), Struct(to_fields, _)) => to_fields.iter().all(|(key, to_type)| {
+            match from_fields.iter().find(|(name, _)| name == key) {
+                Some((_, from_type)) => fits(from_type, to_type),
+                None => true,
+            }
+        }),
+        _ => from == to,
     }
 }
 
@@ -2117,20 +2088,12 @@ mod tests {
         let from = object(&[("a", DataType::I64), ("b", DataType::Str)], false);
         let open = object(&[("a", DataType::F64)], true);
         let closed = object(&[("a", DataType::F64)], false);
-        assert!(!fits_with(&from, &open, Unnamed::Refused));
-        assert!(fits_with(&from, &open, Unnamed::JoinsUnclaimed));
-        assert!(!fits_with(&from, &closed, Unnamed::JoinsUnclaimed));
+        assert!(!fits(&from, &open));
+        assert!(fits(&from, &open));
+        assert!(!fits(&from, &closed));
         let wrong = object(&[("a", DataType::Bool)], true);
-        assert!(!fits_with(
-            &object(&[("a", DataType::I64)], false),
-            &wrong,
-            Unnamed::JoinsUnclaimed
-        ));
-        assert!(fits_with(
-            &DataType::Array(Box::new(from)),
-            &DataType::Array(Box::new(open)),
-            Unnamed::JoinsUnclaimed
-        ));
+        assert!(!fits(&object(&[("a", DataType::I64)], false), &wrong));
+        assert!(fits(&DataType::Array(Box::new(from)), &DataType::Array(Box::new(open))));
     }
 
     fn table() -> SymbolTable {
