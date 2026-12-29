@@ -253,6 +253,10 @@
             "prs": [1909]
           },
           {
+            "text": "A query engine may now plan queries faster on a large Delta table that Smeltr creates. For a table you already have, set `delta.checkpoint.writeStatsAsStruct` to `true` on it.",
+            "prs": [2223]
+          },
+          {
             "text": "You can now choose how a worker shares its memory between sources, destinations and table maintenance, with `worker.runtime.sources_weight`, `worker.runtime.destinations_weight` and `worker.runtime.maintenance_weight` in its startup settings.",
             "prs": [1878, 1868]
           },
