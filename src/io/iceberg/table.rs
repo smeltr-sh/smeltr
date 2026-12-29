@@ -3745,6 +3745,8 @@ mod tests {
             matches!(&refused, Refused::Row(why) if why.contains("not allowed")),
             "{refused:?}"
         );
+        let agent = ureq::Agent::config_builder().proxy(None).build().new_agent();
+        committer.catalog = Catalog::new(url, None, Auth::None, agent, Duration::from_secs(1));
         fake.lock().faults = vec![Fault::Dropped; 10_000];
         let refused = committer.widen(&config, &route, &widened).unwrap_err();
         assert!(matches!(&refused, Refused::Unfit(_)), "{refused:?}");
@@ -4286,6 +4288,29 @@ mod tests {
             Some("20"),
             "the commit landed with its counts"
         );
+    }
+
+    #[test]
+    fn statistics_the_catalog_refuses_to_set_again_are_not_asked_for_twice() {
+        let store = Arc::new(InMemory::new());
+        let fake = Arc::new(Mutex::new(Fake {
+            metadata_files: Some(store.clone()),
+            ..Fake::default()
+        }));
+        let url = serve(fake.clone());
+        let record = st(&[("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &[]), &record, &store);
+        committer
+            .commit(&[sketched(file(&committer, &[], 10), 1, 1000..1010)])
+            .unwrap();
+        let snapshot = committer.fit.metadata.current_snapshot().unwrap().snapshot_id;
+        fake.lock().meanwhile = Some(recomputed(&committer, snapshot, 0..1010));
+        fake.lock().faults = vec![Fault::Denied; 2];
+
+        let files = [sketched(file(&committer, &[], 10), 1, 1010..1020)];
+        let said = crate::logs::said(|| committer.commit(&files).unwrap());
+        assert!(said.iter().any(|(_, _, name, _)| name == "statistics_lost"), "{said:?}");
+        assert_eq!(fake.lock().faults, [Fault::Denied]);
     }
 
     #[test]
