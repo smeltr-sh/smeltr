@@ -486,8 +486,8 @@ impl Out {
     ) -> Result<Out, String> {
         let failed = |e| format!("a checkpoint's schema: {e}");
         let columns = (ArrowSchemaConverter::new().convert(&schema).map_err(failed)?).num_columns();
-        // A zstd codec holds more the larger its pages are, and typed statistics give a wide table's checkpoint
-        // thousands of columns.
+        // A zstd codec uses more memory the larger its pages are, and typed statistics can give a wide table's
+        // checkpoint thousands of columns.
         let page_bytes = DEFAULT_PAGE_SIZE.min(ROW_GROUP_BYTES / columns);
         let options = (options.set_data_page_size_limit(page_bytes))
             .set_dictionary_page_size_limit(page_bytes)
@@ -2211,15 +2211,25 @@ pub(crate) mod tests {
     #[test]
     fn typed_statistics_are_of_the_columns_that_take_statistics() {
         for (config, expected) in [
-            (("delta.dataSkippingNumIndexedCols", "2"), vec!["col-n", "col-at"]),
-            (("delta.dataSkippingStatsColumns", "s"), vec!["col-s"]),
             (
-                ("smeltr.sortOrder", r#"[["col-ok"]]"#),
-                vec!["col-n", "col-at", "col-price", "col-ok", "col-s"],
+                &[("delta.dataSkippingNumIndexedCols", "2")][..],
+                vec!["col-n", "col-at"],
+            ),
+            (&[("delta.dataSkippingStatsColumns", "s")], vec!["col-s"]),
+            (
+                &[("delta.dataSkippingStatsColumns", "`At`, `s`.`X`")],
+                vec!["col-at", "col-s"],
+            ),
+            (
+                &[
+                    ("delta.dataSkippingNumIndexedCols", "1"),
+                    ("smeltr.sortOrder", r#"[["col-ok"]]"#),
+                ],
+                vec!["col-n", "col-ok"],
             ),
         ] {
             let (_, log) = table();
-            create_typed(&log, &[config], &[]);
+            create_typed(&log, config, &[]);
             let fields = schema::typed_fields(&load(&log)).unwrap();
             let statistics = fields.last().unwrap().data_type();
             let Arrow::Struct(statistics) = statistics else {
@@ -2232,6 +2242,39 @@ pub(crate) mod tests {
             let names: Vec<&str> = counts.iter().map(|count| count.name().as_str()).collect();
             assert_eq!(names, expected, "{config:?}");
         }
+    }
+
+    #[test]
+    fn typed_statistics_alone_are_kept_only_of_the_columns_that_still_take_statistics() {
+        let (_, log) = table();
+        let config = [
+            ("delta.checkpoint.writeStatsAsJson", "false"),
+            ("delta.checkpoint.writeStatsAsStruct", "true"),
+        ];
+        create_typed(&log, &config, &[add_with("p0", Some(&typed_statistics()))]);
+        let mut snapshot = load(&log);
+        snapshot.checkpoint = Some(write(&log, &snapshot).unwrap());
+        (snapshot.metadata.configuration).insert("delta.dataSkippingNumIndexedCols".into(), "1".into());
+
+        let mut live = Vec::new();
+        for_each_live(&log, &snapshot, |_, add| {
+            live.push(serde_json::from_str::<Value>(add["stats"].as_str().unwrap()).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        let next = write(&log, &snapshot).unwrap();
+
+        let kept = json!({
+            "numRecords": 3,
+            "tightBounds": true,
+            "minValues": {"col-n": 1},
+            "maxValues": {"col-n": 2},
+            "nullCount": {"col-n": 0},
+        });
+        assert_eq!(live, [kept.clone()]);
+        let rows = file_rows(&log, &next);
+        let add = rows.iter().find_map(|row| row.get("add")).unwrap();
+        assert_eq!((add.get("stats"), &add["stats_parsed"]), (None, &kept));
     }
 
     #[test]

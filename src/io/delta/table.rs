@@ -1725,15 +1725,16 @@ pub(super) fn stats_columns(
         Some(Ok(n)) => usize::try_from(n).unwrap_or(usize::MAX),
         _ => INDEXED_COLUMNS,
     };
-    let named: Option<Vec<&str>> =
-        (metadata.property("delta.dataSkippingStatsColumns")).map(|v| v.split(',').map(str::trim).collect());
+    // As in SQL, a name may be in backticks and in any case.
+    let named = (metadata.property("delta.dataSkippingStatsColumns")).map(|v| v.replace('`', "").to_lowercase());
+    let named: Option<Vec<&str>> = named.as_deref().map(|v| v.split(',').map(str::trim).collect());
     let mut columns = Vec::new();
     leaves(&schema.fields, &[], &mut columns);
     (columns.into_iter())
         .filter(|path| !metadata.partition_columns.contains(&path[0].name))
         .enumerate()
         .filter_map(|(at, path)| {
-            let name = path.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(".");
+            let name = (path.iter().map(|f| f.name.to_lowercase()).collect::<Vec<_>>()).join(".");
             let physical: Vec<String> = path.iter().map(|f| f.physical_name().to_string()).collect();
             let taken = match &named {
                 Some(named) => (named.iter()).any(|n| name == *n || name.starts_with(&format!("{n}."))),
