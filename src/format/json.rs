@@ -828,7 +828,7 @@ mod tests {
     use super::*;
     use crate::core::buffer::BufferPool;
     use crate::core::column::{Column, StrBuilder, VarType};
-    use crate::core::id::{Slots};
+    use crate::core::id::Slots;
     use crate::format::tag::Tag;
     use crate::plan::tree::{self, Node};
 
