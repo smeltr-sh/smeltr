@@ -2307,11 +2307,11 @@ mod tests {
                 ["time=42 user.name=7 other=5", "time=soon"],
             ),
             (
-                "$ = json(_raw);",
+                "$ := json(_raw);",
                 [r#"{"time":"42","user":{"name":7},"other":"5"}"#, r#"{"time":"soon"}"#],
             ),
             (
-                "if (length(_raw) > 1) { $ = json(_raw); }",
+                "if (length(_raw) > 1) { $ := json(_raw); }",
                 [r#"{"time":"42","user":{"name":7},"other":"5"}"#, r#"{"time":"soon"}"#],
             ),
         ] {
@@ -2359,7 +2359,7 @@ mod tests {
     /// A parse that replaces the record is credited with the keys it found, and not with a field a later step writes.
     #[test]
     fn a_parse_that_replaces_the_record_is_not_credited_with_later_fields() {
-        let steps = r#"{"id":"a","type":"code","body":"$ = json(_raw);"},
+        let steps = r#"{"id":"a","type":"code","body":"$ := json(_raw);"},
             {"id":"b","type":"code","body":"x = 1;"}"#;
         let rows = attributed(steps, &[r#"{"k":2}"#]).rows;
         let by = rows[0].steps.as_ref().expect("steps changed the row");

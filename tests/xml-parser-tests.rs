@@ -98,7 +98,7 @@ fn an_open_object_type_converts_the_text_and_keeps_the_attributes() {
 fn a_name_keyed_list_becomes_fields_through_from_entries() {
     let (docs, errors) = run(
         "Event.EventData.Data: array<{\"@Name\": str, \"#text\": str}>; Object.assign($, xml(_raw)); \
-         Event.EventData = fromEntries(Event.EventData.Data.map(d => ({key: d[\"@Name\"], value: d[\"#text\"]})));",
+         Event.EventData := fromEntries(Event.EventData.Data.map(d => ({key: d[\"@Name\"], value: d[\"#text\"]})));",
         &EVENTS,
     );
     assert_eq!(docs[1]["Event"]["EventData"], json!({"User": "amy", "Ip": "10.0.0.5"}));

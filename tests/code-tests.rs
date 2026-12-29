@@ -3196,7 +3196,7 @@ fn an_object_open_on_some_rows_under_a_guard_is_open() {
         code(0, &json("flag: bool; pairs: array<{key: str, value: str}>;")),
         code(
             1,
-            "o: {a: str, ...} = {a: \"1\"}; if (flag) { o = fromEntries(pairs); } b = o.b;",
+            "o: {a: str, ...} = {a: \"1\"}; if (flag) { o := fromEntries(pairs); } b = o.b;",
         ),
     ]);
     let docs = [
@@ -5675,7 +5675,7 @@ fn a_struct_blends_against_a_merge() {
             &json("v: {a: i64, ...}; flag: bool; pairs: array<{key: str, value: str}>;"),
         ),
         build(1, "p"),
-        code(2, "out = flag ? {...p} : {a: 1}; if (flag) { v = {...p}; }"),
+        code(2, "out = flag ? {...p} : {a: 1}; if (flag) { v := {...p}; }"),
     ]);
     let docs = [
         pairs_doc(&[("b", json!("2"))], json!({"flag": true, "v": {"a": 7}})),
@@ -7020,7 +7020,7 @@ fn an_object_keeps_its_type_and_as_converts_a_value() {
         code(0, JSON),
         code(
             1,
-            &format!(r#"o = {{a: 1}}; o = {{b: "x"}}; {pairs} p = {{a: 1}}; p = fromEntries(pairs);"#),
+            &format!(r#"o = {{a: 1}}; o = {{b: "x"}}; {pairs} p = {{a: 1}}; p := fromEntries(pairs);"#),
         ),
     ]);
     assert_eq!(
@@ -7305,7 +7305,7 @@ fn an_unroll_without_parent_fields_unbinds_them() {
 fn replacing_the_record_drops_a_field_a_let_hides() {
     for (step, want) in [
         ("let y = 0; $ = {z: 1};", rows![[null, 1], [null, 1]]),
-        ("let y = 0; $ = json(_raw);", rows![[null, 1], [null, 1]]),
+        ("let y = 0; $ := json(_raw);", rows![[null, 1], [null, 1]]),
         ("if (c) { let y = 0; $ = {z: 1}; }", rows![[null, 1], [7, 1]]),
     ] {
         let plan = ok(vec![code(0, &format!("{JSON} c: bool = $.c; y = 7;")), code(1, step)]);

@@ -2300,6 +2300,15 @@ impl Compiler<'_> {
             }
             _ => writes = self.split_objects(writes, here),
         }
+        if let Some((name, held)) = self.may_retype(&writes) {
+            let shown = describe_expr(value);
+            let message = format!(
+                "`{name}` is {}, and `{shown}` may hold a key of that name; to replace `{target}`, write `{target} := {shown}`",
+                held.spell()
+            );
+            self.err(Some(here.id), message);
+            return None;
+        }
         let mut kept = Vec::with_capacity(writes.len());
         for (place, r) in writes {
             let name = place.name();
@@ -2340,6 +2349,24 @@ impl Compiler<'_> {
             kept.push((place, r));
         }
         Some(kept)
+    }
+
+    /// A field with a type that `writes` does not name, in an object they give keys only the record knows, one of which
+    /// may be the field's.
+    fn may_retype(&self, writes: &[(Place, Resolved)]) -> Option<(String, DataType)> {
+        writes.iter().find_map(|(place, r)| {
+            let Place::Unclaimed(at) = place else { return None };
+            if self.is_null_ir(&self.resolved_ir(r.clone())) {
+                return None;
+            }
+            self.syms.object(at)?.fields.iter().find_map(|(key, node)| {
+                let (name, held) = (tree::child(at, key), node_type(&self.syms, node));
+                let written = || writes.iter().any(|(p, _)| binding::at_or_under(p.name(), &name));
+                let outside = tree::is_internal(key) || self.syms.is_local(&name);
+                (held != DataType::Variant && !self.is_untyped(&name, &held) && !outside && !written())
+                    .then_some((name, held))
+            })
+        })
     }
 
     /// Whether `name`, which holds a `held` here, has no type for a write to keep.

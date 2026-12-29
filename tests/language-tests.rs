@@ -367,6 +367,20 @@ cases! {
         ["{}", "x"], Rows(&[(r#"{"f": false, "a": {"p": 1}, "b": "x"}"#, None), (r#"{"f": true, "b": {"p": 1}}"#, None)]);
     a_move_in_a_loop_changes_the_type: r#"a = 1; b = "x"; for (let i of [1]) { move(a, b); }"#,
         ["{}"], Rows(&[(r#"{"b": 1}"#, None)]);
+    a_parse_over_an_object_with_a_typed_field_is_refused: r#"o = {a: 1}; o = json(_raw);"#,
+        ["{}"], Error(&["`o.a` is i64", "write `o := json(_raw)`"]);
+    a_copy_of_a_parse_over_a_typed_field_is_refused: r#"o = {a: 1}; let r = json(_raw); o = r;"#,
+        ["{}"], Error(&["`o.a` is i64", "write `o := r`"]);
+    a_parse_over_an_object_in_a_field_is_refused: r#"o = {p: {a: 1}}; let r = json(_raw); o = {p: r};"#,
+        ["{}"], Error(&["`o.p.a` is i64", "write `o := {p: r}`"]);
+    a_parse_over_the_record_is_refused: r#"$ = json(_raw);"#,
+        ["{}"], Error(&["`_raw` is str", "write `$ := json(_raw)`"]);
+    a_parse_replaces_an_object_with_a_new_one: r#"o = {a: 1, b: 2}; o := json(_raw); $ := {o: o};"#,
+        [r#"{"a": "5", "c": 6}"#], Rows(&[(r#"{"o": {"a": "5", "c": 6}}"#, None)]);
+    a_parse_over_a_field_that_is_a_variant: r#"o = json(_raw); o = json(_raw); $ := {o: o};"#,
+        [r#"{"a": "5"}"#], Rows(&[(r#"{"o": {"a": "5"}}"#, None)]);
+    a_spread_of_the_record_keeps_every_field: r#"n = 1; Object.assign($, json(_raw)); $ = {...$, m: n};"#,
+        [r#"{"a": 5}"#], Rows(&[(r#"{"n": 1, "a": 5, "m": 1}"#, None)]);
     an_empty_array_that_no_write_types_is_written: "x = []; y = x; o = {a: []}; let l = []; z = [null];",
         ["{}"], Rows(&[(r#"{"x": [], "y": [], "o": {"a": []}, "z": [null]}"#, None)]);
     a_write_after_null_or_an_empty_array_gives_the_type: "x = null; x = 1; n = x + 1; xs = []; xs = push(xs, 2); m = xs[0] + 1;",
@@ -398,7 +412,7 @@ cases! {
         [r#"{"user": 7}"#], Error(&["`o`", "`user as {a: i64}`"]);
     l1_a_plain_write_of_a_variant_needs_as: "x: i64 = 0; Object.assign($, json(_raw)) x = $.v;",
         [r#"{"v": "5"}"#], Error(&["`x`", "`v as i64`"]);
-    o5_an_open_object_replaces_a_closed_one: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o = fromEntries(pairs);"#,
+    o5_an_open_object_replaces_a_closed_one: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o := fromEntries(pairs);"#,
         ["{}"], Rows(&[(r#"{"o": {"a": "5", "z": "y"}}"#, None)]);
     o6_as_converts_the_value: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o = fromEntries(pairs) as {a: i64};"#,
         ["{}"], Rows(&[(r#"{"o": {"a": 5}}"#, None)]);
@@ -628,7 +642,7 @@ cases! {
         [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"x": 1}"#, None)]);
     a_record_write_may_spread_the_record: "Object.assign($, json(_raw)) $ = {...$, x: 1}; delete(a);",
         [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"b": 2, "x": 1}"#, None)]);
-    a_record_write_takes_an_object: "Object.assign($, json(_raw)) r: {...} = $.a; $ = r;",
+    a_record_write_takes_an_object: "Object.assign($, json(_raw)) r: {...} = $.a; $ := r;",
         [AB], Rows(&[(r#"{"b": 1}"#, None)]);
 
     // -- a failure is caught
@@ -849,10 +863,10 @@ cases! {
     a_guarded_root_write_takes_known_keys: "a: i64; f: bool; Object.assign($, json(_raw)) if (f) $ = {a: a, g: 1};",
         [r#"{"a": 1, "f": true, "b": 2}"#, r#"{"a": 1, "f": false, "b": 2}"#],
         Rows(&[(r#"{"a": 1, "g": 1}"#, None), (r#"{"a": 1, "f": false, "b": 2}"#, None)]);
-    a_guarded_root_write_of_unnamed_keys_runs_only_on_its_rows: "f: bool; Object.assign($, json(_raw)) if (f) $ = undeclared($);",
+    a_guarded_root_write_of_unnamed_keys_runs_only_on_its_rows: "f: bool; Object.assign($, json(_raw)) if (f) $ := undeclared($);",
         [r#"{"f": true, "b": 2}"#, r#"{"f": false, "b": 2}"#],
         Rows(&[(r#"{"b": 2}"#, None), (r#"{"f": false, "b": 2}"#, None)]);
-    a_guarded_root_parse_runs_only_on_its_rows: "f: bool; s: str; Object.assign($, json(_raw)) if (f) $ = json(s);",
+    a_guarded_root_parse_runs_only_on_its_rows: "f: bool; s: str; Object.assign($, json(_raw)) if (f) $ := json(s);",
         [r#"{"f": true, "s": "{\"b\": 1}", "b": 0, "w": 2}"#, r#"{"f": false, "s": "{\"b\": 1}", "b": 0, "w": 2}"#],
         Rows(&[(r#"{"b": 1}"#, None), (r#"{"f": false, "s": "{\"b\": 1}", "b": 0, "w": 2}"#, None)]);
     a_root_write_in_a_loop_keeps_each_leafs_type: "Object.assign($, json(_raw)) a = 1; for (let x of [1]) { $ = {_raw: _raw}; }",
@@ -865,7 +879,7 @@ cases! {
         [r#"{"f": false, "b": 2}"#, r#"{"f": true, "b": 2}"#], Rows(&[(r#"{"f": false, "b": 2}"#, None), (r#"{"b": 1}"#, None)]);
     a_guarded_root_write_under_a_value_is_refused: "a = \"x\"; f: bool; Object.assign($, json(_raw)) if (f) $ = {a: {b: 1}};",
         [r#"{}"#], Error(&["`a` is str", "`$ := {a: {b: 1}}`"]);
-    a_root_parse_that_fails_in_a_try_keeps_the_record: "s: str; Object.assign($, json(_raw)) try { $ = json(s); } catch { bad = 1; }",
+    a_root_parse_that_fails_in_a_try_keeps_the_record: "s: str; Object.assign($, json(_raw)) try { $ := json(s); } catch { bad = 1; }",
         [r#"{"s": "{\"b\": 1}", "w": 2}"#, r#"{"s": "{\"b\": 1", "w": 2}"#],
         Rows(&[(r#"{"b": 1}"#, None), (r#"{"s": "{\"b\": 1", "w": 2, "bad": 1}"#, None)]);
     a_guarded_keyed_write_into_the_record_keeps_the_rows_it_skips: "f: bool; k: str; a: i64; Object.assign($, json(_raw)) if (f) { $[k] = 1; } delete(f, k);",
@@ -877,7 +891,7 @@ cases! {
     a_guarded_object_write_keeps_the_objects_type: r#"f: bool; Object.assign($, json(_raw)) o = {a: 1}; if (f) { o = {a: "x"}; }"#,
         [r#"{"f": true}"#], Error(&["`o.a` is i64", "`o := {a: \"x\"}`"]);
     a_guarded_parse_over_a_typed_field_keeps_the_key_it_finds:
-        r#"s: str; Object.assign($, json(_raw)); a: i64 = 5; o: {a: i64, in: {b: i64, ...}, ...} = {a: 5, in: {b: 6}}; if (s != null) { o = json(s); let t = o; $ = json(s); o = t; }"#,
+        r#"s: str; Object.assign($, json(_raw)); a: i64 = 5; o: {a: i64, in: {b: i64, ...}, ...} = {a: 5, in: {b: 6}}; if (s != null) { o := json(s); let t = o; $ := json(s); o = t; }"#,
         [r#"{"s": "{\"a\": 1, \"in\": {\"b\": 2, \"c\": 3}, \"d\": 4}"}"#, "{}"],
         Rows(&[
             (r#"{"a": 1, "in": {"b": 2, "c": 3}, "d": 4, "o": {"a": 1, "in": {"b": 2, "c": 3}, "d": 4}}"#, None),
@@ -893,10 +907,10 @@ cases! {
     a_field_of_an_object_over_a_value_in_an_if: r#"f: bool; Object.assign($, json(_raw)); o = 1; k = "c"; if (f) { o := {a: 1}; o.b = 2; o[k] = 3; Object.assign(o, {d: 4}); delete(o.a); x = o.b + 1; } delete(f, k);"#,
         [r#"{"f": true}"#, r#"{"f": false}"#],
         Rows(&[(r#"{"o": {"b": 2, "c": 3, "d": 4}, "x": 3}"#, None), (r#"{"o": 1}"#, None)]);
-    a_parse_over_an_object_keeps_a_key_that_was_an_object: r#"s: str; Object.assign($, json(_raw)); q = {in: {b: 6}}; q = json(s); p = {b: 6}; $ = json(s);"#,
+    a_parse_over_an_object_keeps_a_key_that_was_an_object: r#"s: str; Object.assign($, json(_raw)); q = {in: {b: 6}}; q := json(s); p = {b: 6}; $ := json(s);"#,
         [r#"{"s": "{\"in\": {\"b\": 2, \"c\": 3}, \"p\": {\"b\": 1}}"}"#],
         Rows(&[(r#"{"in": {"b": 2, "c": 3}, "p": {"b": 1}}"#, None)]);
-    a_parse_into_an_object_keeps_a_key_that_was_an_object: r#"s: str; Object.assign($, json(_raw)); q = {in: {b: 6}}; q = json(s); delete(s);"#,
+    a_parse_into_an_object_keeps_a_key_that_was_an_object: r#"s: str; Object.assign($, json(_raw)); q = {in: {b: 6}}; q := json(s); delete(s);"#,
         [r#"{"s": "{\"in\": {\"b\": 2, \"c\": 3}}"}"#],
         Rows(&[(r#"{"q": {"in": {"b": 2, "c": 3}}}"#, None)]);
     a_condition_reads_the_value_its_branches_replace: r#"Object.assign($, json(_raw)); if ((sev as str) == "high") { sev = 3; } else { sev = 0; } next = sev + 1;"#,
@@ -1056,7 +1070,7 @@ cases! {
         r#"let v = json(_raw); p = {__destination: {topic: "old"}}; Object.assign(p, v);"#,
         [r#"{"__destination": {"topic": "new"}}"#], Rows(&[(r#"{"p": {"__destination": {"topic": "new"}}}"#, None)]);
     a_record_literal_keeps_its_destination_from_the_data:
-        r#"let v = json(_raw); $ = {__destination: {topic: "a"}, ...v}; t = __destination.topic;"#,
+        r#"let v = json(_raw); $ := {__destination: {topic: "a"}, ...v}; t = __destination.topic;"#,
         [r#"{"__destination": {"topic": "z"}}"#], Rows(&[(r#"{"t": "a"}"#, None)]);
     a_merge_writes_a_field_that_a_local_hides:
         r#"host = "a"; let host = "b"; Object.assign($, json(_raw)); seen = host;"#,
@@ -1100,7 +1114,7 @@ cases! {
             (r#"{"f": true, "s": "999", "text": "rec"}"#, None),
             (r#"{"f": true, "s": "200", "text": "rec", "t": "ok"}"#, None),
         ]);
-    a_parse_written_to_the_record_replaces_it: r#"Object.assign($, json(_raw)) s: str = $.s; n = 1; $ = json(s);"#,
+    a_parse_written_to_the_record_replaces_it: r#"Object.assign($, json(_raw)) s: str = $.s; n = 1; $ := json(s);"#,
         [r#"{"s": "{\"a\": 1}", "b": 2}"#, r#"{"s": "{\"b\": 3}", "c": 4}"#],
         Rows(&[(r#"{"a": 1}"#, None), (r#"{"b": 3}"#, None)]);
     scalars_that_do_not_meet_blend_to_a_variant: r#"Object.assign($, json(_raw)) f: bool = $.f; s: str = $.s; if (f) { x = 1 } else { x = s }"#,
@@ -1188,10 +1202,10 @@ cases! {
         ["5 a"], Rows(&[(r#"{"x": {"n": 5, "w": "a"}}"#, None)]);
     a_declared_parse_types_its_object: r#"x: {n: i64, ...} = json(_raw);"#,
         [r#"{"n": "5", "m": 1}"#], Rows(&[(r#"{"x": {"n": 5, "m": 1}}"#, None)]);
-    a_parse_into_a_name_replaces_the_object_it_holds: "x: {a: i64} = {a: 5}; x = json(_raw);",
+    a_parse_into_a_name_replaces_the_object_it_holds: "x: {a: i64} = {a: 5}; x := json(_raw);",
         [r#"{"b": 1}"#], Rows(&[(r#"{"x": {"b": 1}}"#, None)]);
     a_parse_replaces_an_object_on_the_records_an_if_selects:
-        r#"x: {a: i64, ...} = {a: 5}; if (_raw != "") { x = json(_raw); }"#,
+        r#"x: {a: i64, ...} = {a: 5}; if (_raw != "") { x := json(_raw); }"#,
         [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"x": {"a": 1, "b": 2}}"#, None)]);
     a_parse_into_a_name_of_another_type_is_refused: r#"x: str = "s"; x = json(_raw);"#,
         ["{}"], Error(&["`json(_raw)` is {...}, not str; to change the type of `x`, write `x := json(_raw)`"]);
@@ -1273,7 +1287,7 @@ cases! {
         ["200"], Error(&["`status` is a local"]);
     a_json_key_leaves_a_local_of_its_name: r#"let status = "x"; Object.assign($, json(_raw)); s = status;"#,
         [r#"{"status": "200"}"#], Rows(&[(r#"{"status": "200", "s": "x"}"#, None)]);
-    a_parse_replaces_the_record: "h = 1; $ = json(_raw); n = 2;",
+    a_parse_replaces_the_record: "h = 1; $ := json(_raw); n = 2;",
         [r#"{"a": 1}"#], Rows(&[(r#"{"a": 1, "n": 2}"#, None)]);
 
     // -- two numbers: i64 and f64

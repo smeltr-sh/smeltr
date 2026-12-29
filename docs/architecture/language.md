@@ -248,10 +248,18 @@ written over an object may gain fields and lose them, and each field that both
 have keeps its type: after `o = {a: 1}`, `o = {b: "x"}` compiles, `o = {a: "x"}`
 does not, and `o := {a: "x"}` does.
 
-`null` and `[]` have no type of their own. A name first written with one takes the
-type of the first write after it that has one, so `let out = []; for (let x of
-xs) { out = push(out, x * 2); }` makes `out` an `array<i64>`. With no such write,
-the first write names the type: `x: i64 = null`, `xs: array<str> = []`.
+A value may hold keys only the record knows: a parse, a `fromEntries`, a copy of
+what the record arrived with. One of them may be a field the object has, so such a
+value written over an object with a typed field is written with `:=`, as in `o :=
+json(s)`. The record has `_raw`, a `str`, so `$ := json(_raw)` is written so too.
+
+`null` and `[]` are values with no type to keep, so a name that holds one takes
+the type of the next write that has one: `let out = []; for (let x of xs) { out =
+push(out, x * 2); }` makes `out` an `array<i64>`.
+
+A copy takes the type of what it reads. After `x = v`, where `v` is what the
+record arrived with, `x` is a variant and a plain write keeps it one, as after
+`x: variant = v`.
 
 A declaration of the type a name holds restates it and does nothing, so a
 pipeline another calls may declare the fields its caller writes. One of another
@@ -273,9 +281,12 @@ versions they bring:
 
 So a type given on some paths applies only on those paths. After `if (c) { n: i64 =
 1; }`, `n` is a variant that keeps what each skipped record arrived with, and
-`n: i64 = n;` gives it a type on every record. Where every path writes an `i64`, `n` is an
-`i64`. A read inside an `if` or a loop that comes before every write there reads
-null, which compiles with a warning. `let` binds the body's own names.
+`n: i64 = n;` gives it a type on every record. Where every path writes an `i64`,
+`n` is an `i64`. `let` binds the body's own names.
+
+A read that no write reaches, of a name the record can hold no key of, is a
+compile error wherever it is. In a loop, a write later in the body reaches it
+from the trip before, and it is null on the first trip.
 
 An object written on some paths, `if (c) o = {a: 1};`, is open, so a record no
 write runs on keeps the object's other keys.
@@ -312,7 +323,7 @@ the text is a literal the compiler reads.
 
 ```ts
 Object.assign($, json(_raw))                       // into the record
-$ = json(_raw)                                     // replaces the record
+$ := json(_raw)                                    // replaces the record
 app: {msg: str, ...} = json(log);                  // into a name, typed
 json(text, {splitDots: true})                      // a dotted key is a path
 kv(text, {pairSep: " ", kvSep: "=", quote: "\"", escapes: true})
@@ -326,11 +337,12 @@ lookup("geo", ip, {match: "cidr", column: "net", first: true, fields: {city: "ci
 ```
 
 `Object.assign($, f(…))` merges into the record, as it merges any object
-([below](#a-name-is-a-leaf-or-an-object)). `$ = f(…)` replaces the
+([below](#a-name-is-a-leaf-or-an-object)). `$ := f(…)` replaces the
 record with what the parse gives. Each bound field is a declared field
 of the parse, converted to its type, and a key no field claims goes to the
 unclaimed fields. `x = f(…)` makes `x` the object the parse gives, and binds a
-name nothing binds; `x: T = f(…)` binds it afresh at `T`.
+name nothing binds; `x: T = f(…)` binds it afresh at `T`. A parse is a value like
+any other, and a write of one follows the rule of every write.
 
 A field a parse writes, where nothing types it or it is a variant, takes the
 type the schemas the pipeline produces give it, where they name it, agree, and
@@ -556,8 +568,7 @@ switch (c) { case "a": x = 1; break; default: x = 0; }
   `__` fields stay unless `e` names them, the locals stay, and `_raw` goes
   unless `e` carries it.
   Inside an `if`, a loop or a `try` it does so on the records it runs on. In a
-  `try`, a record whose parse fails keeps what it had. In a loop, a field that
-  has a type keeps it.
+  `try`, a record whose parse fails keeps what it had.
 - A `try` stops where an exception happens: the record leaves the body, and every
   block and loop inside it, for the nearest `try` with a `catch`. A write
   whose value fails does not happen: the name keeps what it held. The `catch`
