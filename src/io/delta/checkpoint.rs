@@ -2271,7 +2271,7 @@ pub(crate) mod tests {
             "maxValues": {"col-n": 2},
             "nullCount": {"col-n": 0},
         });
-        assert_eq!(live, [kept.clone()]);
+        assert_eq!(live, std::slice::from_ref(&kept));
         let rows = file_rows(&log, &next);
         let add = rows.iter().find_map(|row| row.get("add")).unwrap();
         assert_eq!((add.get("stats"), &add["stats_parsed"]), (None, &kept));
