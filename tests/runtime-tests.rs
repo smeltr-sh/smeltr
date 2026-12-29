@@ -4889,54 +4889,6 @@ fn an_unmatched_record_of_declared_fields_is_written_with_its_source_s_record_ty
     assert_eq!(sent[1].value, [2, 16, 2, 2, b'b'], "{:?}", sent[1].value);
 }
 
-/// A row a destination calls too large is Unprocessable: it meets that answer, not the destination's refusal answer,
-/// and the batch commits once both answers are acknowledged.
-#[test]
-fn a_row_too_large_for_its_destination_meets_the_unprocessable_answer() {
-    let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
-    let (mut w, main, dlq1, dlq2) = salvaging_worker(&src);
-    let unprocessable = AsyncDestination::new();
-    w.add_destination(target(DestId::new(3), unprocessable.clone()));
-    set_unprocessable(&mut w, deliver(&[DestId::new(3)]));
-
-    turn(&mut w).unwrap();
-    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
-    main.complete_with(
-        batch,
-        vec![
-            Rejection::of(&[], 0, "refused"),
-            Rejection::too_large(&[], 1, "too large"),
-        ],
-    );
-    settle_until(&mut w, "each row to meet its answer", || {
-        [&dlq1, &dlq2, &unprocessable].iter().all(|d| !d.units().is_empty())
-    });
-
-    let rows = |d: &AsyncDestination| d.records().into_iter().map(|(_, rows)| rows.len()).sum::<usize>();
-    assert_eq!(
-        (rows(&dlq1), rows(&dlq2)),
-        (1, 1),
-        "the refused row meets the refusal answer"
-    );
-    assert_eq!(
-        rows(&unprocessable),
-        1,
-        "the row too large meets the Unprocessable answer"
-    );
-
-    complete_held(&dlq1);
-    complete_held(&dlq2);
-    std::thread::sleep(SETTLED);
-    turn(&mut w).unwrap();
-    assert!(
-        src.committed().is_empty(),
-        "the Unprocessable answer has not acknowledged"
-    );
-    complete_held(&unprocessable);
-    w.settle().unwrap();
-    assert_eq!(src.committed(), vec![[(tp(0), 11i64)].into_iter().collect()]);
-}
-
 /// A row bound for a destination of a format with its own fields arrives there encoded from its fields. One that
 /// format cannot hold is refused naming why, and its DLQ, which writes the record, gets the record.
 #[test]

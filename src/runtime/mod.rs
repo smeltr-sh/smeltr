@@ -327,6 +327,8 @@ enum HandOff {
     /// A destination's queue had no room. The batch is parked on its lane and nothing was reported: a wait is not a
     /// hold until it has lasted.
     Parked,
+    /// A row too large for its destination blocked. The batch is held on its lane, and its reader was told.
+    Held,
 }
 
 /// Rows a destination refused, on their way to its DLQs.

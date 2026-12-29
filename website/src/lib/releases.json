@@ -492,6 +492,10 @@
             "prs": [1698]
           },
           {
+            "text": "A capture of a source now shows a record that is too large for its destination and blocks the source.",
+            "prs": []
+          },
+          {
             "text": "On the Map, S3 via SQS and Azure Blob via Storage queue sources now show their lag in messages, and have a Backlog tab. Azure Event Hubs sources have one too.",
             "prs": [1698]
           },

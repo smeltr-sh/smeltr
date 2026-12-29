@@ -151,6 +151,8 @@ pub(crate) struct Senders<'a> {
 pub(crate) struct Arrived<'a> {
     pub(crate) meta: &'a SourceMeta,
     pub(crate) records: &'a [SourceRecord],
+    /// Where `records` begin in the batch.
+    pub(crate) first: usize,
     pub(crate) decoded: Option<&'a DecodedBatch>,
 }
 
@@ -158,6 +160,11 @@ impl Arrived<'_> {
     /// Where in `records` row `row`'s payload is. Undecoded, each row is its own.
     pub(crate) fn payload_of(&self, row: usize) -> usize {
         self.decoded.map_or(row, |decoded| decoded.payload[row] as usize)
+    }
+
+    /// Where in the batch the source record of row `row` is.
+    pub(crate) fn batch_place(&self, row: usize) -> usize {
+        self.first + self.payload_of(row)
     }
 
     /// The source record of row `row`, shown if the row is refused.

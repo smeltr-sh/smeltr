@@ -815,6 +815,9 @@ pub struct OwnedRecord {
     /// have no value of their own. If the DLQ refuses it, each goes on as itself, with the value in its `kept`, one copy
     /// for all.
     pub riders: Vec<OwnedRecord>,
+    /// The index, in its batch, of the source record this record came from, so a block on this record can name it.
+    /// `None` once this record is sent to a DLQ.
+    pub record: Option<usize>,
     /// The source record it was made from, for a capture of original records at the destination to show if it refuses
     /// this record. Kept only on a record bound for a destination set to block, or with a DLQ set to block.
     pub source: Option<SourceRow>,
@@ -842,6 +845,7 @@ impl OwnedRecord {
             record_of: r.record_of,
             columns: r.columns.cloned(),
             riders: Vec::new(),
+            record: None,
             source: None,
         }
     }
@@ -1188,8 +1192,6 @@ pub enum RejectionKind {
     /// The destination refused the credentials it was sent with, so every record of the request was refused: its group's
     /// `Refused` answer takes it.
     SignInRefused,
-    /// It costs more alone than the destination could ever hold: its group's `Unprocessable` answer takes it.
-    TooLarge,
 }
 
 impl Rejection {
@@ -1205,14 +1207,6 @@ impl Rejection {
             reason: reason.into(),
             kind: RejectionKind::Refused,
             record: rows.get(doc).cloned(),
-        }
-    }
-
-    /// As [`Rejection::of`], for `rows[doc]`, which costs more alone than the destination could ever hold.
-    pub fn too_large(rows: &[OwnedRecord], doc: usize, reason: impl Into<String>) -> Rejection {
-        Rejection {
-            kind: RejectionKind::TooLarge,
-            ..Rejection::of(rows, doc, reason)
         }
     }
 }
@@ -1248,6 +1242,7 @@ mod tests {
                 record_of: None,
                 columns: None,
                 riders: Vec::new(),
+                record: None,
                 source: None,
             };
             // Pushed as `offer_salvage` does, which leaves spare room in the list.

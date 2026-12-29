@@ -341,6 +341,7 @@ impl Transform {
                 );
                 return Ok(0);
             }
+            Ok(HandOff::Held) => return Ok(0),
             Ok(HandOff::Delivered(outcomes)) => outcomes,
         };
         reports.send(Report::Finished { batch });
@@ -433,7 +434,8 @@ impl Transform {
                     // More than the destination's account could ever take at once, so the rows are handed over in
                     // halves, each waiting for room like any delivery unit. A half still counts the whole chunk its
                     // rows share, so rows too large because of that chunk first get a chunk of their own. Only a row
-                    // too large by itself gets the `Unprocessable` answer.
+                    // too large by itself gets the `Unprocessable` answer. Under block that holds the batch here, and
+                    // the rows not yet handed over stay with it.
                     Err(too_large) => {
                         if crate::io::unshare_chunks(&mut these) {
                             continue;
@@ -445,7 +447,14 @@ impl Transform {
                             continue;
                         }
                         let row = these.pop().expect("a delivery unit too large holds a row");
-                        self.answer_too_large(lane, id, dest_id, row, too_large);
+                        let record = row.record;
+                        if let Some(why) = self.answer_too_large(lane, id, dest_id, row, too_large) {
+                            let blocked = Report::Block(BlockCause::Held, unprocessable_block_reason(1, &why));
+                            let blocking = record.map(|at| (at, why)).into_iter().collect();
+                            self.lanes[lane].park_held(id, records, blocking, self.captures.as_ref());
+                            self.lanes[lane].reports.send(blocked);
+                            return Ok(HandOff::Held);
+                        }
                         these = std::mem::take(&mut rest);
                         if these.is_empty() {
                             break;
@@ -507,18 +516,10 @@ impl Transform {
         self.lanes[lane].reports.send(Report::Acked { batch });
     }
 
-    /// One of `dest`'s delivery units of `batch` came back with `rejections`: its answer to `Refused` answers for those
-    /// it refused, its group's `Unprocessable` answer for those too large for it, and then the delivery unit is
-    /// reported acknowledged. A DLQ answers for rows it was sent in salvage the same way, so DLQs chain.
+    /// One of `dest`'s delivery units of `batch` came back with `rejections`: `dest`'s answer to `Refused` decides
+    /// what happens to them, and then the delivery unit is reported acknowledged. A DLQ answers for rows it was sent in
+    /// salvage the same way, so DLQs chain.
     fn answer_refusals(&mut self, lane: usize, batch: BatchId, dest: DestId, rejections: Vec<Rejection>) {
-        let (too_large, rejections): (Vec<_>, Vec<_>) =
-            rejections.into_iter().partition(|r| r.kind == RejectionKind::TooLarge);
-        if !too_large.is_empty() {
-            // Answered apart, as a delivery unit of transform's own, so the refused rows still answer for this one.
-            self.lanes[lane].reports.send(Report::Unit { batch });
-            let answer = self.topology.on_exception.answer(&ExceptionKind::Unprocessable).clone();
-            self.answer_undelivered(lane, batch, dest, too_large, answer, Answering::TooLarge);
-        }
         if rejections.is_empty() {
             self.acked(lane, batch);
             return;
@@ -538,12 +539,19 @@ impl Transform {
             .iter()
             .find(|d| d.id == dest)
             .map_or(Answer::Block, |d| d.on_reject.clone());
-        self.answer_undelivered(lane, batch, dest, rejections, answer, Answering::Refused);
+        self.answer_undelivered(lane, batch, dest, rejections, answer, DROPPED_REJECTED);
     }
 
-    /// A row of `batch` for `dest` that is larger alone than `dest` could ever hold: answered as `Unprocessable` is,
-    /// as a delivery unit of transform's own.
-    fn answer_too_large(&mut self, lane: usize, batch: BatchId, dest: DestId, row: OwnedRecord, why: TooLarge) {
+    /// A row of `batch` that is by itself too large for `dest`. It gets the `Unprocessable` answer, as a delivery unit of
+    /// transform's own. Under `block` nothing is answered, and this returns why the row blocks.
+    fn answer_too_large(
+        &mut self,
+        lane: usize,
+        batch: BatchId,
+        dest: DestId,
+        row: OwnedRecord,
+        why: TooLarge,
+    ) -> Option<String> {
         let name = dest_name(&self.destinations, dest);
         tracing::error!(
             name: "record_too_large", target: "pipelines",
@@ -551,19 +559,25 @@ impl Transform {
             %why,
             "a record is larger than its destination can hold, so it meets the Unprocessable answer rather than waiting forever"
         );
-        self.lanes[lane].reports.send(Report::Unit { batch });
+        let reason = format!("destination {name} cannot hold it: {why}");
         let answer = self.topology.on_exception.answer(&ExceptionKind::Unprocessable).clone();
+        // Load refuses ignore and tag: no record is left to carry on.
+        if let Answer::Block | Answer::Ignore | Answer::Tag = answer {
+            return Some(reason);
+        }
+        self.lanes[lane].reports.send(Report::Unit { batch });
         let rejection = Rejection {
             doc: 0,
-            reason: format!("destination {name} cannot hold it: {why}"),
-            kind: crate::io::RejectionKind::TooLarge,
+            reason,
+            kind: RejectionKind::Refused,
             record: Some(row),
         };
-        self.answer_undelivered(lane, batch, dest, vec![rejection], answer, Answering::TooLarge);
+        self.answer_undelivered(lane, batch, dest, vec![rejection], answer, DROPPED_UNPROCESSABLE);
+        None
     }
 
     /// Answer `own`, rows of one of `dest`'s delivery units of `batch` that were not delivered, as `answer` says, and
-    /// report the delivery unit acknowledged once they are answered for.
+    /// report the delivery unit acknowledged once they are answered for. Rows it drops are counted under `dropped`.
     fn answer_undelivered(
         &mut self,
         lane: usize,
@@ -571,19 +585,15 @@ impl Transform {
         dest: DestId,
         own: Vec<Rejection>,
         answer: Answer,
-        why: Answering,
+        dropped: &'static str,
     ) {
         let reports = self.lanes[lane].reports.clone();
         match answer {
             Answer::Drop => {
                 let source_label = self.lanes[lane].source_id.to_string();
-                let reason = match why {
-                    Answering::Refused => DROPPED_REJECTED,
-                    Answering::TooLarge => DROPPED_UNPROCESSABLE,
-                };
                 self.metrics.incr(
                     "smeltr_rows_dropped_total",
-                    &[("source", source_label.as_str()), ("reason", reason)],
+                    &[("source", source_label.as_str()), ("reason", dropped)],
                     own.iter().map(Rejection::rows).sum(),
                 );
                 // A row a DLQ drops had been refused once already: it is lost, not just refused.
@@ -634,15 +644,10 @@ impl Transform {
             // again, so the delivery unit is never acknowledged and the source stays blocked until a redeploy. Load refuses
             // ignore and tag: no destination is left to carry the row.
             Answer::Block | Answer::Ignore | Answer::Tag => {
-                reports.send(match why {
-                    Answering::Refused => Report::Block(
-                        BlockCause::Refused,
-                        block_reason(&dest_name(&self.destinations, dest), &own[0].reason),
-                    ),
-                    Answering::TooLarge => {
-                        Report::Block(BlockCause::Held, unprocessable_block_reason(own.len(), &own[0].reason))
-                    }
-                });
+                reports.send(Report::Block(
+                    BlockCause::Refused,
+                    block_reason(&dest_name(&self.destinations, dest), &own[0].reason),
+                ));
             }
         }
     }
@@ -965,6 +970,12 @@ impl Transform {
             // Every mask reaches `reclaim`, including the ones this attempt skips and the ones a refusal leaves behind:
             // `Column`'s `Drop` asserts against a column dropped still holding buffers.
             let mut masks = masks.into_iter();
+            let arrived = Arrived {
+                meta: &lane.source.meta,
+                records: slice,
+                first: attempt.start,
+                decoded: Some(&decoded),
+            };
             // Each record and source bytes destination it was written to, over every route of the batch: a record's bytes
             // go once.
             let mut delivered: FoldHashSet<(usize, DestId)> = FoldHashSet::default();
@@ -1096,18 +1107,13 @@ impl Transform {
                         captures.offer_sent(&at_destinations[tap.at], rows);
                     }
                 }
-                let arrived = Arrived {
-                    meta: &lane.source.meta,
-                    records: slice,
-                    decoded: Some(&decoded),
-                };
                 self.place_rows(out, docs, route_idx, &arrived, &mut delivered);
                 out.outcomes.drop_rows(DROPPED_EXCEPTION, dropped);
                 out.outcomes.no_rule += no_rule;
                 out.outcomes.drop_rows(DROPPED_UNMATCHED, no_rule_dropped);
             }
             // Past the loop, so a refusal above returns first and the retry that resumes it places these instead: once.
-            self.place_unmatched(lane, slice, &decoded, &taken, out);
+            self.place_unmatched(lane, &arrived, &decoded, &taken, out);
             // Every payload decodes into at least one record: one that does not decode is one record that says why.
             out.outcomes.decoded_beyond += (decoded.rows() - slice.len()) as u64;
             Ok(None)
@@ -1199,32 +1205,20 @@ impl Transform {
     /// delivers to, or dropped (design doc, Exception taxonomy). Counted either way, because a source silently matching
     /// nothing is what this exists to make visible. Block never gets here: `run_attempt` stops the batch before any
     /// pipeline runs.
-    fn place_unmatched(
-        &self,
-        lane: &Lane,
-        slice: &[SourceRecord],
-        decoded: &DecodedBatch,
-        taken: &[u64],
-        out: &mut Output,
-    ) {
+    fn place_unmatched(&self, lane: &Lane, arrived: &Arrived, decoded: &DecodedBatch, taken: &[u64], out: &mut Output) {
         let unmatched = (decoded.rows() - bits::popcount(taken)) as u64;
         if unmatched == 0 {
             return;
         }
         out.outcomes.unmatched += unmatched;
-        self.key_unmatched(lane, slice, decoded, taken);
+        self.key_unmatched(lane, arrived.records, decoded, taken);
         let targets = self.topology.on_exception.answer(&ExceptionKind::Unmatched).targets();
         if targets.is_empty() {
             out.outcomes.drop_rows(DROPPED_UNMATCHED, unmatched);
             return;
         }
         let left: Vec<usize> = (0..decoded.rows()).filter(|i| !bits::get_row(taken, *i)).collect();
-        let arrived = Arrived {
-            meta: &lane.source.meta,
-            records: slice,
-            decoded: Some(decoded),
-        };
-        self.place_delivered(out, targets, &arrived, &left, lane, DROPPED_UNMATCHED);
+        self.place_delivered(out, targets, arrived, &left, lane, DROPPED_UNMATCHED);
     }
 
     /// Put every row in `docs`, which route `route` made, in `out`, once for each destination its set names, in that
@@ -1350,6 +1344,7 @@ impl Transform {
                         record_of: Some(RecordOf::Route(route as u32)),
                         columns: row.columns.clone(),
                         riders: Vec::new(),
+                        record: Some(arrived.batch_place(origin)),
                         source: blocks_at[slot].then(|| arrived.source_row(origin)),
                     },
                 );
@@ -1384,7 +1379,7 @@ impl Transform {
         match self.topology.on_exception.answer(&ExceptionKind::Unprocessable).clone() {
             Answer::Deliver(targets) => {
                 out.outcomes.over_budget += records.len() as u64;
-                self.place_arrived(out, &targets, records, lane);
+                self.place_arrived(out, &targets, records, start, lane);
                 Ok(())
             }
             Answer::Drop => {
@@ -1433,7 +1428,7 @@ impl Transform {
                 to.sort_unstable();
                 to.dedup();
                 let mut out = Output::default();
-                self.place_arrived(&mut out, &targets, &turn.records, &lane);
+                self.place_arrived(&mut out, &targets, &turn.records, 0, &lane);
                 turn.unprocessable = true;
                 let processed = Processed {
                     dests: to.clone(),
@@ -1453,6 +1448,7 @@ impl Transform {
                         );
                         return Ok(0);
                     }
+                    Ok(HandOff::Held) => return Ok(0),
                     Ok(HandOff::Delivered(outcomes)) => outcomes,
                 };
                 // Labeled with where it went, not just where it came from: the leader draws this edge from the metric
@@ -1478,7 +1474,14 @@ impl Transform {
     /// Puts `records`, a batch no pipeline finished, in `out` for `targets` as they arrived. They are decoded here only
     /// for a form that reads the decoded record, within the memory budget like the rest of transform's work: a range
     /// the budget refuses is halved and decoded again, and a record it refuses alone has only its `__source.bytes`.
-    fn place_arrived(&mut self, out: &mut Output, targets: &[DestId], records: &[SourceRecord], lane: &Lane) {
+    fn place_arrived(
+        &mut self,
+        out: &mut Output,
+        targets: &[DestId],
+        records: &[SourceRecord],
+        start: usize,
+        lane: &Lane,
+    ) {
         let decodes = |p: &Payload| !matches!(p, Payload::Bytes { field, .. } if **field == *SOURCE_BYTES);
         let read = targets
             .iter()
@@ -1488,13 +1491,21 @@ impl Transform {
             // uses them, and could make it refuse.
             self.pool = self.pool.empty_like();
         }
-        self.place_range(out, targets, records, lane, read);
+        self.place_range(out, targets, records, start, lane, read);
     }
 
     /// `place_arrived` for `records`, one range of a batch: decoded under the memory budget when `read` says a form
     /// needs it. A range the budget refuses is halved and each half placed in order; a record it refuses alone has
     /// only its `__source.bytes`.
-    fn place_range(&self, out: &mut Output, targets: &[DestId], records: &[SourceRecord], lane: &Lane, read: bool) {
+    fn place_range(
+        &self,
+        out: &mut Output,
+        targets: &[DestId],
+        records: &[SourceRecord],
+        start: usize,
+        lane: &Lane,
+        read: bool,
+    ) {
         let mut pool = BufferPool::with_budget(self.memory.clone());
         let decoded = read.then(|| {
             buffer::catch_over_budget(|| {
@@ -1511,8 +1522,8 @@ impl Transform {
             Some(Err(_)) if records.len() > 1 => {
                 drop(pool);
                 let (first, second) = records.split_at(records.len() / 2);
-                self.place_range(out, targets, first, lane, read);
-                self.place_range(out, targets, second, lane, read);
+                self.place_range(out, targets, first, start, lane, read);
+                self.place_range(out, targets, second, start + first.len(), lane, read);
                 return;
             }
             Some(Ok(decoded)) => Some(decoded),
@@ -1522,6 +1533,7 @@ impl Transform {
         let arrived = Arrived {
             meta: &lane.source.meta,
             records,
+            first: start,
             decoded: decoded.as_ref(),
         };
         self.place_delivered(out, targets, &arrived, &rows, lane, DROPPED_UNPROCESSABLE);
@@ -1589,6 +1601,7 @@ impl Transform {
                             .collect(),
                         record_of: Some(of),
                         columns: chunk.clone().map(|chunk| Columns { chunk, row: i as u32 }),
+                        record: Some(arrived.batch_place(row)),
                         source: blocks.then(|| arrived.source_row(row)),
                         ..OwnedRecord::default()
                     },
@@ -1668,13 +1681,4 @@ impl Transform {
             self.metrics.incr("smeltr_bytes_sent_total", &labels, sent.bytes);
         }
     }
-}
-
-/// What rows of a delivery unit that were not delivered are answered for.
-#[derive(Clone, Copy)]
-enum Answering {
-    /// The destination refused them: its `Refused` answer takes them.
-    Refused,
-    /// A row larger alone than its destination could ever hold: the group's `Unprocessable` answer takes it.
-    TooLarge,
 }

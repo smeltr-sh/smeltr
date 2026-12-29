@@ -45,7 +45,6 @@ pub(crate) const HELD_AT_MOST: Duration = Duration::from_secs(12 * 60 * 60);
 pub(crate) const REPORT_BODY_LIMIT: usize = 6 * MAX_BYTES_CEILING + 8 * 1024 * 1024;
 
 const DEFAULT_MAX_MATCHES: usize = 100;
-const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_DEADLINE_SECS: u64 = 30;
 
 /// What a caller asked for, before clamping. Exactly one of `source` and `destination` is set.
@@ -659,7 +658,7 @@ impl Captures {
                 .clamp(1, crate::config_file::MAX_SAMPLE_RECORDS),
             max_bytes: request
                 .max_bytes
-                .unwrap_or(DEFAULT_MAX_BYTES)
+                .unwrap_or(MAX_BYTES_CEILING)
                 .clamp(1, MAX_BYTES_CEILING),
             deadline_secs: request
                 .deadline_secs
