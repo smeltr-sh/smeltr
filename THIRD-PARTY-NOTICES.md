@@ -2316,7 +2316,7 @@ Used by:
 - [ctutils 0.4.9](https://github.com/RustCrypto/utils)
 - [encoding_rs 0.8.44](https://github.com/hsivonen/encoding_rs)
 - [multiversion_no_op 1.0.0](https://github.com/hsivonen/multiversion_no_op)
-- [siphasher 1.0.4](https://github.com/jedisct1/rust-siphash)
+- [siphasher 1.0.5](https://github.com/jedisct1/rust-siphash)
 - [static_assertions 1.1.0](https://github.com/nvzqz/static-assertions-rs)
 - [tinyvec 1.13.3](https://github.com/Lokathor/tinyvec)
 - [ureq-proto 0.7.2](https://github.com/algesten/ureq-proto)
@@ -8754,7 +8754,7 @@ limitations under the License.
 
 Used by:
 
-- [ahash 0.8.16](https://github.com/tkaitchuck/ahash)
+- [ahash 0.8.17](https://github.com/tkaitchuck/ahash)
 - [arc-swap 1.9.5](https://github.com/vorner/arc-swap)
 - [arrayvec 0.7.9](https://github.com/bluss/arrayvec)
 - [asn1-rs-derive 0.6.0](https://github.com/rusticata/asn1-rs.git)
@@ -8800,7 +8800,7 @@ Used by:
 - [hyper-rustls 0.27.10](https://github.com/rustls/hyper-rustls)
 - [idna 1.1.0](https://github.com/servo/rust-url/)
 - [idna_adapter 1.2.2](https://github.com/hsivonen/idna_adapter)
-- [indexmap 2.14.2](https://github.com/indexmap-rs/indexmap)
+- [indexmap 2.15.0](https://github.com/indexmap-rs/indexmap)
 - [ipconfig 0.3.4](https://github.com/liranringel/ipconfig)
 - [itertools 0.15.0](https://github.com/rust-itertools/itertools)
 - [lazy_static 1.5.1](https://github.com/rust-lang-nursery/lazy-static.rs)
@@ -8840,7 +8840,7 @@ Used by:
 - [scopeguard 1.2.0](https://github.com/bluss/scopeguard)
 - [servo_arc 0.4.3](https://github.com/servo/stylo)
 - [smallvec 1.16.6](https://github.com/smallvec/smallvec)
-- [socket2 0.6.5](https://github.com/rust-lang/socket2)
+- [socket2 0.6.7](https://github.com/rust-lang/socket2)
 - [stable_deref_trait 1.2.1](https://github.com/storyyeller/stable_deref_trait)
 - [tempfile 3.27.0](https://github.com/Stebalien/tempfile)
 - [thread_local 1.1.10](https://github.com/Amanieu/thread_local-rs)
@@ -9277,7 +9277,7 @@ limitations under the License.
 
 Used by:
 
-- [hashlink 0.12.2](https://github.com/djc/hashlink)
+- [hashlink 0.12.3](https://github.com/djc/hashlink)
 
 ```
                               Apache License
@@ -9930,7 +9930,7 @@ Used by:
 - [const-oid 0.10.3](https://github.com/RustCrypto/formats)
 - [cpubits 0.1.1](https://github.com/RustCrypto/utils)
 - [cpufeatures 0.2.17](https://github.com/RustCrypto/utils)
-- [cpufeatures 0.3.1](https://github.com/RustCrypto/utils)
+- [cpufeatures 0.3.2](https://github.com/RustCrypto/utils)
 - [crypto-bigint 0.7.12](https://github.com/RustCrypto/crypto-bigint)
 - [crypto-common 0.1.7](https://github.com/RustCrypto/traits)
 - [crypto-common 0.2.2](https://github.com/RustCrypto/traits)
@@ -9942,12 +9942,12 @@ Used by:
 - [ghash 0.6.0](https://github.com/RustCrypto/universal-hashes)
 - [hex-literal 1.1.0](https://github.com/RustCrypto/utils)
 - [hmac 0.13.0](https://github.com/RustCrypto/MACs)
-- [hybrid-array 0.4.15](https://github.com/RustCrypto/hybrid-array)
+- [hybrid-array 0.4.16](https://github.com/RustCrypto/hybrid-array)
 - [inout 0.2.6](https://github.com/RustCrypto/utils)
-- [keccak 0.2.2](https://github.com/RustCrypto/sponges)
+- [keccak 0.2.3](https://github.com/RustCrypto/sponges)
 - [md-5 0.11.0](https://github.com/RustCrypto/hashes)
-- [ml-kem 0.3.4](https://github.com/RustCrypto/KEMs)
-- [module-lattice 0.2.4](https://github.com/RustCrypto/KEMs)
+- [ml-kem 0.3.8](https://github.com/RustCrypto/KEMs)
+- [module-lattice 0.2.7](https://github.com/RustCrypto/KEMs)
 - [p256 0.14.0](https://github.com/RustCrypto/elliptic-curves)
 - [p384 0.14.0](https://github.com/RustCrypto/elliptic-curves)
 - [p521 0.14.1](https://github.com/RustCrypto/elliptic-curves)
@@ -12348,10 +12348,10 @@ Used by:
 - [prettyplease 0.3.0](https://github.com/dtolnay/prettyplease)
 - [proc-macro2-diagnostics 0.10.1](https://github.com/SergioBenitez/proc-macro2-diagnostics)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
-- [psl 2.1.274](https://github.com/addr-rs/psl)
+- [psl 2.1.279](https://github.com/addr-rs/psl)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
-- [rand 0.10.4](https://github.com/rust-random/rand)
-- [rcgen 0.14.11](https://github.com/rustls/rcgen)
+- [rand 0.10.5](https://github.com/rust-random/rand)
+- [rcgen 0.14.12](https://github.com/rustls/rcgen)
 - [ref-cast-impl 1.0.27](https://github.com/dtolnay/ref-cast)
 - [ref-cast 1.0.27](https://github.com/dtolnay/ref-cast)
 - [russh-cryptovec 0.66.0](https://github.com/warp-tech/russh)
@@ -12362,10 +12362,10 @@ Used by:
 - [ryu 1.0.23](https://github.com/dtolnay/ryu)
 - [sasl2-sys 0.1.22+2.1.28](https://github.com/MaterializeInc/rust-sasl)
 - [seq-macro 0.3.6](https://github.com/dtolnay/seq-macro)
-- [serde 1.0.229](https://github.com/serde-rs/serde)
+- [serde 1.0.230](https://github.com/serde-rs/serde)
 - [serde_bytes 0.11.19](https://github.com/serde-rs/bytes)
-- [serde_core 1.0.229](https://github.com/serde-rs/serde)
-- [serde_derive 1.0.229](https://github.com/serde-rs/serde)
+- [serde_core 1.0.230](https://github.com/serde-rs/serde)
+- [serde_derive 1.0.230](https://github.com/serde-rs/serde)
 - [serde_derive_internals 0.30.0](https://github.com/serde-rs/serde)
 - [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [serde_path_to_error 0.1.20](https://github.com/dtolnay/path-to-error)
@@ -12669,7 +12669,7 @@ END OF TERMS AND CONDITIONS
 
 Used by:
 
-- [chrono 0.4.45](https://github.com/chronotope/chrono)
+- [chrono 0.4.46](https://github.com/chronotope/chrono)
 
 ```
 Rust-chrono is dual-licensed under The MIT License [1] and
@@ -15529,7 +15529,7 @@ THE SOFTWARE.
 
 Used by:
 
-- [mio 1.2.5](https://github.com/tokio-rs/mio)
+- [mio 1.2.6](https://github.com/tokio-rs/mio)
 
 ```
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -15656,7 +15656,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [hyper 1.13.0](https://github.com/hyperium/hyper)
+- [hyper 1.13.1](https://github.com/hyperium/hyper)
 
 ```
 Copyright (c) 2014-2026 Sean McArthur
@@ -15720,10 +15720,11 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [schannel 0.1.30](https://github.com/steffengy/schannel-rs)
+- [schannel 0.1.31](https://github.com/steffengy/schannel-rs)
 
 ```
 Copyright (c) 2015 steffengy
+Portions of `src/link.rs` copyright (c) Microsoft Corporation.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
@@ -15961,8 +15962,8 @@ THE SOFTWARE.
 
 Used by:
 
-- [tracing-attributes 0.1.31](https://github.com/tokio-rs/tracing)
-- [tracing-core 0.1.36](https://github.com/tokio-rs/tracing)
+- [tracing-attributes 0.1.32](https://github.com/tokio-rs/tracing)
+- [tracing-core 0.1.37](https://github.com/tokio-rs/tracing)
 - [tracing-log 0.2.0](https://github.com/tokio-rs/tracing)
 - [tracing-subscriber 0.3.23](https://github.com/tokio-rs/tracing)
 - [tracing 0.1.44](https://github.com/tokio-rs/tracing)
@@ -16172,7 +16173,7 @@ SOFTWARE.
 
 Used by:
 
-- [hyper-util 0.1.21](https://github.com/hyperium/hyper-util)
+- [hyper-util 0.1.22](https://github.com/hyperium/hyper-util)
 
 ```
 Copyright (c) 2023-2025 Sean McArthur
@@ -16884,7 +16885,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [tokio-util 0.7.20](https://github.com/tokio-rs/tokio)
-- [tokio 1.54.1](https://github.com/tokio-rs/tokio)
+- [tokio 1.54.2](https://github.com/tokio-rs/tokio)
 
 ```
 MIT License
@@ -17038,7 +17039,7 @@ SOFTWARE.
 
 Used by:
 
-- [tracing-core 0.1.36](https://github.com/tokio-rs/tracing)
+- [tracing-core 0.1.37](https://github.com/tokio-rs/tracing)
 - [zip 9.9.0](https://github.com/zip-rs/zip2)
 
 ```
@@ -17106,11 +17107,11 @@ Used by:
 - [aho-corasick 1.1.5](https://github.com/BurntSushi/aho-corasick)
 - [byteorder 1.5.1](https://github.com/BurntSushi/byteorder)
 - [jiff-core 0.1.8](https://github.com/BurntSushi/jiff)
-- [jiff-core 1.1.0](https://github.com/BurntSushi/jiff)
+- [jiff-core 1.1.1](https://github.com/BurntSushi/jiff)
 - [jiff-tzdb-platform 0.1.3](https://github.com/BurntSushi/jiff)
 - [jiff-tzdb 0.1.10](https://github.com/BurntSushi/jiff)
 - [jiff 0.2.46](https://github.com/BurntSushi/jiff)
-- [jiff 1.1.0](https://github.com/BurntSushi/jiff)
+- [jiff 1.1.1](https://github.com/BurntSushi/jiff)
 - [memchr 2.8.4](https://github.com/BurntSushi/memchr)
 - [walkdir 2.5.1](https://github.com/BurntSushi/walkdir)
 

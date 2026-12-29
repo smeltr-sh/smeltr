@@ -561,6 +561,10 @@
             "prs": [2203]
           },
           {
+            "text": "On a large fleet, alerts and the Issues page no longer stall each hour.",
+            "prs": [2216]
+          },
+          {
             "text": "A worker with too much to report no longer shows as silent until it restarts.",
             "prs": [1700]
           },

@@ -283,7 +283,7 @@ fn history(registry: &std::path::Path) {
         }
     }
     write(|| store.record_swings(&swings));
-    write(|| store.maintain(now));
+    write(|| store.maintain(now, |_| ()));
     println!("{written} buckets of history, {} swings", swings.len());
 }
 
