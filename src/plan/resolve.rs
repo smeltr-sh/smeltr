@@ -333,12 +333,6 @@ impl SymbolTable {
         &self.layout[slot]
     }
 
-    /// How many slots there are.
-    #[cfg(test)]
-    pub(crate) fn slot_count(&self) -> usize {
-        self.layout.len()
-    }
-
     /// The slot the next allocation takes.
     pub(crate) fn next_slot(&self) -> SlotId {
         self.layout.next_id()
@@ -391,27 +385,6 @@ impl SymbolTable {
     pub(crate) fn temp(&mut self, ty: DataType, origin: Origin) -> SlotId {
         let slot = self.layout.len();
         self.alloc(format!("<t{slot}>"), ty, origin)
-    }
-
-    /// Renames `from` to `to`, with everything under it, without moving data. Whatever was at `to` goes.
-    #[cfg(test)]
-    pub(crate) fn rebind(&mut self, from: &str, to: &str) -> Result<(), CompileError> {
-        let Some(node) = self.root.take(from) else {
-            return Err(CompileError::new(
-                None,
-                format!("cannot rename `{from}`: no such field"),
-            ));
-        };
-        self.root.take(to);
-        let moved: Vec<(Place, SlotId)> = match &node {
-            Node::Leaf(slot) => vec![(Place::Leaf(to.to_string()), *slot)],
-            Node::Object(o) => o.places().into_iter().map(|(p, slot)| (p.under(to), slot)).collect(),
-        };
-        for (place, slot) in moved {
-            self.origins[slot].name = place.to_string();
-        }
-        self.root.put(to, node);
-        Ok(())
     }
 
     /// The compile error for a read of `name`, which nothing bound.
@@ -506,11 +479,14 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
                     refuse_variant(&r, rhs, syms)?;
                 }
                 if *op == BinOp::Coalesce {
-                    return blend(None, l, r).map(|ir| Ir { span: e.span, ..ir });
+                    return Ok(Ir {
+                        span: e.span,
+                        ..blend(None, l, r)
+                    });
                 }
                 let t = binop_result(*op, &l.ty, &r.ty).map_err(|err| CompileError::new(None, err))?;
-                let (lt, rt) = (l.ty.clone(), r.ty.clone());
-                let (l, r) = (widen_operand(l, &rt, e.span)?, widen_operand(r, &lt, e.span)?);
+                let (lt, rt) = (operand_type(&l.ty, &r.ty), operand_type(&r.ty, &l.ty));
+                let (l, r) = (coerce_ir(l, &lt, None, e.span)?, coerce_ir(r, &rt, None, e.span)?);
                 Ir::new(
                     t,
                     e.span,
@@ -541,10 +517,16 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
             let c = resolve(cond, syms, res)?;
             refuse_variant(&c, cond, syms)?;
             let (t, f) = (resolve(then, syms, res)?, resolve(else_, syms, res)?);
-            ternary_result(&c.ty, &t.ty, &f.ty).map_err(|err| CompileError::new(None, err))?;
+            if !is_condition(&c.ty) {
+                let message = format!(
+                    "ternary condition must be bool, found {} (no truthiness coercion)",
+                    c.ty.spell()
+                );
+                return Err(CompileError::new(None, message));
+            }
             Ir {
                 span: e.span,
-                ..blend(Some(c), t, f)?
+                ..blend(Some(c), t, f)
             }
         }
 
@@ -788,20 +770,14 @@ fn unclaimed_key(key: &Ir, taken: Vec<Ir>, span: Span) -> Ir {
     )
 }
 
-/// `then` on the rows where `cond` is true, and `else_` on the others. Two objects choose leaf by leaf, so each leaf
-/// stays its own column. Null for `then` nulls every leaf of `else_`.
+/// `blend` leaf by leaf, so that each leaf of an object stays its own column. The object keeps the fields of `else_`,
+/// and null for `then` nulls each of them. `cond` runs once a leaf, so it must be cheap.
 fn choose(cond: &Ir, then: Ir, else_: Ir, span: Span) -> Ir {
     if !matches!(else_.ty, DataType::Struct(..)) {
-        let ty = match then.ty {
-            DataType::Null => else_.ty.clone(),
-            _ => then.ty.clone(),
+        return Ir {
+            span,
+            ..blend(Some(cond.clone()), then, else_)
         };
-        let kind = IrKind::Ternary {
-            cond: Box::new(cond.clone()),
-            then: Box::new(then),
-            else_: Box::new(else_),
-        };
-        return Ir::new(ty, span, kind);
     }
     let null = |ty: &DataType| Ir::new(ty.clone(), span, IrKind::Literal(Value::Null));
     let (mut then_fields, then_unclaimed) = match then.kind {
@@ -944,7 +920,7 @@ fn resolve_call(
                 _ => continue,
             };
             let taken = std::mem::replace(ir, Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)));
-            *ir = widen_to(taken, &to, span)?;
+            *ir = coerce_ir(taken, &to, None, span)?;
         }
     }
     Ok(Ir::new(result_ty, span, IrKind::Call { func, args: arg_irs }))
@@ -1049,15 +1025,6 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: 
         },
     };
     Ok(Ir::new(to.clone(), span, kind))
-}
-
-/// Widens `ir` to `ty`, the wider type it meets another value at: `i64` to `f64`, at any depth, or any value to a
-/// variant. A null needs no widening.
-pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileError> {
-    if ir.ty == *ty || ir.ty == DataType::Null || !fits(&ir.ty, ty) {
-        return Ok(ir);
-    }
-    coerce_ir(ir, ty, None, span)
 }
 
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
@@ -1175,8 +1142,8 @@ fn resolve_set_element(
         DataType::Array(elem) => (**elem).clone(),
         _ => unreachable!("an array, filtered above"),
     };
-    let a = widen_to(a, &ty, span)?;
-    let v = widen_to(v, &elem, span)?;
+    let a = coerce_ir(a, &ty, None, span)?;
+    let v = coerce_ir(v, &elem, None, span)?;
     Ok(Ir::new(
         ty,
         span,
@@ -1255,7 +1222,7 @@ fn resolve_array(
     }
     let elem_irs = elem_irs
         .into_iter()
-        .map(|ir| widen_to(ir, &elem_ty, span))
+        .map(|ir| coerce_ir(ir, &elem_ty, None, span))
         .collect::<Result<Vec<Ir>, CompileError>>()?;
     let result_ty = DataType::Array(Box::new(elem_ty));
     Ok(Ir::new(result_ty, span, IrKind::Array(elem_irs)))
@@ -1385,7 +1352,7 @@ pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
         let op = ObjectOp::Lay;
         return Ok(Ir::new(DataType::Variant, span, IrKind::ObjectOp { op, args }));
     }
-    blend(None, top, beneath)
+    Ok(blend(None, top, beneath))
 }
 
 /// `source` as a variant, whose keys can be laid over others. `None` where its type is no object, since such a value
@@ -1430,7 +1397,7 @@ fn read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut ResourceBui
         let own = tree_read_ir(name, span, syms, res);
         std::mem::swap(&mut syms.root, &mut syms.under);
         return match own {
-            Ok(own) => blend(None, laid, own),
+            Ok(own) => Ok(blend(None, laid, own)),
             Err(_) => Ok(laid),
         };
     }
@@ -1839,38 +1806,14 @@ pub(crate) fn holds_null(t: &DataType) -> bool {
     }
 }
 
-/// The types an operator takes its operands as. Null in one operand takes the other's type, so `null < 1` is typed as
-/// `1 < 1` and `[] + xs` as `xs + xs`.
-fn operand_types(a: &DataType, b: &DataType) -> (DataType, DataType) {
-    match a.unify(b) {
-        Some(t) if holds_null(a) || holds_null(b) => (t.clone(), t),
-        _ => (a.clone(), b.clone()),
-    }
-}
-
-/// Whether a value of type `from` has an `i64` where `to` has an `f64`, at any depth.
-fn widens(from: &DataType, to: &DataType) -> bool {
-    use DataType::*;
-    match (from, to) {
-        (I64, F64) => true,
-        (Array(f), Array(t)) => widens(f, t),
-        (Struct(have, _), Struct(want, _)) => have
-            .iter()
-            .any(|(n, f)| want.iter().any(|(m, t)| m == n && widens(f, t))),
-        _ => false,
-    }
-}
-
-/// `ir` widened to the type that it and `other` meet at. If they meet at none, an array becomes an array of variants,
-/// and any other value is unchanged. A run-time kernel never meets an `i64` beside an `f64`, or two arrays that store
-/// their elements differently.
-fn widen_operand(ir: Ir, other: &DataType, span: Span) -> Result<Ir, CompileError> {
-    match ir.ty.unify(other) {
-        Some(met) => widen_to(ir, &met, span),
-        None if matches!(ir.ty, DataType::Array(_)) => {
-            widen_to(ir, &DataType::Array(Box::new(DataType::Variant)), span)
-        }
-        None => Ok(ir),
+/// The type an operator takes an operand of type `ty` as, beside one of type `other`: the type the two meet at, so an
+/// `i64` beside an `f64` is an `f64` and null takes the other's type. Where they meet at none, an array is taken as an
+/// array of variants and any other value as it is.
+fn operand_type(ty: &DataType, other: &DataType) -> DataType {
+    match ty.unify(other) {
+        Some(met) => met,
+        None if matches!(ty, DataType::Array(_)) => DataType::Array(Box::new(DataType::Variant)),
+        None => ty.clone(),
     }
 }
 
@@ -1891,12 +1834,7 @@ pub fn binop_result(op: BinOp, a: &DataType, b: &DataType) -> Result<DataType, S
         }
         (DataType::Null, DataType::Null) => Ok(DataType::Null),
         _ => {
-            let (l, r) = operand_types(a, b);
-            let widened = |x: &DataType, y: &DataType| match widens(x, y) {
-                true => x.unify(y).unwrap_or_else(|| y.clone()),
-                false => x.clone(),
-            };
-            let (l, r) = (widened(&l, &r), widened(&r, &l));
+            let (l, r) = (operand_type(a, b), operand_type(b, a));
             table::result_type(op, &l, &r).ok_or_else(|| {
                 format!(
                     "operator {} is not defined for {} and {}",
@@ -1932,12 +1870,10 @@ fn is_written_out(ir: &Ir) -> bool {
 
 /// `cond ? then : else_`, or `then ?? else_` with no condition. Its type is what the two sides meet at, and a pair that
 /// does not meet is a variant, which keeps each row's value as it is.
-pub(crate) fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Result<Ir, CompileError> {
+pub(crate) fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Ir {
     let (ty, span) = (then.ty.unify(&else_.ty).unwrap_or(DataType::Variant), then.span);
-    let (then, else_) = (
-        Box::new(widen_to(then, &ty, span)?),
-        Box::new(widen_to(else_, &ty, span)?),
-    );
+    let met = |ir| Box::new(coerce_ir(ir, &ty, None, span).expect("a type takes what meets it"));
+    let (then, else_) = (met(then), met(else_));
     let kind = match cond {
         Some(c) => IrKind::Ternary {
             cond: Box::new(c),
@@ -1945,25 +1881,14 @@ pub(crate) fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Result<Ir, Compile
             else_,
         },
         // What is beneath a value that is null on no row is never read.
-        None if then.ty == ty && is_written_out(&then) => return Ok(*then),
+        None if then.ty == ty && is_written_out(&then) => return *then,
         None => IrKind::Binary {
             op: BinOp::Coalesce,
             lhs: then,
             rhs: else_,
         },
     };
-    Ok(Ir::new(ty, span, kind))
-}
-
-/// The type of `cond ? then : else_`, or the message that refuses it. The condition must be a Bool.
-fn ternary_result(cond: &DataType, then: &DataType, else_: &DataType) -> Result<DataType, String> {
-    if !is_condition(cond) {
-        return Err(format!(
-            "ternary condition must be bool, found {} (no truthiness coercion)",
-            cond.spell()
-        ));
-    }
-    Ok(then.unify(else_).unwrap_or(DataType::Variant))
+    Ir::new(ty, span, kind)
 }
 
 #[cfg(test)]
@@ -2088,38 +2013,6 @@ mod tests {
         assert_eq!(t.lookup("x"), Some(second), "the name follows the new slot");
     }
 
-    #[test]
-    fn rename_moves_the_name_not_the_column() {
-        let mut t = with_fields(&[("src", DataType::I64)]);
-        let slot = t.lookup("src").unwrap();
-        let before = t.slot_count();
-
-        t.rebind("src", "dst").unwrap();
-
-        assert_eq!(t.lookup("dst"), Some(slot), "same slot, new name");
-        assert_eq!(t.lookup("src"), None, "old name is gone");
-        assert_eq!(t.slot_count(), before, "no new slot allocated");
-    }
-
-    #[test]
-    fn rename_updates_provenance() {
-        let mut t = with_fields(&[("src", DataType::I64)]);
-        let slot = t.lookup("src").unwrap();
-        t.rebind("src", "dst").unwrap();
-        let o = t.origins.iter().find(|o| o.slot == slot).unwrap();
-        assert_eq!(o.name, "dst");
-    }
-
-    #[test]
-    fn renaming_onto_a_bound_name_replaces_it() {
-        let mut t = with_fields(&[("a", DataType::I64), ("b", DataType::I64), ("b.k", DataType::I64)]);
-        let a = t.lookup("a").unwrap();
-        t.rebind("a", "b").unwrap();
-        assert_eq!(t.lookup("b"), Some(a));
-        assert_eq!(t.lookup("a"), None);
-        assert_eq!(t.lookup("b.k"), None);
-    }
-
     /// A scalar has no path under it: a write to `source.ip`, where `source` is a `str`, is refused, and the refusal
     /// names the scalar.
     #[test]
@@ -2187,12 +2080,6 @@ mod tests {
     }
 
     #[test]
-    fn renaming_an_unknown_field_is_an_error() {
-        let mut t = table();
-        assert!(t.rebind("ghost", "x").is_err());
-    }
-
-    #[test]
     fn an_unknown_field_is_an_error() {
         let mut t = table();
         let e = lower("ghost", &mut t).unwrap_err();
@@ -2255,7 +2142,7 @@ mod tests {
         );
         t.bind("b", DataType::I64, Origin::Function(FunctionId::new(0)));
         // The runtime reads a slot's provenance at the slot's index.
-        assert_eq!(t.origins.len(), t.slot_count());
+        assert_eq!(t.origins.len(), t.layout.len());
         assert!(t.origins.entries().all(|(slot, o)| o.slot == slot));
         assert_eq!(t.origins[s].origin, Origin::Guard);
     }
@@ -2626,9 +2513,12 @@ mod tests {
     #[test]
     fn the_i64_side_widens_to_f64() {
         use DataType::*;
-        assert!(widens(&I64, &F64));
-        assert!(!widens(&F64, &I64));
-        assert!(widens(&Array(Box::new(I64)), &Array(Box::new(F64))));
+        assert_eq!(operand_type(&I64, &F64), F64);
+        assert_eq!(operand_type(&F64, &I64), F64);
+        assert_eq!(
+            operand_type(&Array(Box::new(I64)), &Array(Box::new(F64))),
+            Array(Box::new(F64))
+        );
         assert!(binop_result(BinOp::BitAnd, &F64, &I64).is_err());
         assert!(unop_result(UnOp::BitNot, &F64).is_err());
         assert_eq!(unop_result(UnOp::Neg, &I64), Ok(I64));
@@ -2662,8 +2552,10 @@ mod tests {
         }
         assert_eq!(r(BinOp::Coalesce, Variant, Str).unwrap(), Variant);
         assert!(unop_result(UnOp::Not, &Variant).is_err());
-        assert_eq!(ternary_result(&Bool, &Variant, &I64).unwrap(), Variant);
-        assert!(ternary_result(&Variant, &I64, &I64).is_err());
+        let mut t = with_fields(&[("b", Bool), ("i", I64), ("v", Variant)]);
+        let mut ty = |src| lower(src, &mut t).map(|ir| ir.ty);
+        assert_eq!(ty("b ? v : i").unwrap(), Variant);
+        assert!(ty("v ? i : i").is_err());
     }
 
     /// `[]` is `array<null>`: an operator takes it as the array it meets, and it meets nothing but an array.
@@ -2687,9 +2579,11 @@ mod tests {
     #[test]
     fn ternary_needs_a_bool_condition_and_its_branches_meet_or_blend_as_a_variant() {
         use DataType::*;
-        assert!(ternary_result(&Str, &I64, &I64).is_err());
-        assert_eq!(ternary_result(&Bool, &I64, &F64).unwrap(), F64);
-        assert_eq!(ternary_result(&Bool, &Str, &I64).unwrap(), Variant);
+        let mut t = with_fields(&[("b", Bool), ("i", I64), ("f", F64), ("s", Str)]);
+        let mut ty = |src| lower(src, &mut t).map(|ir| ir.ty);
+        assert!(ty("s ? i : i").is_err());
+        assert_eq!(ty("b ? i : f").unwrap(), F64);
+        assert_eq!(ty("b ? s : i").unwrap(), Variant);
         assert_eq!(r(BinOp::Coalesce, Str, I64).unwrap(), Variant);
     }
 

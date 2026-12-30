@@ -32,7 +32,7 @@ use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
     Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, bind_element, binop_result, blend, coerce_ir,
     coercible, describe_expr, field_ir, holds_null, is_builtin, is_condition, lay_key, member_ir, object_key,
-    path_under, refuse_variant, resolve, source_ir, split_struct, undeclared_use, variant_use, widen_to,
+    path_under, refuse_variant, resolve, source_ir, split_struct, undeclared_use, variant_use,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 
@@ -1337,20 +1337,11 @@ fn laid_pieces(name: &str, laid: Ir, out: &mut Vec<(Place, Ir)>) {
 /// The type a read of `node` has: a leaf's own, or an object of its fields' types, open where its unclaimed fields may
 /// have a key.
 fn node_type(syms: &SymbolTable, node: &Node) -> DataType {
-    shape(syms, node, false)
-}
-
-/// The type a read of `node` has, as `node_type` says. With `laid`, an object is open wherever it has unclaimed fields,
-/// whether or not they may have a key.
-fn shape(syms: &SymbolTable, node: &Node, laid: bool) -> DataType {
     match node {
         Node::Leaf(slot) => syms.type_of(*slot).clone(),
         Node::Object(o) => DataType::Struct(
-            o.fields
-                .iter()
-                .map(|(k, n)| (k.clone(), shape(syms, n, laid)))
-                .collect(),
-            if laid { o.unclaimed.is_some() } else { !syms.no_keys(o) },
+            o.fields.iter().map(|(k, n)| (k.clone(), node_type(syms, n))).collect(),
+            !syms.no_keys(o),
         ),
     }
 }
@@ -1563,7 +1554,7 @@ impl Compiler<'_> {
             }
             let null = [&theirs, &ours].iter().all(|ir| self.is_null_ir(ir));
             let rows = Ir::new(DataType::Bool, Span::default(), IrKind::Field(rows));
-            let ir = flatten(blend(Some(rows), theirs, ours)?);
+            let ir = flatten(blend(Some(rows), theirs, ours));
             self.bind_version(&place, ir, &ty, free, id);
             if let Some(slot) = self.syms.slot_of(&place).filter(|_| null) {
                 self.syms.note_null(slot);
@@ -2533,7 +2524,7 @@ impl Compiler<'_> {
                     Some(s) => Ir::new(ir.ty.clone(), ir.span, IrKind::Field(s)),
                     None => Ir::new(DataType::Null, ir.span, IrKind::Literal(Value::Null)),
                 };
-                flatten(blend(Some(rows), ir, other)?)
+                flatten(blend(Some(rows), ir, other))
             }
             _ => ir,
         };
@@ -3767,7 +3758,7 @@ impl Compiler<'_> {
             _ => None,
         };
         let ir = match widened {
-            Some(t) => widen_to(ir, t, e.span)?,
+            Some(t) => coerce_ir(ir, t, None, e.span)?,
             None => ir,
         };
         // A write keeps the accumulator's type, as it does in the general loop. A row that runs no trip keeps a variant
