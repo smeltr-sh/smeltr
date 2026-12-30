@@ -781,10 +781,12 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                 holding = Some(captures.holding(HeldAt::Destination(name.to_string())));
             }
             if keeps {
+                let ledger = &mut *ledger;
                 let delivery_units = again
                     .iter_mut()
                     .map(|(_, u)| u)
-                    .chain(ledger.owed.values_mut().map(|o| &mut o.delivery_unit));
+                    .chain(ledger.owed.values_mut().map(|o| &mut o.delivery_unit))
+                    .chain(&mut ledger.waits);
                 show_held(captures, name, delivery_units);
             } else {
                 holding = None;

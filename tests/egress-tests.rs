@@ -1462,6 +1462,92 @@ fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
     );
 }
 
+/// A capture at a destination sees a refused row that the destination keeps, while its batch is being prepared again.
+#[test]
+fn a_capture_sees_a_kept_row_whose_batch_is_being_prepared() {
+    use smeltr::heartbeat::CaptureInvitation;
+
+    /// Refuses the first batch it is sent, and prepares none.
+    struct Away {
+        refused: smeltr::sync::Mutex<Option<BatchId>>,
+        sent: AtomicBool,
+        prepared: Arc<AtomicUsize>,
+    }
+
+    impl Destination for Away {
+        fn send(&self, batch: u64, rows: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
+            if self.sent.swap(true, Ordering::Relaxed) {
+                return Err(smeltr::io::Unsent::Waits);
+            }
+            *self.refused.lock() = Some(batch);
+            Ok(vec![smeltr::io::Rejection::of(rows, 0, "bad row")])
+        }
+        fn prepare(&self, _: &[OwnedRecord]) -> Result<(), IoError> {
+            self.prepared.fetch_add(1, Ordering::Relaxed);
+            Err(IoError::transient("the catalog is away"))
+        }
+        fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+            let refused = self.refused.lock().take();
+            Ok(refused
+                .map(|batch| BatchCompletion::answered(batch, Vec::new()))
+                .into_iter()
+                .collect())
+        }
+    }
+
+    let captures = crate::harness::captures();
+    let registry = Arc::new(Metrics::new());
+    let prepared = Arc::new(AtomicUsize::new(0));
+    let egress = Egress::start(
+        DestId::new(0),
+        "es",
+        Box::new(Away {
+            refused: smeltr::sync::Mutex::new(None),
+            sent: AtomicBool::new(false),
+            prepared: prepared.clone(),
+        }),
+        timeout(),
+        BUDGET,
+        crate::harness::account(BUDGET),
+        MetricsHandle::new(registry.clone(), "egress-0"),
+    )
+    .holding_refusals()
+    .with_captures(captures.clone());
+    let mut h = Handle::of(&egress);
+    hand(&mut h, 5, &[OutgoingRecord::new(br#"{"a":1}"#)]);
+    wait_until("the kept row's batch to be prepared again", timeout(), || {
+        prepared.load(Ordering::Relaxed) >= 2
+    });
+    assert!(
+        registry
+            .snapshot()
+            .iter()
+            .any(|s| s.key.name == "smeltr_destination_held_rows"
+                && matches!(s.value, smeltr::metrics::MetricValue::Gauge(v) if v == 1.0)),
+        "the row is counted as kept"
+    );
+
+    captures.admit(&[CaptureInvitation {
+        raw: false,
+        original: false,
+        session: "s1".to_string(),
+        group: "g".to_string(),
+        source: None,
+        destination: Some("es".to_string()),
+        filter: None,
+        start: None,
+        max_matches: 10,
+        max_bytes: 1_000_000,
+        deadline_secs: 60,
+        secrets: Vec::new(),
+    }]);
+
+    wait_until("the capture to show the row", timeout(), || {
+        let reports = captures.reports("w1");
+        reports.iter().flat_map(|r| &r.batches).any(|b| b.rows.len() == 1)
+    });
+}
+
 /// How far away [`Link`] is.
 const LINK_RTT: Duration = Duration::from_millis(20);
 
