@@ -10,7 +10,7 @@
 //! operator's type comes from its operands'.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::core::column::DataType;
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
@@ -22,7 +22,6 @@ use crate::format::typed;
 use crate::ops::objectops::ObjectOp;
 use crate::ops::stdfuncs::{Arg, Param, Ret, StdFunc};
 use crate::ops::{BinOp, UnOp, table};
-use crate::plan::binding::{self, Part, Source};
 use crate::plan::config::{CompileError, TimeSource};
 use crate::plan::parse_call::PARSE_FNS;
 use crate::plan::tree::{self, Node, Object, Place};
@@ -277,6 +276,15 @@ impl SymbolTable {
         self.nulls.contains(&slot)
     }
 
+    /// Whether `ir` is null on every row: the literal, or a copy of a slot that is.
+    pub(crate) fn is_always_null(&self, ir: &Ir) -> bool {
+        match ir.kind {
+            IrKind::Literal(Value::Null) => true,
+            IrKind::Field(slot) => self.is_null(slot),
+            _ => false,
+        }
+    }
+
     /// Whether the compiler knows every key of `o`, so that a read of any other is a compile error.
     pub(crate) fn no_keys(&self, o: &Object) -> bool {
         o.unclaimed.is_none_or(|u| self.is_null(u))
@@ -421,7 +429,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
             IrKind::Literal(v.clone()),
         ),
 
-        ExprKind::Field(name) => read_ir(name, e.span, syms, res)?,
+        ExprKind::Field(name) => read_ir(name, e.span, syms)?,
 
         ExprKind::Regex(_) => {
             // A regex literal has no value of its own to evaluate — it's meaningful only as `match`/`replace`'s pattern
@@ -533,7 +541,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
         ExprKind::Call { name, args } => resolve_call(name, args, e.span, syms, res)?,
         ExprKind::Index { base, index } => resolve_element_access(base, index, e.span, syms, res)?,
         ExprKind::Array(items) => resolve_array(items, e.span, syms, res)?,
-        ExprKind::Object(_) => resolve_object(e, syms, res)?,
+        ExprKind::Object(entries) => resolve_object(entries, false, e.span, syms, res)?,
         ExprKind::Arrow(_) => {
             return Err(CompileError::new(
                 None,
@@ -1228,110 +1236,281 @@ fn resolve_array(
     Ok(Ir::new(result_ty, span, IrKind::Array(elem_irs)))
 }
 
-/// Resolves an object literal used as a value: the same object a name bound to it would be, built on each row.
-fn resolve_object(value: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
-    let part = binding::part(value, false, syms, res).map_err(|message| CompileError::new(None, message))?;
-    part_ir(part, "", value.span, syms, res)
-}
-
-/// The value `part` makes: a leaf's value, or an object of its fields and unclaimed fields. `key` is where the part is
-/// in the literal.
-fn part_ir(
-    part: Part,
-    key: &str,
+/// Resolves an object literal: a new object that takes `entries` in order. A key replaces all of what is under it, and a
+/// spread lays its object's keys over what is there. `record` says that it is written as the record, whose
+/// `__destination` takes no key of the data.
+pub(crate) fn resolve_object(
+    entries: &[(Option<String>, Expr)],
+    record: bool,
     span: Span,
     syms: &mut SymbolTable,
     res: &mut ResourceBuilder,
 ) -> Result<Ir, CompileError> {
-    let draft = match part {
-        Part::Leaf(source) => return source_ir(&source, syms, res),
-        Part::Object(draft) => draft,
-    };
-    let mut fields = Vec::with_capacity(draft.fields.len());
-    for (k, part) in draft.fields {
-        let path = tree::child(key, &k);
-        match part {
-            // Past the nesting bound the rest of a path is one key (`tree::segments`), so an object there lays its
-            // places down as keys of this one, as a name bound to it would.
-            Part::Object(_) if tree::segments(&path).count() == crate::format::json::MAX_NESTING => {
-                let mut places = Vec::new();
-                binding::flatten(&tree::spell(&k), part, &|_| false, &mut places);
-                for (place, source) in places {
-                    let ir = source_ir(&source, syms, res)?;
-                    let ir = match place {
-                        Place::Leaf(_) => ir,
-                        Place::Unclaimed(_) => Ir::new(
-                            DataType::Struct(Vec::new(), true),
-                            span,
-                            IrKind::Object {
-                                fields: Vec::new(),
-                                unclaimed: Some(Box::new(ir)),
-                            },
-                        ),
-                    };
-                    fields.push((tree::rest_key(place.name()).into_owned(), ir));
-                }
+    let fail = |message: String| Err(CompileError::new(None, message));
+    let mut object = make_object(BTreeMap::new(), None, span, syms);
+    let mut seen: Vec<&str> = Vec::new();
+    for (key, value) in entries {
+        if let Some(key) = key {
+            if seen.contains(&key.as_str()) {
+                return fail(format!("object literal has a duplicate key `{key}`"));
             }
-            part => fields.push((k, part_ir(part, &path, span, syms, res)?)),
+            seen.push(key);
+            let value = resolve(value, syms, res)?;
+            let keys: Vec<Cow<str>> = tree::segments(key).collect();
+            object = put_key(object, "", &keys, value, record, syms)?;
+            continue;
         }
+        let mut over = match &value.kind {
+            ExprKind::Object(entries) => resolve_object(entries, record, value.span, syms, res)?,
+            ExprKind::Field(_) => resolve(value, syms, res)?,
+            _ => {
+                return fail(
+                    "a spread takes a name or an object literal; name the value first, `let v = …; {...v}`".to_string(),
+                );
+            }
+        };
+        // `$` leaves `__destination` out, and a merge into the record reaches it.
+        if record
+            && matches!(&value.kind, ExprKind::Field(name) if name == tree::ROOT)
+            && let Some(Node::Object(o)) = syms.node(tree::DESTINATION)
+        {
+            let destination = object_ir(o, value.span, syms);
+            over = put_key(over, "", &[tree::DESTINATION.into()], destination, record, syms)?;
+        }
+        object = match over.ty {
+            DataType::Null => object,
+            DataType::Variant | DataType::Struct(..) => lay("", object, over, record, syms)?,
+            t => return fail(format!("a spread takes an object, not {}", t.spell())),
+        };
     }
-    // Unclaimed fields known to hold no key leave the type closed: its keys are all known.
-    let (unclaimed, open) = match binding::layered(draft.unclaimed) {
-        Some(source) => {
-            let open = !matches!(source, Source::Unclaimed(u) if syms.is_null(u));
-            (Some(Box::new(source_ir(&source, syms, res)?)), open)
-        }
-        None => (None, false),
-    };
-    let ty = DataType::Struct(fields.iter().map(|(n, ir)| (n.clone(), ir.ty.clone())).collect(), open);
-    Ok(Ir::new(ty, span, IrKind::Object { fields, unclaimed }))
+    Ok(object)
 }
 
-/// The value `source` gives.
-pub(crate) fn source_ir(
-    source: &Source,
-    syms: &mut SymbolTable,
-    res: &mut ResourceBuilder,
+/// The object with `fields` and the unclaimed fields `unclaimed`, null where there are none. Its type is closed where
+/// the compiler knows that the unclaimed fields have no key.
+fn make_object(fields: BTreeMap<String, Ir>, unclaimed: Option<Ir>, span: Span, syms: &SymbolTable) -> Ir {
+    let unclaimed = unclaimed.unwrap_or_else(|| null_ir(DataType::Variant, span));
+    let open = !syms.is_always_null(&unclaimed);
+    let types = fields.iter().map(|(key, ir)| (key.clone(), ir.ty.clone())).collect();
+    let (fields, unclaimed) = (fields.into_iter().collect(), Some(Box::new(unclaimed)));
+    Ir::new(
+        DataType::Struct(types, open),
+        span,
+        IrKind::Object { fields, unclaimed },
+    )
+}
+
+/// The object `o` of the name tree: a read of each slot it has, at every depth.
+fn object_ir(o: &Object, span: Span, syms: &SymbolTable) -> Ir {
+    let fields = (o.fields.iter())
+        .map(|(key, node)| {
+            let ir = match node {
+                Node::Leaf(slot) => field_ir(*slot, span, syms),
+                Node::Object(o) => object_ir(o, span, syms),
+            };
+            (key.clone(), ir)
+        })
+        .collect();
+    make_object(fields, o.unclaimed.map(|slot| field_ir(slot, span, syms)), span, syms)
+}
+
+/// `object`, which is at `above` in the literal, with `value` at the path `keys` in place of what was there. An object
+/// made on the way has the keys that the unclaimed fields have under its key. A value on the way is a compile error,
+/// because nothing can be written under it, but null gives way.
+fn put_key(
+    object: Ir,
+    above: &str,
+    keys: &[Cow<str>],
+    value: Ir,
+    record: bool,
+    syms: &SymbolTable,
 ) -> Result<Ir, CompileError> {
+    let (key, below) = keys.split_first().expect("a name has a key");
+    let span = object.span;
+    let (mut fields, unclaimed) = parts_by_key(object);
+    let held = fields.remove(key.as_ref());
+    let value = if below.is_empty() {
+        value
+    } else {
+        let name = tree::child(above, key);
+        let object = match held {
+            None => object_of(unclaimed_at(&unclaimed, key, record, syms)?, span, syms),
+            Some(ir) if matches!(ir.kind, IrKind::Object { .. }) => ir,
+            Some(ir) if matches!(ir.kind, IrKind::Literal(Value::Null)) => object_of(ir, span, syms),
+            Some(_) => {
+                let path = below.iter().fold(name.clone(), |path, key| tree::child(&path, key));
+                return Err(CompileError::new(
+                    None,
+                    format!(
+                        "`{path}` is a path under `{name}`, which the literal lays as a value, and nothing can be \
+                         written under it"
+                    ),
+                ));
+            }
+        };
+        put_key(object, &name, below, value, false, syms)?
+    };
+    fields.insert(key.to_string(), value);
+    Ok(make_object(fields, unclaimed, span, syms))
+}
+
+/// `over` merged over `under`, the value at `key`: each key of `over` that is not null is written there, and where both
+/// are objects their keys are merged the same way. A variant may be an object on some rows, so its keys reach the
+/// fields too. Any other value takes the place of one that is no object. An object and a value that is never one do not
+/// merge, which is a compile error.
+fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Result<Ir, CompileError> {
+    let built = |ir: &Ir| matches!(ir.kind, IrKind::Object { .. });
+    if over.ty == DataType::Null {
+        return Ok(under);
+    }
+    if under.ty == DataType::Null {
+        return Ok(over);
+    }
+    if may_be_object(&under) != may_be_object(&over) && (built(&under) || built(&over)) {
+        let of = |ir: &Ir| {
+            if built(ir) {
+                "an object".to_string()
+            } else {
+                ir.ty.spell()
+            }
+        };
+        return Err(CompileError::new(
+            None,
+            format!(
+                "`{key}` is {}, and this merges {} into it; to change its type, write `name: type = …` with its whole \
+                 name",
+                of(&under),
+                of(&over)
+            ),
+        ));
+    }
+    if !built(&under) {
+        return lay_ir(over, under);
+    }
+    let span = under.span;
+    let (mut fields, unclaimed) = parts_by_key(under);
+    let (named, keys) = match built(&over) {
+        true => parts_by_key(over),
+        false => (
+            BTreeMap::new(),
+            Some(spread_ir(coerce_ir(over, &DataType::Variant, None, span)?)),
+        ),
+    };
+    // The unclaimed fields laid over may have a key that this object has as a field. On the rows that have it, that key
+    // replaces the field, at the field's type.
+    if let Some(keys) = keys.as_ref().filter(|keys| !syms.is_always_null(keys)) {
+        for (key, field) in &mut fields {
+            if named.contains_key(key) || !takes(record, key) {
+                continue;
+            }
+            let under = std::mem::replace(field, null_ir(DataType::Null, span));
+            let mut over = key_of(keys, key)?;
+            if !built(&under) && under.ty != DataType::Null {
+                over = coerce_ir(over, &under.ty, None, Span::default())?;
+            }
+            *field = lay(key, under, over, false, syms)?;
+        }
+    }
+    for (key, over) in named {
+        let under = match fields.remove(&key) {
+            Some(under) => under,
+            None => {
+                let under = unclaimed_at(&unclaimed, &key, record, syms)?;
+                if built(&over) {
+                    object_of(under, span, syms)
+                } else {
+                    under
+                }
+            }
+        };
+        let laid = lay(&key, under, over, false, syms)?;
+        fields.insert(key, laid);
+    }
+    let unclaimed = match (unclaimed, keys) {
+        (Some(under), Some(over)) if syms.is_always_null(&over) => Some(under),
+        (Some(under), Some(over)) if !syms.is_always_null(&under) => {
+            let layers = [under, over].into_iter().flat_map(layers).collect();
+            Some(Ir::new(DataType::Variant, Span::default(), IrKind::Merge(layers)))
+        }
+        (under, over) => over.or(under),
+    };
+    Ok(make_object(fields, unclaimed, span, syms))
+}
+
+/// The layers that make the unclaimed fields `unclaimed`.
+fn layers(unclaimed: Ir) -> Vec<Layer> {
+    match unclaimed.kind {
+        IrKind::Merge(layers) => layers,
+        _ => vec![Layer::Spread(unclaimed)],
+    }
+}
+
+/// The keys of `value`, a variant, on the rows where it is an object, as unclaimed fields.
+fn spread_ir(value: Ir) -> Ir {
+    Ir::new(
+        DataType::Variant,
+        Span::default(),
+        IrKind::Merge(vec![Layer::Spread(value)]),
+    )
+}
+
+/// What the unclaimed fields `unclaimed` have at `key`, as a variant: what each of their layers has there, merged. It has
+/// no place in the code, because the code does not name the key.
+fn key_of(unclaimed: &Ir, key: &str) -> Result<Ir, CompileError> {
     let span = Span::default();
-    Ok(match source {
-        Source::Expr(e) => resolve(e, syms, res)?,
-        Source::Slot(s) | Source::Unclaimed(s) => field_ir(*s, span, syms),
-        // A key nothing names that is laid over a field takes the field's type, as a key a parse finds does.
-        Source::Over(top, beneath) => {
-            let (mut laid, held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
-            if matches!(**top, Source::Member(..)) && held.ty != DataType::Null {
-                laid = coerce_ir(laid, &held.ty, None, span)?;
-            }
-            lay_ir(laid, held)?
-        }
-        Source::Member(value, member) if let Source::Unclaimed(slot) = &**value => match syms.is_null(*slot) {
-            true => Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)),
-            false => get_ir(field_ir(*slot, span, syms), str_ir(member, span), span),
-        },
-        Source::Member(value, member) => {
-            let Some(base) = keys_ir(value, syms, res)? else {
-                return Ok(Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)));
-            };
-            let (span, index) = (base.span, str_ir(member, base.span));
-            read_at(DataType::Variant, base, index, span)
-        }
-        Source::Layers(layers) => {
-            let mut spreads = Vec::with_capacity(layers.len());
-            for layer in layers {
-                spreads.extend(keys_ir(layer, syms, res)?.map(Layer::Spread));
-            }
-            let kind = match spreads.is_empty() {
-                true => IrKind::Literal(Value::Null),
-                false => IrKind::Merge(spreads),
-            };
-            Ir::new(DataType::Variant, span, kind)
-        }
-        Source::Whole(draft) => {
-            let object = part_ir(Part::Object(draft.clone()), "", span, syms, res)?;
-            coerce_ir(object, &DataType::Variant, None, span)?
-        }
-    })
+    let at_key = |ir: Ir| get_ir(ir, str_ir(key, span), span);
+    let spreads = (layers(unclaimed.clone()).into_iter()).map(|layer| match layer {
+        Layer::Spread(value) => Some(at_key(value)),
+        Layer::Key(..) => None,
+    });
+    match spreads.collect::<Option<Vec<Ir>>>() {
+        Some(at) => at
+            .into_iter()
+            .map(Ok)
+            .reduce(|under, over| lay_ir(over?, under?))
+            .expect("unclaimed fields have a layer"),
+        None => Ok(at_key(unclaimed.clone())),
+    }
+}
+
+/// What an object's unclaimed fields have at `key`: a variant, or null where the compiler knows that they have no such
+/// key.
+fn unclaimed_at(unclaimed: &Option<Ir>, key: &str, record: bool, syms: &SymbolTable) -> Result<Ir, CompileError> {
+    match unclaimed {
+        Some(u) if takes(record, key) && !syms.is_always_null(u) => key_of(u, key),
+        _ => Ok(null_ir(DataType::Null, Span::default())),
+    }
+}
+
+/// An object with the keys that `value`, a variant or null, has where it is an object.
+fn object_of(value: Ir, span: Span, syms: &SymbolTable) -> Ir {
+    let unclaimed = (value.ty != DataType::Null).then(|| spread_ir(value));
+    make_object(BTreeMap::new(), unclaimed, span, syms)
+}
+
+/// Whether an object, the record or another, takes `key` from data. The record's `__destination` is only the code's.
+fn takes(record: bool, key: &str) -> bool {
+    !(record && tree::is_destination(key))
+}
+
+/// `object_parts`, with the fields by key.
+fn parts_by_key(ir: Ir) -> (BTreeMap<String, Ir>, Option<Ir>) {
+    let (fields, unclaimed) = object_parts(ir);
+    (fields.into_iter().collect(), unclaimed)
+}
+
+/// Whether `ir` reads a slot, or a key of one that the code names, so that reading it again computes nothing.
+pub(crate) fn reads_slot(ir: &Ir) -> bool {
+    match &ir.kind {
+        IrKind::Field(_) => true,
+        IrKind::Index { base, index } => matches!(index.kind, IrKind::Literal(Value::Str(_))) && reads_slot(base),
+        _ => false,
+    }
+}
+
+/// Null, of type `ty`.
+pub(crate) fn null_ir(ty: DataType, span: Span) -> Ir {
+    Ir::new(ty, span, IrKind::Literal(Value::Null))
 }
 
 /// Whether a row of `ir` may hold an object.
@@ -1353,15 +1532,6 @@ pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
         return Ok(Ir::new(DataType::Variant, span, IrKind::ObjectOp { op, args }));
     }
     Ok(blend(None, top, beneath))
-}
-
-/// `source` as a variant, whose keys can be laid over others. `None` where its type is no object, since such a value
-/// has no keys.
-fn keys_ir(source: &Source, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Option<Ir>, CompileError> {
-    let ir = source_ir(source, syms, res)?;
-    may_be_object(&ir)
-        .then(|| coerce_ir(ir, &DataType::Variant, None, Span::default()))
-        .transpose()
 }
 
 /// Resolves `isNull(operand)`. An object is null where all its leaves and unclaimed fields are.
@@ -1390,27 +1560,26 @@ fn null_test(value: Ir, span: Span) -> Ir {
 
 /// Resolves a read of `name`. A name a route lays over the record (`SymbolTable::laid`) reads its own slot where that
 /// has a value, else what the record has there.
-fn read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
+fn read_ir(name: &str, span: Span, syms: &mut SymbolTable) -> Result<Ir, CompileError> {
     if let Some(&(_, slot)) = syms.laid.iter().find(|(n, _)| n == name) {
         let laid = field_ir(slot, span, syms);
         std::mem::swap(&mut syms.root, &mut syms.under);
-        let own = tree_read_ir(name, span, syms, res);
+        let own = tree_read_ir(name, span, syms);
         std::mem::swap(&mut syms.root, &mut syms.under);
         return match own {
             Ok(own) => Ok(blend(None, laid, own)),
             Err(_) => Ok(laid),
         };
     }
-    tree_read_ir(name, span, syms, res)
+    tree_read_ir(name, span, syms)
 }
 
 /// Resolves a read of `name` from the name tree: a leaf, a whole object, or a key of the variant or the unclaimed
 /// fields above it. A name nothing binds is a compile error, and so is a key an object is known not to have.
-fn tree_read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
-    let (at, node) = syms.named(name);
-    match node {
+fn tree_read_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Ir, CompileError> {
+    match syms.named(name).1 {
         Some(Node::Leaf(slot)) => Ok(field_ir(slot, span, syms)),
-        Some(Node::Object(o)) => object_ir(&o, at, span, syms, res),
+        Some(Node::Object(o)) => Ok(object_ir(&o, span, syms)),
         None => match open_member_ir(name, span, syms)? {
             Some(ir) => Ok(ir),
             None => member_ir(name, span, syms)?.ok_or_else(|| syms.unresolved(name)),
@@ -1443,8 +1612,8 @@ fn read_at(ty: DataType, base: Ir, index: Ir, span: Span) -> Ir {
     Ir::new(ty, span, IrKind::Index { base, index })
 }
 
-/// Splits the object `ir` into its fields, each with what reads it, and its unclaimed fields if it is open.
-fn object_parts(ir: Ir) -> (Vec<(String, Ir)>, Option<Ir>) {
+/// Splits the object `ir` into its fields, each with what reads it, and its unclaimed fields if it may have some.
+pub(crate) fn object_parts(ir: Ir) -> (Vec<(String, Ir)>, Option<Ir>) {
     if let IrKind::Object { fields, unclaimed } = ir.kind {
         return (fields, unclaimed.map(|u| *u));
     }
@@ -1529,17 +1698,6 @@ fn str_ir(s: &str, span: Span) -> Ir {
     Ir::new(DataType::Str, span, IrKind::Literal(Value::Str(s.to_string())))
 }
 
-/// The value of a read of the whole object `o`, at `name`.
-fn object_ir(
-    o: &Object,
-    name: &str,
-    span: Span,
-    syms: &mut SymbolTable,
-    res: &mut ResourceBuilder,
-) -> Result<Ir, CompileError> {
-    part_ir(Part::Object(binding::copied(o)), name, span, syms, res)
-}
-
 /// The unclaimed fields `unclaimed` without `keys`.
 fn unclaimed_less(unclaimed: Ir, keys: &[String], span: Span) -> Ir {
     if keys.is_empty() {
@@ -1614,49 +1772,6 @@ pub(crate) fn path_under<'k>(
     Ok(ir)
 }
 
-/// Splits `value`, an object to bind to `name`, into its leaves and unclaimed fields, each with its place and what
-/// reads it. A slot never has an object, wherever the object came from.
-pub(crate) fn split_struct(name: &str, value: &Ir) -> Vec<(Place, Ir)> {
-    let mut out = Vec::new();
-    split_into(name, value, &mut out);
-    out
-}
-
-/// Adds the pieces of `value` at `name` to `out`.
-fn split_into(name: &str, value: &Ir, out: &mut Vec<(Place, Ir)>) {
-    let (fields, unclaimed) = object_parts(value.clone());
-    for (key, field) in fields {
-        let path = tree::child(name, &key);
-        match field.ty {
-            DataType::Struct(..) => split_into(&path, &field, out),
-            _ => out.push((Place::Leaf(path), field)),
-        }
-    }
-    out.extend(unclaimed.map(|u| (Place::Unclaimed(name.to_string()), u)));
-}
-
-/// Binds `name`, a loop's variable, to an array's element in the slot `element`. An object's leaves get a slot each,
-/// and `out` says what fills them.
-pub(crate) fn bind_element(
-    syms: &mut SymbolTable,
-    name: &str,
-    element: SlotId,
-    origin: &Origin,
-    out: &mut Vec<(SlotId, Ir)>,
-) {
-    let ty = syms.type_of(element).clone();
-    if !matches!(ty, DataType::Struct(..)) {
-        syms.put(name, Node::Leaf(element));
-        return;
-    }
-    syms.unbind(name);
-    let value = Ir::new(ty.clone(), Span::default(), IrKind::Field(element));
-    for (place, ir) in split_struct(name, &value) {
-        let slot = syms.bind_place(&place, ir.ty.clone(), origin.clone());
-        out.push((slot, ir));
-    }
-}
-
 /// Resolves `base[index]`, and `at(base, index)`, which is the same read. An array or text gives the element, null
 /// where the index is out of range. An object gives the field, and an unknown name is a compile error where the key is
 /// a literal. A variant gives what each row has at the key, as a variant.
@@ -1669,10 +1784,10 @@ fn resolve_element_access(
 ) -> Result<Ir, CompileError> {
     // A key only the row knows, on an object bound to a name, `$` the root among them.
     if let ExprKind::Field(name) = &base.kind
-        && let (at, Some(Node::Object(o))) = syms.named(name)
+        && let Some(Node::Object(o)) = syms.named(name).1
     {
         let key = resolve(index, syms, res)?;
-        return computed_key_read(object_ir(&o, at, span, syms, res)?, key, index, syms, span);
+        return computed_key_read(object_ir(&o, span, syms), key, index, syms, span);
     }
     let base_ir = resolve(base, syms, res)?;
     // Cloned because each arm below moves `base_ir` into the node it builds while still needing the type to pick and
@@ -2034,7 +2149,7 @@ mod tests {
             .places()
             .into_iter()
             .map(|(p, _)| p)
-            .filter(|p| binding::at_or_under(p.name(), "source"))
+            .filter(|p| tree::at_or_under(p.name(), "source"))
             .collect();
         assert_eq!(under, vec![Place::Leaf("source".into())]);
     }
@@ -2152,26 +2267,6 @@ mod tests {
         // Indexing only makes sense on Array/Struct; a scalar is a clear compile error, not a panic.
         let mut t = with_fields(&[("a", DataType::I64)]);
         assert!(lower("a[0]", &mut t).unwrap_err().message.contains("cannot index"));
-    }
-
-    #[test]
-    fn an_object_splits_into_its_leaves_and_the_unclaimed_fields_of_each_open_object() {
-        let inner = DataType::Struct(vec![("b.c".to_string(), DataType::I64)], true);
-        let outer = DataType::Struct(vec![("a".to_string(), inner), ("d".to_string(), DataType::Str)], false);
-        let value = Ir::new(outer, Span::default(), IrKind::Field(SlotId::at(1)));
-        let pieces: Vec<(String, DataType)> = (split_struct("o", &value).into_iter())
-            .map(|(place, ir)| (place.to_string(), ir.ty))
-            .collect();
-        let leaf = tree::child("o.a", "b.c");
-        let unclaimed = Place::Unclaimed("o.a".to_string()).to_string();
-        assert_eq!(
-            pieces,
-            [
-                (leaf, DataType::I64),
-                (unclaimed, DataType::Variant),
-                ("o.d".to_string(), DataType::Str)
-            ]
-        );
     }
 
     /// An array literal nests, and its items meet at every depth.

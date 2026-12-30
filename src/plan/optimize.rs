@@ -8,10 +8,10 @@ use crate::expr::ast::Value;
 use crate::expr::ir::{Ir, IrKind, Layer, map_children};
 use crate::ops::BinOp;
 use crate::ops::objectops::ObjectOp;
-use crate::plan::binding::at_or_under;
 use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, auto_time, every_read};
 use crate::plan::resolve::{Origin, SlotOrigin};
 use crate::plan::tree;
+use crate::plan::tree::at_or_under;
 
 pub(super) fn optimize(plan: &mut Plan) {
     parse_into_columns(plan);

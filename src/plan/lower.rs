@@ -7,11 +7,11 @@ use std::borrow::Cow;
 use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
 use crate::expr::parse::{declared, move_stmts, parse_type, read_as};
-use crate::plan::binding::is_under;
 use crate::plan::config::{
     DeclaredField, FunctionKind, LookupOutput, LookupStep, MatchKind, Multiplicity, ParserKind, TimeSource,
 };
 use crate::plan::tree;
+use crate::plan::tree::is_under;
 
 /// What the tree holds at a name when a step that declares it is reached.
 pub(crate) enum Held {

@@ -306,6 +306,20 @@ pub(crate) fn overlaps(a: &str, b: &str) -> bool {
     a == b || ancestors(a).any(|x| x == b) || ancestors(b).any(|x| x == a)
 }
 
+/// Whether `name` is a path under `prefix`: `prefix`, a dot, and more.
+pub(crate) fn is_under(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+}
+
+/// Whether `name` is `prefix` or a path under it. Every name is under the record, `""`.
+pub(crate) fn at_or_under(name: &str, prefix: &str) -> bool {
+    prefix.is_empty()
+        || name
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+}
+
 /// The names of the objects above `name`, the outermost first.
 pub(crate) fn ancestors(name: &str) -> impl Iterator<Item = &str> {
     let mut ends = keys(name).map(|(_, end)| end).peekable();

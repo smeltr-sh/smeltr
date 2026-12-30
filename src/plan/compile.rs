@@ -20,7 +20,6 @@ use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::parse_block_shaped;
 use crate::format::grok_pattern::Holds;
 use crate::ops::BinOp;
-use crate::plan::binding::{self, Source};
 use crate::plan::config::{
     CompileError, DeclaredField, FunctionKind, GrokPatterns, LookupOutput, LookupSource, LookupTable, MatchKind,
     Multiplicity, ParserKind, PipelineConfig, Step, TimeSource,
@@ -30,9 +29,9 @@ use crate::plan::lower;
 use crate::plan::optimize;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
-    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, bind_element, binop_result, blend, coerce_ir,
-    coercible, describe_expr, field_ir, holds_null, is_builtin, is_condition, lay_key, member_ir, object_key,
-    path_under, refuse_variant, resolve, source_ir, split_struct, undeclared_use, variant_use,
+    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, binop_result, blend, coerce_ir, coercible,
+    describe_expr, field_ir, holds_null, is_builtin, is_condition, lay_key, member_ir, null_ir, object_key,
+    object_parts, path_under, reads_slot, refuse_variant, resolve, resolve_object, undeclared_use, variant_use,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 
@@ -425,7 +424,8 @@ impl Plan {
         // A value computed whole before its pieces are bound is named for the name it was computed for.
         for o in &self.provenance {
             if !names.contains_key(&o.slot) && !o.name.is_empty() && !o.name.starts_with('<') {
-                names.insert(o.slot, o.name.clone());
+                // An object's unclaimed fields are named for the object.
+                names.insert(o.slot, o.name.strip_suffix(".*").unwrap_or(&o.name).to_string());
             }
         }
         // A local the inliner renamed is named as the user wrote it. An inlined function's temporaries carry no name a
@@ -552,13 +552,6 @@ struct LookupSpec<'s> {
     multiplicity: Multiplicity,
     key_column: &'s str,
     outputs: &'s [LookupOutput],
-}
-
-/// A slot's value, resolved: a slot that holds it already, or an expression to evaluate.
-#[derive(Clone)]
-enum Resolved {
-    Slot(SlotId),
-    Ir(Ir),
 }
 
 /// Answers the editor: the type `expr` has where step `step` of `p` begins, every step before it run. Given a `cut` of
@@ -909,7 +902,12 @@ fn unread_writes(
         !n.is_empty() && !n.starts_with(['<', '#']) && !tree::is_internal(&n) && !n.contains('*')
     };
     let mut written = Vec::new();
-    every_eval(&plan.instrs, &mut |s| written.push(s));
+    every_eval(&plan.instrs, &mut |ir, slot| {
+        // The compiler gives what the author did not write, such as a key that a spread may bring, no place in the code.
+        if ir.span != Span::default() {
+            written.push(slot);
+        }
+    });
     let mut out: Vec<CompileError> = Vec::new();
     for slot in written {
         let o = &plan.provenance[slot];
@@ -974,11 +972,11 @@ pub(super) fn every_read(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
     }
 }
 
-/// The slot each expression in `instrs` writes, inside loops too.
-fn every_eval(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
+/// Each expression in `instrs`, with the slot it writes, inside loops too.
+fn every_eval(instrs: &[Instr], f: &mut impl FnMut(&Ir, SlotId)) {
     for instr in instrs {
         match &instr.op {
-            Op::Eval { .. } => f(instr.out),
+            Op::Eval { ir } => f(ir, instr.out),
             Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_eval(body, f),
             _ => {}
         }
@@ -1319,21 +1317,6 @@ fn field_type_kept(target: &str, value: &Expr, field: &str, made: String, held: 
     format!("`{field}` is {held}, and this makes it {made}; to change its type, write `{target} := {shown}`")
 }
 
-/// Splits `laid`, an object to write at `name`, into the leaves and unclaimed fields it is, each by its place.
-fn laid_pieces(name: &str, laid: Ir, out: &mut Vec<(Place, Ir)>) {
-    match laid.kind {
-        IrKind::Object { fields, unclaimed } => {
-            for (key, field) in fields {
-                laid_pieces(&tree::child(name, &key), field, out);
-            }
-            if let Some(u) = unclaimed {
-                out.push((Place::Unclaimed(name.to_string()), *u));
-            }
-        }
-        _ => out.push((Place::Leaf(name.to_string()), laid)),
-    }
-}
-
 /// The type a read of `node` has: a leaf's own, or an object of its fields' types, open where its unclaimed fields may
 /// have a key.
 fn node_type(syms: &SymbolTable, node: &Node) -> DataType {
@@ -1552,7 +1535,7 @@ impl Compiler<'_> {
                 self.syms.put_place(&place, *theirs);
                 continue;
             }
-            let null = [&theirs, &ours].iter().all(|ir| self.is_null_ir(ir));
+            let null = [&theirs, &ours].iter().all(|ir| self.syms.is_always_null(ir));
             let rows = Ir::new(DataType::Bool, Span::default(), IrKind::Field(rows));
             let ir = flatten(blend(Some(rows), theirs, ours));
             self.bind_version(&place, ir, &ty, free, id);
@@ -1633,7 +1616,7 @@ impl Compiler<'_> {
                 }
             }
         }
-        places.retain(|p| binding::at_or_under(p.name(), name) && !self.is_closed_local(p.name()));
+        places.retain(|p| tree::at_or_under(p.name(), name) && !self.is_closed_local(p.name()));
         places
     }
 
@@ -1925,7 +1908,7 @@ impl Compiler<'_> {
         }
         let value = self.expr_ast(value, id)?;
         let span = value.span;
-        let (key, value) = (self.once(key, here), self.once(value, here));
+        let (key, value) = (self.once(key, None, here), self.once(value, None, here));
         let object = match resolve(
             &Expr::new(span, ExprKind::Field(target.to_string())),
             &mut self.syms,
@@ -1969,30 +1952,29 @@ impl Compiler<'_> {
             Ok(laid) => laid,
             Err(e) => return fail(Some(id), e.message),
         };
-        let mut pieces = Vec::new();
-        laid_pieces(name, laid, &mut pieces);
-        for (place, ir) in pieces {
+        for (place, ir) in self.split(name, laid, here) {
             // The record's own fields are the engine's, and no key names them.
             if name.is_empty() && tree::is_internal(tree::head(place.name())) {
                 continue;
             }
             match place {
-                Place::Leaf(leaf) => {
-                    self.bind_writes(&leaf.clone(), vec![(Place::Leaf(leaf), Resolved::Ir(ir))], false, here)?
-                }
-                place => self.bind_resolved(&place, Resolved::Ir(flatten(ir)), here)?,
+                Place::Leaf(leaf) => self.bind_writes(&leaf.clone(), vec![(Place::Leaf(leaf), ir)], false, here)?,
+                place => self.bind_resolved(&place, flatten(ir), here)?,
             }
         }
         self.note_written(name, here)
     }
 
-    /// Makes `ir` safe to read more than once: computes it into a slot, unless it is a slot or a literal already. Gives
-    /// the read.
-    fn once(&mut self, ir: Ir, here: Here) -> Ir {
+    /// Makes `ir` safe to read more than once: computes it into a slot, named `name` where it has a name, unless it is
+    /// a slot or a literal already. Gives the read.
+    fn once(&mut self, ir: Ir, name: Option<String>, here: Here) -> Ir {
         if matches!(ir.kind, IrKind::Field(_) | IrKind::Literal(_)) {
             return ir;
         }
-        let slot = self.syms.temp(ir.ty.clone(), Origin::Temp);
+        let slot = match name {
+            Some(name) => self.syms.alloc(name, ir.ty.clone(), Origin::Temp),
+            None => self.syms.temp(ir.ty.clone(), Origin::Temp),
+        };
         self.computed(ir, slot, here)
     }
 
@@ -2048,10 +2030,10 @@ impl Compiler<'_> {
         if target == tree::ROOT {
             return self.assign_root(value, retypes, here);
         }
-        let writes = self.resolve_writes(target, value, here)?;
+        let ir = self.value_of(target, value, here.id)?;
         let writes = match declares || retypes {
-            true => writes,
-            false => self.keep_types(target, writes, value, here)?,
+            true => self.split(target, ir, here),
+            false => self.keep_types(target, ir, value, here)?,
         };
         if retypes {
             self.open_path(target, Refusal::Dropped, here);
@@ -2062,70 +2044,55 @@ impl Compiler<'_> {
     /// Carries out `$ = value`: the object `value` replaces the record. The engine's own `__` fields and the locals
     /// stay.
     fn assign_root(&mut self, value: &Expr, retypes: bool, here: Here) -> Result<(), CompileError> {
-        let mut writes = self.resolve_writes("", value, here)?;
-        writes = self.split_objects(writes, here);
-        if let [(Place::Leaf(n), r)] = writes.as_slice()
-            && n.is_empty()
-        {
-            let (e, ty) = (describe_expr(value), self.resolved_ty(r).spell());
+        let ir = self.value_of(tree::ROOT, value, here.id)?;
+        if !matches!(ir.ty, DataType::Struct(..)) {
+            let (e, ty) = (describe_expr(value), ir.ty.spell());
             return fail(
                 Some(here.id),
                 format!("`$` is the record, an object, and `{e}` is {ty}; write `r: {{...}} = {e}; $ = r;`"),
             );
         }
-        if !retypes {
-            writes = self.keep_types(tree::ROOT, writes, value, here)?;
-        }
-        self.assign_object("", writes, here)
-    }
-
-    /// Writes `writes`, the places of one object, over the object `target`, `""` for the record.
-    fn assign_object(&mut self, target: &str, writes: Vec<(Place, Resolved)>, here: Here) -> Result<(), CompileError> {
-        let Here { id, .. } = here;
+        let writes = match retypes {
+            true => self.split("", ir, here),
+            false => self.keep_types(tree::ROOT, ir, value, here)?,
+        };
         // The record takes no new field with a local's name. One it has already may be hidden by the local.
         let taken = |name: &str| self.syms.names_a_local(name) && self.syms.node(tree::head(name)).is_none();
-        let local = (writes.iter()).find(|(p, _)| target.is_empty() && taken(p.name()));
-        if let Some((p, _)) = local {
-            let local = tree::head(p.name());
+        if let Some((place, _)) = writes.iter().find(|(place, _)| taken(place.name())) {
+            let local = tree::head(place.name());
             return fail(
-                Some(id),
+                Some(here.id),
                 format!(
                     "`$ = …` writes the field `{local}`, and `{local}` is a local here; give the local another name"
                 ),
             );
         }
-        self.bind_writes(target, writes, false, here)
+        self.bind_writes("", writes, false, here)
     }
 
     /// Gives each value of `writes`, what `target = value` writes, the type its name has. A value that does not fit is
     /// a compile error.
-    fn keep_types(
-        &mut self,
-        target: &str,
-        mut writes: Vec<(Place, Resolved)>,
-        value: &Expr,
-        here: Here,
-    ) -> Result<Vec<(Place, Resolved)>, CompileError> {
-        match self.syms.node(target) {
-            Some(Node::Leaf(slot)) if !self.is_untyped(target, self.syms.type_of(*slot)) => {
-                // An object written over a value is one value.
-                if !matches!(writes.as_slice(), [(Place::Leaf(n), _)] if n == target) {
-                    let whole = self.expr_ast(value, here.id)?;
-                    writes = vec![(Place::Leaf(target.to_string()), Resolved::Ir(whole))];
-                }
+    fn keep_types(&mut self, target: &str, ir: Ir, value: &Expr, here: Here) -> Result<Vec<(Place, Ir)>, CompileError> {
+        let (name, node) = self.syms.named(target);
+        let writes = match node {
+            // An object written over a value is one value.
+            Some(Node::Leaf(slot)) if !self.is_untyped(target, self.syms.type_of(slot)) => {
+                vec![(Place::Leaf(target.to_string()), ir)]
             }
-            _ => writes = self.split_objects(writes, here),
-        }
-        // `null` over an object nulls its leaves and unclaimed fields, and the name stays the object it was, each leaf
-        // at its type, so a later read of the whole object still has one.
-        let nulled =
-            matches!(writes.as_slice(), [(Place::Leaf(n), r)] if n == target && self.resolved_ty(r) == DataType::Null);
-        if let (true, Some(Node::Object(o))) = (nulled, self.syms.node(target)) {
-            let null = |ty: &DataType| Resolved::Ir(Ir::new(ty.clone(), Span::default(), IrKind::Literal(Value::Null)));
-            return Ok((o.places().into_iter())
-                .map(|(p, slot)| (p.under(target), null(self.syms.type_of(slot))))
-                .collect());
-        }
+            // `null` over an object nulls its leaves and unclaimed fields, and the name stays the object it was, each
+            // leaf at its type, so a later read of the whole object still has one.
+            Some(Node::Object(o)) if ir.ty == DataType::Null => {
+                return Ok((o.places().into_iter())
+                    .map(|(p, slot)| {
+                        (
+                            p.under(target),
+                            null_ir(self.syms.type_of(slot).clone(), Span::default()),
+                        )
+                    })
+                    .collect());
+            }
+            _ => self.split(name, ir, here),
+        };
         if let Some((name, held)) = self.may_retype(&writes) {
             let shown = describe_expr(value);
             let message = format!(
@@ -2136,11 +2103,11 @@ impl Compiler<'_> {
         }
         let site = Site::Assignment(target.to_string());
         let mut kept = Vec::with_capacity(writes.len());
-        for (place, r) in writes {
+        for (place, ir) in writes {
             let name = place.name();
-            let from = self.resolved_ty(&r);
+            let from = ir.ty.clone();
             let value_there = (self.leaf_over(&place))
-                .filter(|(at, _)| target == tree::ROOT || binding::at_or_under(at, target))
+                .filter(|(at, _)| target == tree::ROOT || tree::at_or_under(at, target))
                 .map(|(at, slot)| (at, self.syms.type_of(slot)));
             let refused = match (value_there, self.syms.node(name)) {
                 (Some((at, held)), _) => {
@@ -2156,9 +2123,9 @@ impl Compiler<'_> {
                     if from == held || typeless || nulled || self.is_untyped(name, &held) {
                         None
                     } else {
-                        match assign_ir(self.resolved_ir(r.clone()), &held, &site, None, value.span) {
+                        match assign_ir(ir.clone(), &held, &site, None, value.span) {
                             Ok(ir) => {
-                                kept.push((place, Resolved::Ir(ir)));
+                                kept.push((place, ir));
                                 continue;
                             }
                             Err(e) if name == target => Some(e.message),
@@ -2171,22 +2138,22 @@ impl Compiler<'_> {
             if let Some(message) = refused {
                 return fail(Some(here.id), message);
             }
-            kept.push((place, r));
+            kept.push((place, ir));
         }
         Ok(kept)
     }
 
     /// Finds a field that `writes` may change without naming it: its type is set, and the write lays keys that only the
     /// row knows into its object. Gives the field and its type.
-    fn may_retype(&self, writes: &[(Place, Resolved)]) -> Option<(String, DataType)> {
-        writes.iter().find_map(|(place, r)| {
+    fn may_retype(&self, writes: &[(Place, Ir)]) -> Option<(String, DataType)> {
+        writes.iter().find_map(|(place, ir)| {
             let Place::Unclaimed(at) = place else { return None };
-            if self.is_null_ir(&self.resolved_ir(r.clone())) {
+            if self.syms.is_always_null(ir) {
                 return None;
             }
             self.syms.object(at)?.fields.iter().find_map(|(key, node)| {
                 let (name, held) = (tree::child(at, key), node_type(&self.syms, node));
-                let written = || writes.iter().any(|(p, _)| binding::at_or_under(p.name(), &name));
+                let written = || writes.iter().any(|(p, _)| tree::at_or_under(p.name(), &name));
                 let outside = tree::is_internal(key) || self.syms.is_local(&name);
                 (held != DataType::Variant && !self.is_untyped(&name, &held) && !outside && !written())
                     .then_some((name, held))
@@ -2207,54 +2174,24 @@ impl Compiler<'_> {
         }
     }
 
-    /// `r` as an `Ir`: the value itself, or a read of the slot it is in.
-    fn resolved_ir(&self, r: Resolved) -> Ir {
-        match r {
-            Resolved::Slot(s) => field_ir(s, Span::default(), &self.syms),
-            Resolved::Ir(ir) => ir,
-        }
-    }
-
-    /// What `target = value` writes, each place with its value, resolved against the names as they stand. Nothing is
-    /// bound yet.
-    fn resolve_writes(
-        &mut self,
-        target: &str,
-        value: &Expr,
-        here: Here,
-    ) -> Result<Vec<(Place, Resolved)>, CompileError> {
-        let id = here.id;
-        let writes = match binding::writes(target, value, &mut self.syms, &mut self.res) {
-            Ok(writes) => writes,
-            Err(message) => {
-                return fail(Some(id), message);
+    /// The value `target = value` writes, resolved against the names as they stand.
+    fn value_of(&mut self, target: &str, value: &Expr, id: FunctionId) -> Result<Ir, CompileError> {
+        match &value.kind {
+            ExprKind::Object(entries) if target == tree::ROOT => {
+                resolve_object(entries, true, value.span, &mut self.syms, &mut self.res).map_err(|e| e.of(id))
             }
-        };
-        let mut resolved: Vec<(Place, Resolved)> = Vec::with_capacity(writes.len());
-        for (place, source) in &writes {
-            let r = self.resolve_source(source, id)?;
-            // The author does not name a key that a spread value may have, so one that nothing reads is no mistake to warn
-            // of: only a value the author wrote is an instruction that writes a field.
-            let r = match source.is_merged() {
-                true => self.staged(place, r, here),
-                false => r,
-            };
-            resolved.push((place.clone(), r));
+            _ => self.expr_ast(value, id),
         }
-        Ok(resolved)
     }
 
     /// Notes the names `value` lists where `name`, which it is written to, is a `ColumnList`, and refuses any value but a
     /// list written out in the code.
-    fn note_listed_columns(&mut self, name: &str, value: &Resolved, id: FunctionId) -> Result<(), CompileError> {
+    fn note_listed_columns(&mut self, name: &str, value: &Ir, id: FunctionId) -> Result<(), CompileError> {
         let Some(list) = ColumnList::ALL.into_iter().find(|list| list.field() == name) else {
             return Ok(());
         };
         let texts = DataType::Array(Box::new(DataType::Str));
-        let mut kind = match value {
-            Resolved::Ir(ir) if ir.ty.unify(&texts) == Some(texts) => Some(&ir.kind),
-            _ => None,
-        };
+        let mut kind = (value.ty.unify(&texts) == Some(texts)).then_some(&value.kind);
         // A declaration converts its value to the type it names.
         while let Some(IrKind::Coerce { value, .. }) = kind {
             kind = Some(&value.kind);
@@ -2285,18 +2222,15 @@ impl Compiler<'_> {
 
     /// Notes `value` as a column's description where `name`, the field written, is in `__destination.columnDescriptions`,
     /// and refuses any value but text written out in the code.
-    fn note_column_description(&mut self, name: &str, value: &Resolved, id: FunctionId) -> Result<(), CompileError> {
+    fn note_column_description(&mut self, name: &str, value: &Ir, id: FunctionId) -> Result<(), CompileError> {
         if !name.starts_with(COLUMN_DESCRIPTIONS) {
             return Ok(());
         }
-        match value {
-            Resolved::Ir(ir) if matches!(ir.kind, IrKind::Literal(Value::Null)) => {
+        match &value.kind {
+            IrKind::Literal(Value::Null) => {
                 self.column_descriptions.remove(name);
             }
-            Resolved::Ir(Ir {
-                kind: IrKind::Literal(Value::Str(text)),
-                ..
-            }) if name != COLUMN_DESCRIPTIONS => {
+            IrKind::Literal(Value::Str(text)) if name != COLUMN_DESCRIPTIONS => {
                 self.column_descriptions.insert(name.to_string(), (id, text.clone()));
             }
             _ => {
@@ -2311,58 +2245,36 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// The value `source` gives a place: a copy is the slot it copies, and anything else is what `resolve::source_ir`
-    /// computes.
-    fn resolve_source(&mut self, source: &Source, id: FunctionId) -> Result<Resolved, CompileError> {
-        Ok(match source {
-            Source::Slot(s) | Source::Unclaimed(s) => Resolved::Slot(*s),
-            _ => {
-                let ir = source_ir(source, &mut self.syms, &mut self.res);
-                Resolved::Ir(flatten(ir.map_err(|e| e.of(id))?))
-            }
-        })
-    }
-
-    /// The type of `r`.
-    fn resolved_ty(&self, r: &Resolved) -> DataType {
-        match r {
-            Resolved::Slot(s) => self.syms.type_of(*s).clone(),
-            Resolved::Ir(ir) => ir.ty.clone(),
-        }
-    }
-
     /// Puts `writes` at `target` in place of everything that was at or under it.
     fn bind_writes(
         &mut self,
         target: &str,
-        writes: Vec<(Place, Resolved)>,
+        mut writes: Vec<(Place, Ir)>,
         declares: bool,
         here: Here,
     ) -> Result<(), CompileError> {
-        let Here { id, .. } = here;
-        let mut writes = self.split_objects(writes, here);
         for (place, value) in &writes {
             // A merge writes each field it leaves alone with the slot that field already has, so there is nothing of the
             // author's to check.
-            if matches!(value, Resolved::Slot(slot) if self.syms.slot_of(place) == Some(*slot)) {
+            if matches!(value.kind, IrKind::Field(slot) if self.syms.slot_of(place) == Some(slot)) {
                 continue;
             }
-            self.note_listed_columns(place.name(), value, id)?;
-            self.note_column_description(place.name(), value, id)?;
+            self.note_listed_columns(place.name(), value, here.id)?;
+            self.note_column_description(place.name(), value, here.id)?;
             self.name_parsed(place, value);
         }
         if self.tries > 0 {
             writes = (writes.into_iter())
-                .map(|(place, r)| {
-                    let r = self.staged(&place, r, here);
-                    (place, r)
+                .map(|(place, ir)| {
+                    let name = place.name().to_string();
+                    (place, self.once(ir, Some(name), here))
                 })
                 .collect();
         }
         if declares {
             self.syms.unbind(target);
         } else if let Some(e) = self.syms.write_refused(target) {
-            return fail(Some(id), e.message);
+            return fail(Some(here.id), e.message);
         }
         self.open_path(target, Refusal::Raised, here);
         for place in self.places_at(target) {
@@ -2370,26 +2282,17 @@ impl Compiler<'_> {
                 continue;
             }
             // An object with nothing written in it goes whole, so it hides no key of its name in what is written.
-            let kept = |at: &str| {
-                writes
-                    .iter()
-                    .any(|(written, _)| binding::at_or_under(written.name(), at))
-            };
+            let kept = |at: &str| writes.iter().any(|(written, _)| tree::at_or_under(written.name(), at));
             let mut objects = tree::ancestors(place.name()).chain([place.name()]);
-            match objects.find(|at| binding::at_or_under(at, target) && !kept(at)) {
+            match objects.find(|at| tree::at_or_under(at, target) && !kept(at)) {
                 Some(gone) => {
                     self.syms.unbind(gone);
                 }
                 None => self.syms.unbind_place(&place),
             }
         }
-        let empty = writes.is_empty();
-        for (place, r) in writes {
-            self.bind_resolved(&place, r, here)?;
-        }
-        // `{}` is an open object with nothing in it.
-        if empty && self.syms.node(target).is_none() {
-            self.open_new(target, id);
+        for (place, ir) in writes {
+            self.bind_resolved(&place, ir, here)?;
         }
         self.note_written(target, here)
     }
@@ -2412,75 +2315,37 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Splits every object in `writes` into its leaves and unclaimed fields, because a slot never has an object. A
-    /// value is computed once, however many pieces it has.
-    fn split_objects(&mut self, writes: Vec<(Place, Resolved)>, here: Here) -> Vec<(Place, Resolved)> {
-        let mut out = Vec::with_capacity(writes.len());
-        for (place, r) in writes {
-            let ty = self.resolved_ty(&r);
-            let (Place::Leaf(name), DataType::Struct(..)) = (&place, &ty) else {
-                out.push((place, r));
-                continue;
-            };
-            let pieces = match r {
-                // An object built of its pieces binds each piece where it goes: a piece that reads a slot shares that
-                // slot, as a copy does, and no row builds the whole object.
-                Resolved::Ir(ir) if matches!(ir.kind, IrKind::Object { .. }) => {
-                    let mut laid = Vec::new();
-                    laid_pieces(name, ir, &mut laid);
-                    let laid = (laid.into_iter())
-                        .map(|(place, ir)| match ir.kind {
-                            IrKind::Field(s) => (place, Resolved::Slot(s)),
-                            _ => (place, Resolved::Ir(ir)),
-                        })
-                        .collect();
-                    out.extend(self.split_objects(laid, here));
-                    continue;
-                }
-                Resolved::Slot(s) => split_struct(name, &Ir::new(ty, Span::default(), IrKind::Field(s))),
-                Resolved::Ir(ir) if matches!(ir.kind, IrKind::Field(_)) => split_struct(name, &ir),
-                Resolved::Ir(ir) => {
-                    // The pieces the value itself makes: what it is built from says whether it carries unclaimed
-                    // fields.
-                    let shape: HashSet<Place> = split_struct(name, &ir).into_iter().map(|(p, _)| p).collect();
-                    let slot = self.syms.alloc(name.clone(), ty, Origin::Temp);
-                    split_struct(name, &self.computed(ir, slot, here))
-                        .into_iter()
-                        .filter(|(p, _)| shape.contains(p))
-                        .collect()
-                }
-            };
-            out.extend(pieces.into_iter().map(|(p, ir)| (p, Resolved::Ir(ir))));
-        }
-        out
-    }
-
     /// Gives each slot of a parse that `value` reads the name `place`, so that an exception the parse raises there
     /// cites the author's name.
-    fn name_parsed(&mut self, place: &Place, value: &Resolved) {
+    fn name_parsed(&mut self, place: &Place, value: &Ir) {
         let origins = &mut self.syms.origins;
         let mut name = |s: SlotId| {
             if is_parsed(&origins[s].name) {
                 origins[s].name = place.to_string();
             }
         };
-        match value {
-            Resolved::Slot(s) => name(*s),
-            Resolved::Ir(ir) => walk_slots(ir, &mut name),
-        }
+        walk_slots(value, &mut name);
     }
 
-    /// Computes `r`, the value for `place`, into a slot before anything is written. Inside a `try`, a row whose value
-    /// fails then leaves before the write.
-    fn staged(&mut self, place: &Place, r: Resolved, here: Here) -> Resolved {
-        match r {
-            Resolved::Ir(ir) if !matches!(ir.kind, IrKind::Field(_) | IrKind::Literal(_)) => {
-                let slot = self.syms.alloc(place.name().to_string(), ir.ty.clone(), Origin::Temp);
-                self.computed(ir, slot, here);
-                Resolved::Slot(slot)
-            }
-            r => r,
+    /// Splits `ir`, the value for `name`, into its leaves and unclaimed fields, each with its place, because a slot
+    /// never has an object. A value is computed once, however many pieces it has, and a piece that is a slot already
+    /// stays that slot.
+    fn split(&mut self, name: &str, ir: Ir, here: Here) -> Vec<(Place, Ir)> {
+        if !matches!(ir.ty, DataType::Struct(..)) {
+            return vec![(Place::Leaf(name.to_string()), ir)];
         }
+        let ir = match matches!(ir.kind, IrKind::Object { .. }) || reads_slot(&ir) {
+            true => ir,
+            false => self.once(ir, Some(name.to_string()), here),
+        };
+        let span = ir.span;
+        let (fields, unclaimed) = object_parts(ir);
+        let mut out: Vec<(Place, Ir)> = (fields.into_iter())
+            .flat_map(|(key, field)| self.split(&tree::child(name, &key), field, here))
+            .collect();
+        let unclaimed = unclaimed.unwrap_or_else(|| null_ir(DataType::Variant, span));
+        out.push((Place::Unclaimed(name.to_string()), unclaimed));
+        out
     }
 
     /// The places at or under `name` that are bound.
@@ -2493,22 +2358,22 @@ impl Compiler<'_> {
     }
 
     /// Binds `place` to `r` on the rows that `here`'s guard selects. The other rows keep the value they have.
-    fn bind_resolved(&mut self, place: &Place, r: Resolved, here: Here) -> Result<(), CompileError> {
+    fn bind_resolved(&mut self, place: &Place, ir: Ir, here: Here) -> Result<(), CompileError> {
         let Here { guard, id } = here;
         let held = self.syms.slot_of(place);
         let shares = |s: SlotId| !self.in_loop() && !self.syms.free.contains(&s);
-        let ir = match r {
+        match ir.kind {
             // A spread lays a name's own value back: nothing to write.
-            Resolved::Slot(s) if held == Some(s) => return Ok(()),
-            Resolved::Slot(s) if shares(s) => {
+            IrKind::Field(s) if held == Some(s) => return Ok(()),
+            IrKind::Field(s) if shares(s) => {
                 self.syms.put_place(place, s);
                 let made = self.syms.origins.len();
                 self.syms.aliases.push((s, place.to_string(), made, id));
                 return Ok(());
             }
-            r => self.resolved_ir(r),
-        };
-        let null = self.is_null_ir(&ir);
+            _ => {}
+        }
+        let null = self.syms.is_always_null(&ir);
         // The version this write replaces, whose value every row the block does not run on keeps.
         let version = matches!(place, Place::Leaf(_)).then(|| self.version(place).0);
         let before = version.and_then(|version| match version.kind {
@@ -2541,15 +2406,6 @@ impl Compiler<'_> {
         }
         self.emit(Op::Eval { ir }, out, ty, id);
         Ok(())
-    }
-
-    /// Whether `ir` is null on every row: the literal, or a copy of a slot that is.
-    fn is_null_ir(&self, ir: &Ir) -> bool {
-        match ir.kind {
-            IrKind::Literal(Value::Null) => true,
-            IrKind::Field(s) => self.syms.is_null(s),
-            _ => false,
-        }
     }
 
     /// Emits the parse that `call` describes, reading text from `in_slot`, and writes the object it gives to `local`.
@@ -2657,11 +2513,11 @@ impl Compiler<'_> {
             .collect();
         // The object the parse gives, whole: a write under the guard, as any is. A closed object has no unclaimed
         // fields: the parse dropped each key it had there.
-        let writes: Vec<(Place, Resolved)> = (declared_objects.iter().zip(&objects))
+        let writes: Vec<(Place, Ir)> = (declared_objects.iter().zip(&objects))
             .filter(|((_, closed), _)| !closed)
             .map(|((name, _), o)| (Place::Unclaimed(tree::join(local, name)), o.out))
             .chain((leaves.iter().zip(&fields)).map(|(d, f)| (Place::Leaf(tree::join(local, &d.name)), f.slot)))
-            .map(|(place, slot)| (place, Resolved::Slot(slot)))
+            .map(|(place, slot)| (place, field_ir(slot, Span::default(), &self.syms)))
             .collect();
         let out = self.syms.temp(DataType::Bool, Origin::Temp);
         self.emit(
@@ -3255,7 +3111,10 @@ impl Compiler<'_> {
             })
             .collect();
         let writes = (spec.outputs.iter().zip(&outputs))
-            .map(|(o, out)| (Place::Leaf(tree::join(local, &o.field)), Resolved::Slot(out.slot)))
+            .map(|(o, out)| {
+                let ir = field_ir(out.slot, Span::default(), &self.syms);
+                (Place::Leaf(tree::join(local, &o.field)), ir)
+            })
             .collect();
         let marker = self.syms.temp(DataType::Bool, Origin::Temp);
         self.emit(
@@ -3350,7 +3209,8 @@ impl Compiler<'_> {
         {
             self.syms.unbind(head);
         }
-        let write = vec![(Place::Leaf(field.to_string()), Resolved::Slot(out_slot))];
+        let element = field_ir(out_slot, Span::default(), &self.syms);
+        let write = self.split(field, element, Here { guard: None, ..here });
         self.bind_writes(field, write, false, Here { guard: None, ..here })
     }
 
@@ -3590,7 +3450,18 @@ impl Compiler<'_> {
             .syms
             .alloc(var.to_string(), element_ty.clone(), Origin::Function(id));
         let mut leaves = Vec::new();
-        bind_element(&mut self.syms, var, element_slot, &Origin::Function(id), &mut leaves);
+        let element = field_ir(element_slot, Span::default(), &self.syms);
+        for (place, ir) in self.split(var, element, here) {
+            if let IrKind::Field(slot) = ir.kind {
+                self.syms.put_place(&place, slot);
+                continue;
+            }
+            let slot = self.syms.bind_place(&place, ir.ty.clone(), Origin::Function(id));
+            if self.syms.is_always_null(&ir) {
+                self.syms.note_null(slot);
+            }
+            leaves.push((slot, ir));
+        }
 
         // A fold cannot stop part-way, which an exception inside a `try` must. It keeps its accumulator's type,
         // and does not note what it writes, which a destination's field needs.
@@ -3876,7 +3747,7 @@ impl Compiler<'_> {
                 let held = start.slot(&place).filter(|s| {
                     *c.syms.type_of(*s) == ty
                         && c.syms.free.contains(s) == free
-                        && (!c.syms.is_null(*s) || c.is_null_ir(&now))
+                        && (!c.syms.is_null(*s) || c.syms.is_always_null(&now))
                 });
                 let Some(held) = held else {
                     c.late.push((place, ty, free));
