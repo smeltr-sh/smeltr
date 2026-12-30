@@ -2701,10 +2701,7 @@ fn a_keyed_write_refuses_a_row_whose_field_the_value_does_not_fit() {
         r#"{"pairs": [{"key": "z", "value": ""}], "m": {"z": true}}"#,
         r#"{"pairs": [{"key": "y", "value": ""}], "m": {"z": true}}"#,
     ];
-    assert_eq!(
-        cols(&run(&plan, &docs), &["m"]),
-        rows![[null], [{"z": true, "y": 5}]]
-    );
+    assert_eq!(cols(&run(&plan, &docs), &["m"]), rows![[null], [{"z": true, "y": 5}]]);
     let errors = run_scoped_on(&plan, &docs, None);
     let refused: Vec<(u32, String)> = errors
         .entries()
