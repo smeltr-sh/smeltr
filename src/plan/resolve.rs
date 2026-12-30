@@ -810,8 +810,7 @@ fn resolve_call(
         }
         return Err(CompileError::new(None, format!("`{method}` is not a function")));
     };
-    // `x[i]` and `at(x, i)` are the same call, so they are the same resolution: a struct field by literal key and an
-    // element of an array of objects are typed from the key, which no table row can express.
+    // `x[i]` and `at(x, i)` are the same read. It may read a key of an object, whose type no table row can express.
     if func == StdFunc::At && arg_exprs.len() == 2 {
         let access = index_of(arg_exprs[0].clone(), arg_exprs[1].clone(), span);
         return resolve(&access, syms, res);
@@ -1768,9 +1767,7 @@ fn resolve_element_access(
         DataType::Null => Err(CompileError::new(None, "cannot index null")),
         // `x["trim"]` on a scalar is a method call that forgot its parentheses, not an index; it belongs in the hint
         // below, so only a non-string key reaches `at` here.
-        DataType::Array(_) | DataType::Str | DataType::Bytes
-            if !matches!(&index.kind, ExprKind::Literal(Value::Str(_))) =>
-        {
+        DataType::Array(_) | DataType::Str if !matches!(&index.kind, ExprKind::Literal(Value::Str(_))) => {
             let index_ir = resolve(index, syms, res)?;
             refuse_variant(&index_ir, index, syms)?;
             let index_ir = match &index_ir.ty {
@@ -1783,24 +1780,17 @@ fn resolve_element_access(
                 }
             };
             let args = vec![Arg::Ty(base_ty.clone()), Arg::Ty(index_ir.ty.clone())];
-            // `at`'s `Array` parameter is an array of scalars, so a declared array of objects has no row and keeps its
-            // own element read. `expr::eval::array_index` answers the same way `at` does, negative index included.
-            match StdFunc::At.result_type(&args) {
-                Some(result_ty) => Ok(Ir::new(
-                    result_ty,
-                    span,
-                    IrKind::Call {
-                        func: StdFunc::At,
-                        args: vec![base_ir, index_ir],
-                    },
-                )),
-                None => {
-                    let DataType::Array(elem_ty) = base_ty else {
-                        return Err(CompileError::new(None, "cannot index this value".to_string()));
-                    };
-                    Ok(read_at(*elem_ty, base_ir, index_ir, span))
-                }
-            }
+            let element = StdFunc::At
+                .result_type(&args)
+                .expect("`at` takes text or an array, and an i64");
+            Ok(Ir::new(
+                element,
+                span,
+                IrKind::Call {
+                    func: StdFunc::At,
+                    args: vec![base_ir, index_ir],
+                },
+            ))
         }
         // A key is one key, whether the pipeline or the row knows it.
         DataType::Struct(..) => match &index.kind {

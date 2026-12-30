@@ -429,16 +429,6 @@ fn eval_object_op(op: ObjectOp, args: &[Ir], ty: &DataType, batch: &Batch, ctx: 
 /// `base[index]`, dispatched on `base`'s `Ir` type. `ty` is the result type, used only for the empty fallback.
 fn eval_index(base: &Ir, index: &Ir, ty: &DataType, batch: &Batch, ctx: &mut Ctx, rows: usize) -> Column {
     match &base.ty {
-        DataType::Array(elem_ty) => {
-            let b = eval_val(base, batch, ctx);
-            let idx = eval_val(index, batch, ctx);
-            let start = ctx.errors.len();
-            let out = array_index(b.as_col(), idx.as_col(), elem_ty, rows, ctx);
-            name_reads(ctx, start, "", &[base, index], &[b.as_col(), idx.as_col()]);
-            b.release(ctx);
-            idx.release(ctx);
-            out
-        }
         // A struct's field by name.
         DataType::Struct(..) => {
             let IrKind::Literal(Value::Str(key)) = &index.kind else {
@@ -486,38 +476,6 @@ fn eval_index(base: &Ir, index: &Ir, ty: &DataType, batch: &Batch, ctx: &mut Ctx
         }
         other => unreachable!("cannot index {other:?} (plan::resolve::resolve_element_access)"),
     }
-}
-
-/// `base[idx]` for an `Array(T)` whose `T` is not a scalar `at` has a row for -- a declared array of objects.
-/// Everything else `[...]` lowers to `at` (`plan::resolve::resolve_element_access`), so this path exists only for that
-/// receiver and must agree with it: null propagates, a negative index counts from the end, and out of range is null.
-fn array_index(base: &Column, idx: &Column, elem_ty: &DataType, rows: usize, ctx: &mut Ctx) -> Column {
-    let Ok(list) = base.list() else {
-        return Column::empty(elem_ty.clone(), rows);
-    };
-    let Ok(idx) = idx.i64() else {
-        return Column::empty(elem_ty.clone(), rows);
-    };
-    let targets: Vec<Option<usize>> = (0..rows)
-        .map(|r| {
-            if !list.validity.is_valid(r) || !idx.validity.is_valid(r) {
-                return None;
-            }
-            let len = (list.offsets[r + 1] - list.offsets[r]) as usize;
-            crate::ops::helpers::position(idx.values[r], len).map(|i| list.offsets[r] as usize + i)
-        })
-        .collect();
-    crate::ops::arrayops::raise_outside(
-        ctx,
-        list.validity,
-        |r| idx.validity.is_valid(r),
-        |r| targets[r].is_none(),
-        rows,
-    );
-    let child = list.child;
-    build_from_pieces(ctx, elem_ty, rows, rows, &|r, out: &mut Vec<Piece<'_>>| {
-        out.push(targets[r].map_or(Piece::Null(1), |i| Piece::One(child, i)))
-    })
 }
 
 /// `IrKind::Call`. A `Pattern` argument (`match`, `test`, `replace`, regex `split`) is read off the tree (`args[1]` is

@@ -11,7 +11,7 @@
       "result": "str"
     },
     {
-      "params": "(array of scalars, i64)",
+      "params": "(array, i64)",
       "result": "the element type"
     }
   ],

@@ -1174,26 +1174,30 @@ fn an_array_of_structs_is_refused_by_the_array_functions() {
         let err = compile_err(vec![parser(), code(1, &format!("bad = {expr};"))]);
         assert!(err.to_string().contains("array of scalars"), "{expr}: {err:?}");
     }
-    // `at` is the exception: it is what `pairs[0]` is, and an element of a declared array of objects is exactly what
-    // the declaration is for. `plan::resolve::resolve_element_access` types it from the declaration rather than from an
-    // `Array` parameter row.
-    let plan = compile_ok(vec![
-        parser(),
-        code(
-            1,
-            r#"
-            bracket = pairs[0]["k"];
-            call = at(at(pairs, 0), "k");
-            "#,
-        ),
-    ]);
-    drop(plan);
-
-    // `length` reads offsets only, so it still answers.
+    // `length` and `at` compare no element, so they answer for any array.
     let plan = compile_ok(vec![parser(), code(1, "n = length(pairs);")]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &[r#"{"pairs":[{"k":"a"},{"k":"b"}]}"#]);
     assert_eq!(rows[0]["n"], 2);
+}
+
+/// An element of an array of objects, of arrays or of variants is read as an element of any array is: a negative index
+/// counts from the end, and null past either end.
+#[test]
+fn an_element_of_any_array_is_read_the_same_way() {
+    use serde_json::json;
+    let text = "pairs: array<{k: str}>; lists: array<array<i64>>; mixed: array<variant>; i: i64;
+        Object.assign($, json(_raw));
+        a = pairs[i].k; b = at(at(pairs, i), \"k\"); c = lists[i]; d = mixed[i];";
+    let plan = compile_ok(vec![code(0, text)]);
+    let row = |i: i64| format!(r#"{{"pairs":[{{"k":"x"}},{{"k":"y"}}],"lists":[[1],[2,3]],"mixed":[1,"z"],"i":{i}}}"#);
+    let raw: Vec<String> = [0, -1, 2, -3].map(row).to_vec();
+    let rows = Env::new().run_raw(&plan, &raw.iter().map(String::as_str).collect::<Vec<_>>());
+    let read = |row: usize| ["a", "b", "c", "d"].map(|name| rows[row][name].clone());
+    assert_eq!(read(0), [json!("x"), json!("x"), json!([1]), json!(1)]);
+    assert_eq!(read(1), [json!("y"), json!("y"), json!([2, 3]), json!("z")]);
+    assert_eq!(read(2), [json!(null), json!(null), json!(null), json!(null)]);
+    assert_eq!(read(3), read(2));
 }
 
 /// A `null` argument meets `i64` as `i64`, so `min`, `max`, `clamp` and `idiv` over it and integers are `i64`, null on

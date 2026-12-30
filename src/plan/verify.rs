@@ -188,7 +188,6 @@ impl Check<'_> {
             IrKind::SetElement { array, .. } => alike(&[array]),
             IrKind::Index { base, .. } => match &base.ty {
                 DataType::Struct(fields, _) => fields.iter().any(|(_, field)| field == ty),
-                DataType::Array(element) => **element == *ty,
                 DataType::Variant => *ty == DataType::Variant,
                 _ => false,
             },

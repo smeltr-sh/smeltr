@@ -744,17 +744,6 @@ fn array_lit(elem_ty: DataType, items: Vec<Ir>) -> Ir {
     )
 }
 
-fn index_ir(ty: DataType, base: Ir, index: Ir) -> Ir {
-    Ir::new(
-        ty,
-        Span::default(),
-        IrKind::Index {
-            base: Box::new(base),
-            index: Box::new(index),
-        },
-    )
-}
-
 /// Read a List column's flat child buffer as `Option<i64>`, whole-column
 /// (row `r`'s elements are `[r*n, r*n+n)`, per `resolve_array`'s fixed
 /// arity — tests slice into this themselves rather than a per-row helper).
@@ -787,10 +776,9 @@ fn array_literal_with_a_null_element_is_null_at_that_slot_only() {
     b.reclaim(&mut env.pool);
 }
 
-/// This path serves only a declared array of objects now -- everything else `[...]` reaches lowers to `at` -- so what
-/// it must do is answer the way `at` does: count a negative index from the end, and read null past either end.
+/// A negative index counts from the end, and past either end the read is null.
 #[test]
-fn array_index_counts_a_negative_from_the_end_and_is_null_past_either_end() {
+fn at_counts_a_negative_from_the_end_and_is_null_past_either_end() {
     let mut env = Env::new();
     let mut b = Batch::new(&layout(&[DataType::I64, DataType::I64, DataType::I64]), 4, 0);
     put_i64(&mut env, &mut b, A, &[1, 1, 1, 1]);
@@ -801,7 +789,7 @@ fn array_index_counts_a_negative_from_the_end_and_is_null_past_either_end() {
         DataType::I64,
         vec![field(A, DataType::I64), field(B, DataType::I64)], // len 2
     );
-    let ir = index_ir(DataType::I64, arr, field(C, DataType::I64));
+    let ir = call(StdFunc::At, DataType::I64, vec![arr, field(C, DataType::I64)]);
     let out = env.run(&ir, &b);
     let f = out.i64().unwrap();
     assert!(!f.validity.is_valid(0), "index 99 is past the end");
@@ -813,14 +801,14 @@ fn array_index_counts_a_negative_from_the_end_and_is_null_past_either_end() {
 }
 
 #[test]
-fn array_index_propagates_null_from_a_null_index() {
+fn at_propagates_null_from_a_null_index() {
     let mut env = Env::new();
     let mut b = Batch::new(&layout(&[DataType::I64, DataType::I64]), 2, 0);
     put_i64(&mut env, &mut b, A, &[7, 7]);
     put_opt_i64(&mut env, &mut b, B, &[Some(0), None]);
 
     let arr = array_lit(DataType::I64, vec![field(A, DataType::I64)]);
-    let ir = index_ir(DataType::I64, arr, field(B, DataType::I64));
+    let ir = call(StdFunc::At, DataType::I64, vec![arr, field(B, DataType::I64)]);
     let out = env.run(&ir, &b);
     let f = out.i64().unwrap();
     assert_eq!(f.values[0], 7);

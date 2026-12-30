@@ -451,7 +451,7 @@ stdfuncs! {
     PadEnd      "padEnd"      = some(strops::str_pad_end);     [Str, I64] => (Str), [Str, I64, Str] => (Str);
     Repeat      "repeat"      = some(strops::str_repeat);      [Str, I64] => (Str);
     LastIndexOf "lastIndexOf" = some(last_index_of_any);       [Str, Str] => (I64), [Str, Str, I64] => (I64), [Bytes, I64] => (I64), [Bytes, I64, I64] => (I64), [Bytes, Bytes] => (I64), [Bytes, Bytes, I64] => (I64), [Array, Element] => (for_element I64), [Array, Element, I64] => (for_element I64);
-    At          "at"          = some(at_any);                  [Str, I64] => (Str), [Array, I64] => (element 0);
+    At          "at"          = some(at_any);                  [Str, I64] => (Str), [List, I64] => (element 0);
     ParseTime   "parseTime"   = some(|c, i| convert::read_or_refuse(c, i, convert::parse_time));     [Str] => (DateTime), [Str, Str] => (DateTime), [Str, DateTime] => (DateTime), [Str, Str, DateTime] => (DateTime);
     FormatTime  "formatTime"  = some(datetime::format_time);   [DateTime, Str] => (Str);
     ParseDuration "parseDuration" = some(|c, i| convert::coerce(c, i[0], &DataType::Duration, None)); [Str] => (Duration);
@@ -783,7 +783,7 @@ mod typing {
         let nested = arr(arr(DataType::Str));
         let structs = arr(DataType::Struct(vec![("k".to_string(), DataType::Str)], false));
         for bad in [nested, structs, arr(DataType::Variant)] {
-            for func in [StdFunc::At, StdFunc::IndexOf, StdFunc::Includes] {
+            for func in [StdFunc::IndexOf, StdFunc::Includes] {
                 assert_eq!(
                     func.result_type(&[k(bad.clone()), k(DataType::I64)]),
                     None,
@@ -791,8 +791,12 @@ mod typing {
                 );
             }
             assert_eq!(StdFunc::Join.result_type(&[k(bad.clone()), k(DataType::Str)]), None);
-            // `length` reads offsets only, so it still answers for any array.
-            assert_eq!(StdFunc::Length.result_type(&[k(bad)]), known(DataType::I64));
+            // `length` and `at` compare no element, so they answer for any array.
+            assert_eq!(StdFunc::Length.result_type(&[k(bad.clone())]), known(DataType::I64));
+            let DataType::Array(element) = bad.clone() else {
+                unreachable!("each is an array")
+            };
+            assert_eq!(StdFunc::At.result_type(&[k(bad), k(DataType::I64)]), known(*element));
         }
         // The scalar case the rule must not disturb.
         assert_eq!(
