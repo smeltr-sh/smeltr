@@ -34,6 +34,7 @@ use crate::plan::resolve::{
     object_parts, path_under, reads_slot, refuse_variant, resolve, resolve_object, undeclared_use, variant_use,
 };
 use crate::plan::tree::{self, Node, Object, Place};
+use crate::plan::verify::verify;
 
 /// The setting of a step of `kind` that holds the code the author wrote, by its name in the file.
 fn text_field(kind: &FunctionKind) -> Option<&'static str> {
@@ -109,7 +110,7 @@ impl Instr {
 
     /// Every slot this instruction reads from the batch it runs on, its guard included, a slot possibly more than
     /// once. A loop's body runs on the loop's wave, so what it reads counts here, less the slots the loop fills itself.
-    fn reads(&self, f: &mut impl FnMut(SlotId)) {
+    pub(super) fn reads(&self, f: &mut impl FnMut(SlotId)) {
         self.guard.iter().copied().for_each(&mut *f);
         match &self.op {
             Op::Eval { ir } => walk_slots(ir, f),
@@ -140,6 +141,26 @@ impl Instr {
             Op::Try(_) => {}
         }
     }
+
+    /// Every slot this instruction writes in the batch it runs on. What else a loop's body writes stays in the loop.
+    pub(super) fn writes(&self, f: &mut impl FnMut(SlotId)) {
+        let mut others: Vec<SlotId> = Vec::new();
+        match &self.op {
+            Op::Call { outputs, call, .. } => {
+                others.extend(outputs.iter().map(|o| o.slot));
+                if let Call::Parse { objects, .. } = call {
+                    others.extend(objects.iter().map(|o| o.out));
+                }
+            }
+            Op::Loop(l) => others.extend(l.accumulators.iter().map(|(_, after)| after)),
+            Op::ArrayFold(l) => others.extend(l.folds.iter().map(|fold| fold.out)),
+            _ => {}
+        }
+        // A loop's own output is the first of these, where it has any.
+        others.retain(|s| *s != self.out);
+        f(self.out);
+        others.into_iter().for_each(f);
+    }
 }
 
 impl Loop {
@@ -152,15 +173,17 @@ impl Loop {
     }
 }
 
-/// Every slot `instrs` read, once each, less those `own` claims.
+/// Every slot that `instrs`, a loop's body, read from outside it, once each: not the slots they write, nor those `own`
+/// claims.
 fn reads_of(instrs: &[Instr], own: impl Fn(SlotId) -> bool) -> Vec<SlotId> {
-    let mut out = Vec::new();
+    let (mut out, mut made) = (Vec::new(), HashSet::new());
     for instr in instrs {
         instr.reads(&mut |s| {
-            if !own(s) && !out.contains(&s) {
+            if !own(s) && !made.contains(&s) && !out.contains(&s) {
                 out.push(s)
             }
         });
+        instr.writes(&mut |s| _ = made.insert(s));
     }
     out
 }
@@ -390,7 +413,7 @@ pub struct Plan {
     pub(crate) reads_meta: Vec<bool>,
     /// How many slots the runtime fills before the first instruction (`ingest_fields`): the prefix, the record and
     /// the `__source` fields.
-    ingest_slots: usize,
+    pub(super) ingest_slots: usize,
     /// `patterns`, compiled. Indices line up with `patterns`.
     pub(crate) compiled_patterns: ById<PatternId, crate::core::ctx::CompiledPattern>,
 }
@@ -753,6 +776,7 @@ pub(crate) fn compile_steps(p: &PipelineConfig, meta: &SourceMeta, stops_early: 
     // A function's code is compiled at each call, which repeats a warning about it.
     let mut seen = HashSet::new();
     plan.warnings.retain(|w| seen.insert(w.clone()));
+    verify(&plan, "compiling");
     optimize::optimize(&mut plan);
     // Top-level instructions only; a nested loop has no top-level index.
     plan.barriers = (plan.instrs.iter().enumerate())
@@ -760,6 +784,7 @@ pub(crate) fn compile_steps(p: &PipelineConfig, meta: &SourceMeta, stops_early: 
         .map(|(idx, _)| idx)
         .collect();
     liveness(&mut plan);
+    verify(&plan, "liveness");
     Ok(plan)
 }
 
@@ -1942,7 +1967,7 @@ impl Compiler<'_> {
                 IrKind::Ternary {
                     cond: Box::new(named.clone()),
                     then: Box::new(coerced),
-                    else_: Box::new(Ir::new(DataType::Null, span, IrKind::Literal(Value::Null))),
+                    else_: Box::new(null_ir(ty.clone(), span)),
                 },
             );
             let slot = self.syms.alloc(tree::join(name, path), ty.clone(), Origin::Temp);
@@ -3200,14 +3225,16 @@ impl Compiler<'_> {
             element_ty,
             id,
         );
-        // Every other field leaves the record, the object over `field` too, and `field` is bound afresh. The record's
-        // own unclaimed fields, at `""`, stay open, emptied: a key a row does not hold reads null.
+        // Every other field leaves the record, the object over `field` too, and `field` is bound afresh.
         for head in leaving
             .iter()
             .map(|(p, _)| tree::head(p.name()))
             .filter(|h| !h.is_empty())
         {
             self.syms.unbind(head);
+        }
+        if !keep_parent_fields {
+            self.open_new("", id);
         }
         let element = field_ir(out_slot, Span::default(), &self.syms);
         let write = self.split(field, element, Here { guard: None, ..here });
@@ -4136,38 +4163,47 @@ fn any_instr_reads(instrs: &[Instr], slot: SlotId) -> bool {
 
 /// Calls `f` with each slot that `ir` reads, once for each read.
 pub(crate) fn walk_slots(ir: &Ir, f: &mut impl FnMut(SlotId)) {
+    walk(ir, &mut |ir| {
+        if let IrKind::Field(slot) = ir.kind {
+            f(slot);
+        }
+    });
+}
+
+/// Calls `f` with `ir` and with every expression in it.
+pub(crate) fn walk(ir: &Ir, f: &mut impl FnMut(&Ir)) {
+    f(ir);
     match &ir.kind {
-        IrKind::Field(s) => f(*s),
-        IrKind::Literal(_) | IrKind::Regex(_) => {}
+        IrKind::Field(_) | IrKind::Literal(_) | IrKind::Regex(_) => {}
         IrKind::Binary { lhs, rhs, .. } => {
-            walk_slots(lhs, f);
-            walk_slots(rhs, f);
+            walk(lhs, f);
+            walk(rhs, f);
         }
-        IrKind::Unary { operand, .. } => walk_slots(operand, f),
+        IrKind::Unary { operand, .. } => walk(operand, f),
         IrKind::Ternary { cond, then, else_ } => {
-            walk_slots(cond, f);
-            walk_slots(then, f);
-            walk_slots(else_, f);
+            walk(cond, f);
+            walk(then, f);
+            walk(else_, f);
         }
-        IrKind::Call { args, .. } | IrKind::ObjectOp { args, .. } => args.iter().for_each(|a| walk_slots(a, f)),
+        IrKind::Call { args, .. } | IrKind::ObjectOp { args, .. } => args.iter().for_each(|a| walk(a, f)),
         IrKind::Index { base, index } => {
-            walk_slots(base, f);
-            walk_slots(index, f);
+            walk(base, f);
+            walk(index, f);
         }
-        IrKind::Coerce { value, .. } | IrKind::Unclaimed(value) => walk_slots(value, f),
+        IrKind::Coerce { value, .. } | IrKind::Unclaimed(value) => walk(value, f),
         IrKind::SetElement { array, index, value } => {
-            walk_slots(array, f);
-            walk_slots(index, f);
-            walk_slots(value, f);
+            walk(array, f);
+            walk(index, f);
+            walk(value, f);
         }
         IrKind::Array(v) | IrKind::ConcatN(v) | IrKind::AndN(v) | IrKind::OrN(v) | IrKind::CoalesceN(v) => {
-            v.iter().for_each(|x| walk_slots(x, f))
+            v.iter().for_each(|x| walk(x, f))
         }
         IrKind::Object { fields, unclaimed } => {
-            fields.iter().for_each(|(_, x)| walk_slots(x, f));
-            unclaimed.iter().for_each(|x| walk_slots(x, f));
+            fields.iter().for_each(|(_, x)| walk(x, f));
+            unclaimed.iter().for_each(|x| walk(x, f));
         }
-        IrKind::Merge(layers) => layers.iter().flat_map(Layer::children).for_each(|x| walk_slots(x, f)),
+        IrKind::Merge(layers) => layers.iter().flat_map(Layer::children).for_each(|x| walk(x, f)),
     }
 }
 

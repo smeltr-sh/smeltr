@@ -10,3 +10,4 @@ pub mod output;
 pub mod parse_call;
 pub mod resolve;
 pub(crate) mod tree;
+mod verify;

@@ -493,7 +493,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
                     });
                 }
                 let t = binop_result(*op, &l.ty, &r.ty).map_err(|err| CompileError::new(None, err))?;
-                let (lt, rt) = (operand_type(&l.ty, &r.ty), operand_type(&r.ty, &l.ty));
+                let (lt, rt) = operand_types(&l.ty, &r.ty);
                 let (l, r) = (coerce_ir(l, &lt, None, e.span)?, coerce_ir(r, &rt, None, e.span)?);
                 Ir::new(
                     t,
@@ -1921,14 +1921,17 @@ pub(crate) fn holds_null(t: &DataType) -> bool {
     }
 }
 
-/// The type an operator takes an operand of type `ty` as, beside one of type `other`: the type the two meet at, so an
-/// `i64` beside an `f64` is an `f64` and null takes the other's type. Where they meet at none, an array is taken as an
-/// array of variants and any other value as it is.
-fn operand_type(ty: &DataType, other: &DataType) -> DataType {
-    match ty.unify(other) {
-        Some(met) => met,
-        None if matches!(ty, DataType::Array(_)) => DataType::Array(Box::new(DataType::Variant)),
-        None => ty.clone(),
+/// The types an operator takes its operands as, `a` and `b` their own: the one type they meet at, so an `i64` beside an
+/// `f64` is an `f64` and null takes the other's type. Where they meet at none, an array is taken as an array of variants
+/// and any other value as it is.
+fn operand_types(a: &DataType, b: &DataType) -> (DataType, DataType) {
+    let alone = |ty: &DataType| match ty {
+        DataType::Array(_) => DataType::Array(Box::new(DataType::Variant)),
+        ty => ty.clone(),
+    };
+    match a.unify(b) {
+        Some(met) => (met.clone(), met),
+        None => (alone(a), alone(b)),
     }
 }
 
@@ -1949,7 +1952,7 @@ pub fn binop_result(op: BinOp, a: &DataType, b: &DataType) -> Result<DataType, S
         }
         (DataType::Null, DataType::Null) => Ok(DataType::Null),
         _ => {
-            let (l, r) = (operand_type(a, b), operand_type(b, a));
+            let (l, r) = operand_types(a, b);
             table::result_type(op, &l, &r).ok_or_else(|| {
                 format!(
                     "operator {} is not defined for {} and {}",
@@ -2608,12 +2611,10 @@ mod tests {
     #[test]
     fn the_i64_side_widens_to_f64() {
         use DataType::*;
-        assert_eq!(operand_type(&I64, &F64), F64);
-        assert_eq!(operand_type(&F64, &I64), F64);
-        assert_eq!(
-            operand_type(&Array(Box::new(I64)), &Array(Box::new(F64))),
-            Array(Box::new(F64))
-        );
+        assert_eq!(operand_types(&I64, &F64), (F64, F64));
+        assert_eq!(operand_types(&F64, &I64), (F64, F64));
+        let array = |of| Array(Box::new(of));
+        assert_eq!(operand_types(&array(I64), &array(F64)), (array(F64), array(F64)));
         assert!(binop_result(BinOp::BitAnd, &F64, &I64).is_err());
         assert!(unop_result(UnOp::BitNot, &F64).is_err());
         assert_eq!(unop_result(UnOp::Neg, &I64), Ok(I64));

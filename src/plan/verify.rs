@@ -1,32 +1,47 @@
-//! What must hold of a finished plan, whatever the pipeline: the runtime takes each of these for granted and checks
-//! none. A dev build checks every plan it compiles, so a mistake in the compiler fails there, at the instruction that
-//! has it, rather than as a wrong record.
+//! What must hold of a compiled plan, whatever the pipeline. The runtime takes each rule for granted and checks none, so
+//! a dev build checks every plan after the compiler makes it and after each pass over it. A mistake in the compiler then
+//! fails there, naming the pass and the instruction, rather than as a wrong record.
 
 use std::collections::HashSet;
 
 use crate::core::column::DataType;
 use crate::core::id::SlotId;
 use crate::expr::ir::{Ir, IrKind};
-use crate::plan::compile::{Call, Instr, Op, Plan, walk};
+use crate::ops::BinOp;
+use crate::ops::stdfuncs::Arg;
+use crate::plan::compile::{Instr, Op, Plan, walk};
+use crate::plan::fields::SOURCE_BYTES;
+use crate::plan::resolve::{binop_result, coercible, is_condition, unop_result};
 
-/// The first rule `plan` breaks, `None` for a plan that keeps them all:
+/// Panics in a dev build where `plan` breaks a rule. `pass` names what ran on it last.
 ///
 /// - One instruction at most writes a slot, at the slot's type.
-/// - A slot is written before anything reads it, and every read takes it at its type.
-/// - The record's every slot is written.
-pub(crate) fn broken(plan: &Plan) -> Option<String> {
+/// - A slot is written before anything reads it, and nothing reads it once an instruction reuses or clears it.
+/// - Every expression has the type that its parts make.
+/// - Every region that begins ends, the innermost first.
+/// - Every slot of the record is written.
+pub(crate) fn verify(plan: &Plan, pass: &str) {
+    if cfg!(debug_assertions)
+        && let Err(message) = check(plan)
+    {
+        panic!("the plan of `{}` is broken after {pass}: {message}", plan.name);
+    }
+}
+
+/// The first rule `plan` breaks.
+fn check(plan: &Plan) -> Result<(), String> {
+    let mut written: HashSet<SlotId> = plan.slot_layout.ids().take(plan.ingest_slots).collect();
     let mut check = Check {
         plan,
-        made: (0..plan.ingest_slots).map(SlotId::at).collect(),
+        made: written.clone(),
     };
-    let mut written = check.made.clone();
-    let record = || plan.tree.slots();
-    (check.instrs(&plan.instrs, &mut written))
-        .and_then(|()| match record().into_iter().find(|s| !written.contains(s)) {
-            Some(slot) => Err(format!("the record has {}, which nothing writes", check.slot(slot))),
-            None => Ok(()),
-        })
-        .err()
+    check.instrs(&plan.instrs, &mut written)?;
+    // An unroll clears `__source.bytes` where no step reads it: a destination takes it from the source's record.
+    let payload = plan.tree.leaf(SOURCE_BYTES);
+    match (plan.tree.slots().into_iter()).find(|slot| !written.contains(slot) && Some(*slot) != payload) {
+        Some(slot) => Err(format!("the record has {}, which nothing writes", check.slot(slot))),
+        None => Ok(()),
+    }
 }
 
 struct Check<'p> {
@@ -36,8 +51,10 @@ struct Check<'p> {
 }
 
 impl Check<'_> {
-    /// Checks `instrs` in order. `written` is the slots an instruction here may read, and takes those they write.
+    /// Checks `instrs`, a plan's or a loop's body, in order. `written` is the slots an instruction here may read, and takes
+    /// those they write.
     fn instrs(&mut self, instrs: &[Instr], written: &mut HashSet<SlotId>) -> Result<(), String> {
+        let mut open = Vec::new();
         for instr in instrs {
             let mut early = None;
             instr.reads(&mut |s| {
@@ -46,7 +63,10 @@ impl Check<'_> {
                 }
             });
             if let Some(slot) = early {
-                return Err(format!("{} is read before it is written, in {instr:?}", self.slot(slot)));
+                return Err(format!(
+                    "{} is read where it has no value, in {instr:?}",
+                    self.slot(slot)
+                ));
             }
             match &instr.op {
                 Op::Eval { ir } => {
@@ -56,83 +76,219 @@ impl Check<'_> {
                         return Err(format!("{made} is written to {out}, in {instr:?}"));
                     }
                 }
-                Op::Begin { mask: Some(mask), .. } => self.typed(mask)?,
-                Op::Call { outputs, call, .. } => {
-                    for o in outputs {
-                        self.write(o.slot, None, written)?;
-                    }
-                    if let Call::Parse { objects, .. } = call {
-                        for o in objects {
-                            self.write(o.out, Some(&DataType::Variant), written)?;
-                        }
+                Op::Begin { mask, .. } => {
+                    mask.iter().try_for_each(|mask| self.typed(mask))?;
+                    open.push(instr.out);
+                }
+                Op::End { mask } => {
+                    if open.pop() != Some(*mask) {
+                        return Err(format!("the region of {} is not the innermost", self.slot(*mask)));
                     }
                 }
                 Op::Loop(l) => {
                     let mut trip = written.clone();
-                    if let Some((_, element)) = l.array {
-                        self.write(element, None, &mut trip)?;
-                    }
+                    l.array
+                        .iter()
+                        .try_for_each(|&(_, element)| self.write(element, &mut trip))?;
                     self.instrs(&l.body, &mut trip)?;
                     for &(before, after) in &l.accumulators {
-                        if !trip.contains(&after) {
-                            return Err(format!("no trip writes {}, in {instr:?}", self.slot(after)));
-                        }
                         let layout = &self.plan.slot_layout;
-                        if let Some(before) = before.filter(|b| layout[*b] != layout[after]) {
-                            let (before, after) = (self.slot(before), self.slot(after));
-                            return Err(format!("a trip starts with {before} and ends with {after}"));
+                        if !trip.contains(&after) || before.is_some_and(|before| layout[before] != layout[after]) {
+                            let before = before.map_or("nothing".to_string(), |before| self.slot(before));
+                            return Err(format!(
+                                "a trip starts with {before} and ends with {}",
+                                self.slot(after)
+                            ));
                         }
-                        written.insert(after);
                     }
                 }
                 Op::ArrayFold(l) => {
                     let mut trip = written.clone();
-                    self.write(l.element_slot, None, &mut trip)?;
+                    self.write(l.element_slot, &mut trip)?;
                     self.instrs(&l.body, &mut trip)?;
-                    for fold in &l.folds {
-                        if fold.out != instr.out {
-                            self.write(fold.out, None, written)?;
-                        }
-                    }
                 }
                 Op::Unroll { clear, .. } => clear.iter().for_each(|s| _ = written.remove(s)),
                 _ => {}
             }
-            if !written.contains(&instr.out) || !matches!(instr.op, Op::Loop(_)) {
-                self.write(instr.out, Some(&instr.out_ty), written)?;
+            if instr.out_ty != self.plan.slot_layout[instr.out] {
+                return Err(format!(
+                    "{} is written as {}",
+                    self.slot(instr.out),
+                    instr.out_ty.spell()
+                ));
+            }
+            let mut outs = Vec::new();
+            instr.writes(&mut |slot| outs.push(slot));
+            for slot in outs {
+                // What a loop's last trip wrote to an accumulator is what the loop gives.
+                match instr.op {
+                    Op::Loop(_) if self.made.contains(&slot) => _ = written.insert(slot),
+                    _ => self.write(slot, written)?,
+                }
+            }
+            if let Some(slot) = instr.reuse {
+                written.remove(&slot);
             }
         }
-        Ok(())
+        match open.last() {
+            Some(mask) => Err(format!("the region of {} never ends", self.slot(*mask))),
+            None => Ok(()),
+        }
     }
 
-    /// Takes note that an instruction writes `slot`, at the type `ty` where it says one.
-    fn write(&mut self, slot: SlotId, ty: Option<&DataType>, written: &mut HashSet<SlotId>) -> Result<(), String> {
+    /// Takes note that an instruction writes `slot`.
+    fn write(&mut self, slot: SlotId, written: &mut HashSet<SlotId>) -> Result<(), String> {
         if !self.made.insert(slot) {
             return Err(format!("{} is written twice", self.slot(slot)));
-        }
-        if let Some(ty) = ty.filter(|ty| **ty != self.plan.slot_layout[slot]) {
-            return Err(format!("{} is written as {}", self.slot(slot), ty.spell()));
         }
         written.insert(slot);
         Ok(())
     }
 
-    /// Checks that every read in `ir` takes its slot at the slot's type.
+    /// Checks that each expression in `ir` has the type that its parts make.
     fn typed(&self, ir: &Ir) -> Result<(), String> {
         let mut wrong = None;
         walk(ir, &mut |ir| {
-            if let IrKind::Field(slot) = ir.kind
-                && ir.ty != self.plan.slot_layout[slot]
-            {
-                wrong.get_or_insert_with(|| format!("{} is read as {}", self.slot(slot), ir.ty.spell()));
+            if !self.fits(ir) {
+                wrong.get_or_insert_with(|| format!("{ir:?} is not {}", ir.ty.spell()));
             }
         });
         wrong.map_or(Ok(()), Err)
+    }
+
+    /// Whether `ir` has the type that its parts, taken at their own types, make.
+    fn fits(&self, ir: &Ir) -> bool {
+        let ty = &ir.ty;
+        let alike = |parts: &[&Ir]| parts.iter().all(|part| part.ty == *ty);
+        match &ir.kind {
+            IrKind::Field(slot) => *ty == self.plan.slot_layout[*slot],
+            IrKind::Literal(value) => value.data_type().is_none_or(|of| of == *ty),
+            IrKind::Binary { op, lhs, rhs } => match op {
+                BinOp::Coalesce => alike(&[lhs, rhs]),
+                _ => binop_result(*op, &lhs.ty, &rhs.ty).as_ref() == Ok(ty),
+            },
+            IrKind::Unary { op, operand } => unop_result(*op, &operand.ty).as_ref() == Ok(ty),
+            IrKind::Ternary { cond, then, else_ } => is_condition(&cond.ty) && alike(&[then, else_]),
+            IrKind::ConcatN(parts) | IrKind::CoalesceN(parts) => parts.iter().all(|part| part.ty == *ty),
+            IrKind::AndN(parts) | IrKind::OrN(parts) => {
+                *ty == DataType::Bool && parts.iter().all(|part| is_condition(&part.ty))
+            }
+            IrKind::Array(items) => match ty {
+                DataType::Array(element) => items.iter().all(|item| item.ty == **element),
+                _ => false,
+            },
+            IrKind::Object { fields, unclaimed } => {
+                let DataType::Struct(types, open) = ty else {
+                    return false;
+                };
+                let same = |((key, ir), (name, ty)): (&(String, Ir), &(String, DataType))| key == name && ir.ty == *ty;
+                types.len() == fields.len()
+                    && fields.iter().zip(types).all(same)
+                    && (unclaimed.is_some() || !open)
+                    && unclaimed.iter().all(|u| u.ty == DataType::Variant)
+            }
+            IrKind::Coerce { to, value, .. } => to == ty && coercible(&value.ty, to),
+            IrKind::SetElement { array, .. } => alike(&[array]),
+            IrKind::Index { base, .. } => match &base.ty {
+                DataType::Struct(fields, _) => fields.iter().any(|(_, field)| field == ty),
+                DataType::Array(element) => **element == *ty,
+                DataType::Variant => *ty == DataType::Variant,
+                _ => false,
+            },
+            IrKind::Unclaimed(_) | IrKind::Merge(_) => *ty == DataType::Variant,
+            IrKind::Call { func, args } => {
+                let args: Vec<Arg> = (args.iter())
+                    .map(|arg| match arg.kind {
+                        IrKind::Regex(_) => Arg::Pattern,
+                        _ => Arg::Ty(arg.ty.clone()),
+                    })
+                    .collect();
+                func.result_type(&args).as_ref() == Some(ty)
+            }
+            // Its type comes from the object's keys, which `plan::resolve` alone works out.
+            IrKind::ObjectOp { .. } | IrKind::Regex(_) => true,
+        }
     }
 
     /// `slot` as an error names it.
     fn slot(&self, slot: SlotId) -> String {
         let name = self.plan.provenance.get(slot).map_or("", |o| o.name.as_str());
         format!("slot {slot} (`{name}`, {})", self.plan.slot_layout[slot].spell())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::id::FunctionId;
+    use crate::plan::compile::compile;
+    use crate::plan::config::{FunctionConfig, FunctionKind, PipelineConfig, Step};
+    use crate::plan::fields::SourceMeta;
+
+    /// The plan of a pipeline with one code step, `body`.
+    fn plan(body: &str) -> Plan {
+        let step = FunctionConfig::new(FunctionId::new(0), FunctionKind::Code { body: body.into() });
+        let pipeline = PipelineConfig {
+            id: 0,
+            name: "p".into(),
+            body: vec![Step::Function(step)],
+            step_ids: vec!["code-1".into()].into(),
+            lookup_tables: Default::default(),
+            grok_patterns: Default::default(),
+            produces: Vec::new(),
+        };
+        compile(&pipeline, &SourceMeta::KAFKA).unwrap()
+    }
+
+    /// Each rule catches a plan that breaks it, and takes the plan before it was broken.
+    #[test]
+    fn a_broken_plan_is_caught() {
+        type Break = fn(&mut Plan);
+        let cases: [(&str, Break, &str); 6] = [
+            (
+                "a = 1; b = a + 1;",
+                |p| p.instrs.swap(0, 1),
+                "is read where it has no value",
+            ),
+            (
+                "a = 1; b = 2;",
+                |p| p.instrs[1].out = p.instrs[0].out,
+                "is written twice",
+            ),
+            ("a = 1; b = 2;", |p| _ = p.instrs.pop(), "which nothing writes"),
+            ("a = 1;", |p| p.instrs[0].out_ty = DataType::Str, "is written to"),
+            (
+                "if (length(_raw) > 1) { a = 1; }",
+                |p| p.instrs.retain(|i| !matches!(i.op, Op::End { .. })),
+                "never ends",
+            ),
+            (
+                "a = length(_raw); b = a + 1; c = b + a;",
+                |p| p.instrs[1].reuse = Some(p.instrs[0].out),
+                "is read where it has no value",
+            ),
+        ];
+        for (body, broken, message) in cases {
+            let mut plan = plan(body);
+            assert_eq!(check(&plan), Ok(()), "{body}");
+            broken(&mut plan);
+            let found = check(&plan).expect_err(body);
+            assert!(found.contains(message), "{body}: {found}");
+        }
+    }
+
+    /// An expression whose type is not what its parts make is caught, wherever it is in the instruction.
+    #[test]
+    fn an_expression_of_the_wrong_type_is_caught() {
+        let mut plan = plan("a = length(_raw) > 1 ? 1 : 2;");
+        let Op::Eval { ir } = &mut plan.instrs[0].op else {
+            panic!("{:?}", plan.instrs[0]);
+        };
+        let IrKind::Ternary { then, .. } = &mut ir.kind else {
+            panic!("{ir:?}");
+        };
+        then.ty = DataType::F64;
+        let found = check(&plan).expect_err("a branch of another type");
+        assert!(found.contains("is not"), "{found}");
     }
 }

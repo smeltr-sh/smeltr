@@ -12,10 +12,13 @@ use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, auto_
 use crate::plan::resolve::{Origin, SlotOrigin};
 use crate::plan::tree;
 use crate::plan::tree::at_or_under;
+use crate::plan::verify::verify;
 
 pub(super) fn optimize(plan: &mut Plan) {
     parse_into_columns(plan);
+    verify(plan, "parse_into_columns");
     parse_into_types(plan);
+    verify(plan, "parse_into_types");
 }
 
 /// How many times each slot is read, the record's own reads included.

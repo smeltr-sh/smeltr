@@ -1373,6 +1373,18 @@ fn a_dotted_struct_field_serializes_as_one_key() {
     assert_eq!(row["out"], json!({ deep.clone(): 1 }));
 }
 
+/// An object literal nested past the bound gives its value, bound to a name or not.
+#[test]
+fn an_object_nested_past_the_bound_keeps_its_value() {
+    let deep = (0..70).fold("1".to_string(), |inner, _| format!("{{k: {inner}}}"));
+    let body = format!("a = {deep}; b = [{deep}];");
+    let row = &run(&ok(vec![code(0, &body)]), &[r#"{"n":1}"#])[0];
+    for value in [&row["a"], &row["b"][0]] {
+        let text = value.to_string();
+        assert!(text.contains(":1}") && text.matches('k').count() == 70, "{text}");
+    }
+}
+
 /// A path of more steps than the nesting bound nests to the bound and keeps the rest as one key: a producer-controlled
 /// path cannot recurse the writer off its stack.
 #[test]
