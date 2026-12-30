@@ -29,10 +29,9 @@ use crate::plan::lower;
 use crate::plan::optimize;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
-    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, binop_result, blend, coerce_ir, coercible,
-    describe_expr, field_ir, holds_null, is_builtin, is_condition, lay_key, member_ir, member_without, null_ir,
-    object_key, object_parts, path_under, reads_slot, refuse_variant, resolve, resolve_object, undeclared_use,
-    variant_use, without_key,
+    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, binop_result, blend, coerce_ir, describe_expr,
+    field_ir, holds_null, is_builtin, is_condition, lay_key, member_ir, null_ir, object_key, object_parts, path_under,
+    reads_slot, refuse_variant, resolve, resolve_object, undeclared_use, variant_use, without_key, wrong_type,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 use crate::plan::verify::verify;
@@ -469,15 +468,6 @@ impl Plan {
     pub(crate) fn tag_slot(&self) -> SlotId {
         self.slot_layout.next_id()
     }
-}
-
-/// What becomes of the exception a write under a name raises, where the name's value cannot be an object.
-#[derive(Clone, Copy, PartialEq)]
-enum Refusal {
-    /// The record carries it.
-    Raised,
-    /// It is thrown away: `:=` and a declaration ask for the new type whatever the value was.
-    Dropped,
 }
 
 /// Where the compiler is emitting: the rows what it emits runs on, as `Instr::guard`, and the function it belongs to,
@@ -1323,24 +1313,13 @@ fn type_under<'t>(ty: &'t DataType, path: &str) -> Option<&'t DataType> {
     })
 }
 
-/// The compile error for `target = value` where `value`, of type `from`, does not fit `to`, the type `target` keeps. It
-/// says how to convert the value and how to change the type.
-fn type_kept(target: &str, value: &Expr, from: &DataType, to: &DataType) -> String {
-    // `c[i] = e` names the element, not the array it rebuilds.
-    if let (ExprKind::SetElement { index, value, .. }, DataType::Array(f), DataType::Array(t)) = (&value.kind, from, to)
-    {
-        let (shown, index) = (describe_expr(value), describe_expr(index));
-        let (f, t) = (f.spell(), t.spell());
-        return format!("`{shown}` is {f}, not {t}; to convert the value, write `{target}[{index}] = {shown} as {t}`");
+/// The site where `target = value` writes `name`.
+fn assignment(name: &str, target: &str) -> Site {
+    let target = if target.is_empty() { tree::ROOT } else { target };
+    Site::Assignment {
+        name: name.to_string(),
+        target: target.to_string(),
     }
-    let shown = describe_expr(value);
-    let converts = match &value.kind {
-        ExprKind::Object(_) | ExprKind::Coerce { .. } => String::new(),
-        _ if coercible(from, to) => format!("to convert the value, write `{shown} as {}`; ", to.spell()),
-        _ => String::new(),
-    };
-    let (from, to) = (from.spell(), to.spell());
-    format!("`{shown}` is {from}, not {to}; {converts}to change the type of `{target}`, write `{target} := {shown}`")
 }
 
 /// The type a read of `node` has: a leaf's own, or an object of its fields' types, open where its unclaimed fields may
@@ -1432,7 +1411,7 @@ impl Compiler<'_> {
 
     /// Bind the leaf `name` to a fresh slot, as `SymbolTable::bind_place` does, making each object on the way to it.
     fn bind(&mut self, name: &str, ty: DataType, origin: Origin, here: Here) -> SlotId {
-        self.open_path(name, Refusal::Raised, here);
+        self.open_path(name, here);
         self.syms.bind_place(&Place::Leaf(name.to_string()), ty, origin)
     }
 
@@ -1442,8 +1421,8 @@ impl Compiler<'_> {
     }
 
     /// Makes each name above `name` an object, so that `name` can be written. What a name has already is kept, as the
-    /// object's keys. A name whose value is no object raises an exception, unless `refusal` drops it.
-    fn open_path(&mut self, name: &str, refusal: Refusal, here: Here) {
+    /// object's keys. A name whose value is no object raises an exception.
+    fn open_path(&mut self, name: &str, here: Here) {
         for at in tree::ancestors(name) {
             if self.syms.object(at).is_some() || self.syms.is_local_itself(at) && self.syms.node(at).is_none() {
                 continue;
@@ -1453,19 +1432,11 @@ impl Compiler<'_> {
                 self.open_new(at, here.id);
                 continue;
             }
-            let object = match refusal {
-                Refusal::Raised => {
-                    let open = DataType::Struct(Vec::new(), true);
-                    let object =
-                        coerce_ir(value, &open, None, Span::default()).expect("a variant converts to an object");
-                    // The exception names what is converted.
-                    let slot = self.syms.alloc(Place::Leaf(at.to_string()), open, Origin::Temp);
-                    self.computed(object, slot, here)
-                }
-                Refusal::Dropped => {
-                    coerce_ir(value, &DataType::Variant, None, Span::default()).expect("any type converts to a variant")
-                }
-            };
+            let open = DataType::Struct(Vec::new(), true);
+            let object = coerce_ir(value, &open, None, Span::default()).expect("a variant converts to an object");
+            // The exception names what is converted.
+            let slot = self.syms.alloc(Place::Leaf(at.to_string()), open, Origin::Temp);
+            let object = self.computed(object, slot, here);
             let ir = Ir::new(DataType::Variant, Span::default(), IrKind::Unclaimed(Box::new(object)));
             let slot = (self.syms).bind_place(
                 &Place::Unclaimed(at.to_string()),
@@ -1929,7 +1900,7 @@ impl Compiler<'_> {
             );
             return fail(Some(id), message);
         }
-        self.open_path(&Place::Unclaimed(name.to_string()).to_string(), Refusal::Raised, here);
+        self.open_path(&Place::Unclaimed(name.to_string()).to_string(), here);
         // A key only the row knows opens a closed object.
         if self.syms.object(name).is_none_or(|o| o.unclaimed.is_none()) {
             self.open_new(name, id);
@@ -2070,44 +2041,27 @@ impl Compiler<'_> {
         }
         if declares || retypes {
             // The name has no type to keep.
-            self.open_path(target, Refusal::Dropped, here);
             self.syms.unbind(target);
         }
         let writes = self.typed_writes(target, ir, value, here)?;
         self.bind_writes(target, writes, here)
     }
 
-    /// Deletes `name`, which has no type and no value from here on, and takes its key out of the unclaimed fields it may
-    /// be in.
+    /// Deletes `name`, which has no type and no value from here on, and takes its key out of the unclaimed fields it may be
+    /// in. What is above `name` becomes an object, as for any write.
     fn delete(&mut self, name: &str, here: Here) -> Result<(), CompileError> {
         if let Some(e) = self.syms.write_refused(name) {
             return fail(Some(here.id), e.message);
         }
+        self.open_path(name, here);
         self.syms.unbind(name);
-        let rest = |above| {
-            tree::object_keys(tree::key_under(above, name))
-                .map(std::borrow::Cow::into_owned)
-                .collect::<Vec<_>>()
-        };
-        let (place, ir) = match self.syms.leaf_above(name) {
-            Some((above, slot)) => {
-                let value = field_ir(slot, Span::default(), &self.syms);
-                (Place::Leaf(above.to_string()), member_without(value, &rest(above)))
-            }
-            None => {
-                let Some((slot, _)) = self.record_key(name, Span::default()) else {
-                    return self.note_written(name, here);
-                };
-                let (_, above, _) = self.syms.deepest(name);
-                let unclaimed = field_ir(slot, Span::default(), &self.syms);
-                (
-                    Place::Unclaimed(above.to_string()),
-                    without_key(unclaimed, &rest(above)),
-                )
-            }
-        };
-        self.bind_resolved(&place, flatten(ir), here)?;
-        self.note_written(place.name(), here)
+        let (above, key) = tree::parent(name);
+        if self.record_key(name, Span::default()).is_some() {
+            let place = Place::Unclaimed(above.to_string());
+            let held = self.version(&place).0;
+            self.bind_resolved(&place, flatten(without_key(held, &key)), here)?;
+        }
+        self.note_written(above, here)
     }
 
     /// Carries out `$ = value`: the object `value` replaces the record. The engine's own `__` fields and the locals
@@ -2148,7 +2102,7 @@ impl Compiler<'_> {
         here: Here,
     ) -> Result<Vec<(Place, Ir)>, CompileError> {
         let (name, _) = self.syms.named(target);
-        let ir = self.at_type(name, ir, here).map_err(|e| e.of(here.id))?;
+        let ir = self.at_type(name, ir, (name, value), here).map_err(|e| e.of(here.id))?;
         let writes = self.split(name, ir, here);
         if let Some((name, held)) = self.may_retype(&writes) {
             let shown = describe_expr(value);
@@ -2161,16 +2115,20 @@ impl Compiler<'_> {
         Ok(writes)
     }
 
-    /// The value `ir` at the type `name` has, an object's fields each at theirs. A name without a type takes any value,
+    /// The value `ir` at the type `name` has, an object's fields each at theirs, for
+    /// the assignment `target = value`. A name without a type takes any value,
     /// and null leaves every type as it is. A value that does not fit is a compile error.
-    fn at_type(&mut self, name: &str, ir: Ir, here: Here) -> Result<Ir, CompileError> {
+    fn at_type(&mut self, name: &str, ir: Ir, (target, value): (&str, &Expr), here: Here) -> Result<Ir, CompileError> {
         if self.syms.object(name).is_some() && matches!(ir.ty, DataType::Struct(..)) {
             let ir = self.whole(name, ir, here);
             let (ty, span) = (ir.ty.clone(), ir.span);
             let (fields, unclaimed) = object_parts(ir);
             let mut typed = Vec::with_capacity(fields.len());
             for (key, field) in fields {
-                typed.push((key.clone(), self.at_type(&tree::child(name, &key), field, here)?));
+                typed.push((
+                    key.clone(),
+                    self.at_type(&tree::child(name, &key), field, (target, value), here)?,
+                ));
             }
             let (fields, unclaimed) = (typed, unclaimed.map(Box::new));
             return Ok(Ir::new(ty, span, IrKind::Object { fields, unclaimed }));
@@ -2178,12 +2136,12 @@ impl Compiler<'_> {
         let Some(node) = self.syms.node(name).filter(|_| !self.syms.is_free(name)) else {
             return Ok(ir);
         };
-        let (held, span) = (node_type(&self.syms, node), ir.span);
+        let held = node_type(&self.syms, node);
         // `[]` is an array of any type until a write says which.
         if holds_null(&held) && held.meets(&ir.ty) && held.unify(&ir.ty) != DataType::Variant {
             return Ok(ir);
         }
-        assign_ir(ir, &held, &Site::Assignment(name.to_string()), None, span)
+        assign_ir(ir, &held, &assignment(name, target), None, value)
     }
 
     /// Finds a field that `writes` may change without naming it: its type is set, and the write lays keys that only the
@@ -2299,7 +2257,7 @@ impl Compiler<'_> {
         if let Some(e) = self.syms.write_refused(target) {
             return fail(Some(here.id), e.message);
         }
-        self.open_path(target, Refusal::Raised, here);
+        self.open_path(target, here);
         for place in self.places_at(target) {
             if writes.iter().any(|(written, _)| *written == place) {
                 continue;
@@ -3415,7 +3373,7 @@ impl Compiler<'_> {
             (Place::Leaf(name), Some(Node::Object(_))) => self.flatten_object(name, id)?,
             (Place::Leaf(name), _) => {
                 let (ir, held_free) = self.version(place);
-                self.open_path(name, Refusal::Dropped, Here { guard: None, id });
+                self.open_path(name, Here { guard: None, id });
                 let met = ir.ty.unify(ty);
                 self.bind_version(place, ir, &met, free || held_free, id);
             }
@@ -3637,7 +3595,7 @@ impl Compiler<'_> {
             Some(self.syms.type_of(seed).clone()).filter(|t| !matches!(t, DataType::Variant | DataType::Null));
         // An overwrite keeps the seed's type (rule 5): the value is coerced to it, as the general loop's write is.
         let ir = match (&seed_ty, op) {
-            (Some(st), FoldOp::Last) => match assign_ir(ir, st, &Site::Assignment(target.to_string()), None, e.span) {
+            (Some(st), FoldOp::Last) => match assign_ir(ir, st, &assignment(target, target), None, e) {
                 Ok(ir) => ir,
                 Err(error) => return fail(Some(id), error.message),
             },
@@ -3681,7 +3639,12 @@ impl Compiler<'_> {
             _ if variant => DataType::Variant,
             (Some(before), after) if before != after => match before.unify(after) {
                 t if t == *before || matches!(after, DataType::Variant) => t,
-                _ => return fail(Some(id), type_kept(target, value, &result_ty, before)),
+                _ => {
+                    return fail(
+                        Some(id),
+                        wrong_type(&assignment(target, target), value, &result_ty, before),
+                    );
+                }
             },
             _ => result_ty,
         };
@@ -4684,9 +4647,9 @@ mod tests {
             "{filtered:?}"
         );
         assert_eq!(compiled(&["", " "], None).unwrap(), compiled(&[], None).unwrap());
-        // A name twice, or under an object also named, goes with the first or the object.
+        // A name twice, or an object after one of its fields, goes as if it were named once.
         assert_eq!(compiled(&["y", "y"], None).unwrap(), compiled(&["y"], None).unwrap());
-        assert_eq!(compiled(&["o", "o.a"], None).unwrap(), compiled(&["o"], None).unwrap());
+        assert_eq!(compiled(&["o.a", "o"], None).unwrap(), compiled(&["o"], None).unwrap());
     }
 
     fn warnings(body: &str) -> Vec<String> {

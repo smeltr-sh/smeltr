@@ -466,11 +466,11 @@ fn a_write_that_cannot_blend_with_the_writes_before_it_is_refused() {
         "function g(x) { if (x > 2) { return 1; } let l = []; l = [1]; l = \"s\"; return 2; } n = g(length(_raw));",
     ] {
         let e = err(vec![code(0, body)]);
-        assert!(e.contains("`\"s\"` is str, not"), "{body}: {e}");
+        assert!(e.contains("`\"s\"` is str"), "{body}: {e}");
     }
     let body = "let l = []; l = [1]; l = \"s\";";
     let e = err(vec![guarded(1, "length(_raw) > 2", code(0, body))]);
-    assert!(e.contains("`\"s\"` is str, not"), "in an If step: {e}");
+    assert!(e.contains("`\"s\"` is str"), "in an If step: {e}");
     let plan = ok(vec![code(
         0,
         "let l = []; l = [1.5]; l = [1]; m = l; let x = null; x = 2.5; x = 1; n = x;",
@@ -2160,14 +2160,14 @@ fn an_empty_array_meets_nothing_but_an_array() {
     );
     for (body, want) in [
         ("x = [] + 1;", "operator + is not defined for array<null> and i64"),
-        ("x: i64 = [];", "`[]` is array<null>, not i64"),
+        ("x: i64 = [];", "is i64, and `[]` is array<null>"),
         (
             "function f(s: str): str { return s; } x = f([]);",
-            "argument `s` of `f` is array<null>, not str",
+            "argument `s` of `f` is str, and",
         ),
         (
             "function f(): str { return []; } x = f();",
-            "the return of `f` is array<null>, not str",
+            "the return of `f` is str, and",
         ),
         (
             "e: array<i64> = []; x = {...e};",
@@ -2175,7 +2175,7 @@ fn an_empty_array_meets_nothing_but_an_array() {
         ),
         (
             "let xs: array<i64> = []; for (let e of items) { xs = e; } out = xs;",
-            "`e` is i64, not array<i64>; to convert the value, write `e as array<i64>`; to change the type of `xs`, \
+            "is array<i64>, and `e` is i64; to convert the value, write `xs = e as array<i64>`; to change the type of `xs`, \
              write `xs := e`",
         ),
     ] {
@@ -2264,7 +2264,7 @@ fn an_element_write_sets_a_position() {
     // An `f64` written into an `array<i64>` is refused; the message names the element and its `as`.
     let e = err(vec![code(0, "c = [1, 2]; c[0] = 2.5;")]);
     assert!(
-        e.contains("`2.5` is f64, not i64") && e.contains("`c[0] = 2.5 as i64`"),
+        e.contains("is i64, and `2.5` is f64") && e.contains("`c[0] = 2.5 as i64`"),
         "{e}"
     );
 }
@@ -2392,7 +2392,7 @@ fn an_element_write_needs_an_array_and_a_value_its_elements_meet() {
             "an object's key is str, found i64",
         ),
         ("xs[0] = 1;", "an object's key is str, found i64"),
-        ("a = [1]; a[0] = \"x\";", "`a[...] = value` writes str into array<i64>"),
+        ("a = [1]; a[0] = \"x\";", "`a[0]` is i64, and `\"x\"` is str"),
         ("a = [1]; a[\"0\" + \"\"] = 1;", "an index must be i64"),
         (
             "n = 1; n[0] = 1;",
@@ -2725,7 +2725,7 @@ fn an_object_keeps_its_type() {
     let decl = "o: {a: {x: i64}, b: i64, ...} = {a: {x: 1}, b: 2}; ";
     let e = err(vec![code(0, JSON), code(1, &format!("{decl}o.a = 5;"))]);
     assert!(
-        e.contains("`5` is i64, not {x: i64}; to change the type of `o.a`, write `o.a := 5`"),
+        e.contains("is {x: i64}, and `5` is i64; to change the type of `o.a`, write `o.a := 5`"),
         "{e}"
     );
     let plan = ok(vec![code(0, &json("k: str;")), code(1, &format!("{decl}o[k] = $.v;"))]);
@@ -3918,7 +3918,7 @@ fn refused_constructs_are_compile_errors() {
         ),
         (
             "function f(x: bool): i64 { if (x) { return {a: 1}; } return 2; } out = f(true);",
-            "the return of `f` is {a: i64}, not i64",
+            "the return of `f` is i64, and",
         ),
         // arrays and structs
         ("x = push(5, split(\"a,b\", \",\"));", "push"),
@@ -3939,7 +3939,7 @@ fn refused_constructs_are_compile_errors() {
         ),
         (
             "let acc = 0; let nums = [1, 2]; for (let n of nums) { acc = nums; } out = acc;",
-            "`nums` is array<i64>, not i64",
+            "is i64, and `nums` is array<i64>",
         ),
         // functions
         (
@@ -4001,11 +4001,11 @@ fn refused_constructs_are_compile_errors() {
         ("let i = 0; while (i < 3) { let j = i; j = j + 1; }", "assigns nothing"),
         (
             "let i = 0; let x = 1; while (i < 2) { x = \"s\"; i = i + 1; }",
-            "`\"s\"` is str, not i64",
+            "is i64, and `\"s\"` is str",
         ),
         (
             "let x = 1; let c = 0; let nums = [1, 2]; for (let e of nums) { x = \"s\"; c = c + 1; }",
-            "`\"s\"` is str, not i64",
+            "is i64, and `\"s\"` is str",
         ),
         // reserved names: the compiler's own prefix, and the pipeline's exception tag
         ("let __inl2_ret = 1; out = __inl2_ret;", "reserves"),
@@ -4027,7 +4027,7 @@ fn refused_constructs_are_compile_errors() {
             code(0, &json("items: array<{k: str, n: i64}>;")),
             code(1, "let acc = 0; for (let t of items) { acc = t; } out = acc;"),
         ],
-        "`t` is {k: str, n: i64}, not i64; to change the type of `acc`, write `acc := t`",
+        "is i64, and `t` is {k: str, n: i64}; to change the type of `acc`, write `acc := t`",
     )];
     for (steps, kind) in steps {
         let label = format!("{steps:?}");
@@ -4057,7 +4057,7 @@ fn a_pushed_value_meets_the_arrays_element_type() {
     assert_eq!(rows[0]["z"], json!([1.5, 1.0]));
     let e = err(vec![code(0, "x = [1]; x = push(x, 2.5);")]);
     assert!(
-        e.contains("`push(x, 2.5)` is array<f64>, not array<i64>") && e.contains("write `x := push(x, 2.5)`"),
+        e.contains("is array<i64>, and `push(x, 2.5)` is array<f64>") && e.contains("write `x := push(x, 2.5)`"),
         "{e}"
     );
 }
@@ -4779,7 +4779,7 @@ fn a_fold_keeps_its_seeds_type_as_the_loop_does() {
     ] {
         let e = err(vec![code(0, &json("xs: array<str>;")), code(1, body)]);
         assert!(
-            e.contains("`x` is str, not i64; to convert the value, write `x as i64`"),
+            e.contains("is i64, and `x` is str; to convert the value, write `"),
             "{body}\n  got: {e}"
         );
     }
@@ -5281,7 +5281,7 @@ fn a_negation_is_bool_and_does_not_replace_an_object() {
     for body in ["q = !p;", "if (flag) { q = !p; }"] {
         let e = err(vec![declared(), code(1, body)]);
         assert!(
-            e.contains("is bool, not {a: i64, ...}; to change the type of `q`, write `q := "),
+            e.contains("`q` is {a: i64, ...}, and `the value` is bool; to change the type of `q`, write `q := "),
             "{body}: {e}"
         );
     }
@@ -6156,7 +6156,6 @@ fn a_variant_put_in_a_typed_array_is_refused() {
         "a = push(a, $.v);",
         "a = [$.v];",
         "a = [\"s\", 1];",
-        "a = [\"s\"]; a[0] = $.v;",
         "for (let x of [1, 2]) { a = push(a, $.v); }",
     ] {
         let e = err(vec![
@@ -6439,46 +6438,46 @@ fn a_write_to_a_bound_leaf_keeps_its_type() {
         (
             "x = 1; x = \"a\";",
             &[
-                "`\"a\"` is str, not i64",
-                "to convert the value, write `\"a\" as i64`",
+                "is i64, and `\"a\"` is str",
+                "to convert the value, write `x = \"a\" as i64`",
                 "to change the type of `x`, write `x := \"a\"`",
             ][..],
         ),
         (
             "x: i64; x = \"5\";",
             &[
-                "`\"5\"` is str, not i64",
-                "to convert the value, write `\"5\" as i64`",
+                "is i64, and `\"5\"` is str",
+                "to convert the value, write `x = \"5\" as i64`",
                 "to change the type of `x`, write `x := \"5\"`",
             ][..],
         ),
         (
             "let v = \"7\"; x: i64 = 0; x = v;",
             &[
-                "`v` is str, not i64",
-                "to convert the value, write `v as i64`",
+                "is i64, and `v` is str",
+                "to convert the value, write `x = v as i64`",
                 "to change the type of `x`, write `x := v`",
             ][..],
         ),
-        ("y: array<str>; y = \"x\";", &["`\"x\"` is str, not array<str>"][..]),
+        ("y: array<str>; y = \"x\";", &["is array<str>, and `\"x\"` is str"][..]),
         (
             "x = 1; x = {a: 1};",
             &[
-                "`{a: 1}` is {a: i64}, not i64",
+                "is i64, and `{a: 1}` is {a: i64}",
                 "to change the type of `x`, write `x := {a: 1}`",
             ][..],
         ),
         (
             "x = 1; x = 2.5;",
             &[
-                "`2.5` is f64, not i64",
-                "to convert the value, write `2.5 as i64`",
+                "is i64, and `2.5` is f64",
+                "to convert the value, write `x = 2.5 as i64`",
                 "to change the type of `x`, write `x := 2.5`",
             ][..],
         ),
         (
             "x = [1]; x = [\"a\"];",
-            &["`[\"a\"]` is array<str>, not array<i64>"][..],
+            &["is array<i64>, and `[\"a\"]` is array<str>"][..],
         ),
     ] {
         let e = err(vec![code(0, body)]);
@@ -6562,17 +6561,17 @@ fn a_typed_assignment_takes_a_converted_value_and_converts_none() {
     for (body, want) in [
         (
             "n: i64 = s;",
-            "`s` is str, not i64; to convert the value, write `n: i64 = s as i64`",
+            "is i64, and `s` is str; to convert the value, write `n: i64 = s as i64`",
         ),
         (
             "w: i64 = x;",
-            "`x` is f64, not i64; to convert the value, write `w: i64 = x as i64`",
+            "is i64, and `x` is f64; to convert the value, write `w: i64 = x as i64`",
         ),
         (
             "t: str = 5;",
-            "`5` is i64, not str; to convert the value, write `t: str = 5 as str`",
+            "is str, and `5` is i64; to convert the value, write `t: str = 5 as str`",
         ),
-        ("xs: array<i64> = s;", "`s` is str, not array<i64>"),
+        ("xs: array<i64> = s;", "is array<i64>, and `s` is str"),
     ] {
         let e = err(vec![code(0, &json("s: str; x: f64;")), code(1, body)]);
         assert!(e.contains(want), "{body}\n  expected `{want}`, got: {e}");
@@ -6602,11 +6601,11 @@ fn a_typed_local_converts_and_a_parameter_and_return_are_checked() {
         ),
         (
             "function f(p: i64): str { return p; } out = f(1);",
-            "the return of `f` is i64, not str",
+            "the return of `f` is str, and",
         ),
         (
             "function f(p: f64): i64 { return p; } out = f(1.5);",
-            "the return of `f` is f64, not i64",
+            "the return of `f` is i64, and",
         ),
     ] {
         let e = err(vec![code(0, &json("s: str;")), code(1, body)]);
@@ -6763,11 +6762,11 @@ fn a_function_declares_its_return_type() {
     for (body, want) in [
         (
             "function f(b: bool): str { if (b) { return 1; } else { return true; } } out = f(true);",
-            "the return of `f` is i64, not str",
+            "the return of `f` is str, and",
         ),
         (
             "function down(k: i64, acc: i64): i64 { if (k <= 0) { return acc; } return down(\"0\", acc + k); } out = down(3, 0);",
-            "argument `k` of `down` is str, not i64",
+            "argument `k` of `down` is i64, and",
         ),
         (
             "function f(x: i64): i64 { x: str; return x; } out = f(1);",
@@ -6862,7 +6861,7 @@ fn a_spread_of_known_objects_has_a_known_shape() {
     for (body, want) in [
         (
             "function g(o: {x: i64, ...}): {x: str, ...} { return {...o}; } s = g(o);",
-            "the return of `g` is {x: i64, ...}, not {x: str, ...}",
+            "the return of `g` is {x: str, ...}, and",
         ),
         ("m = {...n};", "a spread takes an object, not i64"),
     ] {
@@ -6904,11 +6903,11 @@ fn a_returned_object_is_checked_field_by_field() {
     for (body, want) in [
         (
             "function f(n: i64): {x: str} { return {x: n}; } o = f(1);",
-            "field `x` of the return of `f` is i64, not str",
+            "field `x` of the return of `f` is str, and",
         ),
         (
             "function f(n: i64): {k: {v: str}} { return {k: {v: n}}; } o = f(1);",
-            "field `k.v` of the return of `f` is i64, not str",
+            "field `k.v` of the return of `f` is str, and",
         ),
         (
             "function f(n: i64): {x: i64} { return {x: n, extra: n}; } o = f(1);",
@@ -7309,7 +7308,7 @@ fn a_guarded_write_that_changes_a_nested_shape_is_refused() {
         code(1, "a = {b: {c: 1}}; if (flag) { a = {b: 2}; }"),
     ]);
     assert!(
-        e.contains("`a.b` is {c: i64}, and this makes it i64; to change its type, write `a := {b: 2}`"),
+        e.contains("`a.b` is {c: i64}, and `{b: 2}` makes it i64; to change the type of `a.b`, write `a := {b: 2}`"),
         "{e}"
     );
 }
@@ -7866,9 +7865,9 @@ fn a_first_write_in_a_construct_binds_the_name_at_the_top_level() {
     assert_eq!(cols(&run(&plan, &["T", "F"]), &["x"]), rows![[1], ["1"]]);
 
     for (body, want) in [
-        ("x = 1; if (c) { x = \"a\"; }", "`\"a\"` is str, not i64"),
-        ("if (c) { x = 1; x = \"a\"; }", "`\"a\"` is str, not i64"),
-        ("if (c) { x: str = \"1\"; x = 1; }", "`1` is i64, not str"),
+        ("x = 1; if (c) { x = \"a\"; }", "is i64, and `\"a\"` is str"),
+        ("if (c) { x = 1; x = \"a\"; }", "is i64, and `\"a\"` is str"),
+        ("if (c) { x: str = \"1\"; x = 1; }", "is str, and `1` is i64"),
     ] {
         let e = err(vec![code(0, seed), code(1, body)]);
         assert!(e.contains(want), "{body}\n  got: {e}");

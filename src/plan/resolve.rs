@@ -338,11 +338,6 @@ impl SymbolTable {
         }
     }
 
-    /// Put `node` at `name`, in place of whatever was there.
-    fn put(&mut self, name: &str, node: Node) {
-        self.root.put(name, node);
-    }
-
     /// The type of `slot`.
     pub(crate) fn type_of(&self, slot: SlotId) -> &DataType {
         &self.layout[slot]
@@ -393,16 +388,13 @@ impl SymbolTable {
         CompileError::new(None, format!("`{name}` is not a field"))
     }
 
-    /// The compile error for a write at `name` under a value that cannot have fields. `None` where the write is
-    /// allowed: null gives way to an object, and a variant converts to one.
+    /// The compile error for a write or a delete at `name` where what is above it has a type that does not unify with an
+    /// object. `None` where it does. A variant is decided on each row, when its object is made.
     pub(crate) fn write_refused(&self, name: &str) -> Option<CompileError> {
         let (above, slot) = self.leaf_above(name)?;
         let ty = self.type_of(slot);
-        let message = match ty {
-            DataType::Null | DataType::Variant => return None,
-            ty => format!("`{above}` is {} and has no fields", ty.spell()),
-        };
-        Some(CompileError::new(None, message))
+        (!ty.meets(&DataType::Struct(Vec::new(), true)))
+            .then(|| CompileError::new(None, format!("`{above}` is {} and has no fields", ty.spell())))
     }
 }
 
@@ -440,7 +432,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
         ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, None, e.span)?,
 
         ExprKind::Check { ty, value, site, time } => {
-            assign_ir(resolve(value, syms, res)?, ty, site, time.as_ref(), e.span)?
+            assign_ir(resolve(value, syms, res)?, ty, site, time.as_ref(), value)?
         }
 
         ExprKind::SetElement { array, index, value } => resolve_set_element(array, index, value, e.span, syms, res)?,
@@ -625,8 +617,7 @@ fn resolve_object_op(
                 span,
                 IrKind::Object {
                     fields: Vec::new(),
-                    unclaimed: unclaimed
-                        .map(|u| Box::new(names.iter().fold(u, |u, key| without_key(u, std::slice::from_ref(key))))),
+                    unclaimed: unclaimed.map(|u| Box::new(names.iter().fold(u, |u, key| without_key(u, key)))),
                 },
             ))
         }
@@ -1008,19 +999,42 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: 
 
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
 /// refuses it. The compiler knows the type of any value but a variant, so a wrong type is an error here, and only a
-/// variant is converted, on each row. `time` says how a variant's datetimes are read.
+/// variant is converted, on each row. `time` says how a variant's datetimes are read, and `value` is what the code
+/// assigns.
 pub(crate) fn assign_ir(
     ir: Ir,
     to: &DataType,
     site: &Site,
     time: Option<&TimeSource>,
-    span: Span,
+    value: &Expr,
 ) -> Result<Ir, CompileError> {
     if ir.ty != DataType::Variant && !fits(&ir.ty, to) {
-        let message = format!("{site} is {}, not {}", ir.ty.spell(), to.spell());
-        return Err(CompileError::new(None, message));
+        return Err(CompileError::new(None, wrong_type(site, value, &ir.ty, to)));
     }
-    coerce_ir(ir, to, time, span)
+    coerce_ir(ir, to, time, value.span)
+}
+
+/// The compile error for `value`, of type `from`, at `site`, which has the type `to`. It says how to convert the value,
+/// where a conversion can give one, and how to change the type, where the site is a name.
+pub(crate) fn wrong_type(site: &Site, value: &Expr, from: &DataType, to: &DataType) -> String {
+    let (shown, from_s, to_s) = (describe_expr(value), from.spell(), to.spell());
+    let converted = format!("{shown} as {to_s}");
+    let (verb, converted, retyped) = match site {
+        Site::Argument { .. } | Site::Return(_) => ("is", Some(converted), None),
+        Site::Declaration(name) => ("is", Some(format!("{name}: {to_s} = {converted}")), None),
+        Site::Element(name) => ("is", Some(format!("{name} = {converted}")), None),
+        Site::Assignment { name, target } => {
+            let whole = name == target;
+            let retyped = format!("; to change the type of `{name}`, write `{target} := {shown}`");
+            let converted = whole.then(|| format!("{name} = {converted}"));
+            (if whole { "is" } else { "makes it" }, converted, Some(retyped))
+        }
+    };
+    let converted = converted
+        .filter(|_| coercible(from, to) && !matches!(value.kind, ExprKind::Object(_) | ExprKind::Coerce { .. }))
+        .map(|converted| format!("; to convert the value, write `{converted}`"));
+    let (converted, retyped) = (converted.unwrap_or_default(), retyped.unwrap_or_default());
+    format!("{site} is {to_s}, and `{shown}` {verb} {from_s}{converted}{retyped}")
 }
 
 /// Whether a value of type `from` may be assigned where the type is `to` without an `as`, because nothing in the value
@@ -1106,22 +1120,21 @@ fn resolve_set_element(
             ));
         }
     };
-    let (held, written) = (&a.ty, &v.ty);
-    let of_written = DataType::Array(Box::new(written.clone()));
-    let ty = held.unify(&of_written);
-    if !held.meets(&of_written) || !matches!(ty, DataType::Array(_)) {
-        let name = named_expr(array).unwrap_or_else(|| "the array".to_string());
-        return Err(CompileError::new(
-            None,
-            format!("`{name}[...] = value` writes {} into {}", written.spell(), held.spell()),
-        ));
-    }
-    let elem = match &ty {
-        DataType::Array(elem) => (**elem).clone(),
-        _ => unreachable!("an array, checked above"),
+    let DataType::Array(elem) = &a.ty else {
+        let (array, ty) = (describe_expr(array), a.ty.spell());
+        let message = format!("`{array}[...] = value` writes a position of an array, and `{array}` is {ty}");
+        return Err(CompileError::new(None, message));
     };
+    // `[]` is an array of any type until a write says which.
+    let elem = if holds_null(elem) {
+        elem.unify(&v.ty)
+    } else {
+        (**elem).clone()
+    };
+    let site = Site::Element(format!("{}[{}]", describe_expr(array), describe_expr(index)));
+    let v = assign_ir(v, &elem, &site, None, value)?;
+    let ty = DataType::Array(Box::new(elem));
     let a = coerce_ir(a, &ty, None, span)?;
-    let v = coerce_ir(v, &elem, None, span)?;
     Ok(Ir::new(
         ty,
         span,
@@ -1672,23 +1685,12 @@ fn str_ir(s: &str, span: Span) -> Ir {
     Ir::new(DataType::Str, span, IrKind::Literal(Value::Str(s.to_string())))
 }
 
-/// The unclaimed fields `unclaimed` without the key at the path `keys`.
-pub(crate) fn without_key(unclaimed: Ir, keys: &[String]) -> Ir {
-    let (span, (key, below)) = (unclaimed.span, keys.split_first().expect("a path has a key"));
-    let left = match below {
-        [] => null_ir(DataType::Null, span),
-        below => member_without(get_ir(unclaimed.clone(), str_ir(key, span), span), below),
-    };
+/// The unclaimed fields `unclaimed` without `key`.
+pub(crate) fn without_key(unclaimed: Ir, key: &str) -> Ir {
+    let span = unclaimed.span;
     let mut layers = layers(unclaimed);
-    layers.push(Layer::Key(str_ir(key, span), left));
+    layers.push(Layer::Key(str_ir(key, span), null_ir(DataType::Null, span)));
     Ir::new(DataType::Variant, span, IrKind::Merge(layers))
-}
-
-/// The variant `value` without the key at the path `keys`. On a row where it is no object it stays as it is.
-pub(crate) fn member_without(value: Ir, keys: &[String]) -> Ir {
-    let span = value.span;
-    let object = Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(value.clone())));
-    choose(&null_test(object, span), value.clone(), without_key(value, keys), span)
 }
 
 /// A read of `slot`.

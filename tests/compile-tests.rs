@@ -369,7 +369,7 @@ fn a_scalar_written_over_its_dotted_child_is_a_compile_error() {
     let e = err(vec![code(0, r#"source.ip = "192.168.1.1"; source = "x";"#)]);
     assert!(
         e.message
-            .contains("is str, not {ip: str}; to change the type of `source`, write `source := "),
+            .contains("is {ip: str}, and `\"x\"` is str; to change the type of `source`, write `source := "),
         "{e:?}"
     );
 }
@@ -501,7 +501,7 @@ fn a_dotted_read_of_a_locally_built_object_reads_its_path() {
 fn assigning_a_scalar_over_a_declared_object_is_a_compile_error() {
     let e = err(vec![json("source.ip: str;"), code(1, r#"source = "x";"#)]);
     assert!(
-        e.function == Some(FunctionId::new(1)) && e.message.contains("is str, not {ip: str, ...}"),
+        e.function == Some(FunctionId::new(1)) && e.message.contains("is {ip: str, ...}, and `\"x\"` is str"),
         "{e:?}"
     );
 }

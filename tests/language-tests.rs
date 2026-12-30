@@ -337,7 +337,7 @@ cases! {
 
     // -- a name's type is stated once
     a_plain_write_of_another_type_names_as: r#"x: i64; x = "5";"#,
-        ["{}"], Error(&["`x`", r#"`"5" as i64`"#]);
+        ["{}"], Error(&["`x`", r#"`x = "5" as i64`"#]);
     a_value_that_fails_on_every_row_is_a_compile_error: r#"x: i64; x = "a";"#,
         ["{}"], Error(&["`x`", r#"`x := "a"`"#]);
     a_bare_declaration_after_an_open_parse_is_a_compile_error: "Object.assign($, json(_raw)) x: i64;",
@@ -856,7 +856,7 @@ cases! {
     a_merge_refuses_a_parse_of_another_type: r#"n: i64; Object.assign($, grok(_raw, ["n=%{WORD:n}"]));"#,
         ["n=5"], Error(&["`n` is i64, and this merges str into it"]);
     a_type_that_drops_keys_of_a_parse_is_refused: r#"o: {n: i64} = json(_raw);"#,
-        ["{}"], Error(&["`json(_raw)` is {...}, not {n: i64}", "`o: {n: i64} = json(_raw) as {n: i64}`"]);
+        ["{}"], Error(&["is {n: i64}, and `json(_raw)` is {...}", "`o: {n: i64} = json(_raw) as {n: i64}`"]);
     a_value_that_does_not_fit_the_shape_of_a_parse_is_an_exception: r#"o = grok(_raw, ["n=%{WORD:n}"]) as {n: i64, ...};"#,
         ["n=x"], Rows(&[("{}", Some(r#"_raw.n is "x", which could not convert to i64 in o.n"#))]);
     a_spread_of_a_call_names_the_value_first: "Object.assign($, json(_raw)) x = {...undeclared($), b: 1};",
@@ -1003,9 +1003,9 @@ cases! {
     an_object_over_a_value_in_a_loop: r#"o = {a: 1}; for (let i of [1, 2]) { o := {a: {b: i}}; }"#,
         ["{}"], Rows(&[(r#"{"o": {"a": {"b": 2}}}"#, None)]);
     a_spread_under_a_key_over_a_value_with_a_type: r#"Object.assign($, json(_raw)); o = {a: 1}; o = {a: {...$.v}};"#,
-        ["{}"], Error(&["`o.a` is i64", "an object", "write `o := "]);
+        ["{}"], Error(&["`o.a` is i64", "write `o := "]);
     null_in_an_object_keeps_the_fields_type: r#"o = {a: 1}; o = {a: null}; o.a = "x";"#,
-        ["{}"], Error(&["is str, not i64"]);
+        ["{}"], Error(&[r#"is i64, and `"x"` is str"#]);
     a_root_write_with_new_types: r#"a: i64 = 1; $ := {a: "x"};"#,
         ["{}"], Rows(&[(r#"{"a": "x"}"#, None)]);
     an_object_write_keeps_the_type_of_each_field_it_keeps: r#"o = {a: 1}; o = {a: "x"};"#,
@@ -1061,19 +1061,19 @@ cases! {
             (r##"{"q": {"#text": "bob", "k": 9}}"##, None),
             (r#"{"q": {"k": 9}}"#, None),
         ]);
-    a_typed_write_under_a_variant_converts_it_and_raises_nothing: "Object.assign($, json(_raw)); q.k := 9;",
+    a_typed_write_under_a_variant_converts_it_and_raises: "Object.assign($, json(_raw)); q.k := 9;",
         [r#"{"q": [1]}"#, r#"{"q": {"z": 1}}"#, r#"{"q": "bob"}"#, r#"{"q": null}"#],
         Rows(&[
-            (r#"{"q": {"k": 9}}"#, None),
+            (r#"{"q": {"k": 9}}"#, Some("[1], which could not convert to {...} in q")),
             (r#"{"q": {"z": 1, "k": 9}}"#, None),
             (r##"{"q": {"#text": "bob", "k": 9}}"##, None),
             (r#"{"q": {"k": 9}}"#, None),
         ]);
     a_declaration_under_a_variant_is_a_typed_write: "Object.assign($, json(_raw)); q.k: i64 = 9;",
         [r#"{"q": [1]}"#, r#"{"q": "bob"}"#],
-        Rows(&[(r#"{"q": {"k": 9}}"#, None), (r##"{"q": {"#text": "bob", "k": 9}}"##, None)]);
-    a_typed_write_under_a_value_of_a_known_type_converts_it: r#"s = "x"; s.k := 9; n = 5; n.k := 9;"#,
-        ["{}"], Rows(&[(r##"{"s": {"#text": "x", "k": 9}, "n": {"k": 9}}"##, None)]);
+        Rows(&[(r#"{"q": {"k": 9}}"#, Some("[1], which could not convert to {...} in q")), (r##"{"q": {"#text": "bob", "k": 9}}"##, None)]);
+    a_typed_write_under_a_value_of_a_known_type_is_refused: "n = 5; n.k := 9;",
+        ["{}"], Error(&["`n` is i64 and has no fields"]);
     a_field_written_under_a_variant_has_the_type_of_its_value: "Object.assign($, json(_raw)); q.k = 9; n = q.k + 1; delete(q);",
         [r#"{"q": [1]}"#], Rows(&[(r#"{"n": 10}"#, Some("could not convert to {...} in q"))]);
     a_guarded_write_under_a_variant_leaves_it_where_it_does_not_run: "f: bool; Object.assign($, json(_raw)); if (f) { q.k = 9; } t = typeOf(q); delete(f);",
@@ -1105,9 +1105,75 @@ cases! {
     a_keyed_write_under_a_variant_converts_it_and_raises: "Object.assign($, json(_raw)); let v = $.q; let k: str = \"k\"; v[k] = 9; q = v;",
         [r#"{"q": [1]}"#, r#"{"q": {"z": 1}}"#],
         Rows(&[(r#"{"q": {"k": 9}}"#, Some("[1], which could not convert to {...} in v")), (r#"{"q": {"z": 1, "k": 9}}"#, None)]);
-    a_delete_under_a_variant_leaves_what_is_no_object: "Object.assign($, json(_raw)); delete(q.z);",
-        [r#"{"q": [1]}"#, r#"{"q": {"z": 1}}"#, r#"{"q": "bob"}"#, r#"{"q": null}"#],
-        Rows(&[(r#"{"q": [1]}"#, None), ("{}", None), (r#"{"q": "bob"}"#, None), ("{}", None)]);
+    a_delete_under_a_key_makes_an_object_as_a_write_does: "Object.assign($, json(_raw)); delete(q.z);",
+        [
+            r#"{"q": [1]}"#,
+            r#"{"q": "bob"}"#,
+            r#"{"q": 7}"#,
+            r#"{"q": 2.5}"#,
+            r#"{"q": true}"#,
+            r#"{"q": null}"#,
+            r#"{"q": {"z": 1, "y": 2}}"#,
+            "{}"
+        ],
+        Rows(&[
+            ("{}", Some(r#"[1], which could not convert to {...} in q"#)),
+            (r##"{"q": {"#text": "bob"}}"##, None),
+            ("{}", Some(r#"7, which could not convert to {...} in q"#)),
+            ("{}", Some(r#"2.5, which could not convert to {...} in q"#)),
+            ("{}", Some(r#"true, which could not convert to {...} in q"#)),
+            ("{}", None),
+            (r#"{"q": {"y": 2}}"#, None),
+            ("{}", None),
+        ]);
+    a_write_under_a_key_makes_an_object: "Object.assign($, json(_raw)); q.z = 9;",
+        [
+            r#"{"q": [1]}"#,
+            r#"{"q": "bob"}"#,
+            r#"{"q": 7}"#,
+            r#"{"q": 2.5}"#,
+            r#"{"q": true}"#,
+            r#"{"q": null}"#,
+            r#"{"q": {"z": 1, "y": 2}}"#,
+            "{}"
+        ],
+        Rows(&[
+            (r#"{"q": {"z": 9}}"#, Some(r#"[1], which could not convert to {...} in q"#)),
+            (r##"{"q": {"#text": "bob", "z": 9}}"##, None),
+            (r#"{"q": {"z": 9}}"#, Some(r#"7, which could not convert to {...} in q"#)),
+            (r#"{"q": {"z": 9}}"#, Some(r#"2.5, which could not convert to {...} in q"#)),
+            (r#"{"q": {"z": 9}}"#, Some(r#"true, which could not convert to {...} in q"#)),
+            (r#"{"q": {"z": 9}}"#, None),
+            (r#"{"q": {"z": 9, "y": 2}}"#, None),
+            (r#"{"q": {"z": 9}}"#, None),
+        ]);
+    a_retyping_write_under_a_key_makes_an_object: "Object.assign($, json(_raw)); q.z := 9;",
+        [
+            r#"{"q": [1]}"#,
+            r#"{"q": "bob"}"#,
+            r#"{"q": 7}"#,
+            r#"{"q": 2.5}"#,
+            r#"{"q": true}"#,
+            r#"{"q": null}"#,
+            r#"{"q": {"z": 1, "y": 2}}"#,
+            "{}"
+        ],
+        Rows(&[
+            (r#"{"q": {"z": 9}}"#, Some(r#"[1], which could not convert to {...} in q"#)),
+            (r##"{"q": {"#text": "bob", "z": 9}}"##, None),
+            (r#"{"q": {"z": 9}}"#, Some(r#"7, which could not convert to {...} in q"#)),
+            (r#"{"q": {"z": 9}}"#, Some(r#"2.5, which could not convert to {...} in q"#)),
+            (r#"{"q": {"z": 9}}"#, Some(r#"true, which could not convert to {...} in q"#)),
+            (r#"{"q": {"z": 9}}"#, None),
+            (r#"{"q": {"z": 9, "y": 2}}"#, None),
+            (r#"{"q": {"z": 9}}"#, None),
+        ]);
+    a_write_under_a_key_of_a_value_with_a_type_is_refused: "q = [1]; q.z = 9;",
+        ["{}"], Error(&["`q` is array<i64> and has no fields"]);
+    a_retyping_write_under_a_key_of_a_value_with_a_type_is_refused: "q = [1]; q.z := 9;",
+        ["{}"], Error(&["`q` is array<i64> and has no fields"]);
+    a_delete_under_a_key_of_a_value_with_a_type_is_refused: "q = [1]; delete(q.z);",
+        ["{}"], Error(&["`q` is array<i64> and has no fields"]);
     a_keyed_write_opens_a_closed_object: "Object.assign($, json(_raw)); let k: str = $.k; t: {z: i64, in: {x: i64}} = {z: 0, in: {x: 1}}; t[k] = 5; t.in[k] = 6;",
         [r#"{"k": "z"}"#, r#"{"k": "new"}"#],
         Rows(&[
@@ -1130,7 +1196,11 @@ cases! {
         ["{}"], Rows(&[(r#"{"o": {"b": 2}}"#, None)]);
     type_null_deletes_a_key_nothing_declares: "Object.assign($, json(_raw)); k = null; o.a := null; o.p.q = null;",
         [r#"{"k": 1, "o": {"a": 1, "b": 2, "p": {"q": 1, "r": 2}}}"#, r#"{"o": {"p": 7}}"#, r#"{"o": 7}"#],
-        Rows(&[(r#"{"o": {"b": 2, "p": {"r": 2}}}"#, None), (r#"{"o": {"p": 7}}"#, None), (r#"{"o": 7}"#, None)]);
+        Rows(&[
+            (r#"{"o": {"b": 2, "p": {"r": 2}}}"#, None),
+            ("{}", Some("7, which could not convert to {...} in o.p")),
+            ("{}", Some("7, which could not convert to {...} in o")),
+        ]);
     a_deleted_name_takes_a_new_type: r#"n = 1; delete(n); n = "x";"#,
         ["{}"], Rows(&[(r#"{"n": "x"}"#, None)]);
     a_deleted_name_is_no_field: "n = 1; delete(n); x = n;",
@@ -1347,7 +1417,7 @@ cases! {
         r#"x: {a: i64, ...} = {a: 5}; if (_raw != "") { x := json(_raw); }"#,
         [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"x": {"a": 1, "b": 2}}"#, None)]);
     a_parse_into_a_name_of_another_type_is_refused: r#"x: str = "s"; x = json(_raw);"#,
-        ["{}"], Error(&["`json(_raw)` is {...}, not str; to convert the value, write `json(_raw) as str`; to change the type of `x`, write `x := json(_raw)`"]);
+        ["{}"], Error(&["is str, and `json(_raw)` is {...}; to convert the value, write `x = json(_raw) as str`; to change the type of `x`, write `x := json(_raw)`"]);
     a_spread_takes_a_key_only_the_record_knows: r#"Object.assign($, json(_raw)); t = {...v, k: 1};"#,
         [r#"{"v": {"a": 1}}"#, r#"{"b": 2}"#],
         Rows(&[(r#"{"v": {"a": 1}, "t": {"a": 1, "k": 1}}"#, None), (r#"{"b": 2, "t": {"k": 1}}"#, None)]);
@@ -1445,7 +1515,7 @@ cases! {
     m6_an_i64_compares_with_an_f64: r#"n: i64; Object.assign($, json(_raw)) e = n == 3.0;"#,
         [r#"{"n": 3}"#], Rows(&[(r#"{"n": 3, "e": true}"#, None)]);
     m7_a_plain_write_does_not_narrow: r#"x = 1; x = 2.5;"#,
-        ["{}"], Error(&["`x`", "`2.5 as i64`"]);
+        ["{}"], Error(&["`x`", "`x = 2.5 as i64`"]);
     r1_as_refuses_a_literal_fraction: r#"x = 1; x = 2.5 as i64;"#,
         ["{}"], Rows(&[("{}", Some("2.5, which could not convert to i64 in x"))]);
     r2_round_takes_halves_away_from_zero: r#"x: f64; Object.assign($, json(_raw)) n = round(x);"#,

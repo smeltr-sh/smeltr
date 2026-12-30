@@ -307,8 +307,7 @@ pub(crate) fn parse_type(src: &str) -> Result<DataType, ParseError> {
     Ok(ty)
 }
 
-/// `move(from, to)`: `to := null; to = from; from := null;`. A name moved under itself, or over an object it is in, is
-/// one write.
+/// `move(from, to)`: `to := from; from := null;`. A name moved under itself, or over an object it is in, is one write.
 pub(crate) fn move_stmts(from: &str, to: &str, span: Span) -> Vec<Stmt> {
     let value = Expr::new(span, ExprKind::Field(from.to_string()));
     let holds = |object: &str, name| tree::ancestors(name).any(|above| above == object);
@@ -320,11 +319,7 @@ pub(crate) fn move_stmts(from: &str, to: &str, span: Span) -> Vec<Stmt> {
     } else if holds(to, from) {
         vec![Stmt::typed(to.to_string(), value)]
     } else {
-        vec![
-            Stmt::delete(to.to_string(), span),
-            Stmt::write(to.to_string(), value),
-            Stmt::delete(from.to_string(), span),
-        ]
+        vec![Stmt::typed(to.to_string(), value), Stmt::delete(from.to_string(), span)]
     }
 }
 
@@ -2450,11 +2445,11 @@ mod tests {
     fn move_is_a_write_and_a_delete() {
         assert_eq!(
             block("move(a.b, a.d); move(x, y)"),
-            "a.d := null\na.d = a.b\na.b := null\ny := null\ny = x\nx := null\n"
+            "a.d := a.b\na.b := null\ny := x\nx := null\n"
         );
         assert_eq!(
             block("if (c) move(a, b); else x = 1;"),
-            "if c\n  b := null\n  b = a\n  a := null\nelse\n  x = 1\n"
+            "if c\n  b := a\n  a := null\nelse\n  x = 1\n"
         );
         assert_eq!(
             block("move(a, a.b.c); move(a.b, a); move(a, a);"),
