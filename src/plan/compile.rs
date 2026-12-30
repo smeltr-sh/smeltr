@@ -1553,6 +1553,7 @@ impl<'p> Compiler<'p> {
         if let Err(e) = object_key(&key, index, &self.syms) {
             return fail(Some(id), e.message);
         }
+        let written = value;
         let value = self.expr_ast(value, here)?;
         let span = value.span;
         let (key, value) = (self.once(key, None, here), self.once(value, None, here));
@@ -1564,25 +1565,16 @@ impl<'p> Compiler<'p> {
             Ok(ir) => ir,
             Err(e) => return fail(Some(id), e.message),
         };
-        // The value fits each field the key may name, as a declaration's does: coerced by the table, and a row it does
-        // not fit is refused. A field holding nothing takes the value's type. A value is converted once, on the rows
-        // that name the field, into a slot named for it.
+        // Only the row knows whether the key names a field, so the value is a variant there: it is assigned as any
+        // variant is, converted on the rows that name the field, into a slot named for it. A field holding nothing takes
+        // the value's type.
         let mut fit = |path: &str, ty: &DataType, named: &Ir| {
-            if value.ty == DataType::Null || *ty == DataType::Null {
+            if value.ty == DataType::Null || *ty == DataType::Null || value.ty == *ty {
                 return Ok(value.clone());
             }
-            // A pair the table lacks goes through a variant, which refuses each row the key names.
-            let coerced = coerce_ir(value.clone(), ty, None, span).or_else(|_| {
-                coerce_ir(
-                    coerce_ir(value.clone(), &DataType::Variant, None, span)?,
-                    ty,
-                    None,
-                    span,
-                )
-            })?;
-            if coerced.ty == value.ty {
-                return Ok(coerced);
-            }
+            let any = coerce_ir(value.clone(), &DataType::Variant, None, span)?;
+            let field = tree::join(name, path);
+            let coerced = assign_ir(any, ty, &assignment(&field, target), None, written)?;
             let named = select(vec![(named.clone(), coerced)], null_ir(ty.clone(), span));
             let slot = self
                 .syms
