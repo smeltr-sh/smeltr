@@ -3478,11 +3478,13 @@ impl Compiler<'_> {
 
     /// Compiles a loop with `f` so that every trip starts with the same types. A name's type at the start is what the
     /// loop begins with and what a trip ends with meet at, so the loop is compiled again until no name's type changes.
+    /// A name's type changes once at most, and one that would change again is a variant, so this always ends.
     fn settle_loop(
         &mut self,
         id: FunctionId,
         f: impl Fn(&mut Self) -> Result<(), CompileError>,
     ) -> Result<(), CompileError> {
+        let mut changed = HashSet::new();
         loop {
             let saved = self.snapshot();
             f(self)?;
@@ -3494,6 +3496,10 @@ impl Compiler<'_> {
             // An object comes before its fields.
             late.sort_by_key(|(place, ..)| (matches!(place, Place::Leaf(_)), place.name().len()));
             for (place, ty, free) in late {
+                let (ty, free) = match changed.insert(place.clone()) {
+                    true => (ty, free),
+                    false => (DataType::Variant, true),
+                };
                 self.start_as(&place, &ty, free, id)?;
             }
         }
@@ -5385,5 +5391,35 @@ mod tests {
         f.filter = Some("\"x\" == 1".into());
         let error = compile(&p, &SourceMeta::NONE).unwrap_err();
         assert_eq!(error.assignment_index, None);
+    }
+
+    /// A loop that changes a type from trip to trip compiles, however long the types would go on changing.
+    #[test]
+    fn a_loops_types_settle() {
+        for (body, want) in [
+            // `i64` and `f64` meet as `f64`, whichever trip writes which.
+            (
+                "x = 0; for (let i of [1, 2, 3]) { if (i % 2 == 0) { x := 1.5; } else { x := 1; } }",
+                Some("f64"),
+            ),
+            (
+                "x = []; for (let i of [1, 2, 3]) { x = push(x, i); }",
+                Some("array<i64>"),
+            ),
+            // Each trip nests the last one's value, so no type but a variant takes them all.
+            ("x = []; for (let i of [1, 2, 3]) { x := [x]; }", Some("variant")),
+            ("x = 1; for (let i of [1, 2, 3]) { x := [x]; }", Some("variant")),
+            ("x = 1; for (let i of [1, 2, 3]) { x := {k: x}; }", Some("variant")),
+            ("x = {a: 1}; for (let i of [1, 2, 3]) { x := {k: x}; }", None),
+        ] {
+            let (done, settled) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let plan = compile(&code_pipeline(body), &SourceMeta::KAFKA).unwrap();
+                _ = done.send(plan.tree.leaf("x").map(|s| plan.slot_layout[s].spell()));
+            });
+            let got = settled.recv_timeout(std::time::Duration::from_secs(20));
+            println!("{body}: {got:?}");
+            assert_eq!(got.expect("the loop compiles").as_deref(), want, "{body}");
+        }
     }
 }
