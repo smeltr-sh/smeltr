@@ -2769,6 +2769,7 @@ impl<'p> Compiler<'p> {
     fn if_stmt(&mut self, cond: &Expr, arms: [&[Stmt]; 2], what: &str, here: Here) -> Result<(), CompileError> {
         let Here { guard, id } = here;
         let cond_ir = self.expr_ast(cond, here)?;
+        refuse_variant(&cond_ir, cond, &self.syms).map_err(|e| e.of(id))?;
         let cond_ir = self.condition(cond_ir, what, id)?;
         // `while (true)` is a loop that ends at a `break`.
         if what != WHILE_CONDITION || !matches!(cond_ir.kind, IrKind::Literal(Value::Bool(true))) {

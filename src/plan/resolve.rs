@@ -892,8 +892,11 @@ fn conversion_hint(name: &str, syms: &SymbolTable) -> String {
     format!("`{above}: {ty} = {above};`")
 }
 
-/// The name `e` reads, where the user wrote it. `None` for any other expression.
+/// The name `e` reads, or stands for (`Expr::source`), where the user wrote it. `None` for any other expression.
 fn named_expr(e: &Expr) -> Option<String> {
+    if let Some(source) = &e.source {
+        return named_expr(source);
+    }
     match &e.kind {
         ExprKind::Field(name) if !crate::expr::inline::is_temporary(name) => Some(name.clone()),
         _ => None,
@@ -906,7 +909,7 @@ pub(crate) fn describe_expr(e: &Expr) -> String {
     if let Some(name) = named_expr(e) {
         return name;
     }
-    match &e.kind {
+    match &e.source.as_deref().unwrap_or(e).kind {
         ExprKind::Literal(Value::Str(s)) => format!("{s:?}"),
         ExprKind::Literal(Value::I64(n)) => n.to_string(),
         ExprKind::Literal(Value::F64(x)) => format!("{x:?}"),

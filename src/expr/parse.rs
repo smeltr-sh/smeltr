@@ -107,13 +107,11 @@ impl AssignTarget {
     fn read(&self, span: Span) -> Expr {
         match self {
             AssignTarget::Field(name) => Expr::new(span, ExprKind::Field(name.clone())),
-            AssignTarget::Index { target, index } => Expr {
-                kind: ExprKind::Index {
-                    base: Box::new(Expr::new(span, ExprKind::Field(target.clone()))),
-                    index: Box::new(index.clone()),
-                },
-                span,
-            },
+            AssignTarget::Index { target, index } => {
+                let base = Box::new(Expr::new(span, ExprKind::Field(target.clone())));
+                let index = Box::new(index.clone());
+                Expr::new(span, ExprKind::Index { base, index })
+            }
         }
     }
 
@@ -333,15 +331,8 @@ pub(crate) fn declared(name: &str, ty: Option<DataType>, value: Expr) -> Expr {
 
 /// Like `declared`, but a variant's datetimes are read as `time` says.
 pub(crate) fn read_as(name: &str, ty: DataType, time: Option<TimeSource>, value: Expr) -> Expr {
-    Expr {
-        span: value.span,
-        kind: ExprKind::Check {
-            ty,
-            value: Box::new(value),
-            site: Site::Declaration(name.to_string()),
-            time,
-        },
-    }
+    let (span, value, site) = (value.span, Box::new(value), Site::Declaration(name.to_string()));
+    Expr::new(span, ExprKind::Check { ty, value, site, time })
 }
 
 /// Parse a `Code` body: a statement list with no enclosing braces.

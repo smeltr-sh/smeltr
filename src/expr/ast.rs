@@ -77,11 +77,22 @@ impl std::fmt::Display for Site {
 pub struct Expr {
     pub(crate) span: Span,
     pub(crate) kind: ExprKind,
+    /// The expression the author wrote that this one stands for, where the compiler made this one. An error names it.
+    pub(crate) source: Option<std::rc::Rc<Expr>>,
 }
 
 impl Expr {
     pub(crate) fn new(span: Span, kind: ExprKind) -> Expr {
-        Expr { span, kind }
+        let source = None;
+        Expr { span, kind, source }
+    }
+
+    /// A read of `name`, a local the compiler made to hold `source`.
+    pub(crate) fn held(name: &str, source: &Expr) -> Expr {
+        Expr {
+            source: Some(std::rc::Rc::new(source.clone())),
+            ..Expr::new(source.span, ExprKind::Field(name.to_string()))
+        }
     }
 
     pub(crate) fn binary(span: Span, op: BinOp, lhs: Expr, rhs: Expr) -> Expr {

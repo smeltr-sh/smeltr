@@ -109,13 +109,8 @@ pub(crate) fn user_names(text: &str) -> std::borrow::Cow<'_, str> {
 /// `null` typed as `ty`: the seed of a function's result, and a field a returned object lacks.
 pub(crate) fn typed_null(ty: &DataType, span: Span) -> Expr {
     let null = Expr::new(span, ExprKind::Literal(Value::Null));
-    Expr {
-        span,
-        kind: ExprKind::Coerce {
-            ty: ty.clone(),
-            value: Box::new(null),
-        },
-    }
+    let (ty, value) = (ty.clone(), Box::new(null));
+    Expr::new(span, ExprKind::Coerce { ty, value })
 }
 
 /// The seed of a function's result: `null`, typed as the function's return where it has one.
@@ -149,15 +144,8 @@ fn argument(function: &str, param: &str) -> Site {
 
 /// `value`, which must already have type `ty` at `site`.
 fn checked(ty: &DataType, value: Expr, site: Site) -> Expr {
-    Expr {
-        span: value.span,
-        kind: ExprKind::Check {
-            ty: ty.clone(),
-            value: Box::new(value),
-            site,
-            time: None,
-        },
-    }
+    let (span, ty, value, time) = (value.span, ty.clone(), Box::new(value), None);
+    Expr::new(span, ExprKind::Check { ty, value, site, time })
 }
 
 /// `value`, which `function` returns, checked against the type it declares, where it declares one.
@@ -545,6 +533,7 @@ impl Inliner {
             Stmt::Expr(Expr {
                 kind: ExprKind::Call { name, args },
                 span,
+                ..
             }) => match self.callee(name, args, *span) {
                 Some((name, args)) => self.call_stmt(&name, &args, *span, out),
                 None => self.each(stmt, out),
@@ -675,7 +664,7 @@ impl Inliner {
     /// `cond ? then : else_`, as a local that `value = cond ? then : else_;` writes.
     fn ternary(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let value = self.tmp("value");
-        let read = Expr::new(e.span, ExprKind::Field(value.clone()));
+        let read = Expr::held(&value, e);
         out.push(Stmt::local(value.clone(), seed(None, e.span)));
         let write = Stmt::write(value, std::mem::replace(e, read));
         self.stmt(&write, out)
@@ -709,7 +698,7 @@ impl Inliner {
     /// Computes `e` into a local, which `e` then reads.
     fn hold(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) {
         let local = self.tmp("left");
-        let read = Expr::new(e.span, ExprKind::Field(local.clone()));
+        let read = Expr::held(&local, e);
         out.push(Stmt::local(local, std::mem::replace(e, read)));
     }
 
