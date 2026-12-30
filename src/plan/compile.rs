@@ -1005,7 +1005,7 @@ fn name_tries(instrs: &mut [Instr], names: &mut impl FnMut() -> std::sync::Arc<H
     for instr in instrs {
         match &mut instr.op {
             Op::Try(TryStep::Caught { names: n, .. }) => *n = names(),
-            Op::Loop(Loop { body, .. }) => name_tries(body, names),
+            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => name_tries(body, names),
             _ => {}
         }
     }
