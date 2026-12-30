@@ -368,7 +368,8 @@ fn parse_into_types(plan: &mut Plan) {
             return;
         }
         let (parse, after) = instrs[at..].split_first_mut().expect("it is at `at`");
-        let Op::Call { guard, outputs, .. } = &mut parse.op else {
+        let guard = parse.guard;
+        let Op::Call { outputs, .. } = &mut parse.op else {
             return;
         };
         for instr in after {
@@ -378,7 +379,7 @@ fn parse_into_types(plan: &mut Plan) {
                     _ => break,
                 }
             };
-            if instr.function != parse.function || instr.guard != *guard {
+            if instr.function != parse.function || instr.guard != guard {
                 break;
             }
             for output in outputs

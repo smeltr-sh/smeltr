@@ -416,13 +416,8 @@ impl ParseCall<'_> {
                 syms,
             ),
         };
-        let run = Op::Call {
-            input,
-            guard,
-            outputs,
-            call,
-        };
-        emit(run, DataType::Bool, None, syms);
+        let run = Op::Call { input, outputs, call };
+        emit(run, DataType::Bool, guard, syms);
         Ok(object_ir(&object, Span::default(), syms))
     }
 

@@ -77,9 +77,8 @@ pub struct Instr {
     pub op: Op,
     pub out: SlotId,
     pub out_ty: DataType,
-    /// The rows this instruction's result is for; what it gives on the others is nothing anything may use. A row
-    /// barrier's row loop skips the others. A vectorized kernel runs on every row, or on none where the guard takes none,
-    /// and what it notes on a masked row is retracted after it (`plan::exec::retract_masked`).
+    /// The rows this instruction is for, every row where there is none. What it gives on the others is nothing anything
+    /// may use, and what it notes there is retracted after it (`plan::exec::retract_masked`).
     pub(crate) guard: Option<SlotId>,
     /// Filled by liveness: this slot is dead, so reuse its buffers.
     pub reuse: Option<SlotId>,
@@ -111,10 +110,7 @@ impl Instr {
         self.guard.iter().copied().for_each(&mut *f);
         match &self.op {
             Op::Eval { ir } => walk_slots(ir, f),
-            Op::Call { input, guard, .. } => {
-                f(*input);
-                guard.iter().copied().for_each(&mut *f);
-            }
+            Op::Call { input, .. } => f(*input),
             Op::Loop(l) => {
                 l.array.iter().for_each(|&(array, _)| f(array));
                 l.accumulators.iter().for_each(|&(before, _)| f(before));
@@ -123,7 +119,6 @@ impl Instr {
             Op::Begin { mask, .. } => mask.iter().for_each(|m| walk_slots(m, f)),
             // The region's mask lives until its end: a row may leave it until then.
             Op::End { mask } => f(*mask),
-            Op::Leave { rows, .. } => f(*rows),
             Op::ArrayFold(l) => {
                 f(l.array);
                 l.folds.iter().for_each(|fold| f(fold.seed));
@@ -131,11 +126,8 @@ impl Instr {
             }
             // `clear` slots are released here, not read.
             Op::Unroll { array, .. } => f(*array),
-            Op::Try(TryStep::Throw { caught, rows, .. }) => {
-                f(*caught);
-                rows.iter().copied().for_each(f);
-            }
-            Op::Try(_) => {}
+            Op::Try(TryStep::Throw { caught, .. }) => f(*caught),
+            Op::Leave { .. } | Op::Try(_) => {}
         }
     }
 
@@ -235,11 +227,9 @@ pub enum Op {
         ir: Ir,
     },
     /// A call that reads `input` and writes each of `outputs` to its own slot; the instruction's own `out` is a
-    /// throwaway marker. It skips a row `guard` masks: its outputs are null there, and the blend that follows
-    /// keeps the prior. Not `Instr::guard`, which marks a row barrier.
+    /// throwaway marker. Its outputs are null on a row its guard masks.
     Call {
         input: SlotId,
-        guard: Option<SlotId>,
         outputs: Vec<Output>,
         call: Call,
     },
@@ -264,10 +254,9 @@ pub enum Op {
     End {
         mask: SlotId,
     },
-    /// The rows `rows` selects leave every region out to the nearest `to`.
+    /// The rows leave every region out to the nearest `to`.
     Leave {
         to: Region,
-        rows: SlotId,
     },
     /// One step of a `try`, before its region ends.
     Try(TryStep),
@@ -327,9 +316,9 @@ pub(crate) struct Fold {
 #[derive(Clone, Debug)]
 pub enum TryStep {
     /// Writes each row's first exception since the `try` began of one of `kinds`, by position in `ExceptionKind::KINDS`,
-    /// by its name: null on a row the `catch` does not take. Both this and `Caught` pass over the rows `rows` no longer
-    /// selects: they left before the `catch` (an earlier `catch`'s `continue`), and keep their exceptions.
-    Kind { kinds: Vec<usize>, rows: Option<SlotId> },
+    /// by its name: null on a row the `catch` does not take. Both this and `Caught` pass over the rows their guard no
+    /// longer selects: they left before the `catch` (an earlier `catch`'s `continue`), and keep their exceptions.
+    Kind { kinds: Vec<usize> },
     /// Clears the exceptions since the `try` began on every marked row, keeping them for a `Throw` where `keep`, and
     /// writes the text of each row's exceptions of `kinds`. `names` names the fields a text cites; filled once the plan
     /// is complete.
@@ -337,15 +326,10 @@ pub enum TryStep {
         names: std::sync::Arc<HashMap<SlotId, String>>,
         kinds: Vec<usize>,
         keep: bool,
-        rows: Option<SlotId>,
     },
-    /// The rows `rows` selects take back the exceptions the `Caught` writing `caught` cleared, but those of `handled`.
-    /// After its `try`'s end.
-    Throw {
-        caught: SlotId,
-        rows: Option<SlotId>,
-        handled: Vec<usize>,
-    },
+    /// The rows take back the exceptions the `Caught` writing `caught` cleared, but those of `handled`. After its
+    /// `try`'s end.
+    Throw { caught: SlotId, handled: Vec<usize> },
 }
 
 /// The operators `Op::ArrayFold` accepts: associative and commutative, so the fold order is free. `Last` is a plain
@@ -2064,10 +2048,10 @@ impl<'p> Compiler<'p> {
         // A typed `catch` gives back what it did not clear: inside the next `catch`'s `try`, or after the last.
         let mut rest = None;
         for (var, kinds, catch) in catches {
-            if let Some(op) = rest.take() {
+            if let Some((took, op)) = rest.take() {
                 mask = self.begin(try_, guard, None, id);
                 let out = self.syms.temp(DataType::Bool, Origin::Temp);
-                self.emit(op, out, DataType::Bool, id);
+                self.emit_under(took, op, out, DataType::Bool, id);
             }
             let typed = !kinds.is_empty();
             let kinds: Vec<usize> = match typed {
@@ -2077,29 +2061,17 @@ impl<'p> Compiler<'p> {
                     .collect(),
             };
             let kind = self.syms.temp(DataType::Str, Origin::Temp);
-            self.emit(
-                Op::Try(TryStep::Kind {
-                    kinds: kinds.clone(),
-                    rows: guard,
-                }),
-                kind,
-                DataType::Str,
-                id,
-            );
+            let step = TryStep::Kind { kinds: kinds.clone() };
+            self.emit_under(guard, Op::Try(step), kind, DataType::Str, id);
             let text = self.syms.temp(DataType::Str, Origin::Temp);
             let keep = typed || throws(catch);
             let (names, caught) = (Default::default(), kinds.clone());
-            self.emit(
-                Op::Try(TryStep::Caught {
-                    names,
-                    kinds: caught,
-                    keep,
-                    rows: guard,
-                }),
-                text,
-                DataType::Str,
-                id,
-            );
+            let step = TryStep::Caught {
+                names,
+                kinds: caught,
+                keep,
+            };
+            self.emit_under(guard, Op::Try(step), text, DataType::Str, id);
             self.end(mask, id)?;
             self.note_written("", here);
             let taken = negate(null_test(field_ir(kind, span, &self.syms), span));
@@ -2130,15 +2102,12 @@ impl<'p> Compiler<'p> {
             self.end(mask, id)?;
             let caught = self.reached.then(|| self.path(Some(mask)));
             self.join(stopped.into_iter().chain(caught), Here { guard: None, id })?;
-            rest = typed.then_some(Op::Try(TryStep::Throw {
-                caught: text,
-                rows: took,
-                handled: kinds,
-            }));
+            let (caught, handled) = (text, kinds);
+            rest = typed.then_some((took, Op::Try(TryStep::Throw { caught, handled })));
         }
-        if let Some(op) = rest {
+        if let Some((took, op)) = rest {
             let out = self.syms.temp(DataType::Bool, Origin::Temp);
-            self.emit(op, out, DataType::Bool, id);
+            self.emit_under(took, op, out, DataType::Bool, id);
         }
         let stopped = self.reached.then(|| self.path(None));
         self.join(stopped.into_iter().chain(ended), Here { guard: None, id })?;
@@ -2173,12 +2142,14 @@ impl<'p> Compiler<'p> {
             return fail(Some(id), why);
         }
         let out = self.syms.temp(DataType::Bool, Origin::Temp);
-        let op = Op::Try(TryStep::Throw {
-            caught,
-            rows: guard,
-            handled: Vec::new(),
-        });
-        self.emit(op, out, DataType::Bool, id);
+        let handled = Vec::new();
+        self.emit_under(
+            guard,
+            Op::Try(TryStep::Throw { caught, handled }),
+            out,
+            DataType::Bool,
+            id,
+        );
         Ok(())
     }
 
@@ -2243,7 +2214,7 @@ impl<'p> Compiler<'p> {
                     self.reached = false;
                 }
                 let out = self.syms.temp(DataType::Bool, Origin::Temp);
-                self.emit(Op::Leave { to, rows }, out, DataType::Bool, id);
+                self.emit_under(Some(rows), Op::Leave { to }, out, DataType::Bool, id);
             }
             _ => {
                 let word = if to == Region::Trip { "continue" } else { "break" };

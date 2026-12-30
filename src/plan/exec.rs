@@ -123,13 +123,8 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             let col = eval_for_slot(ir, batch, ctx, instr.constant_ok);
             batch.put(instr.out, col, ctx.pool);
         }
-        Op::Call {
-            input,
-            guard,
-            outputs,
-            call,
-        } => {
-            let (input, taken) = (*input, spread::selected(batch, *guard, pipeline_mask(ctx)));
+        Op::Call { input, outputs, call } => {
+            let (input, taken) = (*input, taken(instr, batch, ctx));
             match call {
                 Call::Parse { kind, matcher, objects } => match kind {
                     ParserKind::Json { split_dots } => {
@@ -162,14 +157,8 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
                 }
             }
         }
-        Op::Loop(l) => {
-            let taken = spread::selected(batch, instr.guard, pipeline_mask(ctx));
-            run_loop(layout, l, batch, ctx, &taken, scope)
-        }
-        Op::ArrayFold(l) => {
-            let taken = spread::selected(batch, instr.guard, pipeline_mask(ctx));
-            run_array_fold(layout, l, batch, ctx, &taken, scope)
-        }
+        Op::Loop(l) => run_loop(layout, l, batch, ctx, &taken(instr, batch, ctx), scope),
+        Op::ArrayFold(l) => run_array_fold(layout, l, batch, ctx, &taken(instr, batch, ctx), scope),
         Op::Unroll { array, clear } => run_unroll(*array, clear, instr.out, batch, layout, ctx),
         Op::Begin { region, mask } => {
             let col = match mask {
@@ -188,9 +177,9 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
         Op::End { .. } => {
             ctx.regions.pop().flatten().expect("a region is open");
         }
-        Op::Leave { to, rows } => {
+        Op::Leave { to } => {
             // A row a `drop()` took before has left already, so no `Leave` takes it again.
-            let taken = spread::selected(batch, Some(*rows), pipeline_mask(ctx));
+            let taken = taken(instr, batch, ctx);
             let leaving: Vec<u32> = (0..batch.rows() as u32).filter(|&r| taken[r as usize]).collect();
             let drops = *to == Region::Pipeline;
             if drops {
@@ -206,8 +195,8 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             }
             leave(batch, ctx, &leaving, Some(*to));
         }
-        Op::Try(TryStep::Throw { caught, rows, handled }) => {
-            let live = spread::selected(batch, *rows, None);
+        Op::Try(TryStep::Throw { caught, handled }) => {
+            let live = taken(instr, batch, ctx);
             if let Some((_, kept)) = ctx.caught.iter_mut().find(|(s, _)| s == caught) {
                 // Taken once: a row a second `throw` reaches has nothing left to raise.
                 let (thrown, rest): (Vec<_>, _) = std::mem::take(kept).into_iter().partition(|a| live[a.row as usize]);
@@ -217,7 +206,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             }
         }
         Op::Try(step) => {
-            let col = run_try(step, instr.out, batch, ctx);
+            let col = run_try(step, instr.out, &taken(instr, batch, ctx), batch, ctx);
             batch.put(instr.out, col, ctx.pool);
         }
     }
@@ -291,18 +280,14 @@ fn incr_per_function(metrics: &MetricsHandle, pipeline: &str, function: Function
 
 /// One step of a `try`, writing `out`. The mark is the error sink's length when the `try` began: the exceptions since it
 /// are the body's, since nothing before the mark is retracted while the body runs.
-fn run_try(step: &TryStep, out: SlotId, batch: &Batch, ctx: &mut Ctx) -> Column {
+fn run_try(step: &TryStep, out: SlotId, live: &[bool], batch: &Batch, ctx: &mut Ctx) -> Column {
     let rows = batch.rows();
     // The innermost `try` this batch runs, which the step is inside.
     let mark = (ctx.regions.iter().rev().map_while(|r| *r))
         .find(|r| matches!(r.region, Region::Try { .. }))
         .expect("a `try` is open")
         .mark;
-    let (TryStep::Kind { rows: left, .. } | TryStep::Caught { rows: left, .. }) = step else {
-        unreachable!("`run_instr` runs a `throw`")
-    };
-    let live = left.map(|g| selected(batch.peek(g)));
-    let entries = (ctx.errors.entries()[mark..].iter()).filter(|a| live.as_ref().is_none_or(|l| l[a.row as usize]));
+    let entries = ctx.errors.entries()[mark..].iter().filter(|a| live[a.row as usize]);
     match step {
         TryStep::Kind { kinds, .. } => {
             let mut firsts = vec![None; rows];
@@ -425,42 +410,29 @@ fn convert_text(ctx: &mut Ctx, text: &Column, ty: &DataType, time_source: Option
 
 /// What an instruction under a guard noted on a masked row is not the row's: the instruction ran on every row, and
 /// the row never takes its result (design doc, Columnar data model). Retracted after the instruction, from `start`,
-/// the sink's length before it. A `for` or `while` is exempt: it runs its masked rows not at all, and what it notes
-/// when its results assemble is those rows' own.
+/// the sink's length before it.
 fn retract_masked(instr: &Instr, start: usize, batch: &Batch, ctx: &mut Ctx) {
-    let guard = match &instr.op {
-        Op::Loop(_) => None,
-        // A call carries its guard on the op: `Instr::guard` marks a row barrier, which a call is not.
-        Op::Call { guard, .. } => *guard,
-        _ => instr.guard,
-    };
     if ctx.errors.len() > start {
-        let taken = spread::selected(batch, guard, pipeline_mask(ctx));
+        let taken = taken(instr, batch, ctx);
         ctx.errors.retract_from(start, |row| taken[row as usize]);
     }
 }
 
-/// The slots `instr` writes where its guard takes no row of `batch`: an `Eval` lifted ahead of the
-/// guarded expression that reads it (`Instr::guard`), or a call under a guard. What either writes is read only on the
-/// rows its guard takes, by a blend that keeps the prior elsewhere, so it is not computed. `None` where it runs.
+/// Whether each row of `batch` is one `instr` is for: its guard selects the row, and the row is still in the pipeline.
+fn taken(instr: &Instr, batch: &Batch, ctx: &Ctx) -> Vec<bool> {
+    spread::selected(batch, instr.guard, pipeline_mask(ctx))
+}
+
+/// The slots `instr`, an `Eval` or a call, writes where its guard takes no row of `batch`. What either writes is read
+/// only on the rows its guard takes, by a merge that keeps the prior elsewhere, so it is not computed. `None` where it
+/// runs.
 fn skipped(instr: &Instr, batch: &Batch) -> Option<Vec<SlotId>> {
-    let (guard, written) = match &instr.op {
-        Op::Eval { .. } => (instr.guard?, vec![instr.out]),
-        Op::Call {
-            guard: Some(guard),
-            outputs,
-            call,
-            ..
-        } => {
-            let mut written: Vec<SlotId> = outputs.iter().map(|o| o.slot).collect();
-            if let Call::Parse { objects, .. } = call {
-                written.extend(objects.iter().map(|o| o.out));
-            }
-            (*guard, written)
-        }
-        _ => return None,
-    };
-    let g = batch.peek(guard).bool().ok()?;
+    if !matches!(instr.op, Op::Eval { .. } | Op::Call { .. }) {
+        return None;
+    }
+    let mut written = Vec::new();
+    instr.writes(&mut |slot| written.push(slot));
+    let g = batch.peek(instr.guard?).bool().ok()?;
     let rows = batch.rows();
     let words = bits::words_for(rows);
     let mut taken = vec![0u64; words];
