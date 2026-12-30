@@ -1032,10 +1032,10 @@ pub(crate) fn compile_patterns(
 
 /// The site where `target = value` writes `name`.
 fn assignment(name: &str, target: &str) -> Site {
-    let target = if target.is_empty() { tree::ROOT } else { target };
+    let spelled = |name: &str| if name.is_empty() { tree::ROOT } else { name }.to_string();
     Site::Assignment {
-        name: name.to_string(),
-        target: target.to_string(),
+        name: spelled(name),
+        target: spelled(target),
     }
 }
 

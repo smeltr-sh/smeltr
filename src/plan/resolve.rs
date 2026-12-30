@@ -971,7 +971,7 @@ pub(crate) fn assign_ir(
     time: Option<&TimeSource>,
     value: &Expr,
 ) -> Result<Ir, CompileError> {
-    if ir.ty != DataType::Variant && !fits(&ir.ty, to) {
+    if !fits(&ir.ty, to) {
         return Err(CompileError::new(None, wrong_type(site, value, &ir.ty, to)));
     }
     let to = with_other_keys(&ir.ty, to);
@@ -1028,12 +1028,12 @@ pub(crate) fn wrong_type(site: &Site, value: &Expr, from: &DataType, to: &DataTy
 }
 
 /// Whether a value of type `from` may be assigned where the type is `to` without an `as`, because nothing in the value
-/// is lost. An object type gives the types of the keys it names. It does not say which keys an object has, so an extra
+/// is lost. A variant may, at any depth, because it is converted on each row. An object type gives the types of the keys it names. It does not say which keys an object has, so an extra
 /// key or a missing one is allowed.
 fn fits(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     match (from, to) {
-        (Null, _) | (_, Variant) | (I64, F64) => true,
+        (Null, _) | (Variant, _) | (_, Variant) | (I64, F64) => true,
         (Array(from), Array(to)) => fits(from, to),
         (Struct(from_fields, _), Struct(to_fields, _)) => {
             to_fields.iter().all(
