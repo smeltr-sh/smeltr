@@ -726,7 +726,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                 if failures {
                     cut_off = false;
                 }
-                let failing = failing(&ledger.owed, &again);
+                let failing = failing(&ledger, &again);
                 drop(ledger);
                 if any_delivered {
                     // The destination is up, if not yet for every delivery unit.
@@ -1043,8 +1043,10 @@ fn failed(mut delivery_unit: DeliveryUnit) -> (Instant, DeliveryUnit) {
 }
 
 /// Whether a delivery unit that was not delivered is still out or waiting to be sent again.
-fn failing(owner: &HashMap<BatchId, Owed>, again: &[(Instant, DeliveryUnit)]) -> bool {
-    owner.values().any(|o| o.delivery_unit.retry.is_some()) || again.iter().any(|(_, u)| u.retry.is_some())
+fn failing(ledger: &Ledger, again: &[(Instant, DeliveryUnit)]) -> bool {
+    let handed_over = ledger.waits.iter().chain(ledger.failed.iter().map(|(u, _)| u));
+    let sent = ledger.owed.values().map(|o| &o.delivery_unit);
+    (handed_over.chain(sent).chain(again.iter().map(|(_, u)| u))).any(|u| u.retry.is_some())
 }
 
 /// Take every sent-but-unacknowledged batch back to be sent again. The pacing model is told of each, so it no longer
@@ -1211,6 +1213,7 @@ fn note_kept(
         .iter()
         .map(|(_, u)| u)
         .chain(ledger.owed.values().map(|o| &o.delivery_unit))
+        .chain(&ledger.waits)
         .map(held)
         .sum::<u64>();
     if *reported == Some(kept) {

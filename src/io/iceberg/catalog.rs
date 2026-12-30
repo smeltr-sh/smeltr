@@ -668,7 +668,7 @@ fn client_credentials(uri: &str, auth: &Auth, agent: &ureq::Agent, timeout: Dura
 /// Reads an answer the catalog gave as `what`.
 fn parse<T: serde::de::DeserializeOwned>(what: &str, reply: &Reply) -> Result<T, IoError> {
     serde_json::from_slice(&reply.body)
-        .map_err(|e| IoError::transient(format!("the catalog answered {what} unreadably: {e}")))
+        .map_err(|e| IoError::transient(format!("failed to parse response for {what}: {e}")))
 }
 
 /// The error model in `reply`, null when it has none.
@@ -699,7 +699,7 @@ fn refused(what: &str, reply: &Reply) -> IoError {
 fn moved_base(from: &str, to: &str) -> Result<String, IoError> {
     let Some(url) = crate::config_file::web_url(to) else {
         return Err(IoError::transient(format!(
-            "the catalog moves its base to {to:?}, which is not a whole http:// or https:// URL"
+            "the catalog moved its base to {to:?}, which is not a valid HTTP or HTTPS URL"
         )));
     };
     if from.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) && url.scheme() != "https" {
@@ -1093,7 +1093,7 @@ mod tests {
         assert!(refused("https://a", "HTTP://b").contains("from https to"));
         for to in ["ftp://b", "b/base", "", "http://"] {
             assert!(
-                refused("http://a", to).contains("not a whole http:// or https:// URL"),
+                refused("http://a", to).contains("not a valid HTTP or HTTPS URL"),
                 "{to}"
             );
         }

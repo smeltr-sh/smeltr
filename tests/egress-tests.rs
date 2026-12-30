@@ -1892,6 +1892,88 @@ fn a_route_that_keeps_failing_holds_the_stall_and_backs_off_alone() {
     assert_eq!(healthy(), Some(1.0), "recovered once the rows that failed landed");
 }
 
+/// A batch that is being prepared again has not been delivered, so another batch that lands does not clear the stall.
+#[test]
+fn a_batch_landing_while_a_failed_one_is_prepared_again_does_not_clear_the_stall() {
+    /// Prepares no batch of `BAD`. The batch it takes lands on the pass that hands a `BAD` one over again.
+    struct OneDown {
+        taken: smeltr::sync::Mutex<Option<BatchId>>,
+        handed_again: AtomicBool,
+        landed: Arc<AtomicBool>,
+        /// Once the other batch has landed, `prepare` of the `BAD` batch does not return until the test ends.
+        end: smeltr::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        preparing: Arc<AtomicBool>,
+    }
+    const BAD: &[u8] = b"bad";
+
+    impl Destination for OneDown {
+        fn send(&self, batch: u64, rows: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
+            if rows[0].value == BAD {
+                self.handed_again.store(true, Ordering::Relaxed);
+                return Err(smeltr::io::Unsent::Waits);
+            }
+            *self.taken.lock() = Some(batch);
+            Ok(Vec::new())
+        }
+        fn prepare(&self, _: &[OwnedRecord]) -> Result<(), IoError> {
+            if self.landed.load(Ordering::Relaxed) {
+                self.preparing.store(true, Ordering::Relaxed);
+                let _ = self.end.lock().recv_timeout(timeout() * 2);
+            }
+            Err(IoError::transient("the catalog is away"))
+        }
+        fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+            if !self.handed_again.swap(false, Ordering::Relaxed) {
+                return Ok(Vec::new());
+            }
+            let landed = self.taken.lock().take();
+            self.landed.fetch_or(landed.is_some(), Ordering::Relaxed);
+            Ok(landed
+                .map(|batch| BatchCompletion::answered(batch, Vec::new()))
+                .into_iter()
+                .collect())
+        }
+    }
+
+    let registry = Arc::new(Metrics::new());
+    let (landed, preparing) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (end, ends) = std::sync::mpsc::channel::<()>();
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(OneDown {
+            taken: smeltr::sync::Mutex::new(None),
+            handed_again: AtomicBool::new(false),
+            landed: landed.clone(),
+            end: smeltr::sync::Mutex::new(ends),
+            preparing: preparing.clone(),
+        }),
+        timeout(),
+        BUDGET,
+        crate::harness::account(BUDGET),
+        MetricsHandle::new(registry.clone(), "egress-0"),
+    );
+    let mut h = Handle::of(&egress);
+    let healthy = || {
+        registry.snapshot().into_iter().find_map(|s| match s.value {
+            smeltr::metrics::MetricValue::Gauge(v) if s.key.name == "smeltr_destination_healthy" => Some(v),
+            _ => None,
+        })
+    };
+    hand(&mut h, 1, &[OutgoingRecord::new(BAD)]);
+    wait_until("the first failure", timeout(), || healthy() == Some(0.0));
+
+    hand(&mut h, 2, &[OutgoingRecord::new(b"good")]);
+
+    wait_until(
+        "the failed batch to be prepared after the other landed",
+        timeout(),
+        || preparing.load(Ordering::Relaxed),
+    );
+    assert_eq!(healthy(), Some(0.0));
+    drop(end);
+}
+
 /// A destination where nothing lands backs off as a whole: each failure waits longer before the next attempt.
 #[test]
 fn a_destination_where_nothing_lands_backs_off_as_a_whole() {
