@@ -10,8 +10,7 @@ use crate::ops::BinOp;
 use crate::ops::objectops::ObjectOp;
 use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, auto_time, every_read};
 use crate::plan::resolve::{Origin, SlotOrigin};
-use crate::plan::tree;
-use crate::plan::tree::at_or_under;
+use crate::plan::tree::{self, Place, at_or_under};
 use crate::plan::verify::verify;
 
 pub(super) fn optimize(plan: &mut Plan) {
@@ -164,14 +163,11 @@ fn parse_into_columns(plan: &mut Plan) {
                 let ty = DataType::Variant;
                 let slot = plan.slot_layout.push(ty.clone());
                 let origin = Origin::Function(function);
-                let above = plan.provenance[object.out]
-                    .name
-                    .trim_end_matches('*')
-                    .trim_end_matches('.');
-                let named = tree::child(above, &key);
+                let above = plan.provenance[object.out].place.as_ref().map_or("", Place::name);
+                let place = Some(Place::Leaf(tree::child(above, &key)));
                 plan.provenance.push(SlotOrigin {
                     slot,
-                    name: named,
+                    place,
                     ty: ty.clone(),
                     origin,
                 });
@@ -245,7 +241,7 @@ fn parse_into_types(plan: &mut Plan) {
                 output.ty = to.clone();
                 slot_layout[output.slot] = to.clone();
                 // The exception names what the instruction writes, as the conversion's did.
-                provenance[output.slot].name = provenance[instr.out].name.clone();
+                provenance[output.slot].place = provenance[instr.out].place.clone();
                 provenance[output.slot].ty = to.clone();
                 conversion.kind = IrKind::Field(output.slot);
             }

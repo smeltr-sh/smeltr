@@ -24,7 +24,7 @@ use crate::plan::config::CompileError;
 use crate::plan::fields::{ColumnList, SourceMeta};
 use crate::plan::output::{RowFilter, run_to_json_marked};
 use crate::plan::resolve::Origin;
-use crate::plan::tree;
+use crate::plan::tree::{self, Place};
 use crate::schema::Schema;
 use axum::http::StatusCode;
 
@@ -1291,7 +1291,7 @@ fn keep_bindings(plan: &mut Plan) {
     let named: HashSet<SlotId> = plan
         .provenance
         .iter()
-        .filter(|o| !o.name.starts_with('<'))
+        .filter(|o| o.place.is_some())
         .map(|o| o.slot)
         .chain(plan.aliases.iter().map(|(slot, ..)| *slot))
         .collect();
@@ -1307,7 +1307,7 @@ fn keep_bindings(plan: &mut Plan) {
 /// one field of an object changed the object. Which step dropped each row, the run noted (`Ctx::noting_drops`).
 struct Touched<'p> {
     /// Per row, each name a step changed, with the step, in the order they ran.
-    changed: Vec<Vec<(&'p str, FunctionId)>>,
+    changed: Vec<Vec<(&'p Place, FunctionId)>>,
     dropped_by: Vec<Option<FunctionId>>,
 }
 
@@ -1316,27 +1316,26 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>
     let mut changed = vec![Vec::new(); rows];
     // Every binding of a name in the order the compiler made it: a copy, made when there were `at` slots, comes
     // before the slot numbered `at`.
-    let mut bindings: Vec<(usize, &'p str, SlotId, Option<FunctionId>)> = plan
+    let mut bindings: Vec<(usize, &'p Place, SlotId, Option<FunctionId>)> = plan
         .provenance
         .iter()
-        .filter(|o| !o.name.starts_with('<'))
-        .map(|o| {
+        .filter_map(|o| {
             let step = match o.origin {
                 Origin::Function(f) => Some(f),
                 _ => None,
             };
-            (2 * o.slot.index() + 1, o.name.as_str(), o.slot, step)
+            Some((2 * o.slot.index() + 1, o.place.as_ref()?, o.slot, step))
         })
         .chain(
             plan.aliases
                 .iter()
-                .map(|(slot, name, at, f)| (2 * at, name.as_str(), *slot, Some(*f))),
+                .map(|(slot, place, at, f)| (2 * at, place, *slot, Some(*f))),
         )
         .collect();
     bindings.sort_by_key(|(order, ..)| *order);
-    let mut bound: HashMap<&str, SlotId> = HashMap::new();
-    for (_, name, slot, step) in bindings {
-        let before = bound.insert(name, slot);
+    let mut bound: HashMap<&Place, SlotId> = HashMap::new();
+    for (_, place, slot, step) in bindings {
+        let before = bound.insert(place, slot);
         let Some(step) = step else {
             continue;
         };
@@ -1363,19 +1362,19 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>
             }
             Some(was) => {
                 // Unclaimed fields serialize as an object's own keys, under no name.
-                let place = match name.ends_with('*') {
-                    true => tree::Place::Unclaimed(String::new()),
-                    false => tree::Place::Leaf("v".to_string()),
+                let at = match place {
+                    Place::Unclaimed(_) => Place::Unclaimed(String::new()),
+                    Place::Leaf(_) => Place::Leaf("v".to_string()),
                 };
                 let (was, now) = (
-                    RecordView::from_places([(place.clone(), was)]),
-                    RecordView::from_places([(place, now)]),
+                    RecordView::from_places([(at.clone(), was)]),
+                    RecordView::from_places([(at, now)]),
                 );
                 (0..rows).map(|row| was.row(row) != now.row(row)).collect()
             }
         };
         for (changed, _) in changed.iter_mut().zip(differs).filter(|(_, differs)| *differs) {
-            changed.push((name, step));
+            changed.push((place, step));
         }
     }
     Touched { changed, dropped_by }
@@ -1396,14 +1395,11 @@ fn attribute(calls: &HashMap<String, String>, plan: &Plan, touched: Touched<'_>,
         };
         let leaves = leaves(json);
         let mut steps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (name, f) in changed {
+        for (place, f) in changed {
             let Some(id) = step(f) else {
                 continue;
             };
-            let (prefix, unclaimed) = match name.strip_suffix('*') {
-                Some(object) => (object.trim_end_matches('.'), true),
-                None => (name, false),
-            };
+            let (prefix, unclaimed) = (place.name(), matches!(place, Place::Unclaimed(_)));
             let at = leaves
                 .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
                 .take_while(|leaf| leaf.starts_with(prefix))

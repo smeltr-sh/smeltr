@@ -30,9 +30,18 @@ use crate::plan::tree::{self, Node, Object, Place};
 #[derive(Clone, PartialEq, Debug)]
 pub struct SlotOrigin {
     pub slot: SlotId,
-    pub name: String,
+    /// Where the value is, or was, in the record. `None` for a value the author never named: a mask, or a step on the
+    /// way to a value.
+    pub(crate) place: Option<Place>,
     pub ty: DataType,
     pub origin: Origin,
+}
+
+impl SlotOrigin {
+    /// The place as text, empty for a value the author never named.
+    pub fn name(&self) -> String {
+        self.place.as_ref().map(Place::to_string).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -72,7 +81,7 @@ pub struct SymbolTable {
     pub(crate) local_slots: HashSet<SlotId>,
     /// Each copy that shares a slot rather than fill one: the slot, the name it was put at, how many slots there
     /// were then, so a later write of that name is told from an earlier one, and the step that made the copy.
-    pub(crate) aliases: Vec<(SlotId, String, usize, FunctionId)>,
+    pub(crate) aliases: Vec<(SlotId, Place, usize, FunctionId)>,
     /// Each open local, innermost last.
     open: Vec<Scope>,
     /// Slots null on every row: each was bound to null, or to a copy of another such slot, where nothing or only null
@@ -145,7 +154,7 @@ impl SymbolTable {
                 .enumerate()
                 .map(|(slot, ty)| SlotOrigin {
                     slot: SlotId::at(slot),
-                    name: String::new(),
+                    place: None,
                     ty: ty.clone(),
                     origin: Origin::Ingest,
                 })
@@ -160,18 +169,14 @@ impl SymbolTable {
         let mut t = SymbolTable::default();
         for (i, (place, ty)) in ingest.iter().enumerate() {
             let slot = t.layout.push(ty.clone());
-            match place {
-                // The prefix is the runtime's own: laid out and named in the plan's origins, but bound to no name in
-                // any scope.
-                _ if i < crate::core::batch::PREFIX_SLOTS => {}
-                Place::Unclaimed(object) => t.set_unclaimed(object, Some(slot)),
-                Place::Leaf(name) => {
-                    t.root.put(name, Node::Leaf(slot));
-                }
+            // The prefix is the runtime's own, and is no part of the record.
+            let place = Some(place).filter(|_| i >= crate::core::batch::PREFIX_SLOTS);
+            if let Some(place) = place {
+                t.put_place(place, slot);
             }
             t.origins.push(SlotOrigin {
                 slot,
-                name: place.to_string(),
+                place: place.cloned(),
                 ty: ty.clone(),
                 origin: Origin::Ingest,
             });
@@ -315,10 +320,12 @@ impl SymbolTable {
     /// Gives `place` a new version: binds it to a fresh slot of type `ty`. An object's unclaimed fields are always a
     /// variant.
     pub(crate) fn bind_place(&mut self, place: &Place, ty: DataType, origin: Origin) -> SlotId {
-        match place {
-            Place::Leaf(name) => self.bind(name, ty, origin),
-            Place::Unclaimed(name) => self.bind_unclaimed(name, origin),
+        let slot = self.alloc(place.clone(), ty, origin);
+        if self.is_local(place.name()) {
+            self.local_slots.insert(slot);
         }
+        self.put_place(place, slot);
+        slot
     }
 
     /// Put the slot `slot` at `place`, in place of whatever was there: a copy, which moves no data.
@@ -346,28 +353,6 @@ impl SymbolTable {
         self.layout.next_id()
     }
 
-    /// Gives `name` a new version: binds it to a fresh slot of type `ty`, in place of whatever was at `name`. A slot is
-    /// written once, so the old version is unchanged and is free for reuse after its last read.
-    pub(crate) fn bind(&mut self, name: &str, ty: DataType, origin: Origin) -> SlotId {
-        let slot = self.alloc(name.to_string(), ty, origin);
-        if self.is_local(name) {
-            self.local_slots.insert(slot);
-        }
-        self.root.put(name, Node::Leaf(slot));
-        slot
-    }
-
-    /// Gives the object `name` a new version of its unclaimed fields. A name that is no object yet becomes one.
-    pub(crate) fn bind_unclaimed(&mut self, name: &str, origin: Origin) -> SlotId {
-        let slot = self.alloc(
-            Place::Unclaimed(name.to_string()).to_string(),
-            DataType::Variant,
-            origin,
-        );
-        self.set_unclaimed(name, Some(slot));
-        slot
-    }
-
     /// Makes `slot` the unclaimed fields of the object `name`, or takes them away with `None`. A name that is no object
     /// yet becomes one.
     pub(crate) fn set_unclaimed(&mut self, name: &str, slot: Option<SlotId>) {
@@ -381,18 +366,26 @@ impl SymbolTable {
         o.unclaimed = slot;
     }
 
-    /// A fresh slot of type `ty`, named `name` in provenance and bound to nothing: what an instruction writes before
-    /// a write binds it.
-    pub(crate) fn alloc(&mut self, name: String, ty: DataType, origin: Origin) -> SlotId {
-        let slot = self.layout.push(ty.clone());
-        self.origins.push(SlotOrigin { slot, name, ty, origin });
-        slot
+    /// A fresh slot of type `ty` for a value of `place`, bound to nothing: what an instruction writes before a write binds
+    /// it.
+    pub(crate) fn alloc(&mut self, place: Place, ty: DataType, origin: Origin) -> SlotId {
+        self.slot_from(Some(place), ty, origin)
     }
 
     /// A fresh slot for a value the author never named: a mask, or a step on the way to a value.
     pub(crate) fn temp(&mut self, ty: DataType, origin: Origin) -> SlotId {
-        let slot = self.layout.len();
-        self.alloc(format!("<t{slot}>"), ty, origin)
+        self.slot_from(None, ty, origin)
+    }
+
+    fn slot_from(&mut self, place: Option<Place>, ty: DataType, origin: Origin) -> SlotId {
+        let slot = self.layout.push(ty.clone());
+        self.origins.push(SlotOrigin {
+            slot,
+            place,
+            ty,
+            origin,
+        });
+        slot
     }
 
     /// The compile error for a read of `name`, which nothing bound.
@@ -2015,6 +2008,15 @@ mod tests {
 
     /// Two objects fit where each key they both have fits, at any depth. Neither an extra key nor a missing one matters,
     /// and neither does whether either object is open.
+    /// Binds the leaf `name` as step `step` does.
+    fn bind(t: &mut SymbolTable, name: &str, ty: DataType, step: u32) -> SlotId {
+        t.bind_place(
+            &Place::Leaf(name.to_string()),
+            ty,
+            Origin::Function(FunctionId::new(step)),
+        )
+    }
+
     #[test]
     fn two_objects_fit_where_each_key_they_both_have_fits() {
         let object = |fields: &[(&str, DataType)], open| {
@@ -2036,7 +2038,7 @@ mod tests {
     fn table() -> SymbolTable {
         let leaf = |name: &str, ty| (Place::Leaf(name.to_string()), ty);
         SymbolTable::new(&[
-            leaf("<live>", DataType::Bool),
+            leaf("live", DataType::Bool),
             leaf("__source.offset", DataType::I64),
             leaf("_raw", DataType::Str),
             leaf("__source.topic", DataType::Str),
@@ -2046,7 +2048,7 @@ mod tests {
     fn with_fields(fields: &[(&str, DataType)]) -> SymbolTable {
         let mut t = table();
         for (n, ty) in fields {
-            t.bind(n, ty.clone(), Origin::Function(FunctionId::new(0)));
+            bind(&mut t, n, ty.clone(), 0);
         }
         t
     }
@@ -2114,8 +2116,8 @@ mod tests {
     fn bind_allocates_a_fresh_slot_each_time() {
         // SSA. `x = x + 1` must not reuse x's slot.
         let mut t = table();
-        let first = t.bind("x", DataType::I64, Origin::Function(FunctionId::new(0)));
-        let second = t.bind("x", DataType::I64, Origin::Function(FunctionId::new(1)));
+        let first = bind(&mut t, "x", DataType::I64, 0);
+        let second = bind(&mut t, "x", DataType::I64, 1);
         assert_ne!(first, second);
         assert_eq!(t.lookup("x"), Some(second), "the name follows the new slot");
     }
@@ -2133,8 +2135,12 @@ mod tests {
     #[test]
     fn binding_a_scalar_over_an_object_replaces_it() {
         let mut t = with_fields(&[("source.ip", DataType::Str), ("source.port", DataType::I64)]);
-        t.bind_unclaimed("source", Origin::Function(FunctionId::new(0)));
-        let slot = t.bind("source", DataType::Str, Origin::Function(FunctionId::new(1)));
+        t.bind_place(
+            &Place::Unclaimed("source".into()),
+            DataType::Variant,
+            Origin::Function(FunctionId::new(0)),
+        );
+        let slot = bind(&mut t, "source", DataType::Str, 1);
         assert_eq!(t.node("source"), Some(&Node::Leaf(slot)));
         let under: Vec<Place> = t
             .root()
@@ -2153,7 +2159,7 @@ mod tests {
         // either.
         let mut t = with_fields(&[("source.ip", DataType::Str)]);
         let before = t.warnings.len();
-        t.bind("source.port", DataType::I64, Origin::Function(FunctionId::new(0)));
+        bind(&mut t, "source.port", DataType::I64, 0);
         assert_eq!(t.warnings.len(), before, "siblings aren't a conflict");
     }
 
@@ -2163,7 +2169,7 @@ mod tests {
         // binding a DIFFERENT, dot-nested name is flagged.
         let mut t = with_fields(&[("x", DataType::I64)]);
         let before = t.warnings.len();
-        t.bind("x", DataType::I64, Origin::Function(FunctionId::new(1)));
+        bind(&mut t, "x", DataType::I64, 1);
         assert_eq!(t.warnings.len(), before);
     }
 
@@ -2173,7 +2179,7 @@ mod tests {
         // test.
         let mut t = with_fields(&[("source", DataType::Str)]);
         let before = t.warnings.len();
-        t.bind("sourceX", DataType::Str, Origin::Function(FunctionId::new(0)));
+        bind(&mut t, "sourceX", DataType::Str, 0);
         assert_eq!(t.warnings.len(), before);
     }
 
@@ -2243,11 +2249,11 @@ mod tests {
         // Config reads a field by name, and the serializer writes the live names. Neither may reach a temp.
         assert_eq!(t.root().leaves(), names);
         assert_eq!(
-            t.lookup(&t.origins[s].name),
+            t.lookup(&t.origins[s].name()),
             None,
             "not even by the name provenance shows"
         );
-        t.bind("b", DataType::I64, Origin::Function(FunctionId::new(0)));
+        bind(&mut t, "b", DataType::I64, 0);
         // The runtime reads a slot's provenance at the slot's index.
         assert_eq!(t.origins.len(), t.layout.len());
         assert!(t.origins.entries().all(|(slot, o)| o.slot == slot));
@@ -2282,7 +2288,7 @@ mod tests {
         // Under the null propagation every other operator gets, `x != null` would be null on every row and guard
         // nothing. `d` is a variant. Row 1 of each field is its null.
         let mut t = with_fields(&[("s", DataType::Str)]);
-        t.bind("d", DataType::Variant, Origin::Function(FunctionId::new(0)));
+        bind(&mut t, "d", DataType::Variant, 0);
         let fields = [("s", DataType::Str), ("d", DataType::I64)];
         let is_null = [Some(false), Some(true), Some(false), Some(false)];
         let not_null = [Some(true), Some(false), Some(true), Some(true)];
@@ -2304,7 +2310,7 @@ mod tests {
     #[test]
     fn a_variant_is_refused_by_an_operator_and_read_by_a_nullness_test() {
         let mut t = table();
-        t.bind("kind", DataType::Variant, Origin::Function(FunctionId::new(0)));
+        bind(&mut t, "kind", DataType::Variant, 0);
         let e = lower("kind == \"a\"", &mut t).unwrap_err();
         assert!(e.message.contains("`kind` is a variant"), "{}", e.message);
         assert!(e.message.contains("`kind: type = kind;`"), "{}", e.message);

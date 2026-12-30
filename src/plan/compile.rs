@@ -385,9 +385,9 @@ pub struct Plan {
     /// A compiler temporary is bound to no name. Config cannot reach it, and it is never a leaf of `tree`, so the
     /// serializer never writes it. The name it shows here is for reading the plan.
     pub provenance: Slots<SlotOrigin>,
-    /// Each copy that shares its value's slot under another name, which `provenance` does not see: the slot, the name,
+    /// Each copy that shares its value's slot at another place, which `provenance` does not see: the slot, the place,
     /// how many slots there were when it was made, and the step that made it.
-    pub(crate) aliases: Vec<(SlotId, String, usize, FunctionId)>,
+    pub(crate) aliases: Vec<(SlotId, Place, usize, FunctionId)>,
     /// What compiles but looks like a mistake, each naming its step. The preview returns them with its records.
     pub warnings: Vec<CompileError>,
     /// Each column that a step names in a `ColumnList`.
@@ -440,16 +440,19 @@ impl Plan {
     pub fn slot_names(&self) -> HashMap<SlotId, String> {
         let mut names: HashMap<SlotId, String> = HashMap::new();
         for (name, slot) in self.tree.leaves() {
-            let own = self.provenance.get(slot).is_some_and(|o| o.name == name);
+            let own = self
+                .provenance
+                .get(slot)
+                .is_some_and(|o| o.place == Some(Place::Leaf(name.clone())));
             if own || !names.contains_key(&slot) {
                 names.insert(slot, name);
             }
         }
         // A value computed whole before its pieces are bound is named for the name it was computed for.
         for o in &self.provenance {
-            if !names.contains_key(&o.slot) && !o.name.is_empty() && !o.name.starts_with('<') {
-                // An object's unclaimed fields are named for the object.
-                names.insert(o.slot, o.name.strip_suffix(".*").unwrap_or(&o.name).to_string());
+            // An object's unclaimed fields are named for the object.
+            if let Some(place) = &o.place {
+                names.entry(o.slot).or_insert_with(|| place.name().to_string());
             }
         }
         // A local the inliner renamed is named as the user wrote it. An inlined function's temporaries carry no name a
@@ -910,7 +913,7 @@ fn unread_writes(
     plan: &Plan,
     locals: &HashSet<SlotId>,
     nulls: &HashSet<SlotId>,
-    aliases: &[(SlotId, String, usize, FunctionId)],
+    aliases: &[(SlotId, Place, usize, FunctionId)],
 ) -> Vec<CompileError> {
     let mut read = HashSet::new();
     every_read(&plan.instrs, &mut |s| {
@@ -923,9 +926,10 @@ fn unread_writes(
         .chain(plan.tree.unclaimed_slots())
         .map(|(_, s)| s)
         .collect();
-    let spelled = |n: &str| {
-        let n = crate::expr::inline::user_names(n);
-        !n.is_empty() && !n.starts_with(['<', '#']) && !tree::is_internal(&n) && !n.contains('*')
+    let spelled = |place: &Place| {
+        let Place::Leaf(name) = place else { return false };
+        let name = crate::expr::inline::user_names(name);
+        !name.starts_with('#') && !tree::is_internal(&name)
     };
     let mut written = Vec::new();
     every_eval(&plan.instrs, &mut |ir, slot| {
@@ -938,31 +942,34 @@ fn unread_writes(
     for slot in written {
         let o = &plan.provenance[slot];
         let Origin::Function(f) = o.origin else { continue };
-        if !spelled(&o.name) || read.contains(&slot) || held.contains(&slot) || nulls.contains(&slot) {
+        let Some(made_for) = o.place.as_ref().filter(|place| spelled(place)) else {
+            continue;
+        };
+        if read.contains(&slot) || held.contains(&slot) || nulls.contains(&slot) {
             continue;
         }
-        // Each name the value was put at, from the slot after which a write of that name replaces it.
-        let names: Vec<(&str, usize)> = std::iter::once((o.name.as_str(), slot.index() + 1))
+        // Each place the value was put at, from the slot after which a write there replaces it.
+        let places: Vec<(&Place, usize)> = std::iter::once((made_for, slot.index() + 1))
             .chain(
                 aliases
                     .iter()
                     .filter(|(s, n, ..)| *s == slot && spelled(n))
-                    .map(|(_, n, at, _)| (n.as_str(), *at)),
+                    .map(|(_, place, at, _)| (place, *at)),
             )
             .collect();
-        let rewritten = names
+        let rewritten = places
             .iter()
-            .filter_map(|&(name, from)| {
+            .filter_map(|&(place, from)| {
                 let again = plan
                     .provenance
                     .as_slice()
                     .get(from..)?
                     .iter()
-                    .position(|later| later.name == name)?;
-                Some((from + again, name))
+                    .position(|later| later.place.as_ref() == Some(place))?;
+                Some((from + again, place))
             })
             .max();
-        let last = names.last().map_or(o.name.as_str(), |&(n, _)| n);
+        let last = places.last().map_or(made_for, |&(place, _)| place);
         // A field `$ = {…}` or `unroll` cleared is neither written again nor deleted: nothing is said of it.
         let message = if let Some((_, name)) = rewritten {
             format!("`{name}` is written again before anything reads it")
@@ -1423,10 +1430,10 @@ impl Compiler<'_> {
         result
     }
 
-    /// Bind the leaf `name` to a fresh slot, as `SymbolTable::bind` does, making each object on the way to it.
+    /// Bind the leaf `name` to a fresh slot, as `SymbolTable::bind_place` does, making each object on the way to it.
     fn bind(&mut self, name: &str, ty: DataType, origin: Origin, here: Here) -> SlotId {
         self.open_path(name, Refusal::Raised, here);
-        self.syms.bind(name, ty, origin)
+        self.syms.bind_place(&Place::Leaf(name.to_string()), ty, origin)
     }
 
     /// Whether a loop body is being compiled.
@@ -1452,7 +1459,7 @@ impl Compiler<'_> {
                     let object =
                         coerce_ir(value, &open, None, Span::default()).expect("a variant converts to an object");
                     // The exception names what is converted.
-                    let slot = self.syms.alloc(at.to_string(), open, Origin::Temp);
+                    let slot = self.syms.alloc(Place::Leaf(at.to_string()), open, Origin::Temp);
                     self.computed(object, slot, here)
                 }
                 Refusal::Dropped => {
@@ -1460,14 +1467,22 @@ impl Compiler<'_> {
                 }
             };
             let ir = Ir::new(DataType::Variant, Span::default(), IrKind::Unclaimed(Box::new(object)));
-            let slot = self.syms.bind_unclaimed(at, Origin::Function(here.id));
+            let slot = (self.syms).bind_place(
+                &Place::Unclaimed(at.to_string()),
+                DataType::Variant,
+                Origin::Function(here.id),
+            );
             self.emit_under(here.guard, Op::Eval { ir }, slot, DataType::Variant, here.id);
         }
     }
 
     /// Makes `name` an empty object, which a write can add keys to.
     fn open_new(&mut self, name: &str, id: FunctionId) {
-        let slot = self.syms.bind_unclaimed(name, Origin::Function(id));
+        let slot = (self.syms).bind_place(
+            &Place::Unclaimed(name.to_string()),
+            DataType::Variant,
+            Origin::Function(id),
+        );
         self.syms.note_null(slot);
         let ir = Ir::new(DataType::Variant, Span::default(), IrKind::Literal(Value::Null));
         self.emit(Op::Eval { ir }, slot, DataType::Variant, id);
@@ -1498,7 +1513,7 @@ impl Compiler<'_> {
             return;
         }
         let ty = self.syms.type_of(slot).clone();
-        let copy = self.syms.alloc(place.to_string(), ty.clone(), Origin::Function(id));
+        let copy = self.syms.alloc(place.clone(), ty.clone(), Origin::Function(id));
         // A copy of a local's value is the local's, so an unread one is said to be the local's.
         if self.syms.is_local(place.name()) {
             self.syms.local_slots.insert(copy);
@@ -1962,7 +1977,9 @@ impl Compiler<'_> {
                     else_: Box::new(null_ir(ty.clone(), span)),
                 },
             );
-            let slot = self.syms.alloc(tree::join(name, path), ty.clone(), Origin::Temp);
+            let slot = self
+                .syms
+                .alloc(Place::Leaf(tree::join(name, path)), ty.clone(), Origin::Temp);
             Ok(self.computed(named, slot, here))
         };
         let laid = match lay_key(object, &key, &value, span, &mut fit) {
@@ -1989,7 +2006,7 @@ impl Compiler<'_> {
             return ir;
         }
         let slot = match name {
-            Some(name) => self.syms.alloc(name, ir.ty.clone(), Origin::Temp),
+            Some(name) => self.syms.alloc(Place::Leaf(name), ir.ty.clone(), Origin::Temp),
             None => self.syms.temp(ir.ty.clone(), Origin::Temp),
         };
         self.computed(ir, slot, here)
@@ -2331,9 +2348,10 @@ impl Compiler<'_> {
         outer_first.sort_by_key(|(place, _)| place.name().len());
         for (place, value) in outer_first {
             walk_slots(value, &mut |slot| {
-                let name = &mut origins[slot].name;
-                if is_parsed(name) && (!name.ends_with('*') || matches!(place, Place::Unclaimed(_))) {
-                    *name = place.to_string();
+                let parsed = origins[slot].place.as_mut().filter(|parsed| is_parsed(parsed.name()));
+                match (parsed, place) {
+                    (Some(Place::Unclaimed(_)), Place::Leaf(_)) | (None, _) => {}
+                    (Some(parsed), place) => *parsed = place.clone(),
                 }
             });
         }
@@ -2385,7 +2403,7 @@ impl Compiler<'_> {
             IrKind::Field(s) if shares(s) => {
                 self.syms.put_place(place, s);
                 let made = self.syms.origins.len();
-                self.syms.aliases.push((s, place.to_string(), made, id));
+                self.syms.aliases.push((s, place.clone(), made, id));
                 return Ok(());
             }
             _ => {}
@@ -2501,9 +2519,11 @@ impl Compiler<'_> {
             .iter()
             .map(|d| Output {
                 name: d.name.clone(),
-                slot: self
-                    .syms
-                    .alloc(tree::join(local, &d.name), d.ty.clone(), Origin::Function(id)),
+                slot: self.syms.alloc(
+                    Place::Leaf(tree::join(local, &d.name)),
+                    d.ty.clone(),
+                    Origin::Function(id),
+                ),
                 ty: d.ty.clone(),
                 time_source: d.time_source.clone(),
                 unclaimed: false,
@@ -2520,7 +2540,7 @@ impl Compiler<'_> {
             .map(|(name, closed)| ParseObject {
                 name: name.clone(),
                 out: self.syms.alloc(
-                    Place::Unclaimed(tree::join(local, name)).to_string(),
+                    Place::Unclaimed(tree::join(local, name)),
                     DataType::Variant,
                     Origin::Function(id),
                 ),
@@ -3120,7 +3140,7 @@ impl Compiler<'_> {
                     name: o.source.clone(),
                     slot: self
                         .syms
-                        .alloc(tree::join(local, &o.field), out_ty, Origin::Function(id)),
+                        .alloc(Place::Leaf(tree::join(local, &o.field)), out_ty, Origin::Function(id)),
                     ty: o.ty.clone(),
                     time_source: o.time_source.clone(),
                     unclaimed: false,
@@ -3185,7 +3205,7 @@ impl Compiler<'_> {
 
         let out_slot = self
             .syms
-            .alloc(field.to_string(), element_ty.clone(), Origin::Function(id));
+            .alloc(Place::Leaf(field.to_string()), element_ty.clone(), Origin::Function(id));
 
         // A `__`-prefixed name is control state, or a local of the step: neither is a parent field.
         let places = self.syms.root().places();
@@ -3467,7 +3487,7 @@ impl Compiler<'_> {
         let scope = self.syms.open_scope(var);
         let element_slot = self
             .syms
-            .alloc(var.to_string(), element_ty.clone(), Origin::Function(id));
+            .alloc(Place::Leaf(var.to_string()), element_ty.clone(), Origin::Function(id));
         let mut leaves = Vec::new();
         let element = field_ir(element_slot, Span::default(), &self.syms);
         for (place, ir) in self.split(var, element, here) {
@@ -3666,7 +3686,9 @@ impl Compiler<'_> {
             _ => result_ty,
         };
         // Named for the accumulator, as the general loop's write is, so what its value notes names it.
-        let value = self.syms.alloc(target.to_string(), ir.ty.clone(), Origin::Function(id));
+        let value = self
+            .syms
+            .alloc(Place::Leaf(target.to_string()), ir.ty.clone(), Origin::Function(id));
         self.computed(ir, value, here);
         // A copy: a row that leaves the region later clears its mask.
         let ran = guard.map(|g| {
@@ -5113,8 +5135,8 @@ mod tests {
             plan.slot_layout.as_slice()[first..first + 2],
             [DataType::I64, DataType::Str]
         );
-        assert_eq!(plan.provenance.as_slice()[first].name, "id");
-        assert_eq!(plan.provenance[meta.source_slot(0)].name, "__source.name");
+        assert_eq!(plan.provenance.as_slice()[first].name(), "id");
+        assert_eq!(plan.provenance[meta.source_slot(0)].name(), "__source.name");
 
         let error = compile(&code_pipeline("t = _raw;"), &meta).unwrap_err();
         assert!(error.message.contains("_raw"), "{error:?}");

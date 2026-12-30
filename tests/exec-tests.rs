@@ -36,7 +36,7 @@ fn slot_named(plan: &Plan, name: &str) -> SlotId {
     plan.provenance
         .iter()
         .rev()
-        .find(|o| o.name == name)
+        .find(|o| o.name() == name)
         .unwrap_or_else(|| panic!("no slot named `{name}` in {:?}", plan.provenance))
         .slot
 }

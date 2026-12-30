@@ -216,7 +216,7 @@ impl Check<'_> {
 
     /// `slot` as an error names it.
     fn slot(&self, slot: SlotId) -> String {
-        let name = self.plan.provenance.get(slot).map_or("", |o| o.name.as_str());
+        let name = self.plan.provenance.get(slot).map_or(String::new(), |o| o.name());
         format!("slot {slot} (`{name}`, {})", self.plan.slot_layout[slot].spell())
     }
 }

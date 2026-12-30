@@ -914,7 +914,7 @@ fn a_literal_a_loop_body_reads_is_rows() {
         ),
     ]);
     assert_eq!(plan.barriers.len(), 1, "{:?}", plan.barriers);
-    let tag = plan.provenance.iter().rfind(|o| o.name == "tag").unwrap();
+    let tag = plan.provenance.iter().rfind(|o| o.name() == "tag").unwrap();
     let writer = plan
         .instrs
         .iter()
@@ -937,7 +937,7 @@ fn a_literal_a_while_body_reads_is_rows() {
            while (i < 3) { seen = tag; i = i + 1; }
            out = seen;"#,
     )]);
-    let tag = plan.provenance.iter().rfind(|o| o.name == "tag").unwrap();
+    let tag = plan.provenance.iter().rfind(|o| o.name() == "tag").unwrap();
     let writer = plan
         .instrs
         .iter()
@@ -2152,7 +2152,7 @@ fn an_array_holding_no_element_leaves_the_element_type_to_the_rest() {
 #[test]
 fn an_empty_array_meets_nothing_but_an_array() {
     let plan = ok(vec![code(0, &json("flag: bool;")), code(1, "x = flag ? [] : \"a\";")]);
-    let x = plan.provenance.iter().rfind(|o| o.name == "x").unwrap();
+    let x = plan.provenance.iter().rfind(|o| o.name() == "x").unwrap();
     assert_eq!(x.ty, DataType::Variant);
     assert_eq!(
         cols(&run(&plan, &[r#"{"flag":true}"#, r#"{"flag":false}"#]), &["x"]),
@@ -4070,7 +4070,7 @@ fn pushing_an_all_null_f64_value_still_makes_the_array_f64() {
         0,
         "let n = parseFloat(\"nope\"); let arr = push([1], n); out = concat(arr, [1.5]);",
     )]);
-    let out = plan.provenance.iter().rfind(|o| o.name == "out").unwrap();
+    let out = plan.provenance.iter().rfind(|o| o.name() == "out").unwrap();
     assert_eq!(out.ty, DataType::Array(Box::new(DataType::F64)));
     let rows = run(&plan, &[r#"{}"#]);
     assert_eq!(rows[0]["out"], json!([1.0, null, 1.5]));
@@ -6633,7 +6633,7 @@ fn an_i64_beside_an_f64_widens_to_f64() {
             "picked = flag ? a : b; arr = [a, b]; m = min(a, b); sum = a + 1; let t = 0.0; for (let x of arr) { t = t + x; } total = t;",
         ),
     ]);
-    let ty = |name: &str| plan.provenance.iter().rfind(|o| o.name == name).unwrap().ty.clone();
+    let ty = |name: &str| plan.provenance.iter().rfind(|o| o.name() == name).unwrap().ty.clone();
     assert_eq!(ty("picked"), DataType::F64);
     assert_eq!(ty("arr"), DataType::Array(Box::new(DataType::F64)));
     assert_eq!(ty("m"), DataType::F64);

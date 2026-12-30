@@ -409,7 +409,7 @@ fn parse_error_is_attributed() {
 #[test]
 fn declared_types_survive_into_the_slot_layout() {
     let p = ok(vec![json("port: i64;"), code(1, "out = port + 1;")]);
-    let port = p.provenance.iter().find(|o| o.name == "port").unwrap();
+    let port = p.provenance.iter().find(|o| o.name() == "port").unwrap();
     assert_eq!(port.ty, DataType::I64);
 }
 
@@ -419,15 +419,15 @@ fn declared_types_survive_into_the_slot_layout() {
 fn the_prefix_comes_first_then_the_sources_own_fields() {
     use smeltr::core::batch::{RAW_SLOTS, SLOT_LIVE, SLOT_RAW, raw_layout};
     let p = ok(vec![json("")]);
-    assert_eq!(p.provenance[SLOT_LIVE].name, "<live>");
-    assert_eq!(p.provenance[SLOT_RAW].name, "_raw");
+    assert_eq!(p.provenance[SLOT_LIVE].name(), "", "no name reads which rows are live");
+    assert_eq!(p.provenance[SLOT_RAW].name(), "_raw");
     assert_eq!(p.slot_layout.as_slice()[..RAW_SLOTS], raw_layout()[..]);
     for (i, (name, ty)) in smeltr::plan::fields::SourceMeta::KAFKA
         .source_fields()
         .iter()
         .enumerate()
     {
-        assert_eq!(p.provenance.as_slice()[RAW_SLOTS + i].name, *name, "source field {i}");
+        assert_eq!(p.provenance.as_slice()[RAW_SLOTS + i].name(), *name, "source field {i}");
         assert_eq!(p.slot_layout.as_slice()[RAW_SLOTS + i], *ty, "source field {i}");
     }
 }

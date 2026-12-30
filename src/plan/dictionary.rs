@@ -75,7 +75,11 @@ pub(crate) fn writer(plan: &Plan, keys: &[String]) -> Option<FunctionId> {
         tree::push_key(&mut name, key);
     }
     let slot = slot?;
-    let copied = plan.aliases.iter().rev().find(|(s, n, ..)| *s == slot && *n == name);
+    let copied = plan
+        .aliases
+        .iter()
+        .rev()
+        .find(|(s, place, ..)| *s == slot && place.name() == name);
     if let Some((.., f)) = copied {
         return Some(*f);
     }
