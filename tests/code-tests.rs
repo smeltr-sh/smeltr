@@ -130,7 +130,7 @@ fn a_copied_field_keeps_its_value_when_the_other_changes() {
     }
 }
 
-/// The argmax body `recognize_fold` rejects, so it compiles to `Op::Loop`.
+/// The argmax body `fold_loops` leaves alone, so it compiles to `Op::Loop`.
 const ARGMAX: &str = "let best = -1; let bestX = 0;
     for (let x of xs) { if (x > best) { best = x; bestX = x; } }
     top = bestX;";
@@ -890,7 +890,7 @@ fn a_single_accumulator_loop_folds_without_a_row_barrier() {
     }
 }
 
-/// A body `recognize_fold` rejects is `Op::Loop`: a declared row barrier that still computes across elements and rows.
+/// A body `fold_loops` leaves alone is `Op::Loop`: a declared row barrier that still computes across elements and rows.
 #[test]
 fn an_unrecognized_loop_body_is_a_row_barrier_and_still_computes() {
     let plan = ok(vec![code(0, "xs = [3, 1, 5, 2];"), code(1, ARGMAX)]);
@@ -4114,6 +4114,19 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
             "for (let x of xs) { let y = x * 2; if (y > 4) { last = y; s = s + \"y\"; } any = y > 8 || any; }",
             "last2 = last; s2 = s; any2 = any;",
         ),
+        ("let o = [0];", "for (let x of xs) { o = o.push(x); }", "o2 = o;"),
+        (
+            "let good = [0]; let bad = 0;",
+            r#"for (let x of xs) {
+                try { let t = x == 3 ? "z" : "5"; let n = parseInt(t); good = push(good, n); } catch (e) { bad = bad + 1; }
+            }"#,
+            "g2 = good; b2 = bad;",
+        ),
+        (
+            "let s = \"\";",
+            "for (let x of xs) { if (x > 1) { if (x > 3) { s = s + \"a\" + \"b\"; } } else { let z = x; } }",
+            "s2 = s;",
+        ),
         ("", "out = xs.map(x => { if (x == null) { return 0; } x * 10 });", ""),
         ("", "out = xs.map(x => { let y = x * 2; y + 1 });", ""),
         ("", "out = xs.filter(x => x > 1).map(x => x - 1);", ""),
@@ -4133,10 +4146,10 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
     }
 }
 
-/// A body that reads its accumulator through a method, or prepends text to it, depends on the trip before, and runs
-/// trip by trip.
+/// A body that reads its accumulator, or prepends text to it, depends on the trip before, and runs trip by trip. So does
+/// one that passes a value from one accumulator to another.
 #[test]
-fn a_body_reading_its_accumulator_by_a_method_or_prepending_runs_per_trip() {
+fn a_body_reading_its_accumulator_or_prepending_to_it_runs_per_trip() {
     for (decl, src, doc, want) in [
         (
             "xs: array<i64>;",
@@ -4145,16 +4158,16 @@ fn a_body_reading_its_accumulator_by_a_method_or_prepending_runs_per_trip() {
             json!([-1, 1, 2]),
         ),
         (
-            "xs: array<i64>;",
-            "let o = [0]; for (let x of xs) { o = o.push(x); } out = o;",
-            r#"{"xs":[1,2,3]}"#,
-            json!([0, 1, 2, 3]),
-        ),
-        (
             "xs: array<str>;",
             r#"let s = ""; for (let x of xs) { if (x != "") { s = x + s; } } out = s;"#,
             r#"{"xs":["a","b","c"]}"#,
             json!("cba"),
+        ),
+        (
+            "xs: array<i64>;",
+            "let a = 0; let b = 0; for (let x of xs) { b = a; a = x; } out = b;",
+            r#"{"xs":[1,2,3]}"#,
+            json!(2),
         ),
     ] {
         let plan = ok(vec![code(0, &json(decl)), code(1, src)]);

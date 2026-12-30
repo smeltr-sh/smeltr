@@ -551,10 +551,7 @@ fn run_loop(
     let mut chunks: Vec<Vec<Column>> = vec![
         spec.accumulators
             .iter()
-            .map(|(read_slot, write_slot)| match read_slot {
-                Some(r) => batch.peek(*r).deep_copy(ctx.pool),
-                None => Column::empty(batch.peek(*write_slot).data_type(), rows),
-            })
+            .map(|&(before, _)| batch.peek(before).deep_copy(ctx.pool))
             .collect(),
     ];
     let mut src_of_row: Vec<(u32, u32)> = (0..rows as u32).map(|r| (0, r)).collect();
@@ -562,10 +559,7 @@ fn run_loop(
     let mut cur: Vec<Column> = spec
         .accumulators
         .iter()
-        .map(|(read_slot, write_slot)| match read_slot {
-            Some(r) => batch.peek(*r).gather(ctx.pool, &active),
-            None => Column::empty(batch.peek(*write_slot).data_type(), active.len()),
-        })
+        .map(|&(before, _)| batch.peek(before).gather(ctx.pool, &active))
         .collect();
 
     if spec.budget.is_some() && ctx.loop_owner != Some(function) {
@@ -596,11 +590,8 @@ fn run_loop(
             let elems = list.child.gather(ctx.pool, &elem_idx);
             wave.put(element, elems, ctx.pool);
         }
-        for ((read_slot, _), c) in spec.accumulators.iter().zip(cur.drain(..)) {
-            match read_slot {
-                Some(r) => wave.put(*r, c, ctx.pool),
-                None => c.reclaim(ctx.pool),
-            }
+        for (&(before, _), c) in spec.accumulators.iter().zip(cur.drain(..)) {
+            wave.put(before, c, ctx.pool);
         }
         for &s in &extra_slots {
             let v = batch.peek(s).gather(ctx.pool, &active);
@@ -670,7 +661,7 @@ fn run_loop(
 /// accumulator's slot fixes no column type, and the pre-loop value and each wave's can differ, so the slot's type says
 /// nothing.
 fn assemble_results(
-    accumulators: &[(Option<SlotId>, SlotId)],
+    accumulators: &[(SlotId, SlotId)],
     chunks: &[Vec<Column>],
     src_of_row: &[(u32, u32)],
     rows: usize,
@@ -688,7 +679,7 @@ fn assemble_results(
 
 /// Row `r` is row `src_of_row[r].1` of source `src_of_row[r].0`. The result takes the type the sources rows are read
 /// from carry, `fallback` where none is bound. The compiler holds an accumulator to one type
-/// (`check_accumulator_types`), so sources differ only where one is a variant, and then each value is held as one.
+/// (`loop_body`), so sources differ only where one is a variant, and then each value is held as one.
 fn assemble(sources: &[&Column], src_of_row: &[(u32, u32)], fallback: DataType, ctx: &mut Ctx) -> Column {
     // A source no row takes its value from, the pre-loop values where every row ran, says nothing about the result.
     let mut used = vec![false; sources.len()];
@@ -959,7 +950,7 @@ fn run_array_fold(
                     (_, DataType::Str | DataType::Bytes) => {
                         fold_var(seed_col, &mapped, &offsets, rows, &keep, ctx.pool)
                     }
-                    _ => unreachable!("fold_has_kernel only picks Add/Mul for numeric or text maps"),
+                    _ => unreachable!("`optimize::folded` gives Add and Mul for numbers and text alone"),
                 };
                 mapped.reclaim(ctx.pool);
                 out

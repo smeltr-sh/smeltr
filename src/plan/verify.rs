@@ -93,12 +93,9 @@ impl Check<'_> {
                     self.instrs(&l.body, &mut trip)?;
                     for &(before, after) in &l.accumulators {
                         let layout = &self.plan.slot_layout;
-                        if !trip.contains(&after) || before.is_some_and(|before| layout[before] != layout[after]) {
-                            let before = before.map_or("nothing".to_string(), |before| self.slot(before));
-                            return Err(format!(
-                                "a trip starts with {before} and ends with {}",
-                                self.slot(after)
-                            ));
+                        if !trip.contains(&after) || layout[before] != layout[after] {
+                            let (before, after) = (self.slot(before), self.slot(after));
+                            return Err(format!("a trip starts with {before} and ends with {after}"));
                         }
                     }
                 }

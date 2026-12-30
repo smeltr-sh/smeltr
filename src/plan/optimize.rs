@@ -3,20 +3,210 @@
 use std::collections::HashMap;
 
 use crate::core::column::DataType;
-use crate::core::id::SlotId;
+use crate::core::id::{SlotId, Slots};
 use crate::expr::ast::{Region, Value};
 use crate::expr::ir::{Ir, IrKind, Layer, map_children};
 use crate::ops::BinOp;
-use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, auto_time, every_read};
-use crate::plan::resolve::{Origin, SlotOrigin};
+use crate::ops::stdfuncs::StdFunc;
+use crate::plan::compile::{
+    ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, auto_time, every_read, guard_ir, is_true, negate,
+    walk_slots,
+};
+use crate::plan::resolve::{Origin, SlotOrigin, blend, coerce_ir};
 use crate::plan::tree::{self, Place, at_or_under};
 use crate::plan::verify::verify;
 
 pub(super) fn optimize(plan: &mut Plan) {
+    fold_loops(&mut plan.instrs, &mut plan.slot_layout, &mut plan.provenance);
+    verify(plan, "fold_loops");
     parse_into_columns(plan);
     verify(plan, "parse_into_columns");
     parse_into_types(plan);
     verify(plan, "parse_into_types");
+}
+
+/// Runs each `for` whose trips do not depend on one another as one pass over every element (`Op::ArrayFold`).
+fn fold_loops(instrs: &mut [Instr], layout: &mut Slots<DataType>, provenance: &mut Slots<SlotOrigin>) {
+    for instr in instrs {
+        if let Op::Loop(l) = &mut instr.op {
+            fold_loops(&mut l.body, layout, provenance);
+            if let Some(fold) = fold_loop(l, layout, provenance) {
+                instr.op = Op::ArrayFold(fold);
+            }
+        }
+    }
+}
+
+/// What a trip has made of an accumulator so far: `value`, on the elements where `ran` is true, every element without
+/// it, is what `op` adds to `seed`, what the trips before left.
+#[derive(Clone, Copy)]
+struct Added {
+    seed: SlotId,
+    op: FoldOp,
+    value: SlotId,
+    ran: Option<SlotId>,
+}
+
+/// `l` as one pass. `None` where a row can leave it early, or where a trip uses what the trips before it left other than
+/// to add its own value to it.
+fn fold_loop(l: &Loop, layout: &mut Slots<DataType>, provenance: &mut Slots<SlotOrigin>) -> Option<ArrayFold> {
+    let (array, element_slot) = l.array?;
+    if l.stay.is_some() {
+        return None;
+    }
+    // Each slot that holds an accumulator: as the trip began, or with what the trip added.
+    let mut held: HashMap<SlotId, Option<Added>> = l.accumulators.iter().map(|&(before, _)| (before, None)).collect();
+    let mut body = Vec::new();
+    for instr in &l.body {
+        let mut read = None;
+        instr.reads(&mut |s| read = read.or(held.contains_key(&s).then_some(s)));
+        let seed = match read {
+            Some(read) => held[&read].map_or(read, |added| added.seed),
+            None => match l.accumulators.iter().find(|&&(_, after)| after == instr.out) {
+                Some(&(before, _)) => before,
+                None => {
+                    body.push(instr.clone());
+                    continue;
+                }
+            },
+        };
+        let Op::Eval { ir } = &instr.op else { return None };
+        let as_began = |ir: &Ir| matches!(ir.kind, IrKind::Field(s) if s == seed);
+        let (cond, ir) = match &ir.kind {
+            IrKind::Ternary { cond, then, else_ } if as_began(else_) => (Some((**cond).clone()), &**then),
+            IrKind::Ternary { cond, then, else_ } if as_began(then) => {
+                (Some(negate(is_true((**cond).clone()))), &**else_)
+            }
+            _ => (None, ir),
+        };
+        // Named for the accumulator, so what the value notes names it.
+        let place = provenance[instr.out].place.clone();
+        let mut eval = |ir: Ir, place| {
+            let ty = ir.ty.clone();
+            let slot = new_slot(layout, provenance, place, ty.clone(), Origin::Function(instr.function));
+            body.push(Instr::new(Op::Eval { ir }, slot, ty, instr.guard, instr.function));
+            slot
+        };
+        let added = match ir.kind {
+            IrKind::Field(s) if let Some(Some(added)) = held.get(&s) => {
+                let ran = cond.map(|cond| eval(guard_ir(added.ran, cond), None));
+                (added.seed == seed).then_some(Added {
+                    ran: ran.or(added.ran),
+                    ..*added
+                })?
+            }
+            _ => {
+                let (op, value) = added_to(seed, ir)?;
+                let mut crosses = false;
+                for ir in cond.iter().chain([&value]) {
+                    walk_slots(ir, &mut |s| crosses |= held.contains_key(&s));
+                }
+                if crosses {
+                    return None;
+                }
+                let ran = cond.map(|cond| eval(guard_ir(None, cond), None));
+                let value = match ran {
+                    Some(ran) => {
+                        let ran = Ir::new(DataType::Bool, value.span, IrKind::Field(ran));
+                        let none = Ir::new(value.ty.clone(), value.span, IrKind::Literal(Value::Null));
+                        blend(Some(ran), value, none)
+                    }
+                    None => value,
+                };
+                let value = eval(value, place);
+                Added { seed, op, value, ran }
+            }
+        };
+        held.insert(instr.out, Some(added));
+    }
+    let folds = l.accumulators.iter().map(|&(seed, out)| {
+        let Added { op, value, ran, .. } = held[&out].filter(|added| added.seed == seed)?;
+        Some(Fold {
+            op,
+            seed,
+            value,
+            ran,
+            out,
+        })
+    });
+    Some(ArrayFold {
+        array,
+        element_slot,
+        folds: folds.collect::<Option<_>>()?,
+        body,
+    })
+}
+
+/// What `ir` adds to the accumulator in slot `held`, and how. `None` where no kernel folds it. A value that reads `held`
+/// again is given as it is, for the caller to refuse.
+fn added_to(held: SlotId, ir: &Ir) -> Option<(FoldOp, Ir)> {
+    let is_held = |ir: &Ir| matches!(ir.kind, IrKind::Field(s) if s == held);
+    let joined = |parts: &[Ir], join: fn(Vec<Ir>) -> IrKind| match parts {
+        [part] => part.clone(),
+        parts => Ir::new(ir.ty.clone(), ir.span, join(parts.to_vec())),
+    };
+    let text = matches!(ir.ty, DataType::Str | DataType::Bytes);
+    let number = ir.ty.is_numeric();
+    let (op, value) = match &ir.kind {
+        // Text does not commute: `s = x + s` prepends.
+        IrKind::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } if is_held(lhs) && (number || text) => (FoldOp::Add, (**rhs).clone()),
+        IrKind::ConcatN(parts) if text && is_held(&parts[0]) => (FoldOp::Add, joined(&parts[1..], IrKind::ConcatN)),
+        IrKind::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } if number && is_held(lhs) => (FoldOp::Mul, (**rhs).clone()),
+        IrKind::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } if number && is_held(rhs) => (FoldOp::Mul, (**lhs).clone()),
+        // `held && e` runs `e` only while `held` is true, which a fold cannot know.
+        IrKind::AndN(parts)
+            if let [rest @ .., last] = &parts[..]
+                && is_held(last) =>
+        {
+            (FoldOp::And, joined(rest, IrKind::AndN))
+        }
+        IrKind::OrN(parts)
+            if let [rest @ .., last] = &parts[..]
+                && is_held(last) =>
+        {
+            (FoldOp::Or, joined(rest, IrKind::OrN))
+        }
+        IrKind::Call {
+            func: StdFunc::Push,
+            args,
+        } if is_held(&args[0]) => {
+            let DataType::Array(element) = &ir.ty else { return None };
+            (FoldOp::Push, coerce_ir(args[1].clone(), element, None, ir.span).ok()?)
+        }
+        _ if matches!(ir.ty, DataType::Struct(..)) => return None,
+        _ => (FoldOp::Last, ir.clone()),
+    };
+    Some((op, value))
+}
+
+/// A fresh slot of type `ty` for a value of `place`, or of none.
+fn new_slot(
+    layout: &mut Slots<DataType>,
+    provenance: &mut Slots<SlotOrigin>,
+    place: Option<Place>,
+    ty: DataType,
+    origin: Origin,
+) -> SlotId {
+    let slot = layout.push(ty.clone());
+    provenance.push(SlotOrigin {
+        slot,
+        place,
+        ty,
+        origin,
+    });
+    slot
 }
 
 /// How many times each slot is read, the record's own reads included.
@@ -155,16 +345,10 @@ fn parse_into_columns(plan: &mut Plan) {
             object.closed = !taken_whole(object.out);
             for (key, name) in read.into_iter().zip(named) {
                 let ty = DataType::Variant;
-                let slot = plan.slot_layout.push(ty.clone());
-                let origin = Origin::Function(function);
                 let above = plan.provenance[object.out].place.as_ref().map_or("", Place::name);
                 let place = Some(Place::Leaf(tree::child(above, &key)));
-                plan.provenance.push(SlotOrigin {
-                    slot,
-                    place,
-                    ty: ty.clone(),
-                    origin,
-                });
+                let origin = Origin::Function(function);
+                let slot = new_slot(&mut plan.slot_layout, &mut plan.provenance, place, ty.clone(), origin);
                 outputs.push(Output {
                     name,
                     slot,

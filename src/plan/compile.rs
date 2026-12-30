@@ -27,9 +27,9 @@ use crate::plan::lower;
 use crate::plan::optimize;
 use crate::plan::parse_call::Calls;
 use crate::plan::resolve::{
-    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, binop_result, blend, coerce_ir, describe_expr,
-    field_ir, holds_null, is_builtin, is_condition, lay_key, null_ir, object_key, object_parts, reads_slot,
-    refuse_variant, resolve, resolve_object, value_ir, variant_use, without_key, wrong_type,
+    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, blend, coerce_ir, describe_expr, field_ir,
+    holds_null, is_builtin, is_condition, lay_key, null_ir, object_key, object_parts, reads_slot, refuse_variant,
+    resolve, resolve_object, value_ir, variant_use, without_key,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 use crate::plan::verify::verify;
@@ -118,7 +118,7 @@ impl Instr {
             }
             Op::Loop(l) => {
                 l.array.iter().for_each(|&(array, _)| f(array));
-                l.accumulators.iter().filter_map(|(r, _)| *r).for_each(&mut *f);
+                l.accumulators.iter().for_each(|&(before, _)| f(before));
                 l.wave_reads().into_iter().for_each(f);
             }
             Op::Begin { mask, .. } => mask.iter().for_each(|m| walk_slots(m, f)),
@@ -165,7 +165,8 @@ impl Loop {
     /// What a trip's wave takes from the loop's batch besides the element and the accumulators.
     pub(crate) fn wave_reads(&self) -> Vec<SlotId> {
         let own = |s: SlotId| {
-            self.array.is_some_and(|(_, element)| s == element) || self.accumulators.iter().any(|(r, _)| *r == Some(s))
+            self.array.is_some_and(|(_, element)| s == element)
+                || self.accumulators.iter().any(|&(before, _)| s == before)
         };
         reads_of(&self.body, own)
     }
@@ -243,10 +244,10 @@ pub enum Op {
         outputs: Vec<Output>,
         call: Call,
     },
-    /// `for` over a real array whose trips depend on one another (`independent`), or a `while`. A row barrier, run as
+    /// `for` over a real array, or a `while`. A row barrier, run as
     /// a wavefront (design doc, Compiler).
     Loop(Loop),
-    /// A `for` whose trips do not depend on one another, vectorized.
+    /// A `for` whose trips do not depend on one another, vectorized (`optimize::fold_loops`).
     ArrayFold(ArrayFold),
     /// Replace the batch's live rows with one row per element of `array`. `clear` names the slots released instead of
     /// duplicated: `array`, the parent fields the unroll does not keep, and any slot nothing reads after it.
@@ -273,12 +274,11 @@ pub enum Op {
     Try(TryStep),
 }
 
-/// Each `(read_slot, write_slot)` is one accumulator: a name the body binds outside the loop variable. `read_slot` is
-/// its slot before the loop (`None` if never bound); `write_slot` is where the body's last assignment lands, fed back as
-/// the next trip's `read_slot` and holding the row's final value.
-type Accumulator = (Option<SlotId>, SlotId);
+/// A name that the body of a loop passes from trip to trip: its slot before the loop, which each trip reads, and its slot
+/// after a trip, which the next trip reads in place of the first and which has the row's final value.
+type Accumulator = (SlotId, SlotId);
 
-/// A loop's accumulators: the name of each, and, in the same order, its slot before the loop (where it had one) and its
+/// A loop's accumulators: the name of each, and, in the same order, its slot before the loop and its
 /// slot after a trip.
 type Accumulators = (Vec<String>, Vec<Accumulator>);
 
@@ -295,7 +295,7 @@ pub struct Loop {
     pub(crate) budget: Option<std::time::Duration>,
 }
 
-/// A `for` whose trips do not depend on one another (`independent`): `body` runs once over every element of every row,
+/// A `for` whose trips do not depend on one another: `body` runs once over every element of every row,
 /// in one batch of them, then each of `folds` folds its row's elements.
 #[derive(Clone, Debug)]
 pub struct ArrayFold {
@@ -510,8 +510,6 @@ struct Compiler<'p> {
     /// The regions open where the compiler is, innermost last: what a `drop()`, a `break`, a `continue` or a `return`
     /// can leave.
     regions: Vec<Region>,
-    /// The vectorized loops being compiled, innermost last (`array_fold`).
-    folding: Vec<Folding>,
     /// What `type_at` asks: the type of an expression where a step begins.
     probe: Option<std::rc::Rc<Probe>>,
     /// The versions a block wrote that have the value from before the block on every row the block does not run on. Each
@@ -549,15 +547,6 @@ struct Exit {
 struct Stop {
     tree: Object,
     depth: usize,
-}
-
-/// A vectorized loop being compiled: its accumulators, each one's write with the type it binds once compiled, and
-/// whether a value had no fold kernel.
-#[derive(Clone, Default)]
-struct Folding {
-    accs: Vec<String>,
-    writes: Vec<(String, Fold, DataType)>,
-    refused: bool,
 }
 
 /// Answers the editor: the type `expr` has where step `step` of `p` begins, every step before it run. Given a `cut` of
@@ -607,7 +596,6 @@ impl<'p> Compiler<'p> {
             listed_columns: BTreeSet::new(),
             column_descriptions: BTreeMap::new(),
             regions: vec![Region::Pipeline],
-            folding: Vec::new(),
             syms: SymbolTable::new(ingest),
             res: ResourceBuilder::default(),
             instrs: Vec::new(),
@@ -1093,161 +1081,6 @@ pub(crate) fn compile_patterns(
         .collect()
 }
 
-/// Decides whether a `for` can run once over every element (`Op::ArrayFold`) in place of trip by trip. Gives the names
-/// its body accumulates, or `None` where one trip may depend on another. Each such name is written once, at the body's
-/// top level or under `if`s, as `acc = acc ⊕ e` for `+`, `*`, `&&` or `||`, `acc = push(acc, e)` or `acc = e`, and is
-/// read nowhere else in the body. Nothing in the body may leave the loop, and a loop inside it writes only the body's
-/// locals.
-fn independent<'a>(body: &'a [Stmt], var: &'a str, syms: &SymbolTable) -> Option<Vec<&'a str>> {
-    #[derive(Default)]
-    struct Walk<'a> {
-        accs: Vec<&'a str>,
-        reads: Vec<String>,
-        locals: Vec<&'a str>,
-    }
-    /// Notes each name that `e` reads.
-    fn read<'a>(e: &'a Expr, w: &mut Walk<'a>) {
-        e.find_map(&mut |e| {
-            match &e.kind {
-                ExprKind::Field(n) => w.reads.push(n.clone()),
-                // `a.includes(x)` reads `a`, which the call's name holds.
-                ExprKind::Call { name, .. } => w.reads.extend(name.rsplit_once('.').map(|(a, _)| a.to_string())),
-                _ => {}
-            }
-            None::<()>
-        });
-    }
-    // `nested`: inside a loop in the body, which a `break` or `continue` leaves. `in_body`: inside an inlined
-    // function's body, which its `return` leaves.
-    /// Notes what `stmts` read, accumulate and bind, or gives `None` at a statement that makes the trips depend on one
-    /// another. `nested` says that a loop in the body is around them, which a `break` or `continue` leaves. `in_body`
-    /// says that an inlined function's body is, which its `return` leaves.
-    fn walk<'a>(
-        stmts: &'a [Stmt],
-        scope: &mut Vec<&'a str>,
-        nested: bool,
-        in_body: bool,
-        w: &mut Walk<'a>,
-    ) -> Option<()> {
-        let mark = scope.len();
-        for stmt in stmts {
-            let local = |n: &str, scope: &[&str]| scope.contains(&tree::head(n));
-            match stmt {
-                Stmt::Let { name, value, .. } => {
-                    read(value, w);
-                    scope.push(name);
-                    w.locals.push(name);
-                }
-                Stmt::Assign { target, value, .. } if local(target, scope) => read(value, w),
-                Stmt::Assign {
-                    target,
-                    value,
-                    retypes: false,
-                    ..
-                } if !nested => {
-                    read(fold_shape(target, value)?.1, w);
-                    w.accs.push(target);
-                }
-                Stmt::IndexAssign {
-                    target, index, value, ..
-                } if local(target, scope) => {
-                    read(index, w);
-                    read(value, w);
-                }
-                Stmt::Expr(e) => read(e, w),
-                Stmt::If { cond, then, else_ } => {
-                    read(cond, w);
-                    walk(then, scope, nested, in_body, w)?;
-                    walk(else_, scope, nested, in_body, w)?;
-                }
-                Stmt::Body(b) => walk(b, scope, nested, true, w)?,
-                Stmt::Leave { to: Region::Body, .. } if in_body => {}
-                Stmt::Leave {
-                    to: Region::Loop | Region::Trip,
-                    ..
-                } if nested => {}
-                Stmt::For {
-                    var, iterable, body, ..
-                } => {
-                    read(iterable, w);
-                    scope.push(var);
-                    w.locals.push(var);
-                    walk(body, scope, true, in_body, w)?;
-                    scope.pop();
-                }
-                Stmt::While { cond, body, next } => {
-                    read(cond, w);
-                    walk(body, scope, true, in_body, w)?;
-                    walk(next, scope, true, in_body, w)?;
-                }
-                _ => return None,
-            }
-        }
-        scope.truncate(mark);
-        Some(())
-    }
-    let mut w = Walk::default();
-    walk(body, &mut vec![var], false, false, &mut w)?;
-    // A read of the record, of an object above an accumulator or of a path under one reads the accumulator.
-    let is_object = |name: &str| matches!(syms.node(name), Some(Node::Object(_)));
-    for (i, acc) in w.accs.iter().enumerate() {
-        if w.accs[..i].contains(acc)
-            || is_object(acc)
-            || syms.leaf_above(acc).is_some()
-            || w.locals.iter().any(|l| tree::overlaps(l, acc))
-            || w.reads.iter().any(|r| r == tree::ROOT || tree::overlaps(r, acc))
-        {
-            return None;
-        }
-    }
-    Some(w.accs)
-}
-
-/// How `target = value` folds over a loop's elements, and the value it folds. `None` where it reads `target` other than
-/// as the accumulator of `+`, `*`, `&&`, `||` or `push`, or writes an object.
-fn fold_shape<'a>(target: &str, value: &'a Expr) -> Option<(FoldOp, &'a Expr)> {
-    let is_acc = |e: &Expr| matches!(&e.kind, ExprKind::Field(n) if n == target);
-    let (op, e) = match &value.kind {
-        ExprKind::Object(_) => return None,
-        ExprKind::Call { name, args } if name == "push" && args.len() == 2 && is_acc(&args[0]) => {
-            (FoldOp::Push, &args[1])
-        }
-        ExprKind::Binary { op, lhs, rhs } if is_acc(lhs) != is_acc(rhs) => {
-            let e = if is_acc(lhs) { &**rhs } else { &**lhs };
-            match op {
-                // Text does not commute: `s = x + s` prepends.
-                BinOp::Add if is_acc(lhs) => (FoldOp::Add, e),
-                BinOp::Mul => (FoldOp::Mul, e),
-                // `acc && e` runs `e` only while `acc` is true, which a fold cannot know.
-                BinOp::And if is_acc(rhs) => (FoldOp::And, e),
-                BinOp::Or if is_acc(rhs) => (FoldOp::Or, e),
-                _ => (FoldOp::Last, value),
-            }
-        }
-        _ => (FoldOp::Last, value),
-    };
-    Some((op, e))
-}
-
-/// Whether the runtime can fold this (`plan::exec::run_array_fold`): `+` and `*` on numbers or, for `+`, on text or on
-/// bytes, never the two mixed; `&&` and `||` on Bools; an overwrite of anything but an object; a push of a value the
-/// array's elements meet. A dynamic seed is `None`, and the kernels read it at runtime.
-fn fold_has_kernel(op: FoldOp, seed: &Option<DataType>, map: &DataType) -> bool {
-    let numeric = |t: &DataType| t.is_numeric();
-    let text = |t: &DataType| matches!(t, DataType::Str | DataType::Bytes);
-    let boolean = |t: &DataType| matches!(t, DataType::Bool);
-    match op {
-        FoldOp::Last => !matches!(map, DataType::Struct(..)),
-        FoldOp::Add => match seed {
-            None => numeric(map) || text(map),
-            Some(s) => (numeric(s) && numeric(map)) || (text(s) && s == map),
-        },
-        FoldOp::Mul => seed.as_ref().is_none_or(numeric) && numeric(map),
-        FoldOp::And | FoldOp::Or => seed.as_ref().is_none_or(boolean) && boolean(map),
-        FoldOp::Push => matches!(seed, Some(DataType::Array(e)) if e.meets(map)),
-    }
-}
-
 /// The site where `target = value` writes `name`.
 fn assignment(name: &str, target: &str) -> Site {
     let target = if target.is_empty() { tree::ROOT } else { target };
@@ -1270,7 +1103,7 @@ fn node_type(syms: &SymbolTable, node: &Node) -> DataType {
 }
 
 /// The mask of the rows that `outer` selects and on which `inner` is true. It is false where either is false or null.
-fn guard_ir(outer: Option<SlotId>, inner: Ir) -> Ir {
+pub(crate) fn guard_ir(outer: Option<SlotId>, inner: Ir) -> Ir {
     let span = inner.span;
     let ir = match outer {
         None => inner,
@@ -1288,7 +1121,7 @@ fn guard_ir(outer: Option<SlotId>, inner: Ir) -> Ir {
 }
 
 /// `!ir`, for a condition's other branch.
-fn negate(ir: Ir) -> Ir {
+pub(crate) fn negate(ir: Ir) -> Ir {
     let span = ir.span;
     Ir::new(
         DataType::Bool,
@@ -1342,12 +1175,6 @@ impl Compiler<'_> {
         let warnings = self.syms.warnings[before..].iter_mut();
         warnings.chain(result.as_mut().err()).for_each(name);
         result
-    }
-
-    /// Bind the leaf `name` to a fresh slot, as `SymbolTable::bind_place` does, making each object on the way to it.
-    fn bind(&mut self, name: &str, ty: DataType, origin: Origin, here: Here) -> SlotId {
-        self.open_path(name, here);
-        self.syms.bind_place(&Place::Leaf(name.to_string()), ty, origin)
     }
 
     /// Whether a loop body is being compiled.
@@ -2558,8 +2385,19 @@ impl<'p> Compiler<'p> {
         body: &[Stmt],
         id: FunctionId,
     ) -> Result<(Option<SlotId>, Vec<usize>), CompileError> {
-        let enter = |s: &Stmt| !matches!(s, Stmt::Function { .. });
-        if test.is_none() && self.tries == 0 && !Stmt::any(body, &enter, &mut |s| matches!(s, Stmt::Leave { .. })) {
+        // Whether a statement takes a row to `to` past every region of that kind in the body, which `within` opens.
+        let leaves = |to: &[Region], within: fn(&Stmt) -> bool| {
+            let enter = |s: &Stmt| !within(s) && !matches!(s, Stmt::Function { .. });
+            Stmt::any(
+                body,
+                &enter,
+                &mut |s| matches!(s, Stmt::Leave { to: region, .. } if to.contains(region)),
+            )
+        };
+        let leaves = leaves(&[Region::Trip, Region::Loop], |s| {
+            matches!(s, Stmt::For { .. } | Stmt::While { .. })
+        }) || leaves(&[Region::Body], |s| matches!(s, Stmt::Body(_)));
+        if test.is_none() && self.tries == 0 && !leaves {
             self.code_block(body, Here { guard: None, id })?;
             return Ok((None, Vec::new()));
         }
@@ -2737,9 +2575,6 @@ impl<'p> Compiler<'p> {
             // A `let` puts the name's own binding from before it out of reach, whatever its value binds. The scope
             // puts it back when the block ends.
             Stmt::Let { name, value, .. } => self.assign(name, value, true, false, here),
-            Stmt::Assign { target, value, .. } if self.folding.last().is_some_and(|f| f.accs.contains(target)) => {
-                self.fold_write(target, value, here)
-            }
             Stmt::Assign {
                 target, value, retypes, ..
             } => self.assign(target, value, false, *retypes, here),
@@ -2909,21 +2744,6 @@ impl<'p> Compiler<'p> {
             leaves.push((slot, ir));
         }
 
-        // A fold cannot stop part-way, which an exception inside a `try` must. It keeps its accumulator's type,
-        // and does not note what it writes, which a destination's field needs.
-        if self.tries == 0
-            && let Some(accs) = independent(body, var, &self.syms)
-            && accs.iter().all(|a| {
-                (self.syms.lookup(a)).is_some_and(|slot| !holds_null(self.syms.type_of(slot)))
-                    && !self.syms.is_free(a)
-                    && tree::head(a) != tree::DESTINATION
-            })
-            && self.array_fold(&accs, (array_slot, element_slot), &leaves, body, here)?
-        {
-            self.syms.close_scope(&scope);
-            return Ok(());
-        }
-
         // Every place the body binds outside the loop variable is an accumulator. Each trip reads the
         // element's leaves from it first.
         self.unshare_assigned(body, Some(var), id);
@@ -2946,152 +2766,6 @@ impl<'p> Compiler<'p> {
             budget: None,
         };
         self.emit_loop(compiled, around, here)
-    }
-
-    /// Compiles a `for` whose trips do not depend on one another to one pass over every element (`Op::ArrayFold`).
-    /// Gives false, with nothing compiled, where the runtime cannot fold a value: the caller then compiles the loop
-    /// trip by trip.
-    fn array_fold(
-        &mut self,
-        accs: &[&str],
-        (array, element_slot): (SlotId, SlotId),
-        leaves: &[(SlotId, Ir)],
-        body: &[Stmt],
-        here: Here,
-    ) -> Result<bool, CompileError> {
-        let Here { guard, id } = here;
-        let saved = self.snapshot();
-        self.folding.push(Folding {
-            accs: accs.iter().map(|a| a.to_string()).collect(),
-            ..Folding::default()
-        });
-        let body = self.compile_isolated(|c| {
-            for (slot, ir) in leaves {
-                c.emit(Op::Eval { ir: ir.clone() }, *slot, ir.ty.clone(), id);
-            }
-            c.code_block(body, Here { guard: None, ..here })
-        });
-        let folding = self.folding.pop().expect("pushed above");
-        if folding.refused {
-            self.restore(saved);
-            return Ok(false);
-        }
-        let body = body?;
-        let mut folds = Vec::new();
-        let mut first = None;
-        for (name, mut fold, ty) in folding.writes {
-            fold.out = self.bind(&name, ty.clone(), Origin::Function(id), here);
-            first.get_or_insert((fold.out, ty));
-            folds.push(fold);
-        }
-        let (out, out_ty) = first.unwrap_or_else(|| (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool));
-        self.instrs.push(Instr::new(
-            Op::ArrayFold(ArrayFold {
-                array,
-                element_slot,
-                body,
-                folds,
-            }),
-            out,
-            out_ty,
-            guard,
-            id,
-        ));
-        Ok(true)
-    }
-
-    /// Compiles the write `target = value` of a name the one-pass loop accumulates (`array_fold`): the value on each
-    /// element, and the elements on which it ran.
-    fn fold_write(&mut self, target: &str, value: &Expr, here: Here) -> Result<(), CompileError> {
-        let Here { guard, id } = here;
-        let (op, e) = fold_shape(target, value).expect("`independent` shaped every accumulator's write");
-        let ir = self.expr_ast(e, here)?;
-        let seed = self
-            .syms
-            .lookup(target)
-            .expect("`independent` takes only a bound accumulator");
-        let seed_ty =
-            Some(self.syms.type_of(seed).clone()).filter(|t| !matches!(t, DataType::Variant | DataType::Null));
-        // An overwrite keeps the seed's type (rule 5): the value is coerced to it, as the general loop's write is.
-        let ir = match (&seed_ty, op) {
-            (Some(st), FoldOp::Last) => match assign_ir(ir, st, &assignment(target, target), None, e) {
-                Ok(ir) => ir,
-                Err(error) => return fail(Some(id), error.message),
-            },
-            _ => ir,
-        };
-        // A fold has kernels for numbers and text, and for Bool under `&&` and `||`. Anything else the checker
-        // accepts, a date and a span for one, is the general loop's, which dispatches through the arithmetic kernels.
-        // An operator given a variant is a compile error, which the general loop reports.
-        let variant = *self.syms.type_of(seed) == DataType::Variant;
-        if (variant && op != FoldOp::Last) || !fold_has_kernel(op, &seed_ty, &ir.ty) {
-            self.folding.last_mut().expect("folding").refused = true;
-            return Ok(());
-        }
-        // The accumulator's type is the assignment's, as the checker types it: the seed combined with the value for
-        // `+` and `*`, Bool for `&&` and `||`, the value itself for an overwrite. `total = 0.0` over integers is F64,
-        // as it is in the loop.
-        let result_ty = match (op, &seed_ty) {
-            (FoldOp::Add, Some(st)) => binop_result(BinOp::Add, st, &ir.ty),
-            (FoldOp::Mul, Some(st)) => binop_result(BinOp::Mul, st, &ir.ty),
-            (FoldOp::And | FoldOp::Or, _) => Ok(DataType::Bool),
-            (FoldOp::Push, Some(DataType::Array(el))) => Ok(DataType::Array(Box::new(el.unify(&ir.ty)))),
-            _ => Ok(ir.ty.clone()),
-        };
-        let result_ty = match result_ty {
-            Ok(t) => t,
-            Err(e) => return fail(Some(id), e),
-        };
-        // A value widens to the seed or the element at any depth, as the general loop's write does.
-        let widened = match (op, &result_ty) {
-            (FoldOp::Push, DataType::Array(el)) => Some(&**el),
-            (FoldOp::Add | FoldOp::Mul, _) => seed_ty.as_ref(),
-            _ => None,
-        };
-        let ir = match widened {
-            Some(t) => coerce_ir(ir, t, None, e.span)?,
-            None => ir,
-        };
-        // A write keeps the accumulator's type, as it does in the general loop. A row that runs no trip keeps a variant
-        // seed, so the result is one.
-        let ty = match (&seed_ty, &result_ty) {
-            _ if variant => DataType::Variant,
-            (Some(before), after) if before != after => match before.unify(after) {
-                t if t == *before || matches!(after, DataType::Variant) => t,
-                _ => {
-                    return fail(
-                        Some(id),
-                        wrong_type(&assignment(target, target), value, &result_ty, before),
-                    );
-                }
-            },
-            _ => result_ty,
-        };
-        // Named for the accumulator, as the general loop's write is, so what its value notes names it.
-        let value = self
-            .syms
-            .alloc(Place::Leaf(target.to_string()), ir.ty.clone(), Origin::Function(id));
-        self.computed(ir, value, here);
-        // A copy: a row that leaves the region later clears its mask.
-        let ran = guard.map(|g| {
-            let ran = self.syms.temp(DataType::Bool, Origin::Temp);
-            let ir = Ir::new(DataType::Bool, e.span, IrKind::Field(g));
-            self.emit(Op::Eval { ir }, ran, DataType::Bool, id);
-            ran
-        });
-        let fold = Fold {
-            op,
-            seed,
-            value,
-            ran,
-            out: seed,
-        };
-        self.folding
-            .last_mut()
-            .expect("folding")
-            .writes
-            .push((target.to_string(), fold, ty));
-        Ok(())
     }
 
     /// The compiler as it stands, for `restore` to return to. The instructions and the slots are only ever appended,
@@ -3184,7 +2858,7 @@ impl<'p> Compiler<'p> {
                     c.syms.free.insert(now);
                 }
                 accumulators.0.push(place.to_string());
-                accumulators.1.push((Some(held), now));
+                accumulators.1.push((held, now));
             }
             Ok(())
         })?;
