@@ -1140,7 +1140,7 @@ impl Compiler<'_> {
             }
             let (value, _) = self.version(&Place::Leaf(at.to_string()));
             if value.ty == DataType::Null {
-                self.open_new(at, here.id);
+                self.open_new(at);
                 continue;
             }
             let open = DataType::Struct(Vec::new(), true);
@@ -1158,16 +1158,9 @@ impl Compiler<'_> {
         }
     }
 
-    /// Makes `name` an empty object, which a write can add keys to.
-    fn open_new(&mut self, name: &str, id: FunctionId) {
-        let slot = (self.syms).bind_place(
-            &Place::Unclaimed(name.to_string()),
-            DataType::Variant,
-            Origin::Function(id),
-        );
-        self.syms.note_null(slot);
-        let ir = null_ir(DataType::Variant, Span::default());
-        self.emit(Op::Eval { ir }, slot, DataType::Variant, id);
+    /// Makes `name` an object with nothing bound under it, which a write can add keys to.
+    fn open_new(&mut self, name: &str) {
+        self.syms.root.unclaimed_mut(name);
     }
 
     /// Readies what `body` assigns before a loop runs `body`: an object that a trip writes by a key only the row knows
@@ -1180,7 +1173,7 @@ impl Compiler<'_> {
                 continue;
             }
             let unclaimed = self.syms.object(&name).map(|o| o.unclaimed);
-            if keyed && unclaimed.is_some_and(|slot| slot.is_none_or(|slot| self.syms.is_null(slot))) {
+            if keyed && unclaimed.is_some_and(|slot| slot.is_none()) {
                 self.start_as(&Place::Unclaimed(name.clone()), &DataType::Variant, false, id)?;
             }
         }
@@ -1344,7 +1337,7 @@ impl Compiler<'_> {
                         self.flatten_object(&child, id)?;
                     }
                 } else if matches!(tree.get(&child), Some(Node::Object(_))) && !this {
-                    self.open_new(&child, id);
+                    self.open_new(&child);
                 }
                 std::mem::swap(&mut self.syms.root, tree);
             }
@@ -1545,9 +1538,8 @@ impl<'p> Compiler<'p> {
             return fail(Some(id), message);
         }
         self.open_path(&Place::Unclaimed(name.to_string()).to_string(), here);
-        // A key only the row knows opens a closed object.
-        if self.syms.object(name).is_none_or(|o| o.unclaimed.is_none()) {
-            self.open_new(name, id);
+        if self.syms.object(name).is_none() {
+            self.open_new(name);
         }
         let key = self.expr_ast(index, here)?;
         if let Err(e) = object_key(&key, index, &self.syms) {
@@ -1650,7 +1642,10 @@ impl<'p> Compiler<'p> {
             return self.delete(name, here);
         }
         let writes = match declares || retypes {
-            true => self.split(name, ir, here),
+            true => {
+                self.syms.unbind(name);
+                self.split(name, ir, here)
+            }
             false => self.typed_writes(target, ir, value, here)?,
         };
         self.bind_writes(name, writes, here)
@@ -1706,7 +1701,7 @@ impl<'p> Compiler<'p> {
         here: Here,
     ) -> Result<Vec<(Place, Ir)>, CompileError> {
         let (name, _) = self.syms.named(target);
-        let ir = self.at_type(name, ir, (name, value), here).map_err(|e| e.of(here.id))?;
+        let ir = self.at_type(name, ir, (name, value)).map_err(|e| e.of(here.id))?;
         let writes = self.split(name, ir, here);
         if let Some((name, held)) = self.may_retype(&writes) {
             let shown = describe_expr(value);
@@ -1722,25 +1717,11 @@ impl<'p> Compiler<'p> {
     /// The value `ir` at the type `name` has, an object's fields each at theirs, for
     /// the assignment `target = value`. A name without a type takes any value,
     /// and null leaves every type as it is. A value that does not fit is a compile error.
-    fn at_type(&mut self, name: &str, ir: Ir, (target, value): (&str, &Expr), here: Here) -> Result<Ir, CompileError> {
-        if self.syms.object(name).is_some() && matches!(ir.ty, DataType::Struct(..)) {
-            let ir = self.whole(name, ir, here);
-            let (ty, span) = (ir.ty.clone(), ir.span);
-            let (fields, unclaimed) = object_parts(ir);
-            let mut typed = Vec::with_capacity(fields.len());
-            for (key, field) in fields {
-                typed.push((
-                    key.clone(),
-                    self.at_type(&tree::child(name, &key), field, (target, value), here)?,
-                ));
-            }
-            let (fields, unclaimed) = (typed, unclaimed.map(Box::new));
-            return Ok(Ir::new(ty, span, IrKind::Object { fields, unclaimed }));
-        }
-        let Some(node) = self.syms.node(name).filter(|_| !self.syms.is_free(name)) else {
+    fn at_type(&self, name: &str, ir: Ir, (target, value): (&str, &Expr)) -> Result<Ir, CompileError> {
+        let Some(node) = self.syms.named(name).1.filter(|_| !self.syms.is_free(name)) else {
             return Ok(ir);
         };
-        let held = node_type(&self.syms, node);
+        let held = node_type(&self.syms, &node);
         // `[]` is an array of any type until a write says which.
         if holds_null(&held) && held.meets(&ir.ty) && held.unify(&ir.ty) != DataType::Variant {
             return Ok(ir);
@@ -1853,20 +1834,6 @@ impl<'p> Compiler<'p> {
             return fail(Some(here.id), e.message);
         }
         self.open_path(target, here);
-        for place in self.places_at(target) {
-            if writes.iter().any(|(written, _)| *written == place) {
-                continue;
-            }
-            // An object with nothing written in it goes whole, so it hides no key of its name in what is written.
-            let kept = |at: &str| writes.iter().any(|(written, _)| tree::at_or_under(written.name(), at));
-            let mut objects = tree::ancestors(place.name()).chain([place.name()]);
-            match objects.find(|at| tree::at_or_under(at, target) && !kept(at)) {
-                Some(gone) => {
-                    self.syms.unbind(gone);
-                }
-                None => self.syms.unbind_place(&place),
-            }
-        }
         for (place, ir) in writes {
             self.bind_resolved(&place, ir, here);
         }
@@ -1940,24 +1907,14 @@ impl<'p> Compiler<'p> {
         if !matches!(ir.ty, DataType::Struct(..)) {
             return vec![(Place::Leaf(name.to_string()), ir)];
         }
+        self.open_new(name);
         let ir = self.whole(name, ir, here);
-        let span = ir.span;
         let (fields, unclaimed) = object_parts(ir);
         let mut out: Vec<(Place, Ir)> = (fields.into_iter())
             .flat_map(|(key, field)| self.split(&tree::child(name, &key), field, here))
             .collect();
-        let unclaimed = unclaimed.unwrap_or_else(|| null_ir(DataType::Variant, span));
-        out.push((Place::Unclaimed(name.to_string()), unclaimed));
+        out.extend(unclaimed.map(|unclaimed| (Place::Unclaimed(name.to_string()), unclaimed)));
         out
-    }
-
-    /// The places at or under `name` that are bound.
-    fn places_at(&self, name: &str) -> Vec<Place> {
-        match self.syms.named(name) {
-            (name, Some(Node::Leaf(_))) => vec![Place::Leaf(name.to_string())],
-            (name, Some(Node::Object(o))) => o.places().into_iter().map(|(p, _)| p.under(name)).collect(),
-            (_, None) => Vec::new(),
-        }
     }
 
     /// Binds `place` to a new version, `ir` on the rows that `here`'s guard selects. Where paths meet, `join` gives the
@@ -2291,15 +2248,10 @@ impl<'p> Compiler<'p> {
         let clear = Vec::new();
         self.emit(Op::Unroll { array, clear }, element, element_ty, id);
         if !keep_parent_fields {
-            for (place, _) in self.syms.root().places() {
-                // A `__`-prefixed name is control state, or a local of the step: neither is a parent field.
-                if !tree::is_internal(place.name()) && !place.name().is_empty() {
-                    self.syms.unbind(tree::head(place.name()));
-                }
-            }
-            self.open_new("", id);
+            self.syms.unbind("");
         }
         let element = field_ir(element, Span::default(), &self.syms);
+        self.syms.unbind(field);
         let write = self.split(field, element, here);
         self.bind_writes(field, write, here)
     }

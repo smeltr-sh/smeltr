@@ -112,8 +112,8 @@ impl SymbolTable {
     /// Whether the next write may give `name` any type: no write gave it one, or the paths that reach here brought more
     /// than one.
     pub(crate) fn is_free(&self, name: &str) -> bool {
-        match self.node(name) {
-            Some(Node::Leaf(slot)) => *self.type_of(*slot) == DataType::Null || self.free.contains(slot),
+        match self.named(name).1 {
+            Some(Node::Leaf(slot)) => *self.type_of(slot) == DataType::Null || self.free.contains(&slot),
             Some(Node::Object(_)) => false,
             None => true,
         }
@@ -295,7 +295,7 @@ impl SymbolTable {
 
     /// Whether the compiler knows every key of `o`, so that a read of any other is a compile error.
     pub(crate) fn no_keys(&self, o: &Object) -> bool {
-        o.unclaimed.is_none_or(|u| self.is_null(u))
+        o.unclaimed.is_none()
     }
 
     /// How many locals are open.
@@ -303,25 +303,17 @@ impl SymbolTable {
         self.open.len()
     }
 
-    /// Deletes `name` and everything under it: a read of it is a compile error until something binds it again.
-    pub(crate) fn unbind(&mut self, name: &str) -> Option<Node> {
-        self.root.take(name)
-    }
-
-    /// Deletes only what is at `place`: the leaf, or the object's unclaimed fields.
-    pub(crate) fn unbind_place(&mut self, place: &Place) {
-        match place {
-            Place::Leaf(name) => {
-                if self.lookup(name).is_some() {
-                    self.root.take(name);
-                }
-            }
-            Place::Unclaimed(name) => {
-                if let Some(object) = self.root.object_mut(name) {
-                    object.unclaimed = None;
-                }
-            }
+    /// Deletes `name` and everything under it: a read of it is a compile error until something binds it again. Of the
+    /// record, it deletes what `record` gives.
+    pub(crate) fn unbind(&mut self, name: &str) {
+        if !name.is_empty() {
+            self.root.take(name);
+            return;
         }
+        for key in self.record().fields.keys() {
+            self.root.fields.remove_mut(key);
+        }
+        self.root.unclaimed = None;
     }
 
     /// Gives `place` a new version: binds it to a fresh slot of type `ty`. An object's unclaimed fields are always a
@@ -570,7 +562,6 @@ fn resolve_object_op(
             BTreeMap::new(),
             Some(object_call(op, ir, span)),
             span,
-            syms,
         ));
     }
     let Some((object, keys)) = args.split_first() else {
@@ -595,11 +586,11 @@ fn resolve_object_op(
         ObjectOp::Keys | ObjectOp::Declared | ObjectOp::Undeclared if !keys.is_empty() => {
             fail(format!("`{word}` takes one object"))
         }
-        ObjectOp::Declared => Ok(make_object(parts_by_key(ir).0, None, span, syms)),
+        ObjectOp::Declared => Ok(make_object(parts_by_key(ir).0, None, span)),
         ObjectOp::Undeclared => {
             let (fields, unclaimed) = parts_by_key(ir);
             let unclaimed = unclaimed.map(|u| fields.keys().fold(u, |u, key| without_key(u, key)));
-            Ok(make_object(BTreeMap::new(), unclaimed, span, syms))
+            Ok(make_object(BTreeMap::new(), unclaimed, span))
         }
         ObjectOp::Keys => Ok(object_call(op, ir, span)),
         ObjectOp::Entries => {
@@ -654,7 +645,7 @@ pub(crate) fn lay_key(
     span: Span,
     fit: &mut dyn FnMut(&str, &DataType, &Ir) -> Result<Ir, CompileError>,
 ) -> Result<Ir, CompileError> {
-    let DataType::Struct(_, open) = o.ty.clone() else {
+    let DataType::Struct(..) = o.ty else {
         return Ok(o);
     };
     let literal = match &key.kind {
@@ -677,6 +668,8 @@ pub(crate) fn lay_key(
         let fitted = fit(&tree::spell(&name), &field.ty, &named)?;
         laid.push((name, choose(&named, fitted, field, span)));
     }
+    // The first key that only the row knows gives the object its unclaimed fields.
+    let unclaimed = unclaimed.or_else(|| (!takes_out).then(|| null_ir(DataType::Variant, span)));
     let unclaimed = unclaimed.map(|u| {
         let unclaimed_key = unclaimed_key(key, taken, span);
         Box::new(Ir::new(
@@ -685,7 +678,7 @@ pub(crate) fn lay_key(
             IrKind::Merge(vec![Layer::Spread(u), Layer::Key(unclaimed_key, value.clone())]),
         ))
     });
-    let ty = DataType::Struct(laid.iter().map(|(n, ir)| (n.clone(), ir.ty.clone())).collect(), open);
+    let ty = DataType::Struct(laid.iter().map(|(n, ir)| (n.clone(), ir.ty.clone())).collect(), unclaimed.is_some());
     Ok(Ir::new(
         ty,
         span,
@@ -1227,7 +1220,7 @@ pub(crate) fn resolve_object(
     res: &mut ResourceBuilder,
 ) -> Result<Ir, CompileError> {
     let fail = |message: String| Err(CompileError::new(None, message));
-    let mut object = make_object(BTreeMap::new(), None, span, syms);
+    let mut object = make_object(BTreeMap::new(), None, span);
     let mut seen: Vec<&str> = Vec::new();
     for (key, value) in entries {
         if let Some(key) = key {
@@ -1269,13 +1262,11 @@ pub(crate) fn resolve_object(
 
 /// The object with `fields` and the unclaimed fields `unclaimed`, null where there are none. Its type is closed where
 /// the compiler knows that the unclaimed fields have no key.
-fn make_object(fields: BTreeMap<String, Ir>, unclaimed: Option<Ir>, span: Span, syms: &SymbolTable) -> Ir {
-    let unclaimed = unclaimed.unwrap_or_else(|| null_ir(DataType::Variant, span));
-    let open = !syms.is_always_null(&unclaimed);
+fn make_object(fields: BTreeMap<String, Ir>, unclaimed: Option<Ir>, span: Span) -> Ir {
     let types = fields.iter().map(|(key, ir)| (key.clone(), ir.ty.clone())).collect();
-    let (fields, unclaimed) = (fields.into_iter().collect(), Some(Box::new(unclaimed)));
+    let (fields, unclaimed) = (fields.into_iter().collect(), unclaimed.map(Box::new));
     Ir::new(
-        DataType::Struct(types, open),
+        DataType::Struct(types, unclaimed.is_some()),
         span,
         IrKind::Object { fields, unclaimed },
     )
@@ -1292,7 +1283,7 @@ pub(crate) fn object_ir(o: &Object, span: Span, syms: &SymbolTable) -> Ir {
             (key.clone(), ir)
         })
         .collect();
-    make_object(fields, o.unclaimed.map(|slot| field_ir(slot, span, syms)), span, syms)
+    make_object(fields, o.unclaimed.map(|slot| field_ir(slot, span, syms)), span)
 }
 
 /// `object`, which is at `above` in the literal, with `value` at the path `keys` in place of what was there. An object
@@ -1315,9 +1306,9 @@ fn put_key(
     } else {
         let name = tree::child(above, key);
         let object = match held {
-            None => object_of(unclaimed_at(&unclaimed, key, record, syms)?, span, syms),
+            None => object_of(unclaimed_at(&unclaimed, key, record, syms)?, span),
             Some(ir) if matches!(ir.kind, IrKind::Object { .. }) => ir,
-            Some(ir) if matches!(ir.kind, IrKind::Literal(Value::Null)) => object_of(ir, span, syms),
+            Some(ir) if matches!(ir.kind, IrKind::Literal(Value::Null)) => object_of(ir, span),
             Some(_) => {
                 let path = below.iter().fold(name.clone(), |path, key| tree::child(&path, key));
                 return Err(CompileError::new(
@@ -1332,7 +1323,7 @@ fn put_key(
         put_key(object, &name, below, value, false, syms)?
     };
     fields.insert(key.to_string(), value);
-    Ok(make_object(fields, unclaimed, span, syms))
+    Ok(make_object(fields, unclaimed, span))
 }
 
 /// `over` merged over `under`, the value at `key`: each key of `over` that is not null is written there, and where both
@@ -1400,7 +1391,7 @@ fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Resu
             None => {
                 let under = unclaimed_at(&unclaimed, &key, record, syms)?;
                 if built(&over) {
-                    object_of(under, span, syms)
+                    object_of(under, span)
                 } else {
                     under
                 }
@@ -1417,7 +1408,7 @@ fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Resu
         }
         (under, over) => over.or(under),
     };
-    Ok(make_object(fields, unclaimed, span, syms))
+    Ok(make_object(fields, unclaimed, span))
 }
 
 /// The layers that make the unclaimed fields `unclaimed`.
@@ -1466,9 +1457,9 @@ fn unclaimed_at(unclaimed: &Option<Ir>, key: &str, record: bool, syms: &SymbolTa
 }
 
 /// An object with the keys that `value`, a variant or null, has where it is an object.
-fn object_of(value: Ir, span: Span, syms: &SymbolTable) -> Ir {
+fn object_of(value: Ir, span: Span) -> Ir {
     let unclaimed = (value.ty != DataType::Null).then(|| spread_ir(value));
-    make_object(BTreeMap::new(), unclaimed, span, syms)
+    make_object(BTreeMap::new(), unclaimed, span)
 }
 
 /// Whether an object, the record or another, takes `key` from data. The record's `__destination` is only the code's.
@@ -1566,11 +1557,7 @@ pub(crate) fn value_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Opt
     let value = match (object.fields.get(key.as_ref()), object.unclaimed) {
         (Some(Node::Leaf(slot)), _) => field_ir(*slot, span, syms),
         // The record's data never has a field of the engine's or a local, nor a `__destination` setting.
-        (None, Some(unclaimed))
-            if !syms.is_null(unclaimed)
-                && !(at.is_empty() && tree::is_internal(&key))
-                && !tree::is_destination(name) =>
-        {
+        (None, Some(unclaimed)) if !(at.is_empty() && tree::is_internal(&key)) && !tree::is_destination(name) => {
             read_at(
                 DataType::Variant,
                 field_ir(unclaimed, span, syms),

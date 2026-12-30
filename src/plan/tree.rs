@@ -488,13 +488,17 @@ impl Object {
     pub(crate) fn put_place(&mut self, place: &Place, slot: SlotId) {
         match place {
             Place::Leaf(name) => self.put(name, Node::Leaf(slot)),
-            Place::Unclaimed(name) => {
-                if self.object(name).is_none() {
-                    self.put(name, Node::Object(Object::default()));
-                }
-                self.object_mut(name).expect("made above").unclaimed = Some(slot);
-            }
+            Place::Unclaimed(name) => *self.unclaimed_mut(name) = Some(slot),
         }
+    }
+
+    /// Where the object `name` binds its unclaimed fields. A name that is no object is made one, with nothing bound
+    /// under it.
+    pub(crate) fn unclaimed_mut(&mut self, name: &str) -> &mut Option<SlotId> {
+        if self.object(name).is_none() {
+            self.put(name, Node::Object(Object::default()));
+        }
+        &mut self.object_mut(name).expect("made above").unclaimed
     }
 
     /// This object without its top-level fields whose names start with `__` (`is_internal`): the engine's own and the
