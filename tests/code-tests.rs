@@ -1554,8 +1554,7 @@ fn a_literals_leaves_reach_every_pass() {
 }
 
 /// A rename is literal. After `foo` becomes `source`, `source.ip` is the record's `foo.ip`, not the record's own
-/// `source.ip`, and nothing is left under `foo`: a read there is null, since the record's `foo` went with the rename,
-/// and a later rename's source there is a compile error of the step that names it.
+/// `source.ip`. Nothing is left under `foo`, so a read or a rename there finds null.
 #[test]
 fn a_rename_of_a_declared_name_moves_its_paths() {
     let foo = || code(0, &json("foo: {ip: str, port: i64, ...};"));
@@ -1566,11 +1565,9 @@ fn a_rename_of_a_declared_name_moves_its_paths() {
         &[r#"{"foo":{"ip":"1.2.3.4","port":80},"source":{"ip":"shadowed"}}"#],
     );
     assert_eq!(cols(&rows, &["ip"]), rows![["1.2.3.4"]]);
-    let e = err(vec![foo(), rename(), code(2, "move(foo.port, port);")]);
-    assert!(e.contains("function 2: `foo.port` is not a field"), "{e}");
-    let plan = ok(vec![foo(), rename(), code(2, "gone = foo.ip;")]);
+    let plan = ok(vec![foo(), rename(), code(2, "gone = foo.ip; move(foo.port, port);")]);
     let rows = run(&plan, &[r#"{"foo":{"ip":"1.2.3.4","port":80}}"#]);
-    assert_eq!(cols(&rows, &["gone"]), rows![[null]]);
+    assert_eq!(cols(&rows, &["gone", "port"]), rows![[null, null]]);
 }
 
 /// A copy and a rename carry the paths bound under the name: `q.a`, `p.a` and `lit.n.a` are the record's `o.a`. A
@@ -6036,7 +6033,7 @@ fn a_later_parsers_declared_name_replaces_the_paths_declared_under_it() {
         code(0, &json("o: {a: i64, ...}; flag: bool; inner: str;")),
         guarded(2, "flag", grok),
     ]);
-    assert!(e.contains("`o` is an object, and this merges i64 into it"), "{e}");
+    assert!(e.contains("`o` is already {a: i64, ...}"), "{e}");
 }
 
 /// An array literal with a variant in it, or items whose types do not meet, is an array of variants: each item keeps
