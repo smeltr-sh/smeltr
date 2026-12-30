@@ -102,8 +102,8 @@ impl SymbolTable {
     pub(crate) fn is_free(&self, name: &str) -> bool {
         match self.node(name) {
             Some(Node::Leaf(slot)) => *self.type_of(*slot) == DataType::Null || self.free.contains(slot),
-            Some(Node::Object(o)) => o.unclaimed.is_some_and(|u| self.free.contains(&u)),
-            None => false,
+            Some(Node::Object(_)) => false,
+            None => true,
         }
     }
 
@@ -632,7 +632,8 @@ fn resolve_object_op(
                 span,
                 IrKind::Object {
                     fields: Vec::new(),
-                    unclaimed: unclaimed.map(|u| Box::new(unclaimed_less(u, &names, span))),
+                    unclaimed: unclaimed
+                        .map(|u| Box::new(names.iter().fold(u, |u, key| without_key(u, std::slice::from_ref(key))))),
                 },
             ))
         }
@@ -1597,6 +1598,10 @@ pub(crate) fn object_parts(ir: Ir) -> (Vec<(String, Ir)>, Option<Ir>) {
         unreachable!("only an object has parts")
     };
     let (span, open) = (ir.span, *open);
+    if matches!(ir.kind, IrKind::Literal(Value::Null)) {
+        let fields = types.iter().map(|(key, ty)| (key.clone(), null_ir(ty.clone(), span)));
+        return (fields.collect(), Some(null_ir(DataType::Variant, span)));
+    }
     let fields = types
         .iter()
         .map(|(n, t)| (n.clone(), read_at(t.clone(), ir.clone(), str_ir(n, span), span)))
@@ -1674,16 +1679,23 @@ fn str_ir(s: &str, span: Span) -> Ir {
     Ir::new(DataType::Str, span, IrKind::Literal(Value::Str(s.to_string())))
 }
 
-/// The unclaimed fields `unclaimed` without `keys`.
-fn unclaimed_less(unclaimed: Ir, keys: &[String], span: Span) -> Ir {
-    if keys.is_empty() {
-        return unclaimed;
-    }
-    let null = Ir::new(DataType::Null, span, IrKind::Literal(Value::Null));
-    let layers = std::iter::once(Layer::Spread(unclaimed))
-        .chain(keys.iter().map(|k| Layer::Key(str_ir(k, span), null.clone())))
-        .collect();
+/// The unclaimed fields `unclaimed` without the key at the path `keys`.
+pub(crate) fn without_key(unclaimed: Ir, keys: &[String]) -> Ir {
+    let (span, (key, below)) = (unclaimed.span, keys.split_first().expect("a path has a key"));
+    let left = match below {
+        [] => null_ir(DataType::Null, span),
+        below => member_without(get_ir(unclaimed.clone(), str_ir(key, span), span), below),
+    };
+    let mut layers = layers(unclaimed);
+    layers.push(Layer::Key(str_ir(key, span), left));
     Ir::new(DataType::Variant, span, IrKind::Merge(layers))
+}
+
+/// The variant `value` without the key at the path `keys`. On a row where it is no object it stays as it is.
+pub(crate) fn member_without(value: Ir, keys: &[String]) -> Ir {
+    let span = value.span;
+    let object = Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(value.clone())));
+    choose(&null_test(object, span), value.clone(), without_key(value, keys), span)
 }
 
 /// A read of `slot`.

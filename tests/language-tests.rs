@@ -358,7 +358,7 @@ cases! {
         ["{}"], Rows(&[(r#"{"total": 1.5}"#, None)]);
     a_null_first_write_takes_the_type_of_the_writes_after: "x = null; x = 5;",
         ["{}"], Rows(&[(r#"{"x": 5}"#, None)]);
-    a_null_that_no_write_types_is_left_out: "x = null; y = x; o = {a: null, b: 1}; let l = null;",
+    a_null_that_no_write_types_is_left_out: "x = null; o = {a: null, b: 1}; let l = null; y = l;",
         ["{}"], Rows(&[(r#"{"o": {"b": 1}}"#, None)]);
     a_move_in_an_if_changes_the_type: r#"f = _raw != "x"; a = 1; b = "x"; if (f) { move(a, b); c = b + 1; }"#,
         ["{}"], Rows(&[(r#"{"f": true, "b": 1, "c": 2}"#, None)]);
@@ -1123,8 +1123,28 @@ cases! {
             (r#"{"o": {"j": 7, "f": false}, "r": {"j": 7, "f": false}, "n": ["j", "f"]}"#, None),
             (r#"{"o": {"j": {"z": 5}, "f": true}, "r": {"j": {"z": 5}, "f": true}, "n": ["j", "f"]}"#, Some("7, which could not convert to {...} in o.j")),
         ]);
-    a_write_under_a_key_raises_over_a_value: "Object.assign($, json(_raw)); j.z = null;",
-        [r#"{"j": 7, "k": 1}"#, r#"{"j": {"a": 2}}"#], Rows(&[(r#"{"k": 1}"#, Some("7, which could not convert to {...} in j")), (r#"{"j": {"a": 2}}"#, None)]);
+    a_write_under_a_key_raises_over_a_value: "Object.assign($, json(_raw)); j.z = 1;",
+        [r#"{"j": 7, "k": 1}"#, r#"{"j": {"a": 2}}"#],
+        Rows(&[(r#"{"j": {"z": 1}, "k": 1}"#, Some("7, which could not convert to {...} in j")), (r#"{"j": {"a": 2, "z": 1}}"#, None)]);
+    type_null_deletes_a_name: "n = 1; n := null; o = {a: 1, b: 2}; o.a := null;",
+        ["{}"], Rows(&[(r#"{"o": {"b": 2}}"#, None)]);
+    type_null_deletes_a_key_nothing_declares: "Object.assign($, json(_raw)); k = null; o.a := null; o.p.q = null;",
+        [r#"{"k": 1, "o": {"a": 1, "b": 2, "p": {"q": 1, "r": 2}}}"#, r#"{"o": {"p": 7}}"#, r#"{"o": 7}"#],
+        Rows(&[(r#"{"o": {"b": 2, "p": {"r": 2}}}"#, None), (r#"{"o": {"p": 7}}"#, None), (r#"{"o": 7}"#, None)]);
+    a_deleted_name_takes_a_new_type: r#"n = 1; delete(n); n = "x";"#,
+        ["{}"], Rows(&[(r#"{"n": "x"}"#, None)]);
+    a_deleted_name_is_no_field: "n = 1; delete(n); x = n;",
+        ["{}"], Error(&["`n` is not a field"]);
+    a_null_value_keeps_a_type: r#"n: i64 = 1; n = null; n = "x";"#,
+        ["{}"], Error(&["`n`", "str"]);
+    a_delete_of_a_key_nothing_declares_in_a_try_that_fails: "s: str; Object.assign($, json(_raw)) try { delete(k); n = parseInt(s); } catch { }",
+        [r#"{"k": 1, "s": "a"}"#], Rows(&[(r#"{"s": "a"}"#, None)]);
+    a_delete_of_a_key_nothing_declares_after_a_try_failed: "s: str; Object.assign($, json(_raw)) try { n = parseInt(s); delete(k); } catch { }",
+        [r#"{"k": 1, "s": "a"}"#], Rows(&[(r#"{"k": 1, "s": "a"}"#, None)]);
+    a_delete_in_an_if_keeps_the_type: r#"f = _raw == "x"; n = 1; if (f) { delete(n); } n = "a";"#,
+        ["x", "y"], Error(&["`n`"]);
+    a_first_write_in_an_if_gives_the_type: r#"f = _raw == "x"; if (f) { n = 1; } n = "a";"#,
+        ["x", "y"], Error(&["`n`"]);
 
     // -- the statements and parse functions, where the cases above leave a form out
     a_guarded_delete_of_a_bound_name_runs_only_on_its_rows: r#"Object.assign($, json(_raw)) f: bool = $.f; x: i64 = 1; if (f) delete(x);"#,

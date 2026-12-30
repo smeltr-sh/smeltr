@@ -5335,21 +5335,15 @@ fn a_dotted_key_in_brackets_on_a_dynamic_value_is_one_key() {
     assert_eq!(cols(&rows, &["out", "a", "one"]), rows![["7", "x", "1"]]);
 }
 
-/// A key read from unclaimed fields that a step took other keys out of reads the column as it is, with no merge. A key
-/// a step took out reads as null.
+/// A key read from unclaimed fields that a step took other keys out of is unchanged, and a key a step took out reads as
+/// null.
 #[test]
-fn a_key_read_after_others_are_taken_out_reads_the_column_as_it_is() {
+fn a_key_read_after_others_are_taken_out_reads_what_is_left() {
     let doc = r#"{"a": 1, "b": {"c": [2, 3]}, "d": "x"}"#;
     let plan = ok(vec![
         code(0, JSON),
         code(1, "move(a, eve.a); move(b, eve.b); delete(d); out = b; gone = d;"),
     ]);
-    let merges = plan
-        .instrs
-        .iter()
-        .filter(|i| matches!(&i.op, Op::Eval { ir } if format!("{ir:?}").contains("Merge(")))
-        .count();
-    assert_eq!(merges, 0, "no read builds the unclaimed fields again");
     let row = &run(&plan, &[doc])[0];
     assert_eq!(row, &json!({"_raw": doc, "eve": {"a": 1, "b": {"c": [2, 3]}}}));
 }
@@ -7466,15 +7460,10 @@ fn a_second_parse_lays_only_the_keys_it_found() {
     assert_eq!(row, json!({"y": {"a": 1, "z": 1}, "http": {"verb": "GET"}, "k": 2}));
 }
 
-/// A key a step claimed stays claimed after a rename takes its name away: the record's own value there stays gone,
-/// and the rename emits nothing (rules 3 and 6).
+/// A rename of a field takes the record's own key of that name with it: the value the record had there stays gone.
 #[test]
 fn a_renamed_claim_keeps_the_records_key_gone() {
     let plan = ok(vec![code(0, JSON), code(1, "x = 1;"), code(2, "move(x, y);")]);
-    assert!(
-        plan.instrs.iter().all(|i| i.function != FunctionId::new(2)),
-        "the rename emits nothing"
-    );
     let rows = run(&plan, &[r#"{"x":5,"k":1}"#]);
     assert_eq!(fields(&rows[0]), json!({"y": 1, "k": 1}));
 }
@@ -7504,10 +7493,6 @@ fn a_copy_and_a_spread_leave_out_a_key_a_rename_took_away() {
         code(3, "c = user;"),
         code(4, "s = {...user, extra: 2}; t = {id: 0, ...user};"),
     ]);
-    assert!(
-        plan.instrs.iter().all(|i| i.function != FunctionId::new(2)),
-        "the rename emits nothing"
-    );
     assert!(
         plan.instrs.iter().all(|i| i.function != FunctionId::new(3)),
         "the copy emits nothing"
