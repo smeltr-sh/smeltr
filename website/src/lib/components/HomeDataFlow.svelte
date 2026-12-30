@@ -20,7 +20,14 @@
     'otlpReceiver',
     'hecReceiver',
   ]);
-  const writes = named(destinations, ['splunk', 'elasticsearch', 's3', 'kafka', 'iceberg']);
+  const writes = named(destinations, [
+    'splunk',
+    'elasticsearch',
+    'iceberg',
+    'delta',
+    's3',
+    'kafka',
+  ]);
   const steps = [
     { title: 'Parse', detail: "Read each vendor's own format" },
     { title: 'Filter', detail: 'Drop what nobody searches' },

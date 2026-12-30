@@ -67,7 +67,15 @@
       alt="A change's review bar: 1 of 1 test passing, 1 schema finding, and Approve & deploy."
       caption="The change that sends PAN-OS threats to ECS has 1 schema finding."
     />
-    <p><a href="/how-it-works">How it works →</a></p>
+    <p>
+      The same typed schema and field descriptions also flow straight into
+      <a href="/tables">Apache Iceberg and Delta Lake tables</a> — auto-creating columns, carrying column
+      comments into your catalog, and catching type conflicts when you save.
+    </p>
+    <p>
+      <a href="/how-it-works">How it works →</a> ·
+      <a href="/tables">Iceberg &amp; Delta tables →</a>
+    </p>
   </section>
   <section class="next-step">
     <h2>Start with two sources.</h2>

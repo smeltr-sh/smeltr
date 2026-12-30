@@ -12,6 +12,7 @@
   let { children } = $props();
 
   const productPages = [
+    ['/tables', 'Iceberg & Delta tables'],
     ['/siem-costs', 'Cut SIEM costs'],
     ['/one-schema', 'One schema'],
     ['/feed-health', 'Feed health'],

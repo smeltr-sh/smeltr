@@ -51,6 +51,7 @@
     </div>
     <HomeDataFlow />
     <p class="connection-links">
+      <a href="/tables">Write and maintain Iceberg &amp; Delta tables →</a>
       <a href="/siem-costs">Cut SIEM costs →</a>
       <a href="/one-schema">Put every source in one schema →</a>
       <a href="/docs/what-is-smeltr">More about what Smeltr is →</a>
@@ -88,7 +89,16 @@
     </p>
   </section>
 
-  <section class="lifecycle-links detail-grid" aria-label="Why trust it">
+  <section class="lifecycle-links" aria-label="Why trust it">
+    <article>
+      <p class="eyebrow">Open tables</p>
+      <h2>Write and maintain Iceberg &amp; Delta tables.</h2>
+      <p>
+        Stream typed records into Apache Iceberg and Delta Lake with built-in compaction, Hilbert
+        clustering, Bloom filters and cleanup — no Spark cluster needed.
+      </p>
+      <a href="/tables">Iceberg &amp; Delta tables →</a>
+    </article>
     <article>
       <p class="eyebrow">Your senders</p>
       <h2>Fits in front of the SIEM you have.</h2>
