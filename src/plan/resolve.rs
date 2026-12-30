@@ -678,17 +678,7 @@ pub(crate) fn lay_key(
         let named = key_names(key, &name, span);
         taken.push(named.clone());
         let fitted = fit(&tree::spell(&name), &field.ty, &named)?;
-        // A value that does not convert to the field's type raises an exception, and the field keeps the value it has.
-        let takes = match takes_out || value.ty == field.ty {
-            true => named,
-            false => {
-                let emptied = null_test(value.clone(), span);
-                let written = Ir::new(DataType::Bool, span, IrKind::Literal(Value::Bool(true)));
-                let fits = choose(&null_test(fitted.clone(), span), emptied, written, span);
-                Ir::new(DataType::Bool, span, IrKind::AndN(vec![named, fits]))
-            }
-        };
-        laid.push((name, choose(&takes, fitted, field, span)));
+        laid.push((name, choose(&named, fitted, field, span)));
     }
     let unclaimed = unclaimed.map(|u| {
         let unclaimed_key = unclaimed_key(key, taken, span);

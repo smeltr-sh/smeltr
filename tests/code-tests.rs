@@ -2688,7 +2688,7 @@ fn a_read_after_a_keyed_write_finds_what_the_row_holds() {
 }
 
 /// A key only the row knows may name any field of the target, so the value meets each field's type by the table: a
-/// row whose key names a field no value of its type fits keeps the field, with an exception. A declared closed target
+/// row whose key names a field no value of its type fits writes null there, with an exception. A declared closed target
 /// is a compile error.
 #[test]
 fn a_keyed_write_refuses_a_row_whose_field_the_value_does_not_fit() {
@@ -2703,7 +2703,7 @@ fn a_keyed_write_refuses_a_row_whose_field_the_value_does_not_fit() {
     ];
     assert_eq!(
         cols(&run(&plan, &docs), &["m"]),
-        rows![[{"z": true}], [{"z": true, "y": 5}]]
+        rows![[null], [{"z": true, "y": 5}]]
     );
     let errors = run_scoped_on(&plan, &docs, None);
     let refused: Vec<(u32, String)> = errors
@@ -2733,7 +2733,7 @@ fn an_object_keeps_its_type() {
     ];
     assert_eq!(
         cols(&run(&plan, &docs), &["o"]),
-        rows![[{"a": {"x": 9}, "b": 2}], [{"a": {"x": 1}, "b": 2}], [{"a": {"x": 1}}]]
+        rows![[{"a": {"x": 9}, "b": 2}], [{"b": 2}], [{"a": {"x": 1}}]]
     );
     let errors = run_scoped_on(&plan, &docs, None);
     let refused: Vec<(u32, String)> = errors
@@ -2951,7 +2951,7 @@ fn a_computed_key_is_one_key() {
         cols(&run(&write, &docs), &["m"]),
         rows![
             [{"a": {"n": 1, "z": "q"}, "b": 5, "a.n": 7}],
-            [{"a": {"n": 1, "z": "q"}, "b": 5, "a.n": 9}],
+            [{"b": 5, "a.n": 9}],
             [{"a": {"n": 1, "z": "q"}, "b": 7, "a.n": 9}],
             [{"a": {"n": 1, "z": "q"}, "b": 5, "a.n": 9, "c.d": 7}]
         ]

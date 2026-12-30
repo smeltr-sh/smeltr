@@ -1034,14 +1034,35 @@ cases! {
         [r#"{"v": "5"}"#], Error(&["`n` is a variant"]);
     a_write_with_the_values_type_in_an_if: r#"f: bool; Object.assign($, json(_raw)); n = 1; if (f) { n := "x"; m = n + "y"; } delete(f);"#,
         [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"n": "x", "m": "xy"}"#, None), (r#"{"n": 1}"#, None)]);
-    a_keyed_write_that_does_not_fit_keeps_the_field:
+    a_keyed_write_that_does_not_fit_writes_null:
         r#"k: str; v: str; Object.assign($, json(_raw)); t = {size: 1, w: 2}; t[k] = v; $ = {t: t};"#,
         [r#"{"k": "color", "v": "red"}"#, r#"{"k": "size", "v": "5"}"#, r#"{"k": "size", "v": "big"}"#, r#"{"k": "size"}"#],
         Rows(&[
             (r#"{"t": {"size": 1, "w": 2, "color": "red"}}"#, None),
             (r#"{"t": {"size": 5, "w": 2}}"#, None),
-            (r#"{"t": {"size": 1, "w": 2}}"#, Some(r#"v is "big", which could not convert to i64 in t.size"#)),
+            (r#"{"t": {"w": 2}}"#, Some(r#"v is "big", which could not convert to i64 in t.size"#)),
             (r#"{"t": {"w": 2}}"#, None),
+        ]);
+    // -- a value that raises an exception is null, and the write writes it; in a `try` the record leaves before the write
+    a_value_that_raises_writes_null: r#"s: str; Object.assign($, json(_raw)); n = 1; n = s as i64; delete(s);"#,
+        [r#"{"s": "bob"}"#], Rows(&[(r#"{}"#, Some(r#"s is "bob", which could not convert to i64 in n"#))]);
+    a_fallback_replaces_a_value_that_raises: r#"s: str; Object.assign($, json(_raw)); n = 1; n = (s as i64) ?? 0; delete(s);"#,
+        [r#"{"s": "bob"}"#], Rows(&[(r#"{"n": 0}"#, Some(r#"s is "bob", which could not convert to i64 in n"#))]);
+    a_fallback_to_the_name_keeps_its_value: r#"s: str; Object.assign($, json(_raw)); n = 1; n = (s as i64) ?? n; delete(s);"#,
+        [r#"{"s": "bob"}"#], Rows(&[(r#"{"n": 1}"#, Some(r#"s is "bob", which could not convert to i64 in n"#))]);
+    a_value_that_raises_is_null_in_a_let: r#"s: str; Object.assign($, json(_raw)); n = 1; let t = s as i64; n = t; delete(s);"#,
+        [r#"{"s": "bob"}"#], Rows(&[(r#"{}"#, Some(r#"s is "bob", which could not convert to i64 in n"#))]);
+    a_merge_skips_a_value_that_raises: r#"s: str; Object.assign($, json(_raw)); o = {n: 1, b: 2}; Object.assign(o, {n: s as i64}); delete(s);"#,
+        [r#"{"s": "bob"}"#], Rows(&[(r#"{"o": {"n": 1, "b": 2}}"#, Some(r#"s is "bob", which could not convert to i64 in o.n"#))]);
+    a_try_leaves_before_the_write: r#"s: str; Object.assign($, json(_raw)); n = 1; t = {n: 1}; k = "n"; try { n = 2; n = (s as i64) ?? 0; } catch { } try { t[k] = s as i64; } catch { } try { t.n = s as i64; } catch { } delete(k); delete(s);"#,
+        [r#"{"s": "bob"}"#], Rows(&[(r#"{"n": 2, "t": {"n": 1}}"#, None)]);
+    a_keyed_write_of_an_object_that_does_not_fit_raises_once:
+        r#"k: str; Object.assign($, json(_raw)); t = {o: {a: 1, b: 2}, w: 2}; t[k] = $.v; $ = {t: t};"#,
+        [r#"{"k": "o", "v": "z"}"#, r#"{"k": "o", "v": {"a": 3, "b": "y"}}"#, r#"{"k": "x", "v": "z"}"#],
+        Rows(&[
+            (r#"{"t": {"w": 2}}"#, Some(r#""z", which could not convert to {a: i64, b: i64} in t.o"#)),
+            (r#"{"t": {"o": {"a": 3}, "w": 2}}"#, Some(r#"{"a":3,"b":"y"}, which could not convert to {a: i64, b: i64} in t.o"#)),
+            (r#"{"t": {"o": {"a": 1, "b": 2}, "w": 2, "x": "z"}}"#, None),
         ]);
     undeclared_is_a_value: "a: i64; Object.assign($, kv(_raw)) b = $.undeclared().b;",
         ["a=1 b=2"], Rows(&[(r#"{"a": 1, "b": "2"}"#, None)]);
