@@ -73,6 +73,25 @@ impl ObjectOp {
         ObjectOp::NAMED.into_iter().find(|op| op.name() == Some(name))
     }
 
+    /// The type of a call given arguments of the types `args`, `None` where it takes none of these types. The compiler
+    /// lowers `omit`, `declared` and `undeclared` to objects, so no call of one is left to type.
+    pub(crate) fn result_type(self, args: &[&DataType]) -> Option<DataType> {
+        let value = match (self, args) {
+            (ObjectOp::Keys, [DataType::Struct(..)]) => return Some(DataType::Array(Box::new(DataType::Str))),
+            (ObjectOp::FromEntries, [pairs]) if self.accepts(pairs) => return Some(DataType::Struct(Vec::new(), true)),
+            (ObjectOp::Get, [DataType::Variant, DataType::Str | DataType::Null])
+            | (ObjectOp::Lay, [DataType::Variant, DataType::Variant]) => return Some(DataType::Variant),
+            (ObjectOp::NestedEntries, [DataType::Struct(..)]) => DataType::Variant,
+            (ObjectOp::Entries, [DataType::Struct(fields, open)]) => {
+                let start = if *open { DataType::Variant } else { DataType::Null };
+                fields.iter().fold(start, |value, (_, ty)| value.unify(ty))
+            }
+            _ => return None,
+        };
+        let pair = [("key".to_string(), DataType::Str), ("value".to_string(), value)];
+        Some(DataType::Array(Box::new(DataType::Struct(pair.into(), false))))
+    }
+
     /// What its first argument must be, as a type error spells it.
     pub(crate) const fn takes(self) -> &'static str {
         match self {

@@ -129,7 +129,7 @@ pub(crate) fn meet(a: DataType, b: &DataType) -> DataType {
             DataType::Struct(fa, oa || *ob)
         }
         (DataType::Array(x), DataType::Array(y)) => DataType::Array(Box::new(meet(*x, y))),
-        (a, b) => a.unify(b).unwrap_or(DataType::Variant),
+        (a, b) => a.unify(b),
     }
 }
 

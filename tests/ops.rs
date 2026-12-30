@@ -1057,7 +1057,7 @@ fn coalesce_and_ternary_meet_a_struct_field_as_its_columns_hold_it() {
     batch.put(SlotId::at(RAW_SLOTS + 2), cond, &mut p);
     let field = |slot, ty| Ir::new(ty, Span::default(), IrKind::Field(slot));
     let ir = Ir::new(
-        ta.unify(&tb).unwrap(),
+        ta.unify(&tb),
         Span::default(),
         IrKind::Ternary {
             cond: Box::new(field(SlotId::at(RAW_SLOTS + 2), DataType::Bool)),

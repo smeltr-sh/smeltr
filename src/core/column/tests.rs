@@ -7,46 +7,46 @@ fn null_meets_any_type_at_any_depth() {
     use DataType::*;
     let arr = |t: DataType| Array(Box::new(t));
     let obj = |t: DataType| Struct(vec![("a".into(), t)], false);
-    assert_eq!(Null.unify(&Str), Some(Str));
-    assert_eq!(arr(Null).unify(&arr(Str)), Some(arr(Str)));
-    assert_eq!(arr(arr(Null)).unify(&arr(arr(Str))), Some(arr(arr(Str))));
-    assert_eq!(obj(Null).unify(&obj(Str)), Some(obj(Str)));
-    assert_eq!(obj(arr(Null)).unify(&obj(arr(Str))), Some(obj(arr(Str))));
-    assert_eq!(arr(obj(Null)).unify(&arr(obj(I64))), Some(arr(obj(I64))));
-    assert_eq!(Null.unify(&obj(Str)), Some(obj(Str)));
-    assert_eq!(arr(Null).unify(&Str), None, "[] meets nothing but an array");
-    assert_eq!(obj(Null).unify(&arr(Null)), None);
+    assert_eq!(Null.unify(&Str), Str);
+    assert_eq!(arr(Null).unify(&arr(Str)), arr(Str));
+    assert_eq!(arr(arr(Null)).unify(&arr(arr(Str))), arr(arr(Str)));
+    assert_eq!(obj(Null).unify(&obj(Str)), obj(Str));
+    assert_eq!(obj(arr(Null)).unify(&obj(arr(Str))), obj(arr(Str)));
+    assert_eq!(arr(obj(Null)).unify(&arr(obj(I64))), arr(obj(I64)));
+    assert_eq!(Null.unify(&obj(Str)), obj(Str));
+    assert_eq!(arr(Null).unify(&Str), Variant);
+    assert_eq!(obj(Null).unify(&arr(Null)), Variant);
     assert_eq!(obj(arr(Null)).spell(), "{a: array<null>}");
 }
 
 #[test]
-fn unify_widens_i64_to_f64_and_refuses_bytes() {
+fn unify_widens_i64_to_f64_and_takes_text_and_bytes_as_a_variant() {
     use DataType::*;
-    assert_eq!(I64.unify(&F64), Some(F64));
-    assert_eq!(F64.unify(&I64), Some(F64));
-    assert_eq!(Str.unify(&Str), Some(Str));
-    assert_eq!(Str.unify(&Bytes), None);
+    assert_eq!(I64.unify(&F64), F64);
+    assert_eq!(F64.unify(&I64), F64);
+    assert_eq!(Str.unify(&Str), Str);
+    assert_eq!(Str.unify(&Bytes), Variant);
 }
 
 /// `i64` widens to `f64` inside an array's element and a struct's field too. Two structs unify field
-/// by field, and a field one side lacks is null there.
+/// by field, and a field one side lacks is null there. Two that do not meet there are a variant as a whole.
 #[test]
 fn unify_reaches_inside_arrays_and_structs() {
     use DataType::*;
     let ints = Array(Box::new(I64));
     let floats = Array(Box::new(F64));
-    assert_eq!(ints.unify(&ints), Some(ints.clone()));
-    assert_eq!(ints.unify(&floats), Some(Array(Box::new(F64))));
-    assert_eq!(ints.unify(&Array(Box::new(Str))), None);
+    assert_eq!(ints.unify(&ints), ints.clone());
+    assert_eq!(ints.unify(&floats), Array(Box::new(F64)));
+    assert_eq!(ints.unify(&Array(Box::new(Str))), Variant);
+    assert!(ints.meets(&floats) && !ints.meets(&Array(Box::new(Str))));
 
     let s = Struct(vec![("x".into(), I64)], false);
     let s2 = Struct(vec![("x".into(), F64), ("y".into(), Str)], false);
-    assert_eq!(s.unify(&s), Some(s.clone()));
-    assert_eq!(
-        s.unify(&s2),
-        Some(Struct(vec![("x".into(), F64), ("y".into(), Str)], false))
-    );
-    assert_eq!(s.unify(&Struct(vec![("x".into(), Str)], false)), None);
+    assert_eq!(s.unify(&s), s.clone());
+    assert_eq!(s.unify(&s2), Struct(vec![("x".into(), F64), ("y".into(), Str)], false));
+    let text = Struct(vec![("x".into(), Str)], false);
+    assert_eq!(s.unify(&text), Variant);
+    assert!(s.meets(&s2) && !s.meets(&text) && s.meets(&Variant));
 }
 
 /// A constant answers what it can without rows, refuses what it cannot, and expands from the caller's pool.

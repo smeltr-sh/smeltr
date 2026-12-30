@@ -1017,7 +1017,7 @@ fn fold_push(
     ctx: &mut Ctx,
 ) -> Column {
     let out_ty = match (seed_col.data_type(), mapped.data_type()) {
-        (DataType::Array(e), m) => e.unify(&m).unwrap_or(*e),
+        (DataType::Array(e), m) => e.unify(&m),
         (_, m) => m,
     };
     let seed = seed_col.list().ok();

@@ -92,31 +92,36 @@ impl DataType {
         matches!(self, DataType::I64 | DataType::F64)
     }
 
-    /// Where two values of these types meet: equal types unify to themselves, `null` takes the other's type, and
+    /// The one type that takes values of both types: the type they meet at, else a variant, which takes any value as it
+    /// is.
+    pub fn unify(&self, other: &DataType) -> DataType {
+        self.meet(other).unwrap_or(DataType::Variant)
+    }
+
+    /// Whether `unify` gives the type these two meet at, not a variant because they meet at none.
+    pub(crate) fn meets(&self, other: &DataType) -> bool {
+        self.meet(other).is_some()
+    }
+
+    /// Where two values of these types meet: equal types meet at themselves, `null` takes the other's type, and
     /// an `I64` beside an `F64` widens to `F64`, inside an array's element and a struct's field too. Two structs
-    /// unify field by field, and a field one side lacks is null there. They meet open where either is open, since the
-    /// value may then have unclaimed fields. `Str` and `Bytes` do not unify, since `Bytes` carries no UTF-8 guarantee. A variant meets
-    /// anything as a variant: it holds any value as it is.
-    pub fn unify(&self, other: &DataType) -> Option<DataType> {
+    /// meet field by field, and a field one side lacks is null there. They meet open where either is open, since the
+    /// value may then have unclaimed fields. `Str` and `Bytes` do not meet, since `Bytes` carries no UTF-8 guarantee. A
+    /// variant meets anything as a variant: it holds any value as it is.
+    fn meet(&self, other: &DataType) -> Option<DataType> {
         if self == other {
             return Some(self.clone());
         }
         match (self, other) {
             (DataType::Null, t) | (t, DataType::Null) => Some(t.clone()),
             (DataType::Variant, _) | (_, DataType::Variant) => Some(DataType::Variant),
-            (DataType::Array(x), DataType::Array(y)) => x.unify(y).map(|e| DataType::Array(Box::new(e))),
+            (DataType::Array(x), DataType::Array(y)) => x.meet(y).map(|e| DataType::Array(Box::new(e))),
             (DataType::Struct(fa, oa), DataType::Struct(fb, ob)) => {
-                let mut fields: Vec<(String, DataType)> = Vec::with_capacity(fa.len() + fb.len());
-                for (name, x) in fa {
-                    let t = match fb.iter().find(|(n, _)| n == name) {
-                        Some((_, y)) => x.unify(y)?,
-                        None => x.clone(),
-                    };
-                    fields.push((name.clone(), t));
-                }
+                let mut fields = fa.clone();
                 for (name, y) in fb {
-                    if !fa.iter().any(|(n, _)| n == name) {
-                        fields.push((name.clone(), y.clone()));
+                    match fields.iter_mut().find(|(n, _)| n == name) {
+                        Some((_, x)) => *x = x.meet(y)?,
+                        None => fields.push((name.clone(), y.clone())),
                     }
                 }
                 Some(DataType::Struct(fields, *oa || *ob))

@@ -3065,12 +3065,18 @@ fn entries_pairs_each_key_with_its_value() {
     );
 }
 
-/// `entries` gives every value as one type, so a closed object's fields that do not meet are a compile error. An
-/// open object's values are variants.
+/// `entries` gives every value as one type, as `concat` and `push` do: where a closed object's fields do not meet, and in
+/// an open object, the values are variants.
 #[test]
-fn entries_whose_values_do_not_meet_is_a_compile_error() {
-    let e = err(vec![code(0, "o = {a: 1, b: true}; e = entries(o);")]);
-    assert!(e.contains("`entries` gives every value as one type"), "{e}");
+fn entries_whose_values_do_not_meet_are_variants() {
+    let plan = ok(vec![code(
+        0,
+        "o = {a: 1, b: true}; e = entries(o); c = concat([1], [\"x\"]); p = push([1], \"x\");",
+    )]);
+    assert_eq!(
+        cols(&run(&plan, &["{}"]), &["e", "c", "p"]),
+        rows![[[{"key": "a", "value": 1}, {"key": "b", "value": true}], [1, "x"], [1, "x"]]]
+    );
     let plan = ok(vec![
         code(0, &json("m: {a: i64, b: bool, ...};")),
         code(1, "e = entries(m);"),

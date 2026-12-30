@@ -164,9 +164,14 @@ fn parse_into_columns(plan: &mut Plan) {
                 let ty = DataType::Variant;
                 let slot = plan.slot_layout.push(ty.clone());
                 let origin = Origin::Function(function);
+                let above = plan.provenance[object.out]
+                    .name
+                    .trim_end_matches('*')
+                    .trim_end_matches('.');
+                let named = tree::child(above, &key);
                 plan.provenance.push(SlotOrigin {
                     slot,
-                    name: name.clone(),
+                    name: named,
                     ty: ty.clone(),
                     origin,
                 });

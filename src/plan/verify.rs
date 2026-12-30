@@ -205,8 +205,12 @@ impl Check<'_> {
                     .collect();
                 func.result_type(&args).as_ref() == Some(ty)
             }
-            // Its type comes from the object's keys, which `plan::resolve` alone works out.
-            IrKind::ObjectOp { .. } | IrKind::Regex(_) => true,
+            IrKind::ObjectOp { op, args } => {
+                let args: Vec<&DataType> = args.iter().map(|arg| &arg.ty).collect();
+                op.result_type(&args).as_ref() == Some(ty)
+            }
+            // A pattern is an argument of a call, not a value.
+            IrKind::Regex(_) => true,
         }
     }
 

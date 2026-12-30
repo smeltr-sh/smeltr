@@ -532,7 +532,7 @@ pub(crate) mod helpers {
     pub(crate) fn blend_types(types: impl IntoIterator<Item = DataType>) -> Option<DataType> {
         let mut it = types.into_iter();
         let first = it.next()?;
-        Some(it.fold(first, |acc, t| acc.unify(&t).unwrap_or(DataType::Variant)))
+        Some(it.fold(first, |acc, t| acc.unify(&t)))
     }
 
     /// A fixed-width 8-byte column's values as `i64` (`I64`, `DateTime`, `Duration` share one storage shape). `None`

@@ -215,7 +215,7 @@ impl Ret {
                     _ => return None,
                 };
                 for i in *first..args.len() {
-                    elem = elem.unify(&ty(i)).unwrap_or(DataType::Variant);
+                    elem = elem.unify(&ty(i));
                 }
                 DataType::Array(Box::new(elem))
             }
@@ -229,7 +229,7 @@ impl Ret {
             Ret::ForElement(t) => match (ty(0), ty(1)) {
                 // A search compares its value, which a variant does not allow.
                 (_, DataType::Variant) => return None,
-                (DataType::Array(elem), v) if elem.unify(&v).is_none() => {
+                (DataType::Array(elem), v) if !elem.meets(&v) => {
                     return None;
                 }
                 _ => t.clone(),
@@ -240,7 +240,7 @@ impl Ret {
                 for i in 0..args.len() {
                     match ty(i) {
                         DataType::Null => {}
-                        DataType::Array(a) => elem = elem.unify(&a).unwrap_or(DataType::Variant),
+                        DataType::Array(a) => elem = elem.unify(&a),
                         _ => return None,
                     }
                 }

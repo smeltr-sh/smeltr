@@ -1255,7 +1255,7 @@ fn fold_has_kernel(op: FoldOp, seed: &Option<DataType>, map: &DataType) -> bool 
         },
         FoldOp::Mul => seed.as_ref().is_none_or(numeric) && numeric(map),
         FoldOp::And | FoldOp::Or => seed.as_ref().is_none_or(boolean) && boolean(map),
-        FoldOp::Push => matches!(seed, Some(DataType::Array(e)) if e.unify(map).is_some()),
+        FoldOp::Push => matches!(seed, Some(DataType::Array(e)) if e.meets(map)),
     }
 }
 
@@ -1590,13 +1590,11 @@ impl Compiler<'_> {
         std::mem::swap(&mut self.syms.root, tree);
         let (theirs, free) = self.version(place);
         std::mem::swap(&mut self.syms.root, tree);
-        let met = ours
-            .ty
-            .unify(&theirs.ty)
-            .filter(|ty| ours.ty == theirs.ty || *ty != DataType::Variant);
+        let ty = ours.ty.unify(&theirs.ty);
+        let mixed = ty == DataType::Variant && ours.ty != theirs.ty;
         // Unclaimed fields are always a variant, which nothing converts.
-        let free = matches!(place, Place::Leaf(_)) && (free || our_free || met.is_none());
-        Some(((theirs, met.unwrap_or(DataType::Variant), free), ours))
+        let free = matches!(place, Place::Leaf(_)) && (free || our_free || mixed);
+        Some(((theirs, ty, free), ours))
     }
 
     /// What `place` has now, and whether its type is free. Where nothing is bound, that is the record's key of that
@@ -2142,7 +2140,7 @@ impl Compiler<'_> {
                 (None, Some(node)) if matches!(place, Place::Leaf(_)) => {
                     let held = node_type(&self.syms, node);
                     // `[]` is an array of any type until a write says which.
-                    let typeless = holds_null(&held) && held.unify(&from).is_some_and(|ty| ty != DataType::Variant);
+                    let typeless = holds_null(&held) && held.meets(&from) && held.unify(&from) != DataType::Variant;
                     // Null over an object takes its leaves out (Language); a guarded one nulls them on its rows.
                     let nulled = matches!(held, DataType::Struct(..)) && from == DataType::Null;
                     if from == held || typeless || nulled || self.is_untyped(name, &held) {
@@ -2203,7 +2201,8 @@ impl Compiler<'_> {
     fn value_of(&mut self, target: &str, value: &Expr, id: FunctionId) -> Result<Ir, CompileError> {
         match &value.kind {
             ExprKind::Object(entries) if target == tree::ROOT => {
-                resolve_object(entries, true, value.span, &mut self.syms, &mut self.res).map_err(|e| e.of(id))
+                let ir = resolve_object(entries, true, value.span, &mut self.syms, &mut self.res);
+                ir.map(flatten).map_err(|e| e.of(id))
             }
             _ => self.expr_ast(value, id),
         }
@@ -2216,7 +2215,7 @@ impl Compiler<'_> {
             return Ok(());
         };
         let texts = DataType::Array(Box::new(DataType::Str));
-        let mut kind = (value.ty.unify(&texts) == Some(texts)).then_some(&value.kind);
+        let mut kind = (value.ty.unify(&texts) == texts).then_some(&value.kind);
         // A declaration converts its value to the type it names.
         while let Some(IrKind::Coerce { value, .. }) = kind {
             kind = Some(&value.kind);
@@ -2286,8 +2285,8 @@ impl Compiler<'_> {
             }
             self.note_listed_columns(place.name(), value, here.id)?;
             self.note_column_description(place.name(), value, here.id)?;
-            self.name_parsed(place, value);
         }
+        self.name_parsed(&writes);
         if self.tries > 0 {
             writes = (writes.into_iter())
                 .map(|(place, ir)| {
@@ -2340,16 +2339,22 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Gives each slot of a parse that `value` reads the name `place`, so that an exception the parse raises there
-    /// cites the author's name.
-    fn name_parsed(&mut self, place: &Place, value: &Ir) {
+    /// Gives each field of a parse that `writes` reads the name it is written to, so that an exception the parse raises
+    /// there cites the author's name.
+    fn name_parsed(&mut self, writes: &[(Place, Ir)]) {
         let origins = &mut self.syms.origins;
-        let mut name = |s: SlotId| {
-            if is_parsed(&origins[s].name) {
-                origins[s].name = place.to_string();
-            }
-        };
-        walk_slots(value, &mut name);
+        // The parse's unclaimed fields hold the values of names at every depth, and take the name of the object they all
+        // are in.
+        let mut outer_first: Vec<_> = writes.iter().collect();
+        outer_first.sort_by_key(|(place, _)| place.name().len());
+        for (place, value) in outer_first {
+            walk_slots(value, &mut |slot| {
+                let name = &mut origins[slot].name;
+                if is_parsed(name) && (!name.ends_with('*') || matches!(place, Place::Unclaimed(_))) {
+                    *name = place.to_string();
+                }
+            });
+        }
     }
 
     /// Splits `ir`, the value for `name`, into its leaves and unclaimed fields, each with its place, because a slot
@@ -3404,7 +3409,7 @@ impl Compiler<'_> {
             (Place::Leaf(name), _) => {
                 let (ir, held_free) = self.version(place);
                 self.open_path(name, Refusal::Dropped, Here { guard: None, id });
-                let met = ir.ty.unify(ty).unwrap_or(DataType::Variant);
+                let met = ir.ty.unify(ty);
                 self.bind_version(place, ir, &met, free || held_free, id);
             }
         }
@@ -3646,9 +3651,7 @@ impl Compiler<'_> {
             (FoldOp::Add, Some(st)) => binop_result(BinOp::Add, st, &ir.ty),
             (FoldOp::Mul, Some(st)) => binop_result(BinOp::Mul, st, &ir.ty),
             (FoldOp::And | FoldOp::Or, _) => Ok(DataType::Bool),
-            (FoldOp::Push, Some(DataType::Array(el))) => {
-                Ok(DataType::Array(Box::new(el.unify(&ir.ty).expect("fold_has_kernel"))))
-            }
+            (FoldOp::Push, Some(DataType::Array(el))) => Ok(DataType::Array(Box::new(el.unify(&ir.ty)))),
             _ => Ok(ir.ty.clone()),
         };
         let result_ty = match result_ty {
@@ -3670,7 +3673,7 @@ impl Compiler<'_> {
         let ty = match (&seed_ty, &result_ty) {
             _ if variant => DataType::Variant,
             (Some(before), after) if before != after => match before.unify(after) {
-                Some(t) if t == *before || matches!(after, DataType::Variant) => t,
+                t if t == *before || matches!(after, DataType::Variant) => t,
                 _ => return fail(Some(id), type_kept(target, value, &result_ty, before)),
             },
             _ => result_ty,

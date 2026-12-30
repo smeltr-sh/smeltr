@@ -1520,7 +1520,12 @@ fn both_forms_of_a_merge_give_the_same() {
         match (assigned, spread) {
             (Ok(assigned), Ok(mut spread)) => {
                 // An exception names what the code names.
-                (spread.iter_mut()).for_each(|(_, exceptions)| *exceptions = exceptions.replace(" in w", " in l"));
+                for (_, exceptions) in &mut spread {
+                    *exceptions = format!(" {exceptions}")
+                        .replace(" w.", " l.")
+                        .replace(" in w", " in l")
+                        .split_off(1);
+                }
                 assert_eq!(assigned, spread, "{code}");
                 compiled += 1;
             }

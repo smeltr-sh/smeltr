@@ -589,8 +589,7 @@ fn resolve_object_op(
                 ),
             });
         }
-        let ty = DataType::Struct(Vec::new(), true);
-        return Ok(Ir::new(ty, span, IrKind::ObjectOp { op, args: vec![ir] }));
+        return Ok(object_call(op, ir, span));
     }
     let Some((object, keys)) = args.split_first() else {
         return fail(format!("`{word}` takes an object"));
@@ -610,7 +609,7 @@ fn resolve_object_op(
     if !op.accepts(&ir.ty) {
         return fail(format!("`{word}` takes an object, found {}", ir.ty.spell()));
     }
-    let DataType::Struct(fields, open) = ir.ty.clone() else {
+    let DataType::Struct(fields, _) = ir.ty.clone() else {
         unreachable!("`accepts` takes only an object here");
     };
     match op {
@@ -637,11 +636,7 @@ fn resolve_object_op(
                 },
             ))
         }
-        ObjectOp::Keys => Ok(Ir::new(
-            DataType::Array(Box::new(DataType::Str)),
-            span,
-            IrKind::ObjectOp { op, args: vec![ir] },
-        )),
+        ObjectOp::Keys => Ok(object_call(op, ir, span)),
         ObjectOp::Entries => {
             let op = match keys.iter().map(|k| &k.kind).collect::<Vec<_>>()[..] {
                 [] | [ExprKind::Literal(Value::Bool(false))] => op,
@@ -651,32 +646,7 @@ fn resolve_object_op(
                         .to_string(),
                 ),
             };
-            let mut value = if open || op == ObjectOp::NestedEntries {
-                DataType::Variant
-            } else {
-                DataType::Null
-            };
-            for (n, t) in &fields {
-                value = value.unify(t).ok_or_else(|| {
-                    CompileError::new(
-                        None,
-                        format!(
-                            "`entries` gives every value as one type, and `{n}`, {}, does not meet the others, {}",
-                            t.spell(),
-                            value.spell()
-                        ),
-                    )
-                })?;
-            }
-            let pair = DataType::Struct(
-                vec![("key".to_string(), DataType::Str), ("value".to_string(), value)],
-                false,
-            );
-            Ok(Ir::new(
-                DataType::Array(Box::new(pair)),
-                span,
-                IrKind::ObjectOp { op, args: vec![ir] },
-            ))
+            Ok(object_call(op, ir, span))
         }
         ObjectOp::Omit => {
             let mut key_irs = Vec::with_capacity(keys.len());
@@ -691,6 +661,13 @@ fn resolve_object_op(
             unreachable!("not called by a name here")
         }
     }
+}
+
+/// A call of `op` on `object`, which runs on each row.
+fn object_call(op: ObjectOp, object: Ir, span: Span) -> Ir {
+    let ty = op.result_type(&[&object.ty]).expect("`accepts` takes the object");
+    let args = vec![object];
+    Ir::new(ty, span, IrKind::ObjectOp { op, args })
 }
 
 /// `o` less `keys`: `o[k] = null` for each, as `lay_key` writes it.
@@ -1136,19 +1113,18 @@ fn resolve_set_element(
         }
     };
     let (held, written) = (&a.ty, &v.ty);
-    let ty = held
-        .unify(&DataType::Array(Box::new(written.clone())))
-        .filter(|t| matches!(t, DataType::Array(_)))
-        .ok_or_else(|| {
-            let name = named_expr(array).unwrap_or_else(|| "the array".to_string());
-            CompileError::new(
-                None,
-                format!("`{name}[...] = value` writes {} into {}", written.spell(), held.spell()),
-            )
-        })?;
+    let of_written = DataType::Array(Box::new(written.clone()));
+    let ty = held.unify(&of_written);
+    if !held.meets(&of_written) || !matches!(ty, DataType::Array(_)) {
+        let name = named_expr(array).unwrap_or_else(|| "the array".to_string());
+        return Err(CompileError::new(
+            None,
+            format!("`{name}[...] = value` writes {} into {}", written.spell(), held.spell()),
+        ));
+    }
     let elem = match &ty {
         DataType::Array(elem) => (**elem).clone(),
-        _ => unreachable!("an array, filtered above"),
+        _ => unreachable!("an array, checked above"),
     };
     let a = coerce_ir(a, &ty, None, span)?;
     let v = coerce_ir(v, &elem, None, span)?;
@@ -1225,7 +1201,7 @@ fn resolve_array(
     let mut elem_ty = DataType::Null;
     for it in items {
         let ir = resolve(it, syms, res)?;
-        elem_ty = elem_ty.unify(&ir.ty).unwrap_or(DataType::Variant);
+        elem_ty = elem_ty.unify(&ir.ty);
         elem_irs.push(ir);
     }
     let elem_irs = elem_irs
@@ -1929,10 +1905,11 @@ fn operand_types(a: &DataType, b: &DataType) -> (DataType, DataType) {
         DataType::Array(_) => DataType::Array(Box::new(DataType::Variant)),
         ty => ty.clone(),
     };
-    match a.unify(b) {
-        Some(met) => (met.clone(), met),
-        None => (alone(a), alone(b)),
+    if !a.meets(b) {
+        return (alone(a), alone(b));
     }
+    let met = a.unify(b);
+    (met.clone(), met)
 }
 
 /// The type of `a op b`, or the message that refuses it.
@@ -1940,7 +1917,7 @@ pub fn binop_result(op: BinOp, a: &DataType, b: &DataType) -> Result<DataType, S
     // `??` treats a null operand as the subject of the test, not a hole, and reads a variant's presence. Its sides
     // meet as a ternary's branches do, and a pair that does not meet is a variant.
     if op == BinOp::Coalesce {
-        return Ok(a.unify(b).unwrap_or(DataType::Variant));
+        return Ok(a.unify(b));
     }
     if *a == DataType::Variant || *b == DataType::Variant {
         return Err(variant_use(None));
@@ -1989,7 +1966,7 @@ fn is_written_out(ir: &Ir) -> bool {
 /// `cond ? then : else_`, or `then ?? else_` with no condition. Its type is what the two sides meet at, and a pair that
 /// does not meet is a variant, which keeps each row's value as it is.
 pub(crate) fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Ir {
-    let (ty, span) = (then.ty.unify(&else_.ty).unwrap_or(DataType::Variant), then.span);
+    let (ty, span) = (then.ty.unify(&else_.ty), then.span);
     let met = |ir| Box::new(coerce_ir(ir, &ty, None, span).expect("a type takes what meets it"));
     let (then, else_) = (met(then), met(else_));
     let kind = match cond {

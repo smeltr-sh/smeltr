@@ -245,8 +245,8 @@ pub(crate) fn take_met(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], len: us
 
 /// The type the columns meet at, from what they hold. Structs meet as a struct, their own fields
 /// met one by one, whatever an unbound column beside them declares. Otherwise a variant anywhere makes a variant, the
-/// bound columns blend, and an unbound column's declared type widens the blend where the two unify. With nothing
-/// bound, the declared types unified.
+/// bound columns blend, and an unbound column's declared type joins the blend as another value's would. With
+/// nothing bound, the declared types unified.
 fn meet(ins: &[&Column]) -> DataType {
     let types: Vec<(bool, DataType)> = ins.iter().map(|c| (c.is_unbound(), c.data_type())).collect();
     let mut bound = types.iter().filter(|(unbound, _)| !unbound).map(|(_, t)| t);
@@ -263,10 +263,10 @@ fn meet(ins: &[&Column]) -> DataType {
         // meet as a variant, as bound ones do.
         let mut declared = types.iter().map(|(_, t)| t.clone());
         let first = declared.next().unwrap_or(DataType::Null);
-        return declared.fold(first, |ty, t| t.unify(&ty).unwrap_or(DataType::Variant));
+        return declared.fold(first, |ty, t| t.unify(&ty));
     };
     for (_, declared) in types.iter().filter(|(unbound, _)| *unbound) {
-        ty = declared.unify(&ty).unwrap_or(ty);
+        ty = declared.unify(&ty);
     }
     ty
 }

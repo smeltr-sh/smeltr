@@ -229,7 +229,7 @@ fn insert_at<'a>(
             if !v.is_unbound() {
                 let vt = v.data_type();
                 ty = Some(match &ty {
-                    Some(t) => t.unify(&vt).unwrap_or_else(|| t.clone()),
+                    Some(t) => t.unify(&vt),
                     None => vt,
                 });
             }
@@ -360,7 +360,7 @@ pub(crate) fn array_set(ctx: &mut Ctx, array: &Column, index: &Column, value: &C
         if value.is_unbound() {
             own
         } else {
-            own.unify(&value.data_type()).unwrap_or(own)
+            own.unify(&value.data_type())
         }
     };
     let cuts: Vec<Option<usize>> = (0..len)
@@ -502,7 +502,7 @@ pub fn array_concat<'a>(ctx: &mut Ctx, ins: &[&'a Column]) -> Column {
     let out_ty = ins
         .iter()
         .map(|c| c.data_type())
-        .reduce(|a, b| a.unify(&b).unwrap_or(a))
+        .reduce(|a, b| a.unify(&b))
         .expect("concat takes an array");
     let DataType::Array(elem_ty) = out_ty.clone() else {
         return Column::empty(out_ty, len);
