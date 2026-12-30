@@ -76,11 +76,10 @@ pub(super) struct Status {
 }
 
 impl Status {
-    /// How long the connection has been idle, if it is. hyper reads a connection while it answers a request, to see
+    /// Since when the connection has been idle, if it is. hyper reads a connection while it answers a request, to see
     /// whether the client hung up, so a request in flight keeps it busy too.
-    fn idle_for(&self) -> Option<Duration> {
-        let since = self.waiting_since.filter(|_| self.in_flight == 0)?;
-        Some(since.elapsed())
+    fn idle_since(&self) -> Option<Instant> {
+        self.waiting_since.filter(|_| self.in_flight == 0)
     }
 }
 
@@ -200,13 +199,13 @@ impl Budget {
         };
         let (receiver, id, _) = (receivers.iter())
             .filter_map(|r| {
-                let (id, idle) = r.lock().idlest(None)?;
-                Some((r, id, idle))
+                let (id, since) = r.lock().idlest(None)?;
+                Some((r, id, since))
             })
-            .max_by_key(|(_, _, idle)| *idle)?;
+            .min_by_key(|(_, _, since)| *since)?;
         let mut receiver = receiver.lock();
         // It may have read since it was found, so it is checked again before it is closed.
-        match receiver.idle_for(id)? >= EVICTABLE_AFTER {
+        match receiver.idle_since(id)?.elapsed() >= EVICTABLE_AFTER {
             true => receiver.close(id),
             false => None,
         }
@@ -337,24 +336,24 @@ impl Connections {
         }
     }
 
-    /// The connection, of `peer`'s where given, that has been idle longest, and how long.
-    fn idlest(&self, peer: Option<IpAddr>) -> Option<(u64, Duration)> {
+    /// The connection, of `peer`'s where given, that has been idle longest, if any is idle, and since when.
+    fn idlest(&self, peer: Option<IpAddr>) -> Option<(u64, Instant)> {
         (self.open.iter())
             .filter(|(_, o)| peer.is_none_or(|p| o.peer == p))
-            .filter_map(|(&id, o)| Some((id, o.status.lock().idle_for()?)))
-            .max_by_key(|(_, idle)| *idle)
+            .filter_map(|(&id, o)| Some((id, o.status.lock().idle_since()?)))
+            .min_by_key(|(_, since)| *since)
     }
 
-    /// How long connection `id` has been idle, if it is.
-    fn idle_for(&self, id: u64) -> Option<Duration> {
-        self.open.get(&id)?.status.lock().idle_for()
+    /// Since when connection `id` has been idle, if it is.
+    fn idle_since(&self, id: u64) -> Option<Instant> {
+        self.open.get(&id)?.status.lock().idle_since()
     }
 
     /// Closes the connection, of `peer`'s where given, that has been idle longest, if it has been idle for
     /// [`EVICTABLE_AFTER`]. Returns the sender of the connection it closed.
     fn close_idlest(&mut self, peer: Option<IpAddr>) -> Option<IpAddr> {
         match self.idlest(peer)? {
-            (id, idle) if idle >= EVICTABLE_AFTER => self.close(id),
+            (id, since) if since.elapsed() >= EVICTABLE_AFTER => self.close(id),
             _ => None,
         }
     }
@@ -365,8 +364,9 @@ impl Connections {
         let Some(idle) = self.limits.idle else {
             return Vec::new();
         };
+        let now = Instant::now();
         let idle: Vec<u64> = (self.open.iter())
-            .filter(|(_, o)| o.status.lock().idle_for().is_some_and(|been| been >= idle))
+            .filter(|(_, o)| (o.status.lock().idle_since()).is_some_and(|since| now.duration_since(since) >= idle))
             .map(|(&id, _)| id)
             .collect();
         idle.into_iter().filter_map(|id| self.close(id)).collect()
