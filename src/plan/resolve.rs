@@ -22,6 +22,7 @@ use crate::format::typed;
 use crate::ops::objectops::ObjectOp;
 use crate::ops::stdfuncs::{Arg, Param, Ret, StdFunc};
 use crate::ops::{BinOp, UnOp, table};
+use crate::plan::compile::negate;
 use crate::plan::config::{CompileError, TimeSource};
 use crate::plan::parse_call::{Calls, PARSE_FNS, ParseCall};
 use crate::plan::tree::{self, Node, Object, Place};
@@ -445,30 +446,13 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
             let l = resolve(lhs, syms, res)?;
             let r = resolve(rhs, syms, res)?;
 
-            // `x == null` / `x != null` (either operand order) is `isNull(x)`, negated for `!=`. A comparison already
-            // settles a null row this way, but `isNull` also reads a name bound as paths, which is null only where
-            // every leaf is (`is_null_ir`).
-            //
-            // Keyed on the *literal* `null` appearing syntactically on one side, not on either side's checking type
-            // being `null`: a comparison of two all-null values is still a comparison. This is also the one
-            // test that reads a variant, since it reads presence, not content.
-            let lhs_is_null_literal = matches!(lhs.kind, ExprKind::Literal(Value::Null));
-            let rhs_is_null_literal = matches!(rhs.kind, ExprKind::Literal(Value::Null));
-            if matches!(op, BinOp::Eq | BinOp::Ne) && (lhs_is_null_literal || rhs_is_null_literal) {
-                let (operand, operand_expr) = if rhs_is_null_literal { (l, lhs) } else { (r, rhs) };
-                let is_null_ir = is_null_ir(operand, operand_expr, e.span, syms);
-                if *op == BinOp::Ne {
-                    Ir::new(
-                        DataType::Bool,
-                        e.span,
-                        IrKind::Unary {
-                            op: UnOp::Not,
-                            operand: Box::new(is_null_ir),
-                        },
-                    )
-                } else {
-                    is_null_ir
-                }
+            // `x == null` is `isNull(x)`, on either side, and `x != null` is `!isNull(x)`. It is keyed on the literal: a
+            // comparison of two values that are null on every row is a comparison. A variant may be tested, because
+            // this reads presence, not content.
+            let null = |e: &Expr| matches!(e.kind, ExprKind::Literal(Value::Null));
+            if matches!(op, BinOp::Eq | BinOp::Ne) && (null(lhs) || null(rhs)) {
+                let test = null_test(if null(rhs) { l } else { r }, e.span);
+                if *op == BinOp::Eq { test } else { negate(test) }
             } else {
                 // `??` reads presence, not content, so a variant takes it and its result is a variant.
                 if *op != BinOp::Coalesce {
@@ -789,8 +773,7 @@ fn resolve_call(
         None => (name, Cow::Borrowed(args)),
     };
     if method == "isNull" && arg_exprs.len() == 1 {
-        let operand = resolve(&arg_exprs[0], syms, res)?;
-        return Ok(is_null_ir(operand, &arg_exprs[0], span, syms));
+        return Ok(null_test(resolve(&arg_exprs[0], syms, res)?, span));
     }
     if let Some(op) = ObjectOp::by_name(method) {
         return resolve_object_op(op, &arg_exprs, span, syms, res);
@@ -1538,28 +1521,19 @@ pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
     Ok(blend(None, top, beneath))
 }
 
-/// Resolves `isNull(operand)`. An object is null where all its leaves and unclaimed fields are.
-fn is_null_ir(operand: Ir, operand_expr: &Expr, span: Span, syms: &SymbolTable) -> Ir {
-    if let ExprKind::Field(name) = &operand_expr.kind
-        && let Some(Node::Object(o)) = syms.node(name)
-    {
-        let tests: Vec<Ir> = o
-            .places()
-            .into_iter()
-            .map(|(_, slot)| null_test(field_ir(slot, span, syms), span))
-            .collect();
-        return match tests.len() {
-            1 => tests.into_iter().next().expect("one test"),
-            _ => Ir::new(DataType::Bool, span, IrKind::AndN(tests)),
-        };
-    }
-    null_test(operand, span)
-}
-
-/// Whether `value`, which is not bound as an object, is null.
+/// Whether `value` is null. An object is where all its fields and unclaimed fields are, and each is tested where it is.
 fn null_test(value: Ir, span: Span) -> Ir {
-    let (func, args) = (StdFunc::IsNull, vec![value]);
-    Ir::new(DataType::Bool, span, IrKind::Call { func, args })
+    let kind = match value.kind {
+        IrKind::Object { fields, unclaimed } => {
+            let parts = fields.into_iter().map(|(_, ir)| ir).chain(unclaimed.map(|ir| *ir));
+            IrKind::AndN(parts.map(|ir| null_test(ir, span)).collect())
+        }
+        _ => IrKind::Call {
+            func: StdFunc::IsNull,
+            args: vec![value],
+        },
+    };
+    Ir::new(DataType::Bool, span, kind)
 }
 
 /// Resolves a read of `name`. A name a route lays over the record (`SymbolTable::laid`) reads its own slot where that
@@ -1646,7 +1620,13 @@ fn computed_key_read(object: Ir, key: Ir, key_expr: &Expr, syms: &SymbolTable, s
     object_key(&key, key_expr, syms)?;
     Ok(match object.kind {
         IrKind::Object { .. } | IrKind::Field(_) => read_key(object, &key, span),
-        _ => read_at(DataType::Variant, object, key, span),
+        // Each field is read from the object, so one that is computed is read as one value.
+        _ => read_at(
+            DataType::Variant,
+            coerce_ir(object, &DataType::Variant, None, span)?,
+            key,
+            span,
+        ),
     })
 }
 
@@ -1758,13 +1738,6 @@ fn resolve_element_access(
     syms: &mut SymbolTable,
     res: &mut ResourceBuilder,
 ) -> Result<Ir, CompileError> {
-    // A key only the row knows, on an object bound to a name, `$` the root among them.
-    if let ExprKind::Field(name) = &base.kind
-        && let Some(Node::Object(o)) = syms.named(name).1
-    {
-        let key = resolve(index, syms, res)?;
-        return computed_key_read(object_ir(&o, span, syms), key, index, syms, span);
-    }
     let base_ir = resolve(base, syms, res)?;
     // Cloned because each arm below moves `base_ir` into the node it builds while still needing the type to pick and
     // check that shape.

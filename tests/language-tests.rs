@@ -497,6 +497,11 @@ cases! {
     a_dotted_path_reads_a_key: "Object.assign($, json(_raw)) y: i64 = $.a.b;", [AB], AB_Y;
 
     // -- a key is a key: a dot in data is a character, a dot in code is a path step
+    a_computed_key_reads_an_object_wherever_it_is: "Object.assign($, json(_raw)) f: bool = f; p: array<{k: i64}> = p; k: str = k; a = p[0][k]; b = (f ? {k: 1} : {j: 2})[k];",
+        [r#"{"p": [{"k": 5, "m": 7}], "k": "m", "f": true}"#, r#"{"p": [{"k": 5}], "k": "k", "f": true}"#],
+        Rows(&[(r#"{"p": [{"k": 5, "m": 7}], "k": "m", "f": true, "a": 7}"#, None), (r#"{"p": [{"k": 5}], "k": "k", "f": true, "a": 5, "b": 1}"#, None)]);
+    an_object_is_null_where_all_it_has_is_null: "Object.assign($, json(_raw)) o = {a: v, b: {c: null}}; x = o == null; y = isNull({...o, d: v}); z = {} != null;",
+        ["{}", r#"{"v": 1}"#], Rows(&[(r#"{"x": true, "y": true, "z": false}"#, None), (r#"{"v": 1, "o": {"a": 1}, "x": false, "y": false, "z": false}"#, None)]);
     a_kubernetes_label_reads_by_its_key: r#"Object.assign($, json(_raw)) name = labels["app.kubernetes.io/name"];"#,
         [K8S], Rows(&[(r#"{"labels": {"app": "cart", "app.kubernetes.io/name": "cart"}, "name": "cart"}"#, None)]);
     brackets_are_one_key_and_dots_a_path: r#"Object.assign($, json(_raw)) a = $["x.y"]; b = x.y; c = $["x"]["y"];"#,
