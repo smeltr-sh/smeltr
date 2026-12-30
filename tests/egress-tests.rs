@@ -1462,28 +1462,33 @@ fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
     );
 }
 
-/// A capture at a destination sees a refused row that the destination keeps, while its batch is being prepared again.
+/// A capture at a destination sees a refused row that the destination keeps, while the destination cannot take its
+/// batch again.
 #[test]
-fn a_capture_sees_a_kept_row_whose_batch_is_being_prepared() {
+fn a_capture_sees_a_kept_row_whose_batch_cannot_be_sent_again() {
+    a_capture_sees_a_kept_row(|| smeltr::io::Unsent::Waits);
+    a_capture_sees_a_kept_row(|| smeltr::io::Unsent::Failed(IoError::transient("the queue is full")));
+}
+
+fn a_capture_sees_a_kept_row(unsent: fn() -> smeltr::io::Unsent) {
     use smeltr::heartbeat::CaptureInvitation;
 
-    /// Refuses the first batch it is sent, and prepares none.
+    /// Refuses the row of the first batch it is sent. It answers later batches with `unsent`, and prepares none.
     struct Away {
         refused: smeltr::sync::Mutex<Option<BatchId>>,
-        sent: AtomicBool,
-        prepared: Arc<AtomicUsize>,
+        sent: Arc<AtomicUsize>,
+        unsent: fn() -> smeltr::io::Unsent,
     }
 
     impl Destination for Away {
         fn send(&self, batch: u64, rows: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
-            if self.sent.swap(true, Ordering::Relaxed) {
-                return Err(smeltr::io::Unsent::Waits);
+            if self.sent.fetch_add(1, Ordering::Relaxed) > 0 {
+                return Err((self.unsent)());
             }
             *self.refused.lock() = Some(batch);
             Ok(vec![smeltr::io::Rejection::of(rows, 0, "bad row")])
         }
         fn prepare(&self, _: &[OwnedRecord]) -> Result<(), IoError> {
-            self.prepared.fetch_add(1, Ordering::Relaxed);
             Err(IoError::transient("the catalog is away"))
         }
         fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
@@ -1497,14 +1502,14 @@ fn a_capture_sees_a_kept_row_whose_batch_is_being_prepared() {
 
     let captures = crate::harness::captures();
     let registry = Arc::new(Metrics::new());
-    let prepared = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(AtomicUsize::new(0));
     let egress = Egress::start(
         DestId::new(0),
         "es",
         Box::new(Away {
             refused: smeltr::sync::Mutex::new(None),
-            sent: AtomicBool::new(false),
-            prepared: prepared.clone(),
+            sent: sent.clone(),
+            unsent,
         }),
         timeout(),
         BUDGET,
@@ -1515,8 +1520,9 @@ fn a_capture_sees_a_kept_row_whose_batch_is_being_prepared() {
     .with_captures(captures.clone());
     let mut h = Handle::of(&egress);
     hand(&mut h, 5, &[OutgoingRecord::new(br#"{"a":1}"#)]);
-    wait_until("the kept row's batch to be prepared again", timeout(), || {
-        prepared.load(Ordering::Relaxed) >= 2
+    // By the third call, the pass that made the second call has written the count of kept rows.
+    wait_until("the kept row's batch to be sent twice more", timeout(), || {
+        sent.load(Ordering::Relaxed) >= 3
     });
     assert!(
         registry
