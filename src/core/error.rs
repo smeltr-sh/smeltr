@@ -172,14 +172,14 @@ impl Read {
         Read { source, value }
     }
 
-    /// Row `row` of `col`, which `source` holds where it is a slot.
-    pub(crate) fn of(source: Option<SlotId>, col: &Column, row: usize) -> Read {
+    /// Row `row` of `col`, which `source` holds: a slot, and the key under it where it is one key of the slot's value.
+    pub(crate) fn of(source: Option<(SlotId, String)>, col: &Column, row: usize) -> Read {
         let mut out = Vec::new();
         let value = match crate::format::json::write_value(col, &col.data_type(), row, &mut out) {
             true => String::from_utf8_lossy(&out).into_owned(),
             false => "null".to_string(),
         };
-        Read::new(source.map(|s| (s, String::new())), Some(value))
+        Read::new(source, Some(value))
     }
 }
 

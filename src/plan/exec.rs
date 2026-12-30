@@ -383,7 +383,7 @@ fn convert_outputs(outputs: &[Output], batch: &mut Batch, ctx: &mut Ctx) {
                 for row in 0..col.len() {
                     if col.is_valid(row) && !converted.is_valid(row) {
                         let kind = ExceptionKind::CoercionRefused { to: out.ty.clone() };
-                        ctx.raise_at(row, out.slot, kind).read = vec![Read::of(Some(out.slot), col, row)];
+                        ctx.raise_at(row, out.slot, kind).read = vec![Read::of(Some((out.slot, String::new())), col, row)];
                     }
                 }
                 converted

@@ -304,6 +304,17 @@ fn splice(op: BinOp, child: Ir, out: &mut Vec<Ir>) {
     }
 }
 
+/// The slot and the key of a read of one key, by its name, from the variant or the unclaimed fields in a slot.
+pub(crate) fn key_read(ir: &Ir) -> Option<(SlotId, &str)> {
+    let IrKind::Index { base, index } = &ir.kind else {
+        return None;
+    };
+    match (&base.kind, &index.kind) {
+        (IrKind::Field(slot), IrKind::Literal(Value::Str(key))) if base.ty == DataType::Variant => Some((*slot, key)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

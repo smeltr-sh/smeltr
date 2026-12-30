@@ -17,7 +17,7 @@ use crate::core::ctx::Ctx;
 use crate::core::error::ExceptionKind;
 use crate::core::error::Read;
 use crate::expr::ast::Value;
-use crate::expr::ir::{Ir, IrKind, Layer};
+use crate::expr::ir::{Ir, IrKind, Layer, key_read};
 use crate::ops::logic;
 use crate::ops::objectops::ObjectOp;
 use crate::ops::pieces::{Piece, build_from_pieces};
@@ -555,8 +555,8 @@ fn name_reads(
     cols: &[&Column],
 ) {
     let source = |a: &Ir| match a.kind {
-        IrKind::Field(slot) => Some(slot),
-        _ => None,
+        IrKind::Field(slot) => Some((slot, String::new())),
+        _ => key_read(a).map(|(slot, key)| (slot, key.to_string())),
     };
     let read = |row| {
         (args.iter().zip(cols))

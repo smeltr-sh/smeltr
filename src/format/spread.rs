@@ -925,7 +925,7 @@ pub(crate) fn parse_batch<S: Scanner>(
                 let kind = ExceptionKind::Unparsable;
                 // The record is spelled only where it did not parse: a repair names its source alone.
                 let a = ctx.raise_at(row, input_slot, kind);
-                (a.call, a.read) = (S::NAME, vec![Read::of(Some(input_slot), input, row)]);
+                (a.call, a.read) = (S::NAME, vec![Read::of(Some((input_slot, String::new())), input, row)]);
             }
             let lost = std::mem::take(&mut spread.lost);
             if lost.replaced {

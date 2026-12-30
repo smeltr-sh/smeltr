@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use crate::core::column::DataType;
 use crate::core::id::{SlotId, Slots};
-use crate::expr::ast::{Region, Value};
-use crate::expr::ir::{Ir, IrKind, Layer, map_children};
+use crate::expr::ast::Region;
+use crate::expr::ir::{Ir, IrKind, Layer, key_read, map_children};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::StdFunc;
 use crate::plan::compile::{
@@ -196,17 +196,6 @@ fn read_counts(plan: &Plan) -> HashMap<SlotId, usize> {
     every_read(&plan.instrs, &mut read);
     plan.tree.slots().into_iter().for_each(read);
     reads
-}
-
-/// The slot and the key of a read of one key, by its name, from the variant or the unclaimed fields in a slot.
-fn key_read(ir: &Ir) -> Option<(SlotId, &str)> {
-    let IrKind::Index { base, index } = &ir.kind else {
-        return None;
-    };
-    match (&base.kind, &index.kind) {
-        (IrKind::Field(slot), IrKind::Literal(Value::Str(key))) if base.ty == DataType::Variant => Some((*slot, key)),
-        _ => None,
-    }
 }
 
 /// `ir` with `f` applied to it and then to each part of what `f` gives.
