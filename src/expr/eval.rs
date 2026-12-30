@@ -203,7 +203,7 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
             Val::Owned(out)
         }
 
-        IrKind::Coerce { to, value, time } => {
+        IrKind::Coerce { to, value } => {
             let v = eval_val(value, batch, ctx);
             if v.as_col().is_unbound() {
                 v.release(ctx);
@@ -213,7 +213,7 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
                 return v;
             }
             let start = ctx.errors.len();
-            let out = convert::coerce(ctx, v.as_col(), to, time.as_ref());
+            let out = convert::coerce(ctx, v.as_col(), to);
             name_reads(ctx, start, "", &[&**value], &[v.as_col()]);
             v.release(ctx);
             Val::Owned(out)
@@ -282,7 +282,7 @@ fn unclaimed_of(col: &Column, rows: usize, ctx: &mut Ctx) -> Column {
     if col.data_type() != DataType::Variant {
         return Column::empty(DataType::Variant, rows);
     }
-    let (object, _) = convert::coerce_with_refusals(ctx, col, &DataType::Struct(Vec::new(), true), None);
+    let (object, _) = convert::coerce_with_refusals(ctx, col, &DataType::Struct(Vec::new(), true));
     let unclaimed = unclaimed_of(&object, rows, ctx);
     object.reclaim(ctx.pool);
     unclaimed

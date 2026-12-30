@@ -425,7 +425,7 @@ stdfuncs! {
     WriteFloat  "writeFloat"  = some(byteops::write_float);    [F64, Str] => (Bytes), [F64, Str, Str] => (Bytes);
     ParseInt    "parseInt"    = some(|c, i| convert::read_or_refuse(c, i, convert::parse_int));      [Str] => (I64), [Str, I64] => (I64);
     ParseHex    "parseHex"    = some(|c, i| convert::read_or_refuse(c, i, convert::parse_hex));      [Str] => (I64);
-    ParseFloat  "parseFloat"  = some(|c, i| convert::coerce(c, i[0], &DataType::F64, None));    [Str] => (F64);
+    ParseFloat  "parseFloat"  = some(|c, i| convert::coerce(c, i[0], &DataType::F64));    [Str] => (F64);
     Round       "round"       = some(arith::round_f64);        [F64] => (I64);
     Floor       "floor"       = some(arith::floor_f64);        [F64] => (I64);
     Ceil        "ceil"        = some(arith::ceil_f64);         [F64] => (I64);
@@ -454,7 +454,7 @@ stdfuncs! {
     At          "at"          = some(at_any);                  [Str, I64] => (Str), [List, I64] => (element 0);
     ParseTime   "parseTime"   = some(|c, i| convert::read_or_refuse(c, i, convert::parse_time));     [Str] => (DateTime), [Str, Str] => (DateTime), [Str, DateTime] => (DateTime), [Str, Str, DateTime] => (DateTime);
     FormatTime  "formatTime"  = some(datetime::format_time);   [DateTime, Str] => (Str);
-    ParseDuration "parseDuration" = some(|c, i| convert::coerce(c, i[0], &DataType::Duration, None)); [Str] => (Duration);
+    ParseDuration "parseDuration" = some(|c, i| convert::coerce(c, i[0], &DataType::Duration)); [Str] => (Duration);
     Year        "year"        = some(datetime::dt_year);       [DateTime] => (I64);
     Month       "month"       = some(datetime::dt_month);      [DateTime] => (I64);
     Day         "day"         = some(datetime::dt_day);        [DateTime] => (I64);

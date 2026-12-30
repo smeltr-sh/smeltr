@@ -144,8 +144,8 @@ fn argument(function: &str, param: &str) -> Site {
 
 /// `value`, which must already have type `ty` at `site`.
 fn checked(ty: &DataType, value: Expr, site: Site) -> Expr {
-    let (span, ty, value, time) = (value.span, ty.clone(), Box::new(value), None);
-    Expr::new(span, ExprKind::Check { ty, value, site, time })
+    let (span, ty, value) = (value.span, ty.clone(), Box::new(value));
+    Expr::new(span, ExprKind::Check { ty, value, site })
 }
 
 /// `value`, which `function` returns, checked against the type it declares, where it declares one.

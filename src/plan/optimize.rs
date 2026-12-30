@@ -181,7 +181,7 @@ fn added_to(is_held: &impl Fn(&Ir) -> bool, ir: &Ir) -> Option<(FoldOp, Ir)> {
             args,
         } if is_held(&args[0]) => {
             let DataType::Array(element) = &ir.ty else { return None };
-            (FoldOp::Push, coerce_ir(args[1].clone(), element, None, ir.span).ok()?)
+            (FoldOp::Push, coerce_ir(args[1].clone(), element, ir.span).ok()?)
         }
         _ if matches!(ir.ty, DataType::Struct(..)) => return None,
         _ => (FoldOp::Last, ir.clone()),
@@ -378,10 +378,10 @@ fn parse_into_types(plan: &mut Plan) {
                 let Some(conversion) = conversion_on_every_row(ir, output.slot) else {
                     continue;
                 };
-                let IrKind::Coerce { to, time, .. } = &conversion.kind else {
+                let IrKind::Coerce { to, .. } = &conversion.kind else {
                     continue;
                 };
-                output.time_source = time.clone().or_else(|| auto_time(to));
+                output.time_source = auto_time(to);
                 output.ty = to.clone();
                 slot_layout[output.slot] = to.clone();
                 // The exception names what the instruction writes, as the conversion's did.

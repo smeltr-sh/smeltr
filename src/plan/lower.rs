@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
-use crate::expr::parse::{declared, move_stmts, parse_type, read_as};
+use crate::expr::parse::{declared, move_stmts, parse_type};
 use crate::plan::config::{DeclaredField, FunctionKind, LookupStep, MatchKind, Multiplicity, ParserKind, TimeSource};
 use crate::plan::tree;
 use crate::plan::tree::is_under;
@@ -320,10 +320,8 @@ fn assign<'f>(
             }),
             Held::Free => {}
             Held::Key => {
-                // Whole, as a variant, so an object converts with every field in it.
-                let (to, value) = (DataType::Variant, Box::new(field(&name)));
-                let value = Expr::new(Span::default(), ExprKind::Coerce { ty: to, value });
-                let convert = read_as(&name, ty.clone(), time.cloned(), value);
+                let (ty, value) = (ty.clone(), Box::new(field(&name)));
+                let convert = Expr::new(Span::default(), ExprKind::Coerce { ty, value });
                 lowered.after.push(Stmt::typed(name, convert));
             }
         }
@@ -340,7 +338,8 @@ fn assign<'f>(
         return lowered;
     }
     if let Held::Key = held(into) {
-        let open = declared(into, Some(DataType::Struct(Vec::new(), true)), field(into));
+        let (ty, value) = (DataType::Struct(Vec::new(), true), Box::new(field(into)));
+        let open = Expr::new(Span::default(), ExprKind::Coerce { ty, value });
         lowered.body.push(Stmt::typed(into.to_string(), open));
     }
     let merged = Expr::new(

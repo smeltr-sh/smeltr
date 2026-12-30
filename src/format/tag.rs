@@ -16,7 +16,6 @@ use crate::core::variant::{self, Encoded, EncodedBuf, Value};
 use crate::format::row_value::{Read, RowValue};
 use crate::format::typed::Failed;
 use crate::ops::timeparse::{is_epoch_count, reads_as_time};
-use crate::plan::config::TimeSource;
 
 /// One parsed value. `Str` borrows from the input when the scanner found nothing to unescape.
 ///
@@ -265,15 +264,8 @@ pub fn decode(v: Encoded<'_>) -> Option<Tag<'_>> {
 }
 
 /// A column converted to `ty` by the declared-type table (`typed::TypedBuilder`): each row that does not fit is null,
-/// and its row number is returned. Its datetimes read as `time` says, and one read with no year takes its year from
-/// `now`.
-pub(crate) fn decode_column(
-    col: &Column,
-    ty: &DataType,
-    time: Option<&TimeSource>,
-    now: i64,
-    pool: &mut BufferPool,
-) -> (Column, Vec<Failed>) {
+/// and its row number is returned. A datetime read with no year takes its year from `now`.
+pub(crate) fn decode_column(col: &Column, ty: &DataType, now: i64, pool: &mut BufferPool) -> (Column, Vec<Failed>) {
     use crate::core::column::Scalar;
     use crate::format::typed::Cell;
     let rows = col.len();
@@ -282,7 +274,7 @@ pub(crate) fn decode_column(
         _ => None,
     };
     let each = col.variant().ok();
-    let mut out = crate::format::typed::TypedBuilder::new(ty, time, now, rows, pool);
+    let mut out = crate::format::typed::TypedBuilder::new(ty, None, now, rows, pool);
     for row in 0..rows {
         match (one, &each) {
             (Some(value), _) => out.set(row, Cell::Variant(value), pool),
@@ -658,7 +650,7 @@ mod tests {
             None,
         ];
         let col = encode_column(&values, &mut pool);
-        let (out, failed) = decode_column(&col, &DataType::I64, None, 0, &mut pool);
+        let (out, failed) = decode_column(&col, &DataType::I64, 0, &mut pool);
         assert_eq!(
             failed,
             vec![(2, Some("\"nope\"".into()))],

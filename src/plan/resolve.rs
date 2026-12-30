@@ -23,7 +23,7 @@ use crate::ops::objectops::ObjectOp;
 use crate::ops::stdfuncs::{Arg, Param, Ret, StdFunc};
 use crate::ops::{BinOp, UnOp, table};
 use crate::plan::compile::negate;
-use crate::plan::config::{CompileError, TimeSource};
+use crate::plan::config::CompileError;
 use crate::plan::parse_call::{Calls, PARSE_FNS, ParseCall};
 use crate::plan::tree::{self, Node, Object, Place};
 
@@ -429,11 +429,9 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
             call.resolve(&DataType::Struct(Vec::new(), true), syms, res)?
         }
 
-        ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, None, e.span)?,
+        ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, e.span)?,
 
-        ExprKind::Check { ty, value, site, time } => {
-            assign_ir(resolve(value, syms, res)?, ty, site, time.as_ref(), value)?
-        }
+        ExprKind::Check { ty, value, site } => assign_ir(resolve(value, syms, res)?, ty, site, value)?,
 
         ExprKind::SetElement { array, index, value } => resolve_set_element(array, index, value, e.span, syms, res)?,
 
@@ -462,7 +460,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
                 }
                 let t = binop_result(*op, &l.ty, &r.ty).map_err(|err| CompileError::new(None, err))?;
                 let (lt, rt) = operand_types(&l.ty, &r.ty);
-                let (l, r) = (coerce_ir(l, &lt, None, e.span)?, coerce_ir(r, &rt, None, e.span)?);
+                let (l, r) = (coerce_ir(l, &lt, e.span)?, coerce_ir(r, &rt, e.span)?);
                 Ir::new(
                     t,
                     e.span,
@@ -558,11 +556,7 @@ fn resolve_object_op(
             });
         }
         // It names no field, so every key is one of its unclaimed fields.
-        return Ok(make_object(
-            BTreeMap::new(),
-            Some(object_call(op, ir, span)),
-            span,
-        ));
+        return Ok(make_object(BTreeMap::new(), Some(object_call(op, ir, span)), span));
     }
     let Some((object, keys)) = args.split_first() else {
         return fail(format!("`{word}` takes an object"));
@@ -629,7 +623,7 @@ fn object_call(op: ObjectOp, object: Ir, span: Span) -> Ir {
 /// `o` less `keys`: `o[k] = null` for each, as `lay_key` writes it.
 fn omit_ir(o: Ir, keys: &[Ir], span: Span) -> Ir {
     let null = null_ir(DataType::Null, span);
-    let mut fit = |_: &str, ty: &DataType, _: &Ir| coerce_ir(null.clone(), ty, None, span);
+    let mut fit = |_: &str, ty: &DataType, _: &Ir| coerce_ir(null.clone(), ty, span);
     keys.iter().fold(o, |o, k| {
         lay_key(o, k, &null, span, &mut fit).expect("null fits every type")
     })
@@ -678,7 +672,10 @@ pub(crate) fn lay_key(
             IrKind::Merge(vec![Layer::Spread(u), Layer::Key(unclaimed_key, value.clone())]),
         ))
     });
-    let ty = DataType::Struct(laid.iter().map(|(n, ir)| (n.clone(), ir.ty.clone())).collect(), unclaimed.is_some());
+    let ty = DataType::Struct(
+        laid.iter().map(|(n, ir)| (n.clone(), ir.ty.clone())).collect(),
+        unclaimed.is_some(),
+    );
     Ok(Ir::new(
         ty,
         span,
@@ -843,7 +840,7 @@ fn resolve_call(
                 _ => continue,
             };
             let taken = std::mem::replace(ir, null_ir(DataType::Null, span));
-            *ir = coerce_ir(taken, &to, None, span)?;
+            *ir = coerce_ir(taken, &to, span)?;
         }
     }
     Ok(Ir::new(result_ty, span, IrKind::Call { func, args: arg_irs }))
@@ -941,7 +938,7 @@ pub(crate) fn describe_expr(e: &Expr) -> String {
 /// Converts `ir` to the type `to`, as `as` does: every row of the result has the type, and a row whose value does not
 /// convert is null, with an exception. Two types with no conversion between them are a compile error. `time` says how a
 /// variant's datetimes are read.
-pub(crate) fn coerce_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: Span) -> Result<Ir, CompileError> {
+pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
     if ir.ty == *to {
         return Ok(ir);
     }
@@ -954,27 +951,20 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: 
         _ => IrKind::Coerce {
             to: to.clone(),
             value: Box::new(ir),
-            time: time.cloned(),
         },
     };
     Ok(Ir::new(to.clone(), span, kind))
 }
 
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
-/// refuses a value that does not fit (`fits`). The keys that `to` does not name are kept. `time` says how datetimes
-/// are read, and `value` is what the code assigns.
-pub(crate) fn assign_ir(
-    ir: Ir,
-    to: &DataType,
-    site: &Site,
-    time: Option<&TimeSource>,
-    value: &Expr,
-) -> Result<Ir, CompileError> {
+/// refuses a value that does not fit (`fits`). The keys that `to` does not name are kept. `value` is what the
+/// code assigns.
+pub(crate) fn assign_ir(ir: Ir, to: &DataType, site: &Site, value: &Expr) -> Result<Ir, CompileError> {
     if !fits(&ir.ty, to) {
         return Err(CompileError::new(None, wrong_type(site, value, &ir.ty, to)));
     }
     let to = with_other_keys(&ir.ty, to);
-    coerce_ir(ir, &to, time, value.span)
+    coerce_ir(ir, &to, value.span)
 }
 
 /// The type of a value of type `from` once it is assigned where the type is `to`: each key that `to` names has the type
@@ -1123,9 +1113,9 @@ fn resolve_set_element(
         (**elem).clone()
     };
     let site = Site::Element(format!("{}[{}]", describe_expr(array), describe_expr(index)));
-    let v = assign_ir(v, &elem, &site, None, value)?;
+    let v = assign_ir(v, &elem, &site, value)?;
     let ty = DataType::Array(Box::new(elem));
-    let a = coerce_ir(a, &ty, None, span)?;
+    let a = coerce_ir(a, &ty, span)?;
     Ok(Ir::new(
         ty,
         span,
@@ -1204,7 +1194,7 @@ fn resolve_array(
     }
     let elem_irs = elem_irs
         .into_iter()
-        .map(|ir| coerce_ir(ir, &elem_ty, None, span))
+        .map(|ir| coerce_ir(ir, &elem_ty, span))
         .collect::<Result<Vec<Ir>, CompileError>>()?;
     let result_ty = DataType::Array(Box::new(elem_ty));
     Ok(Ir::new(result_ty, span, IrKind::Array(elem_irs)))
@@ -1368,7 +1358,7 @@ fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Resu
         true => parts_by_key(over),
         false => (
             BTreeMap::new(),
-            Some(spread_ir(coerce_ir(over, &DataType::Variant, None, span)?)),
+            Some(spread_ir(coerce_ir(over, &DataType::Variant, span)?)),
         ),
     };
     // The unclaimed fields laid over may have a key that this object has as a field. On the rows that have it, that key
@@ -1381,7 +1371,7 @@ fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Resu
             let under = std::mem::replace(field, null_ir(DataType::Null, span));
             let mut over = key_of(keys, key)?;
             if !built(&under) && under.ty != DataType::Null {
-                over = coerce_ir(over, &under.ty, None, Span::default())?;
+                over = coerce_ir(over, &under.ty, Span::default())?;
             }
             *field = lay(key, under, over, false, syms)?;
         }
@@ -1391,11 +1381,7 @@ fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Resu
             Some(under) => under,
             None => {
                 let under = unclaimed_at(&unclaimed, &key, record, syms)?;
-                if built(&over) {
-                    object_of(under, span)
-                } else {
-                    under
-                }
+                if built(&over) { object_of(under, span) } else { under }
             }
         };
         let laid = lay(&key, under, over, false, syms)?;
@@ -1501,7 +1487,7 @@ pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
         return Ok(top);
     }
     if may_be_object(&top) && may_be_object(&beneath) {
-        let args = [beneath, top].map(|ir| coerce_ir(ir, &DataType::Variant, None, span));
+        let args = [beneath, top].map(|ir| coerce_ir(ir, &DataType::Variant, span));
         let args = args.into_iter().collect::<Result<_, _>>()?;
         let op = ObjectOp::Lay;
         return Ok(Ir::new(DataType::Variant, span, IrKind::ObjectOp { op, args }));
@@ -1607,7 +1593,7 @@ fn computed_key_read(object: Ir, key: Ir, key_expr: &Expr, syms: &SymbolTable, s
         // Each field is read from the object, so one that is computed is read as one value.
         _ => read_at(
             DataType::Variant,
-            coerce_ir(object, &DataType::Variant, None, span)?,
+            coerce_ir(object, &DataType::Variant, span)?,
             key,
             span,
         ),
@@ -1618,7 +1604,7 @@ fn computed_key_read(object: Ir, key: Ir, key_expr: &Expr, syms: &SymbolTable, s
 /// read only where no field has the name.
 fn read_key(o: Ir, key: &Ir, span: Span) -> Ir {
     let (fields, unclaimed) = object_parts(o);
-    let variant = |ir: Ir| coerce_ir(ir, &DataType::Variant, None, span).expect("every value is a variant");
+    let variant = |ir: Ir| coerce_ir(ir, &DataType::Variant, span).expect("every value is a variant");
     let named: Vec<Ir> = fields.iter().map(|(name, _)| key_names(key, name, span)).collect();
     let mut out = match unclaimed {
         None => null_ir(DataType::Variant, span),
@@ -1918,7 +1904,7 @@ pub(crate) fn select(arms: Vec<(Ir, Ir)>, else_: Ir) -> Ir {
         arms.iter().fold(else_.ty.clone(), |ty, (_, value)| ty.unify(&value.ty)),
         arms[0].1.span,
     );
-    let met = |ir| coerce_ir(ir, &ty, None, span).expect("a type takes what meets it");
+    let met = |ir| coerce_ir(ir, &ty, span).expect("a type takes what meets it");
     let arms = arms.into_iter().map(|(cond, value)| (cond, met(value))).collect();
     let else_ = Box::new(met(else_));
     Ir::new(ty, span, IrKind::Select { arms, else_ })
@@ -1931,7 +1917,7 @@ fn coalesce(value: Ir, beneath: Ir) -> Ir {
     if value.ty == ty && is_written_out(&value) {
         return value;
     }
-    let met = |ir| Box::new(coerce_ir(ir, &ty, None, span).expect("a type takes what meets it"));
+    let met = |ir| Box::new(coerce_ir(ir, &ty, span).expect("a type takes what meets it"));
     let (lhs, rhs) = (met(value), met(beneath));
     let op = BinOp::Coalesce;
     Ir::new(ty, span, IrKind::Binary { op, lhs, rhs })

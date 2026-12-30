@@ -5,7 +5,6 @@ use crate::core::column::DataType;
 use crate::expr::ast::{Catch, Expr, ExprKind, Function, Parameter, PatternSrc, Region, Site, Span, Stmt, Value};
 use crate::expr::lex::{Keyword, Lexer, Punct, Spanned, TemplatePart, Token};
 use crate::ops::{BinOp, UnOp};
-use crate::plan::config::TimeSource;
 use crate::plan::tree;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -321,18 +320,11 @@ pub(crate) fn move_stmts(from: &str, to: &str, span: Span) -> Vec<Stmt> {
     }
 }
 
-/// `value` declared as `ty` for `name` where there is an exception: checked, and converted only from a variant.
+/// `value` declared as `ty` for `name`: checked against the type.
 pub(crate) fn declared(name: &str, ty: Option<DataType>, value: Expr) -> Expr {
-    match ty {
-        Some(ty) => read_as(name, ty, None, value),
-        None => value,
-    }
-}
-
-/// Like `declared`, but a variant's datetimes are read as `time` says.
-pub(crate) fn read_as(name: &str, ty: DataType, time: Option<TimeSource>, value: Expr) -> Expr {
+    let Some(ty) = ty else { return value };
     let (span, value, site) = (value.span, Box::new(value), Site::Declaration(name.to_string()));
-    Expr::new(span, ExprKind::Check { ty, value, site, time })
+    Expr::new(span, ExprKind::Check { ty, value, site })
 }
 
 /// Parse a `Code` body: a statement list with no enclosing braces.
