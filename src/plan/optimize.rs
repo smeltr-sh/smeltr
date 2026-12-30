@@ -9,10 +9,10 @@ use crate::expr::ir::{Ir, IrKind, Layer, map_children};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::StdFunc;
 use crate::plan::compile::{
-    ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, auto_time, every_read, guard_ir, is_true, negate,
-    walk_slots,
+    ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, auto_time, every_eval, every_read, guard_ir, is_true,
+    negate, walk_slots,
 };
-use crate::plan::resolve::{Origin, SlotOrigin, blend, coerce_ir};
+use crate::plan::resolve::{Origin, SlotOrigin, blend, coerce_ir, new_slot, null_ir};
 use crate::plan::tree::{self, Place, at_or_under};
 use crate::plan::verify::verify;
 
@@ -109,7 +109,7 @@ fn fold_loop(l: &Loop, layout: &mut Slots<DataType>, provenance: &mut Slots<Slot
                 let value = match ran {
                     Some(ran) => {
                         let ran = Ir::new(DataType::Bool, value.span, IrKind::Field(ran));
-                        let none = Ir::new(value.ty.clone(), value.span, IrKind::Literal(Value::Null));
+                        let none = null_ir(value.ty.clone(), value.span);
                         blend(Some(ran), value, none)
                     }
                     None => value,
@@ -192,24 +192,6 @@ fn added_to(held: SlotId, ir: &Ir) -> Option<(FoldOp, Ir)> {
     Some((op, value))
 }
 
-/// A fresh slot of type `ty` for a value of `place`, or of none.
-fn new_slot(
-    layout: &mut Slots<DataType>,
-    provenance: &mut Slots<SlotOrigin>,
-    place: Option<Place>,
-    ty: DataType,
-    origin: Origin,
-) -> SlotId {
-    let slot = layout.push(ty.clone());
-    provenance.push(SlotOrigin {
-        slot,
-        place,
-        ty,
-        origin,
-    });
-    slot
-}
-
 /// How many times each slot is read, the record's own reads included.
 fn read_counts(plan: &Plan) -> HashMap<SlotId, usize> {
     let mut reads: HashMap<SlotId, usize> = HashMap::new();
@@ -244,7 +226,7 @@ fn every_ir(instrs: &mut [Instr], f: &mut impl FnMut(Ir) -> Ir) {
     for instr in instrs {
         match &mut instr.op {
             Op::Eval { ir } | Op::Begin { mask: Some(ir), .. } => {
-                let null = Ir::new(DataType::Null, ir.span, IrKind::Literal(Value::Null));
+                let null = null_ir(DataType::Null, ir.span);
                 *ir = rewrite(std::mem::replace(ir, null), f);
             }
             Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_ir(body, f),
@@ -368,17 +350,6 @@ fn parse_into_columns(plan: &mut Plan) {
             None => ir,
         }
     });
-}
-
-/// Calls `f` for each expression that `instrs` compute, inside loops too, with the slot it fills.
-fn every_eval(instrs: &[Instr], f: &mut impl FnMut(&Ir, SlotId)) {
-    for instr in instrs {
-        match &instr.op {
-            Op::Eval { ir } => f(ir, instr.out),
-            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_eval(body, f),
-            _ => {}
-        }
-    }
 }
 
 /// Gives each output of `parse_into_columns` the type code converts it to, where one conversion is all that reads it

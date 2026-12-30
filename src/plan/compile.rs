@@ -28,8 +28,8 @@ use crate::plan::optimize;
 use crate::plan::parse_call::Calls;
 use crate::plan::resolve::{
     Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, blend, coerce_ir, describe_expr, field_ir,
-    holds_null, is_builtin, is_condition, lay_key, null_ir, object_key, object_parts, reads_slot, refuse_variant,
-    resolve, resolve_object, value_ir, variant_use, without_key,
+    holds_null, is_builtin, is_condition, lay_key, null_ir, null_test, object_key, object_parts, reads_slot,
+    refuse_variant, resolve, resolve_object, value_ir, variant_use, without_key,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 use crate::plan::verify::verify;
@@ -981,7 +981,7 @@ pub(super) fn every_read(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
 }
 
 /// Each expression in `instrs`, with the slot it writes, inside loops too.
-fn every_eval(instrs: &[Instr], f: &mut impl FnMut(&Ir, SlotId)) {
+pub(super) fn every_eval(instrs: &[Instr], f: &mut impl FnMut(&Ir, SlotId)) {
     for instr in instrs {
         match &instr.op {
             Op::Eval { ir } => f(ir, instr.out),
@@ -1223,7 +1223,7 @@ impl Compiler<'_> {
             Origin::Function(id),
         );
         self.syms.note_null(slot);
-        let ir = Ir::new(DataType::Variant, Span::default(), IrKind::Literal(Value::Null));
+        let ir = null_ir(DataType::Variant, Span::default());
         self.emit(Op::Eval { ir }, slot, DataType::Variant, id);
     }
 
@@ -2097,7 +2097,7 @@ impl<'p> Compiler<'p> {
                 let rows = Ir::new(DataType::Bool, ir.span, IrKind::Field(rows));
                 let other = match before.flatten() {
                     Some(s) => Ir::new(ir.ty.clone(), ir.span, IrKind::Field(s)),
-                    None => Ir::new(DataType::Null, ir.span, IrKind::Literal(Value::Null)),
+                    None => null_ir(DataType::Null, ir.span),
                 };
                 flatten(blend(Some(rows), ir, other))
             }
@@ -2195,16 +2195,7 @@ impl<'p> Compiler<'p> {
                 id,
             );
             self.end(mask, id)?;
-            let kind_ir = Ir::new(DataType::Str, span, IrKind::Field(kind));
-            let func = crate::ops::stdfuncs::StdFunc::IsNull;
-            let taken = negate(Ir::new(
-                DataType::Bool,
-                span,
-                IrKind::Call {
-                    func,
-                    args: vec![kind_ir],
-                },
-            ));
+            let taken = negate(null_test(field_ir(kind, span, &self.syms), span));
             // The rows the `Throw` gives back to, though the `catch` may clear `guard` with a `continue`, a `return` or
             // an exception.
             let took = guard.filter(|_| typed).map(|g| self.copy_guard(g, id));

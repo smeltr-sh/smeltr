@@ -356,24 +356,12 @@ impl SymbolTable {
     /// A fresh slot of type `ty` for a value of `place`, bound to nothing: what an instruction writes before a write binds
     /// it.
     pub(crate) fn alloc(&mut self, place: Place, ty: DataType, origin: Origin) -> SlotId {
-        self.slot_from(Some(place), ty, origin)
+        new_slot(&mut self.layout, &mut self.origins, Some(place), ty, origin)
     }
 
     /// A fresh slot for a value the author never named: a mask, or a step on the way to a value.
     pub(crate) fn temp(&mut self, ty: DataType, origin: Origin) -> SlotId {
-        self.slot_from(None, ty, origin)
-    }
-
-    /// A fresh slot of type `ty`, with the place it is for, where it has one, and what writes it.
-    fn slot_from(&mut self, place: Option<Place>, ty: DataType, origin: Origin) -> SlotId {
-        let slot = self.layout.push(ty.clone());
-        self.origins.push(SlotOrigin {
-            slot,
-            place,
-            ty,
-            origin,
-        });
-        slot
+        new_slot(&mut self.layout, &mut self.origins, None, ty, origin)
     }
 
     /// The compile error for a read of `name`, which nothing bound.
@@ -389,6 +377,24 @@ impl SymbolTable {
         (!ty.meets(&DataType::Struct(Vec::new(), true)))
             .then(|| CompileError::new(None, format!("`{above}` is {} and has no fields", ty.spell())))
     }
+}
+
+/// A fresh slot of type `ty` for a value of `place`, or of none, which `origin` writes.
+pub(crate) fn new_slot(
+    layout: &mut Slots<DataType>,
+    provenance: &mut Slots<SlotOrigin>,
+    place: Option<Place>,
+    ty: DataType,
+    origin: Origin,
+) -> SlotId {
+    let slot = layout.push(ty.clone());
+    provenance.push(SlotOrigin {
+        slot,
+        place,
+        ty,
+        origin,
+    });
+    slot
 }
 
 /// Resolves the expression `e` against the names as they stand: each name to its slot, and every part to its type. An
@@ -634,7 +640,7 @@ fn object_call(op: ObjectOp, object: Ir, span: Span) -> Ir {
 
 /// `o` less `keys`: `o[k] = null` for each, as `lay_key` writes it.
 fn omit_ir(o: Ir, keys: &[Ir], span: Span) -> Ir {
-    let null = Ir::new(DataType::Null, span, IrKind::Literal(Value::Null));
+    let null = null_ir(DataType::Null, span);
     let mut fit = |_: &str, ty: &DataType, _: &Ir| coerce_ir(null.clone(), ty, None, span);
     keys.iter().fold(o, |o, k| {
         lay_key(o, k, &null, span, &mut fit).expect("null fits every type")
@@ -708,7 +714,7 @@ fn unclaimed_key(key: &Ir, taken: Vec<Ir>, span: Span) -> Ir {
     if taken.is_empty() {
         return key.clone();
     }
-    let null = Ir::new(DataType::Str, span, IrKind::Literal(Value::Null));
+    let null = null_ir(DataType::Str, span);
     choose(
         &Ir::new(DataType::Bool, span, IrKind::OrN(taken)),
         null,
@@ -726,7 +732,7 @@ fn choose(cond: &Ir, then: Ir, else_: Ir, span: Span) -> Ir {
             ..blend(Some(cond.clone()), then, else_)
         };
     }
-    let null = |ty: &DataType| Ir::new(ty.clone(), span, IrKind::Literal(Value::Null));
+    let null = |ty: &DataType| null_ir(ty.clone(), span);
     let (mut then_fields, then_unclaimed) = match then.kind {
         IrKind::Literal(Value::Null) => (Vec::new(), None),
         _ => object_parts(then),
@@ -856,7 +862,7 @@ fn resolve_call(
                 },
                 _ => continue,
             };
-            let taken = std::mem::replace(ir, Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)));
+            let taken = std::mem::replace(ir, null_ir(DataType::Null, span));
             *ir = coerce_ir(taken, &to, None, span)?;
         }
     }
@@ -1522,7 +1528,7 @@ pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
 }
 
 /// Whether `value` is null. An object is where all its fields and unclaimed fields are, and each is tested where it is.
-fn null_test(value: Ir, span: Span) -> Ir {
+pub(crate) fn null_test(value: Ir, span: Span) -> Ir {
     let kind = match value.kind {
         IrKind::Object { fields, unclaimed } => {
             let parts = fields.into_iter().map(|(_, ir)| ir).chain(unclaimed.map(|ir| *ir));
@@ -1637,7 +1643,7 @@ fn read_key(o: Ir, key: &Ir, span: Span) -> Ir {
     let variant = |ir: Ir| coerce_ir(ir, &DataType::Variant, None, span).expect("every value is a variant");
     let named: Vec<Ir> = fields.iter().map(|(name, _)| key_names(key, name, span)).collect();
     let mut out = match unclaimed {
-        None => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),
+        None => null_ir(DataType::Variant, span),
         Some(u) => read_at(DataType::Variant, u, unclaimed_key(key, named.clone(), span), span),
     };
     for ((_, field), named) in fields.into_iter().zip(named).rev() {
