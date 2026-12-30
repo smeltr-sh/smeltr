@@ -1728,7 +1728,8 @@ impl<'p> Compiler<'p> {
 
     /// Carries out one assignment: computes `value`, settles the type of `target`, and writes the value at that type. A
     /// name with a type keeps it, and the value must fit. A `let` (`declares`) and a `:=` (`retypes`) take the value's
-    /// type. The value is computed before anything changes, so it may read what the assignment replaces.
+    /// type. The value is computed before anything changes, so it may read what the assignment replaces. In `$ = value`
+    /// the object replaces the record, and the engine's own `__` fields and the locals stay.
     fn assign(
         &mut self,
         target: &str,
@@ -1737,19 +1738,18 @@ impl<'p> Compiler<'p> {
         retypes: bool,
         here: Here,
     ) -> Result<(), CompileError> {
-        if target == tree::ROOT {
-            return self.assign_root(value, retypes, here);
-        }
         let ir = self.value_of(target, value, here)?;
-        if ir.ty == DataType::Null && (retypes || self.syms.is_free(target) && !self.syms.is_local_itself(target)) {
-            return self.delete(target, here);
+        let (name, _) = self.syms.named(target);
+        if target == tree::ROOT {
+            self.check_record(&ir, value, here)?;
+        } else if ir.ty == DataType::Null && (retypes || self.syms.is_free(name) && !self.syms.is_local_itself(name)) {
+            return self.delete(name, here);
         }
-        if declares || retypes {
-            // The name has no type to keep.
-            self.syms.unbind(target);
-        }
-        let writes = self.typed_writes(target, ir, value, here)?;
-        self.bind_writes(target, writes, here)
+        let writes = match declares || retypes {
+            true => self.split(name, ir, here),
+            false => self.typed_writes(target, ir, value, here)?,
+        };
+        self.bind_writes(name, writes, here)
     }
 
     /// Deletes `name`, which has no type and no value from here on, and takes its key out of the unclaimed fields it may be
@@ -1770,33 +1770,26 @@ impl<'p> Compiler<'p> {
         self.note_written(above, here)
     }
 
-    /// Carries out `$ = value`: the object `value` replaces the record. The engine's own `__` fields and the locals
-    /// stay.
-    fn assign_root(&mut self, value: &Expr, retypes: bool, here: Here) -> Result<(), CompileError> {
-        let ir = self.value_of(tree::ROOT, value, here)?;
-        if !matches!(ir.ty, DataType::Struct(..)) {
+    /// Refuses `value`, computed by `ir`, as the record where it is no object, or where it has a new field with a local's
+    /// name. A field that the record has already may be hidden by the local.
+    fn check_record(&self, ir: &Ir, value: &Expr, here: Here) -> Result<(), CompileError> {
+        let DataType::Struct(fields, _) = &ir.ty else {
             let (e, ty) = (describe_expr(value), ir.ty.spell());
             return fail(
                 Some(here.id),
                 format!("`$` is the record, an object, and `{e}` is {ty}; write `r: {{...}} = {e}; $ = r;`"),
             );
-        }
-        let writes = match retypes {
-            true => self.split("", ir, here),
-            false => self.typed_writes(tree::ROOT, ir, value, here)?,
         };
-        // The record takes no new field with a local's name. One it has already may be hidden by the local.
-        let taken = |name: &str| self.syms.names_a_local(name) && self.syms.node(tree::head(name)).is_none();
-        if let Some((place, _)) = writes.iter().find(|(place, _)| taken(place.name())) {
-            let local = tree::head(place.name());
-            return fail(
+        let taken = |name: &str| self.syms.names_a_local(name) && self.syms.node(name).is_none();
+        match fields.iter().map(|(key, _)| tree::spell(key)).find(|name| taken(name)) {
+            Some(local) => fail(
                 Some(here.id),
                 format!(
                     "`$ = …` writes the field `{local}`, and `{local}` is a local here; give the local another name"
                 ),
-            );
+            ),
+            None => Ok(()),
         }
-        self.bind_writes("", writes, here)
     }
 
     /// What `target = value` writes, `ir` being the value: each leaf at the type its name has.
