@@ -961,9 +961,8 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: 
 }
 
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
-/// refuses it. The compiler knows the type of any value but a variant, so a wrong type is an error here, and only a
-/// variant is converted, on each row. The keys that `to` does not name are kept. `time` says how a variant's datetimes are read, and `value` is what the code
-/// assigns.
+/// refuses a value that does not fit (`fits`). The keys that `to` does not name are kept. `time` says how datetimes
+/// are read, and `value` is what the code assigns.
 pub(crate) fn assign_ir(
     ir: Ir,
     to: &DataType,
@@ -1028,18 +1027,20 @@ pub(crate) fn wrong_type(site: &Site, value: &Expr, from: &DataType, to: &DataTy
 }
 
 /// Whether a value of type `from` may be assigned where the type is `to` without an `as`, because nothing in the value
-/// is lost. A variant may, at any depth, because it is converted on each row. An object type gives the types of the keys it names. It does not say which keys an object has, so an extra
-/// key or a missing one is allowed.
+/// is lost. Any value widens to a variant, and a variant becomes another type only by `as`. An object type gives the
+/// types of the keys it names. It does not say which keys an object has, so an extra key is allowed, and so is a
+/// missing one that the value cannot have.
 fn fits(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     match (from, to) {
-        (Null, _) | (Variant, _) | (_, Variant) | (I64, F64) => true,
+        (Null, _) | (_, Variant) | (I64, F64) => true,
         (Array(from), Array(to)) => fits(from, to),
-        (Struct(from_fields, _), Struct(to_fields, _)) => {
+        (Struct(from_fields, from_open), Struct(to_fields, _)) => {
             to_fields.iter().all(
                 |(key, to_type)| match from_fields.iter().find(|(name, _)| name == key) {
                     Some((_, from_type)) => fits(from_type, to_type),
-                    None => true,
+                    // A key the value does not name may be one of its unclaimed fields, a variant.
+                    None => !from_open || fits(&Variant, to_type),
                 },
             )
         }
