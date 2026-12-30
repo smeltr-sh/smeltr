@@ -60,37 +60,42 @@ const BUSY: u64 = u64::MAX;
 
 struct Open {
     peer: IpAddr,
-    /// Since when the receiver has waited on it for a read, in milliseconds since `Connections::epoch`; or [`BUSY`].
-    read: Arc<AtomicU64>,
-    /// The requests it is answering, for a connection served over HTTP ([`Counting`]).
-    in_flight: Arc<AtomicUsize>,
-    shut: Arc<Shut>,
+    status: Arc<Status>,
     abort: Option<AbortHandle>,
 }
 
-impl Open {
-    /// Since when it has been idle, as the stream's `read` mark is kept; or [`BUSY`]. hyper reads a connection while
-    /// it answers a request, to see whether the client hung up, so a request in flight keeps it busy too.
+/// What a connection's entry shares with the stream and the HTTP service that serve it: how long it has been idle, and
+/// whether it is closed.
+pub(super) struct Status {
+    epoch: Instant,
+    /// Since when the receiver has waited on the connection, in milliseconds since `epoch`; or [`BUSY`].
+    waiting_since: AtomicU64,
+    /// The requests it is answering, for a connection served over HTTP ([`Counting`]).
+    in_flight: AtomicUsize,
+    /// Once set, the stream fails every read and write.
+    closed: AtomicBool,
+    /// The reader that was last left waiting, woken to find the connection closed.
+    reader: Mutex<Option<Waker>>,
+}
+
+impl Status {
+    fn wait(&self) {
+        self.waiting_since
+            .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Since when the connection has been idle, or [`BUSY`]. hyper reads a connection while it answers a request, to
+    /// see whether the client hung up, so a request in flight keeps it busy too.
     fn idle_since(&self) -> u64 {
-        match self.in_flight.load(Ordering::Relaxed) {
-            0 => self.read.load(Ordering::Relaxed),
+        match self.in_flight.load(Ordering::Acquire) {
+            0 => self.waiting_since.load(Ordering::Relaxed),
             _ => BUSY,
         }
     }
-}
 
-/// How a connection is closed from outside the task that serves it: its stream fails every read and write once
-/// `closed`, and `waiting`, the reader that was last left waiting, is woken to find that.
-#[derive(Default)]
-struct Shut {
-    closed: AtomicBool,
-    waiting: Mutex<Option<Waker>>,
-}
-
-impl Shut {
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
-        if let Some(waker) = self.waiting.lock().take() {
+        if let Some(waker) = self.reader.lock().take() {
             waker.wake();
         }
     }
@@ -226,13 +231,10 @@ impl Budget {
     }
 }
 
-/// A connection's place among the receiver's: its id, and the clock its stream marks its waits on.
+/// A connection's place among the receiver's connections.
 pub(super) struct Place {
     pub(super) id: u64,
-    pub(super) read: Arc<AtomicU64>,
-    pub(super) in_flight: Arc<AtomicUsize>,
-    shut: Arc<Shut>,
-    epoch: Instant,
+    pub(super) status: Arc<Status>,
 }
 
 impl Connections {
@@ -299,13 +301,10 @@ impl Connections {
         let Some(admitted) = c.open.get(&id) else {
             return (closed, Err(Refused::WorkerFull));
         };
-        admitted.read.store(c.now(), Ordering::Relaxed);
+        admitted.status.wait();
         let place = Place {
             id,
-            read: admitted.read.clone(),
-            in_flight: admitted.in_flight.clone(),
-            shut: admitted.shut.clone(),
-            epoch: c.epoch,
+            status: admitted.status.clone(),
         };
         (closed, Ok(place))
     }
@@ -336,9 +335,13 @@ impl Connections {
             id,
             Open {
                 peer,
-                read: Arc::new(AtomicU64::new(BUSY)),
-                in_flight: Arc::new(AtomicUsize::new(0)),
-                shut: Arc::new(Shut::default()),
+                status: Arc::new(Status {
+                    epoch: self.epoch,
+                    waiting_since: AtomicU64::new(BUSY),
+                    in_flight: AtomicUsize::new(0),
+                    closed: AtomicBool::new(false),
+                    reader: Mutex::new(None),
+                }),
                 abort: None,
             },
         );
@@ -370,13 +373,13 @@ impl Connections {
     fn idlest(&self, peer: Option<IpAddr>) -> Option<(u64, Duration)> {
         let (&id, _) = (self.open.iter())
             .filter(|(_, o)| peer.is_none_or(|p| o.peer == p))
-            .min_by_key(|(_, o)| o.idle_since())?;
+            .min_by_key(|(_, o)| o.status.idle_since())?;
         Some((id, self.idle_for(id)?))
     }
 
     /// How long connection `id` has been idle.
     fn idle_for(&self, id: u64) -> Option<Duration> {
-        let since = self.open.get(&id)?.idle_since();
+        let since = self.open.get(&id)?.status.idle_since();
         Some(Duration::from_millis(self.now().saturating_sub(since)))
     }
 
@@ -398,7 +401,7 @@ impl Connections {
         let now = self.now();
         let idle = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
         let idle: Vec<u64> = (self.open.iter())
-            .filter(|(_, o)| now.saturating_sub(o.idle_since()) >= idle)
+            .filter(|(_, o)| now.saturating_sub(o.status.idle_since()) >= idle)
             .map(|(&id, _)| id)
             .collect();
         idle.into_iter().filter_map(|id| self.close(id)).collect()
@@ -406,7 +409,7 @@ impl Connections {
 
     fn close(&mut self, id: u64) -> Option<IpAddr> {
         let open = self.remove(id)?;
-        open.shut.close();
+        open.status.close();
         if let Some(abort) = open.abort {
             abort.abort();
         }
@@ -492,9 +495,7 @@ pub(super) struct Marked<S> {
     stream: Lingering<S>,
     id: u64,
     open: Arc<Mutex<Connections>>,
-    read: Arc<AtomicU64>,
-    shut: Arc<Shut>,
-    epoch: Instant,
+    status: Arc<Status>,
     waiting: bool,
 }
 
@@ -505,15 +506,13 @@ impl<S> Marked<S> {
             stream: Lingering::new(stream),
             id: place.id,
             open: open.clone(),
-            read: place.read.clone(),
-            shut: place.shut.clone(),
-            epoch: place.epoch,
+            status: place.status.clone(),
             waiting: false,
         }
     }
 
     fn closed(&self) -> Option<std::io::Error> {
-        self.shut.closed.load(Ordering::Relaxed).then(|| {
+        self.status.closed.load(Ordering::Relaxed).then(|| {
             std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "the receiver closed the connection to keep its limits",
@@ -536,20 +535,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for Marked<S> {
         let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
         match polled {
             Poll::Ready(_) => {
-                self.read.store(BUSY, Ordering::Relaxed);
+                self.status.waiting_since.store(BUSY, Ordering::Relaxed);
                 self.waiting = false;
             }
             Poll::Pending => {
                 if !self.waiting {
-                    self.read
-                        .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    self.status.wait();
                     self.waiting = true;
                 }
-                let mut waiting = self.shut.waiting.lock();
-                if !waiting.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                    *waiting = Some(cx.waker().clone());
+                let mut reader = self.status.reader.lock();
+                if !reader.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                    *reader = Some(cx.waker().clone());
                 }
-                drop(waiting);
+                drop(reader);
                 // Re-check: if the connection was closed after the check above, nothing would wake this reader, so
                 // fail now.
                 if let Some(e) = self.closed() {
@@ -585,14 +583,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Marked<S> {
     }
 }
 
-/// A connection's HTTP service, `inner`, which counts the requests it is answering in `in_flight`, so the connection
-/// is not idle while it answers one.
+/// A connection's HTTP service, `inner`, which counts the requests it is answering, so the connection is not idle
+/// while it answers one, and its idle time starts once it has answered.
 /// A response's body is written after the answer is given and is not counted, so the connection may look idle while
 /// it is written; a receiver's answers are small, so this does not matter.
 #[derive(Clone)]
 pub(super) struct Counting<S> {
     pub(super) inner: S,
-    pub(super) in_flight: Arc<AtomicUsize>,
+    pub(super) status: Arc<Status>,
 }
 
 impl<S: tower_service::Service<R>, R> tower_service::Service<R> for Counting<S> {
@@ -605,10 +603,10 @@ impl<S: tower_service::Service<R>, R> tower_service::Service<R> for Counting<S> 
     }
 
     fn call(&mut self, request: R) -> Self::Future {
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        self.status.in_flight.fetch_add(1, Ordering::Relaxed);
         Answering {
             answer: Box::pin(self.inner.call(request)),
-            in_flight: self.in_flight.clone(),
+            status: self.status.clone(),
         }
     }
 }
@@ -616,7 +614,7 @@ impl<S: tower_service::Service<R>, R> tower_service::Service<R> for Counting<S> 
 /// A request's answer, counted in flight until it is given or dropped.
 pub(super) struct Answering<F> {
     answer: Pin<Box<F>>,
-    in_flight: Arc<AtomicUsize>,
+    status: Arc<Status>,
 }
 
 impl<F: std::future::Future> std::future::Future for Answering<F> {
@@ -629,7 +627,8 @@ impl<F: std::future::Future> std::future::Future for Answering<F> {
 
 impl<F> Drop for Answering<F> {
     fn drop(&mut self) {
-        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.status.wait();
+        self.status.in_flight.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -664,8 +663,10 @@ mod tests {
         // The clock runs `by` ahead, and every other connection reads at its new now.
         c.epoch -= by;
         for (other, o) in &c.open {
-            if *other != id && o.read.load(Ordering::Relaxed) != BUSY {
-                o.read.fetch_add(by.as_millis() as u64, Ordering::Relaxed);
+            if *other != id && o.status.waiting_since.load(Ordering::Relaxed) != BUSY {
+                o.status
+                    .waiting_since
+                    .fetch_add(by.as_millis() as u64, Ordering::Relaxed);
             }
         }
     }
@@ -741,7 +742,7 @@ mod tests {
             idle: Some(Duration::from_secs(30)),
         });
         let busy = admit(&c, ip(1)).1.unwrap();
-        busy.read.store(BUSY, Ordering::Relaxed);
+        busy.status.waiting_since.store(BUSY, Ordering::Relaxed);
         c.lock().epoch -= EVICTABLE_AFTER * 2;
         assert!(c.lock().close_idle().is_empty());
         assert_eq!(admit(&c, ip(2)).1.err(), Some(Refused::Full));

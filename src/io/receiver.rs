@@ -499,7 +499,7 @@ where
         };
         futures_util::future::Either::Right(Counts {
             accepting: Box::pin(self.inner.accept(Marked::new(stream, &place, &self.open), service)),
-            in_flight: place.in_flight,
+            status: place.status,
         })
     }
 }
@@ -507,7 +507,7 @@ where
 /// An accepted connection whose service counts its requests in flight.
 struct Counts<F> {
     accepting: std::pin::Pin<Box<F>>,
-    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    status: Arc<connections::Status>,
 }
 
 impl<F, T, S> Future for Counts<F>
@@ -518,8 +518,8 @@ where
 
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
         self.accepting.as_mut().poll(cx).map_ok(|(stream, inner)| {
-            let in_flight = self.in_flight.clone();
-            (stream, connections::Counting { inner, in_flight })
+            let status = self.status.clone();
+            (stream, connections::Counting { inner, status })
         })
     }
 }
@@ -2874,8 +2874,9 @@ mod tests {
         tokio::time::timeout(within, ends).await.is_ok()
     }
 
-    /// An HTTP server holds its connections to its limits as a receiver that streams does. Its idle timeout closes a
-    /// keep-alive connection that hyper waits on for its next request, and never one whose request it is answering.
+    /// An HTTP server holds its connections to its limits as a receiver that streams does. The server's idle timeout
+    /// closes a keep-alive connection that hyper waits on for its next request. It never closes one whose request is
+    /// being answered, and it counts the idle time only from the answer.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_http_server_holds_its_connections_to_its_limits() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2920,6 +2921,11 @@ mod tests {
         assert!(
             asks(&mut next, "/slow").await.starts_with("HTTP/1.1 200"),
             "a connection whose request is answered after its idle timeout is kept"
+        );
+        // Longer than the server takes between two looks for idle connections.
+        assert!(
+            !closed(&mut next, Duration::from_millis(500)).await,
+            "a connection is idle only from its last answer"
         );
     }
 
