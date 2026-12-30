@@ -16,6 +16,7 @@ use crate::plan::resolve::{Origin, SlotOrigin, blend, coerce_ir};
 use crate::plan::tree::{self, Place, at_or_under};
 use crate::plan::verify::verify;
 
+/// Rewrites `plan` to run faster with the same results. The verifier checks the plan after each pass.
 pub(super) fn optimize(plan: &mut Plan) {
     fold_loops(&mut plan.instrs, &mut plan.slot_layout, &mut plan.provenance);
     verify(plan, "fold_loops");

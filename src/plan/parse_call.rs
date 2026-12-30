@@ -73,6 +73,7 @@ pub const OPTIONS: [(&str, &[&str]); 7] = [
     ("lookup", &["match", "column", "first", "all", "fields", "formats"]),
 ];
 
+/// The options that a call of the function `name` can set.
 fn known_options(name: &str) -> &'static [&'static str] {
     OPTIONS.iter().find(|(n, _)| *n == name).map_or(&[], |(_, known)| known)
 }
@@ -372,6 +373,7 @@ struct Run {
     object: Object,
 }
 
+/// The compile error `message`, which the caller gives its place.
 fn fail<T>(message: impl Into<String>) -> Result<T, CompileError> {
     Err(CompileError::new(None, message))
 }

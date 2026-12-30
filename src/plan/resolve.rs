@@ -363,6 +363,7 @@ impl SymbolTable {
         self.slot_from(None, ty, origin)
     }
 
+    /// A fresh slot of type `ty`, with the place it is for, where it has one, and what writes it.
     fn slot_from(&mut self, place: Option<Place>, ty: DataType, origin: Origin) -> SlotId {
         let slot = self.layout.push(ty.clone());
         self.origins.push(SlotOrigin {
