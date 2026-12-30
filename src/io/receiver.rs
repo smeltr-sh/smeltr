@@ -475,14 +475,11 @@ struct Admitting<A> {
 
 impl<A, S> axum_server::accept::Accept<tokio::net::TcpStream, S> for Admitting<A>
 where
-    A: axum_server::accept::Accept<Marked<tokio::net::TcpStream>, S>,
+    A: axum_server::accept::Accept<Marked<tokio::net::TcpStream>, connections::Counting<S>>,
 {
     type Stream = A::Stream;
-    type Service = connections::Counting<A::Service>;
-    type Future = futures_util::future::Either<
-        std::future::Ready<std::io::Result<(A::Stream, Self::Service)>>,
-        Counts<A::Future>,
-    >;
+    type Service = A::Service;
+    type Future = futures_util::future::Either<std::future::Ready<std::io::Result<(A::Stream, A::Service)>>, A::Future>;
 
     fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
         let peer = match stream.peer_addr() {
@@ -497,30 +494,11 @@ where
                 return futures_util::future::Either::Left(std::future::ready(Err(refused)));
             }
         };
-        futures_util::future::Either::Right(Counts {
-            accepting: Box::pin(self.inner.accept(Marked::new(stream, &place, &self.open), service)),
-            status: place.status,
-        })
-    }
-}
-
-/// An accepted connection whose service counts its requests in flight.
-struct Counts<F> {
-    accepting: std::pin::Pin<Box<F>>,
-    status: Arc<connections::Status>,
-}
-
-impl<F, T, S> Future for Counts<F>
-where
-    F: Future<Output = std::io::Result<(T, S)>>,
-{
-    type Output = std::io::Result<(T, connections::Counting<S>)>;
-
-    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
-        self.accepting.as_mut().poll(cx).map_ok(|(stream, inner)| {
-            let status = self.status.clone();
-            (stream, connections::Counting { inner, status })
-        })
+        let service = connections::Counting {
+            inner: service,
+            status: place.status.clone(),
+        };
+        futures_util::future::Either::Right(self.inner.accept(Marked::new(stream, place), service))
     }
 }
 
@@ -2880,6 +2858,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_http_server_holds_its_connections_to_its_limits() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        /// How long a server with an idle timeout of a second takes for two looks at its connections.
+        const TWO_IDLE_CHECKS: Duration = Duration::from_millis(500);
         let limits = ConnectionLimits {
             max: Some(1),
             per_sender: None,
@@ -2922,9 +2902,8 @@ mod tests {
             asks(&mut next, "/slow").await.starts_with("HTTP/1.1 200"),
             "a connection whose request is answered after its idle timeout is kept"
         );
-        // Longer than the server takes between two looks for idle connections.
         assert!(
-            !closed(&mut next, Duration::from_millis(500)).await,
+            !closed(&mut next, TWO_IDLE_CHECKS).await,
             "a connection is idle only from its last answer"
         );
     }
