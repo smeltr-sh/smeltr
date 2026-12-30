@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::bytes::Bytes;
 
 use super::checkpoint;
-use crate::io::files::{Upload, wait};
+use crate::io::files::{CommitError, Upload, wait};
 use crate::io::objects::Objects;
 use crate::io::table::uuid_text;
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
@@ -319,6 +319,10 @@ impl Name {
             Name::Commit(v) | Name::Compacted(v, _) | Name::Checkpoint(v) | Name::Part(v) => Some(*v),
             Name::Other => None,
         }
+    }
+
+    fn is_checkpoint(&self) -> bool {
+        matches!(self, Name::Checkpoint(_) | Name::Part(_))
     }
 }
 
@@ -828,20 +832,33 @@ impl Snapshot {
         Ok(Some(snapshot))
     }
 
-    /// Reads the commits after this version until there are none. Gives how many versions it moved.
-    pub(crate) fn advance(&mut self, log: &Log) -> Result<usize, String> {
-        let mut read = 0;
-        while self.read_next(log)? {
-            read += 1;
+    /// Reads the commits after this version until there are none. Returns whether there were any. Err with
+    /// `CommitError::Unfit` when the table was deleted and none was created again at its location. If one was, it is
+    /// read in its place.
+    pub(crate) fn advance(&mut self, log: &Log) -> Result<bool, CommitError> {
+        let mut moved = false;
+        while self.read_next(log).map_err(CommitError::Transient)? {
+            moved = true;
         }
-        // Cleanup deleted the next commit once a later checkpoint held it: writing that commit again would put a
-        // second commit in the gap, and no reader reads it.
-        if !checkpoints(log, Some(self.version), i64::MAX)?.is_empty() {
-            let behind = self.version;
-            *self = Snapshot::load(log, &self.app_id)?.ok_or("the table is gone")?;
-            read += usize::try_from(self.version - behind).map_err(|e| e.to_string())?;
+        let (mut found, mut checkpointed) = (false, false);
+        // The offset is exclusive, and it sorts before every name of this version.
+        log.list(Some(&format!("{:020}", self.version)), |entry| {
+            let name = Name::of(&entry.name);
+            found |= name.version().is_some();
+            checkpointed |= name.is_checkpoint() && name.version() > Some(self.version);
+            // `_last_checkpoint` and `_sidecars/` sort after every version.
+            !entry.name.starts_with('_')
+        })
+        .map_err(CommitError::Transient)?;
+        // Cleanup deletes the next commit once a later checkpoint has it. No reader would read a commit written again
+        // at that version. Cleanup keeps this version or a later one, so a log with neither is not the one this version
+        // was read from.
+        if checkpointed || !found {
+            let now = Snapshot::load(log, &self.app_id).map_err(CommitError::Transient)?;
+            *self = now.ok_or_else(|| CommitError::Unfit("the table is gone".to_string()))?;
+            moved = true;
         }
-        Ok(read)
+        Ok(moved)
     }
 
     /// Reads the commit after this version; false when there is none yet.
@@ -913,31 +930,18 @@ impl Snapshot {
     }
 }
 
-/// The log's checkpoints after version `after`, through the first after `through`, in version order.
-fn checkpoints(log: &Log, after: Option<i64>, through: i64) -> Result<Vec<(Name, Entry)>, String> {
-    let mut found = Vec::new();
-    // The offset is exclusive, and `n` sorts before every name of version n.
-    let offset = after.map(|v| format!("{v:020}"));
-    log.list(offset.as_deref(), |entry| {
-        let name = Name::of(&entry.name);
-        let Some(version) = name.version() else {
-            // `_last_checkpoint` and `_sidecars/` sort after every version.
-            return !entry.name.starts_with('_');
-        };
-        if after.is_some_and(|a| version <= a) {
-            return true;
-        }
-        if matches!(name, Name::Checkpoint(_) | Name::Part(_)) {
-            found.push((name, entry));
-        }
-        version <= through
-    })?;
-    Ok(found)
-}
-
 /// Calls `each` with every sidecar a checkpoint in the log names.
 pub(crate) fn each_sidecar(log: &Log, mut each: impl FnMut(Sidecar) -> Result<(), String>) -> Result<(), String> {
-    for (_, entry) in checkpoints(log, None, i64::MAX)? {
+    let mut checkpoints = Vec::new();
+    log.list(None, |entry| {
+        // `_last_checkpoint` and `_sidecars/` sort after every version.
+        let more = !entry.name.starts_with('_');
+        if Name::of(&entry.name).is_checkpoint() {
+            checkpoints.push(entry);
+        }
+        more
+    })?;
+    for entry in checkpoints {
         let checkpoint = read_checkpoint(log, 0, vec![entry], &mut State::default())?;
         checkpoint.sidecars.into_iter().try_for_each(&mut each)?;
     }
@@ -1573,7 +1577,7 @@ mod tests {
 
             let mut snapshot = load(&log);
             assert_eq!(read(&log, &snapshot), singly, "{spans:?}");
-            assert_eq!(snapshot.advance(&log), Ok(0));
+            assert_eq!(snapshot.advance(&log), Ok(false));
         }
     }
 
@@ -1760,11 +1764,11 @@ mod tests {
         let log = new_log();
         table(&log);
         let mut s = load(&log);
-        assert_eq!(s.advance(&log).unwrap(), 0);
+        assert!(!s.advance(&log).unwrap());
         commit(&log, 1, &[add("a")]);
         commit(&log, 2, &[metadata("later"), domain("d", false)]);
         commit(&log, 4, &[add("b")]);
-        assert_eq!(s.advance(&log).unwrap(), 2);
+        assert!(s.advance(&log).unwrap());
         assert_eq!(s.version, 2);
         assert_eq!(s.metadata.id, "later");
         assert!(s.domains.contains_key("d"));

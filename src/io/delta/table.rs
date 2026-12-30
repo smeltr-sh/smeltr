@@ -412,7 +412,7 @@ impl Committer for DeltaCommitter {
             self.txn_version += 1;
         }
         // Other writers may have committed since the log was last read, and a commit lands only as its next version.
-        self.advance().map_err(CommitError::Transient)?;
+        self.advance()?;
         if self.landed() {
             tracing::debug!(name: "commit_found", target: "destinations", destination = self.log.subject(), version = self.snapshot.version, "a commit whose answer was lost had landed");
             return Ok(());
@@ -472,7 +472,7 @@ impl Committer for DeltaCommitter {
                 if read.is_ok() && self.landed() {
                     return Ok(());
                 }
-                match written.and(read) {
+                match written.and(read.map_err(|e| e.to_string())) {
                     Ok(()) => Err(CommitError::Conflict),
                     Err(why) => Err(CommitError::Unknown(format!(
                         "the commit may be in the table, so Smeltr reads the log before it commits again: {why}"
@@ -685,7 +685,7 @@ impl DeltaCommitter {
             return Ok(Asked::Had);
         }
         // Another writer may have given the table an order, or removed it, since the last commit.
-        self.advance()?;
+        self.advance().map_err(|e| e.to_string())?;
         let paths = sort::paths(columns, &self.schema)?;
         let evolves = self.config.changes.evolve_schema;
         let changed = change(&self.log, &mut self.snapshot, "the sort order", |table| {
@@ -722,8 +722,8 @@ impl DeltaCommitter {
     }
 
     /// Reads the commits since, and notes whether the files this destination writes still fit the table.
-    fn advance(&mut self) -> Result<(), String> {
-        if self.snapshot.advance(&self.log)? > 0 {
+    fn advance(&mut self) -> Result<(), CommitError> {
+        if self.snapshot.advance(&self.log)? {
             self.unfit = self.fit().err();
         }
         Ok(())
@@ -774,7 +774,7 @@ impl DeltaCommitter {
     /// be read yet.
     fn widen(&mut self, widened: &DataType) -> Result<parquet::Schema, Refused> {
         let arrow = written(&self.record, widened, &self.config.other_keys)?.named().clone();
-        self.advance().map_err(Refused::Waits)?;
+        self.advance()?;
         if let Some(why) = &self.unfit {
             return Err(Refused::Unfit(why.clone()));
         }
@@ -923,7 +923,7 @@ impl Fit {
     /// Reads the commits since the last read. Err when the table no longer fits, and the run then changes nothing more.
     fn advance(&mut self, log: &Log) -> Result<(), String> {
         let shredded = shreds(&self.snapshot);
-        if self.snapshot.advance(log)? > 0 {
+        if self.snapshot.advance(log).map_err(|e| e.to_string())? {
             fits(&self.snapshot)?;
             // The run may have written shredded files, which the table no longer accepts.
             if shredded && !shreds(&self.snapshot) {
@@ -1151,7 +1151,7 @@ fn change<T>(
                 retry
                     .again(error)
                     .map_err(|e| e.prefixed(&format!("{what} could not be committed")))?;
-                snapshot.advance(log).map_err(IoError::transient)?;
+                snapshot.advance(log).map_err(|e| IoError::transient(e.to_string()))?;
             }
         }
     }
@@ -2722,6 +2722,117 @@ mod tests {
         assert!(table.commit(2).is_none());
     }
 
+    /// Its files would be named by a log that no reader reads from its start.
+    #[test]
+    fn a_table_deleted_while_it_is_written_takes_no_commit() {
+        let record = st(&[("a", DataType::Str)]);
+        for (created_again, why) in [
+            (false, "the table is gone"),
+            (true, "another table replaced the one at its location"),
+        ] {
+            let table = Table::new();
+            let mut committer = table.open(&record, &[]).unwrap();
+            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            for name in table.names() {
+                table.log().delete(&name).unwrap();
+            }
+            if created_again {
+                table.open(&record, &[]).unwrap();
+            }
+            let left = table.names();
+
+            let refused = committer.commit(&[file(&committer, &[], &[], None)]);
+
+            assert_eq!(refused, Err(CommitError::Unfit(why.to_string())));
+            assert_eq!(table.names(), left);
+        }
+    }
+
+    /// The destination opens the new table without a restart, or creates it, and writes each row once.
+    #[test]
+    fn a_table_deleted_while_a_destination_writes_to_it_is_opened_again() {
+        use crate::io::RecordOf;
+        let record = st(&[("host", DataType::Str)]);
+        for created_again in [true, false] {
+            let table = Table::new();
+            let opened = Arc::new(Mutex::new(0));
+            let open = {
+                let (store, runtime) = (table.store.clone(), table.runtime.clone());
+                let (record, opened) = (record.clone(), opened.clone());
+                move |_: &str, _: &WrittenRecord, _: &ListedColumns, _: Option<String>| {
+                    *opened.lock() += 1;
+                    let (store, runtime) = (store.clone(), runtime.clone());
+                    let table = Table { store, runtime };
+                    let committer = Arc::new(Mutex::new(table.open_as(&record, &config(&[]))?));
+                    let layout = layout(&committer, &record, &config(&[])).map_err(IoError::rejected)?;
+                    Ok(Target::new(layout, table.store, Box::new(committer), 1 << 20))
+                }
+            };
+            let tables = Tables {
+                default: "tbl".into(),
+                records: Records::from([(RecordOf::Route(0), record.clone().into())]),
+                sort_order: Vec::new(),
+                open: Box::new(open),
+            };
+            let files = FileConfig {
+                commit_interval: Duration::from_millis(100),
+                head_start: Duration::ZERO,
+                stall_after: Duration::from_secs(10),
+                attributes: Default::default(),
+                encoders: 1,
+                parts_in_flight: 1,
+            };
+            let dest = FileDestination::new(
+                "delta",
+                "d",
+                files,
+                Writes::Tables(tables),
+                table.runtime.clone(),
+                crate::memory_bank::ample(),
+            );
+            let row = [OwnedRecord {
+                record_of: Some(RecordOf::Route(0)),
+                columns: host_rows(&parquet::Schema::route(&record).unwrap(), 1).pop(),
+                ..Default::default()
+            }];
+            crate::fake::hand_over(&dest, 1, &row).unwrap();
+            crate::fake::answered(&dest, 1).unwrap();
+
+            for name in table.names() {
+                table.log().delete(&name).unwrap();
+            }
+            if created_again {
+                table.open(&record, &[]).unwrap();
+            }
+            // The commit finds the table gone, so the batch is handed over again, as the egress thread does.
+            crate::fake::hand_over(&dest, 2, &row).unwrap();
+            crate::fake::answered(&dest, 1).unwrap_err();
+            crate::fake::hand_over(&dest, 3, &row).unwrap();
+            crate::fake::answered(&dest, 1).unwrap();
+
+            assert_eq!(*opened.lock(), 2);
+            assert_eq!(table.names(), [commit_name(0), commit_name(1)]);
+            assert_eq!(adds(&table.commit(1).unwrap()).len(), 1);
+        }
+    }
+
+    /// Under `each`, a new key's column is not committed to a table that was deleted.
+    #[test]
+    fn a_deleted_table_gets_no_column() {
+        let record = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("b".into(), DataType::Str)], true);
+        let table = Table::new();
+        let mut committer = table.open_with(&record, &[], &OtherKeys::Each).unwrap();
+        for name in table.names() {
+            table.log().delete(&name).unwrap();
+        }
+
+        let refused = committer.widen(&widened).map(|_| ());
+
+        assert_eq!(refused, Err(Refused::Unfit("the table is gone".to_string())));
+        assert_eq!(table.names(), [""; 0]);
+    }
+
     /// Under `each`, opening a table reads its log a second time, for the schema of its files.
     #[test]
     fn a_log_that_is_away_or_moved_on_while_the_table_opens_refuses_no_row() {
@@ -2835,6 +2946,19 @@ mod tests {
         assert!(
             open.format.admit(&row, &mut partition).is_ok(),
             "the table is read again"
+        );
+
+        // The table is deleted before a row needs a value.
+        committer.lock().reopen().unwrap();
+        let open = layout(&committer, &record, &config(&[])).unwrap();
+        for name in table.names() {
+            table.log().delete(&name).unwrap();
+        }
+        open.format.prepare(&row, &partition, 1).unwrap();
+        let gone = open.format.admit(&row, &mut partition).map(|_| ());
+        assert!(
+            matches!(&gone, Err(Refused::Unfit(why)) if why.contains("the table is gone")),
+            "{gone:?}"
         );
     }
 

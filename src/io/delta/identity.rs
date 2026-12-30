@@ -291,7 +291,7 @@ impl Sequences {
         let reserved = Retry::run(self.log.stall_after(), || {
             // Rare enough to read the log whole, from its last checkpoint.
             let snapshot = (Snapshot::load(&self.log, "").map_err(CommitError::Transient)?)
-                .ok_or_else(|| CommitError::Transient("the table's log has no commit".to_string()))?;
+                .ok_or_else(|| CommitError::Unfit("the table is gone".to_string()))?;
             match self.raised(&snapshot.metadata, values).map_err(CommitError::Unfit)? {
                 Some(raised) => self.commit(&snapshot, raised),
                 None => Ok(()),

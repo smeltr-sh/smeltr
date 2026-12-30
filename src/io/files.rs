@@ -299,6 +299,17 @@ pub enum Refused {
     Waits(String),
 }
 
+/// A commit that would be refused again means the table must be opened again. After any other failure, the row waits
+/// until the table is asked again.
+impl From<CommitError> for Refused {
+    fn from(e: CommitError) -> Refused {
+        match e {
+            CommitError::Unfit(why) => Refused::Unfit(why),
+            e => Refused::Waits(e.to_string()),
+        }
+    }
+}
+
 impl From<String> for Refused {
     fn from(why: String) -> Refused {
         Refused::Row(why)

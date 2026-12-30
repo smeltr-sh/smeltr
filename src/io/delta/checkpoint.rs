@@ -1636,7 +1636,7 @@ pub(crate) mod tests {
         commit(&log, 2, &lines);
         commit(&log, 3, &lines);
 
-        assert_eq!(snapshot.advance(&small), Ok(2));
+        assert_eq!(snapshot.advance(&small), Ok(true));
 
         assert_eq!(account.held(), 0);
         assert_eq!(actions_since(&small, &snapshot), 3000);
@@ -2455,7 +2455,7 @@ pub(crate) mod tests {
         write(&log, &load(&log)).unwrap();
         log.delete(&commit_name(1)).unwrap();
 
-        assert_eq!(behind.advance(&log), Ok(2));
+        assert_eq!(behind.advance(&log), Ok(true));
         assert_eq!((behind.version, behind.our_version()), (2, Some(2)));
     }
 
@@ -2470,7 +2470,7 @@ pub(crate) mod tests {
         write(&log, &load(&log)).unwrap();
         log.delete(&commit_name(1)).unwrap();
 
-        assert_eq!(behind.advance(&log), Ok(3));
+        assert_eq!(behind.advance(&log), Ok(true));
         assert_eq!((behind.version, behind.our_version()), (3, Some(3)));
     }
 
