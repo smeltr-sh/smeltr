@@ -404,7 +404,8 @@ async fn serve_streams<H, F>(
             }
         };
         let (tls, shared, handle) = (tls.clone(), shared.clone(), handle.clone());
-        let tcp = Marked::new(tcp, &place, &open);
+        let id = place.id;
+        let tcp = Marked::new(tcp, place);
         let abort = tasks.spawn(
             async move {
                 let (inner, tls): (Box<dyn Stream>, bool) = match tls {
@@ -437,7 +438,7 @@ async fn serve_streams<H, F>(
             }
             .in_current_span(),
         );
-        open.lock().started(place.id, abort);
+        open.lock().started(id, abort);
     }
 }
 
