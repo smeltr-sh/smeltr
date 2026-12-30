@@ -1227,20 +1227,25 @@ impl Compiler<'_> {
         self.emit(Op::Eval { ir }, slot, DataType::Variant, id);
     }
 
-    /// Gives each place that `body` assigns a slot of its own, before a loop runs `body`. A loop feeds an accumulator's
-    /// slot trip by trip, which would change any other name that shares it. `var` is the loop's own variable, which is
-    /// left as it is.
-    fn unshare_assigned(&mut self, body: &[Stmt], var: Option<&str>, id: FunctionId) {
+    /// Readies what `body` assigns before a loop runs `body`. Each place gets a slot of its own, because a loop feeds an
+    /// accumulator's slot trip by trip, which would change any other name that shares it. An object that a trip writes
+    /// by a key only the row knows is open from the first trip. `var` is the loop's own variable, which is left as it is.
+    fn ready_loop(&mut self, body: &[Stmt], var: Option<&str>, id: FunctionId) -> Result<(), CompileError> {
         let mut names = Vec::new();
         assigned(body, &mut names);
-        for name in names {
+        for (name, keyed) in names {
             if var.is_some_and(|v| tree::head(&name) == v) {
                 continue;
+            }
+            let unclaimed = self.syms.object(&name).map(|o| o.unclaimed);
+            if keyed && unclaimed.is_some_and(|slot| slot.is_none_or(|slot| self.syms.is_null(slot))) {
+                self.start_as(&Place::Unclaimed(name.clone()), &DataType::Variant, false, id)?;
             }
             for place in self.places_at(&name) {
                 self.unshare(&place, id);
             }
         }
+        Ok(())
     }
 
     /// Give `place` a copy of its slot where another place shares the slot.
@@ -1454,13 +1459,23 @@ impl Compiler<'_> {
     }
 }
 
-/// The names `body`'s statements assign, nested blocks included.
-fn assigned(body: &[Stmt], out: &mut Vec<String>) {
+/// `ty` with every object in it open.
+fn opened(ty: DataType) -> DataType {
+    match ty {
+        DataType::Array(element) => DataType::Array(Box::new(opened(*element))),
+        DataType::Struct(fields, _) => {
+            DataType::Struct(fields.into_iter().map(|(key, ty)| (key, opened(ty))).collect(), true)
+        }
+        other => other,
+    }
+}
+
+/// The names `body`'s statements assign, nested blocks included, each with whether the write names a computed key.
+fn assigned(body: &[Stmt], out: &mut Vec<(String, bool)>) {
     Stmt::find_map::<()>(body, &|s| !matches!(s, Stmt::Function { .. }), &mut |s| {
         match s {
-            Stmt::Assign { target: name, .. } | Stmt::IndexAssign { target: name, .. } | Stmt::Declare { name, .. } => {
-                out.push(name.clone())
-            }
+            Stmt::Assign { target: name, .. } | Stmt::Declare { name, .. } => out.push((name.clone(), false)),
+            Stmt::IndexAssign { target: name, .. } => out.push((name.clone(), true)),
             _ => {}
         }
         None
@@ -1852,7 +1867,9 @@ impl<'p> Compiler<'p> {
         if holds_null(&held) && held.meets(&ir.ty) && held.unify(&ir.ty) != DataType::Variant {
             return Ok(ir);
         }
-        assign_ir(ir, &held, &assignment(name, target), None, value)
+        // Only the row knows a variant's keys, and each one the type does not name is kept.
+        let to = if ir.ty == DataType::Variant { opened(held) } else { held };
+        assign_ir(ir, &to, &assignment(name, target), None, value)
     }
 
     /// Finds a field that `writes` may change without naming it: its type is set, and the write lays keys that only the
@@ -2682,8 +2699,8 @@ impl<'p> Compiler<'p> {
     /// error, because its condition could never change.
     fn while_loop(&mut self, cond: &Expr, body: &[Stmt], next: &[Stmt], here: Here) -> Result<(), CompileError> {
         let Here { id, .. } = here;
-        self.unshare_assigned(body, None, id);
-        self.unshare_assigned(next, None, id);
+        self.ready_loop(body, None, id)?;
+        self.ready_loop(next, None, id)?;
         let mut ends = Default::default();
         let (body_instrs, (acc_names, accumulators)) = self.loop_body(None, id, |c| {
             ends = c.trip(Some((cond, next)), body, id)?;
@@ -2692,7 +2709,7 @@ impl<'p> Compiler<'p> {
         let (stay, around) = ends;
         let mut computed = Vec::new();
         assigned(next, &mut computed);
-        if acc_names.iter().all(|n| computed.contains(n)) {
+        if acc_names.iter().all(|n| computed.iter().any(|(name, _)| name == n)) {
             return fail(
                 Some(id),
                 "a `while` body that assigns nothing can never change its own \
@@ -2759,7 +2776,7 @@ impl<'p> Compiler<'p> {
 
         // Every place the body binds outside the loop variable is an accumulator. Each trip reads the
         // element's leaves from it first.
-        self.unshare_assigned(body, Some(var), id);
+        self.ready_loop(body, Some(var), id)?;
         let mut ends = Default::default();
         let (body_instrs, (_, accumulators)) = self.loop_body(Some(var), id, |c| {
             for (slot, ir) in &leaves {

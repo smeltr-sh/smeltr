@@ -1334,8 +1334,8 @@ fn put_key(
 
 /// `over` merged over `under`, the value at `key`: each key of `over` that is not null is written there, and where both
 /// are objects their keys are merged the same way. A variant may be an object on some rows, so its keys reach the
-/// fields too. Any other value takes the place of one that is no object. An object and a value that is never one do not
-/// merge, which is a compile error.
+/// fields too. Any other value takes the place of one that is no object. Two known types that have no type in common do
+/// not merge, which is a compile error.
 fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Result<Ir, CompileError> {
     let built = |ir: &Ir| matches!(ir.kind, IrKind::Object { .. });
     if over.ty == DataType::Null {
@@ -1344,7 +1344,9 @@ fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Resu
     if under.ty == DataType::Null {
         return Ok(over);
     }
-    if may_be_object(&under) != may_be_object(&over) && (built(&under) || built(&over)) {
+    let known = |ir: &Ir| ir.ty != DataType::Variant;
+    let objects = built(&under) && built(&over);
+    if known(&under) && known(&over) && !objects && under.ty.unify(&over.ty) == DataType::Variant {
         let of = |ir: &Ir| {
             if built(ir) {
                 "an object".to_string()
