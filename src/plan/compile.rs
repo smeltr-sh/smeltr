@@ -287,9 +287,8 @@ pub struct Loop {
     pub(crate) array: Option<(SlotId, SlotId)>,
     pub(crate) accumulators: Vec<Accumulator>,
     pub body: Vec<Instr>,
-    /// The mask of the loop's region, in the wave, where its body can leave it: a row whose bit a trip cleared is
-    /// done.
-    pub(crate) stay: Option<SlotId>,
+    /// The mask of the loop's region, in the wave: a row whose bit a trip cleared is done.
+    pub(crate) stay: SlotId,
     /// How long a loop with no array may run. One with an array ends with it.
     pub(crate) budget: Option<std::time::Duration>,
 }
@@ -929,7 +928,7 @@ pub(super) fn every_read(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
             Op::Loop(l) => {
                 every_read(&l.body, f);
                 l.accumulators.iter().for_each(|&(_, written)| f(written));
-                l.stay.iter().copied().for_each(&mut *f);
+                f(l.stay);
             }
             Op::ArrayFold(l) => {
                 every_read(&l.body, f);
@@ -2264,31 +2263,16 @@ impl<'p> Compiler<'p> {
     }
 
     /// Compiles one trip of a loop, so that a row can end the trip or the loop early. A `while`'s `test` is its
-    /// condition and what runs before each test after the first. Gives the mask of the rows still in the loop, where a
-    /// row can leave it, and the regions around the loop that a row can leave from inside it.
+    /// condition and what runs before each test after the first. Gives the mask of the rows still in the loop, and the
+    /// regions around the loop that a row can leave from inside it.
     fn trip(
         &mut self,
         test: Option<(&Expr, &[Stmt])>,
         body: &[Stmt],
         id: FunctionId,
-    ) -> Result<(Option<SlotId>, Vec<usize>), CompileError> {
-        // Whether a statement takes a row to `to` past every region of that kind in the body, which `within` opens.
-        let leaves = |to: &[Region], within: fn(&Stmt) -> bool| {
-            let enter = |s: &Stmt| !within(s) && !matches!(s, Stmt::Function { .. });
-            Stmt::any(
-                body,
-                &enter,
-                &mut |s| matches!(s, Stmt::Leave { to: region, .. } if to.contains(region)),
-            )
-        };
-        let leaves = leaves(&[Region::Trip, Region::Loop], |s| {
-            matches!(s, Stmt::For { .. } | Stmt::While { .. })
-        }) || leaves(&[Region::Body], |s| matches!(s, Stmt::Body(_)));
-        if test.is_none() && self.tries == 0 && !leaves {
-            self.code_block(body, Here { guard: None, id })?;
-            return Ok((None, Vec::new()));
-        }
+    ) -> Result<(SlotId, Vec<usize>), CompileError> {
         let left = self.exits.len();
+        // Only in a `try` can an exception stop a row.
         if self.tries > 0 {
             self.open_stop();
         }
@@ -2311,18 +2295,11 @@ impl<'p> Compiler<'p> {
             }
         }
         if self.tries > 0 {
-            let tree = self.close_stop();
-            self.exits.insert(
-                left,
-                Exit {
-                    to: region,
-                    tree,
-                    rows: stay,
-                },
-            );
+            let (tree, rows) = (self.close_stop(), stay);
+            self.exits.insert(left, Exit { to: region, tree, rows });
         }
         self.end(stay, id)?;
-        Ok((Some(stay), around))
+        Ok((stay, around))
     }
 
     /// Carries out `unroll(field, keep_parent_fields)`: each element of the array `field` gets a row of its own, on
@@ -2559,12 +2536,12 @@ impl<'p> Compiler<'p> {
         let Here { id, .. } = here;
         self.ready_loop(body, None, id)?;
         self.ready_loop(next, None, id)?;
-        let mut ends = Default::default();
+        let mut ends = None;
         let (body_instrs, (acc_names, accumulators)) = self.loop_body(None, id, |c| {
-            ends = c.trip(Some((cond, next)), body, id)?;
+            ends = Some(c.trip(Some((cond, next)), body, id)?);
             Ok(())
         })?;
-        let (stay, around) = ends;
+        let (stay, around) = ends.expect("the body has a trip");
         let mut computed = Vec::new();
         assigned(next, &mut computed);
         if acc_names.iter().all(|n| computed.iter().any(|(name, _)| name == n)) {
@@ -2635,15 +2612,15 @@ impl<'p> Compiler<'p> {
         // Every place the body binds outside the loop variable is an accumulator. Each trip reads the
         // element's leaves from it first.
         self.ready_loop(body, Some(var), id)?;
-        let mut ends = Default::default();
+        let mut ends = None;
         let (body_instrs, (_, accumulators)) = self.loop_body(Some(var), id, |c| {
             for (slot, ir) in &leaves {
                 c.emit(Op::Eval { ir: ir.clone() }, *slot, ir.ty.clone(), id);
             }
-            ends = c.trip(None, body, id)?;
+            ends = Some(c.trip(None, body, id)?);
             Ok(())
         })?;
-        let (stay, around) = ends;
+        let (stay, around) = ends.expect("the body has a trip");
         self.syms.close_scope(&scope);
 
         let compiled = Loop {

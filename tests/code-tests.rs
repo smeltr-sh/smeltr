@@ -4110,6 +4110,11 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
         ),
         ("let o = [0];", "for (let x of xs) { o = o.push(x); }", "o2 = o;"),
         (
+            "let t = 0;",
+            "for (let x of xs) { if (x == 3) { continue; } t = t + 1; }",
+            "t2 = t;",
+        ),
+        (
             "let good = [0]; let bad = 0;",
             r#"for (let x of xs) {
                 try { let t = x == 3 ? "z" : "5"; let n = parseInt(t); good = push(good, n); } catch (e) { bad = bad + 1; }

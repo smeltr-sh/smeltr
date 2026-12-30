@@ -18,7 +18,7 @@ use crate::plan::verify::verify;
 
 /// Rewrites `plan` to run faster with the same results. The verifier checks the plan after each pass.
 pub(crate) fn optimize(plan: &mut Plan) {
-    fold_loops(&mut plan.instrs, &mut plan.slot_layout, &mut plan.provenance);
+    fold_loops(&mut plan.instrs, false, &mut plan.slot_layout, &mut plan.provenance);
     verify(plan, "fold_loops");
     parse_into_columns(plan);
     verify(plan, "parse_into_columns");
@@ -26,14 +26,25 @@ pub(crate) fn optimize(plan: &mut Plan) {
     verify(plan, "parse_into_types");
 }
 
-/// Runs each `for` whose trips do not depend on one another as one pass over every element (`Op::ArrayFold`).
-fn fold_loops(instrs: &mut [Instr], layout: &mut Slots<DataType>, provenance: &mut Slots<SlotOrigin>) {
+/// Runs each `for` whose trips do not depend on one another as one pass over every element (`Op::ArrayFold`). `in_try`
+/// says that `instrs` run in a `try`, where an exception in one trip ends the trips after it.
+fn fold_loops(instrs: &mut [Instr], in_try: bool, layout: &mut Slots<DataType>, provenance: &mut Slots<SlotOrigin>) {
+    let mut tries = Vec::new();
     for instr in instrs {
-        if let Op::Loop(l) = &mut instr.op {
-            fold_loops(&mut l.body, layout, provenance);
-            if let Some(fold) = fold_loop(l, layout, provenance) {
-                instr.op = Op::ArrayFold(fold);
+        match &mut instr.op {
+            Op::Begin {
+                region: Region::Try { .. },
+                ..
+            } => tries.push(instr.out),
+            Op::End { mask } => tries.retain(|open| open != mask),
+            Op::Loop(l) => {
+                let in_try = in_try || !tries.is_empty();
+                fold_loops(&mut l.body, in_try, layout, provenance);
+                if !in_try && let Some(fold) = fold_loop(l, layout, provenance) {
+                    instr.op = Op::ArrayFold(fold);
+                }
             }
+            _ => {}
         }
     }
 }
@@ -52,13 +63,18 @@ struct Added {
 /// to add its own value to it.
 fn fold_loop(l: &Loop, layout: &mut Slots<DataType>, provenance: &mut Slots<SlotOrigin>) -> Option<ArrayFold> {
     let (array, element_slot) = l.array?;
-    if l.stay.is_some() {
-        return None;
-    }
     // Each slot that holds an accumulator: as the trip began, or with what the trip added.
     let mut held: HashMap<SlotId, Option<Added>> = l.accumulators.iter().map(|&(before, _)| (before, None)).collect();
     let mut body = Vec::new();
+    let mut open = Vec::new();
     for instr in &l.body {
+        match &instr.op {
+            Op::Begin { region, .. } => open.push(*region),
+            Op::End { .. } => _ = open.pop(),
+            // A row that leaves the loop takes no trip after this one.
+            Op::Leave { to, .. } if *to == Region::Loop || !open.contains(to) => return None,
+            _ => {}
+        }
         let mut read = None;
         instr.reads(&mut |s| read = read.or(held.contains_key(&s).then_some(s)));
         let seed = match read {

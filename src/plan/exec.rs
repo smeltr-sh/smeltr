@@ -601,14 +601,14 @@ fn run_loop(
         leaving.extend(run_wave(layout, &spec.body, &mut wave, &active, ctx, scope));
 
         // Read before the accumulators are taken.
-        let stayed = spec.stay.map(|s| spread::selected(&wave, Some(s), None));
+        let stayed = spread::selected(&wave, Some(spec.stay), None);
         let results: Vec<_> = spec.accumulators.iter().map(|(_, w)| wave.take_dead(*w)).collect();
         wave.reclaim(ctx.pool);
         cur = results.into_iter().map(|c| Column::owned(c, ctx.pool)).collect();
         trips += 1;
 
-        let (keep, stopping): (Vec<u32>, Vec<u32>) = (0..n as u32)
-            .partition(|&i| more(active[i as usize], trips) && stayed.as_ref().is_none_or(|s| s[i as usize]));
+        let (keep, stopping): (Vec<u32>, Vec<u32>) =
+            (0..n as u32).partition(|&i| more(active[i as usize], trips) && stayed[i as usize]);
         if !stopping.is_empty() {
             record_exits(&stopping, &active, &mut cur, &mut chunks, &mut src_of_row, ctx);
             let compacted: Vec<Column> = cur.iter().map(|c| c.gather(ctx.pool, &keep)).collect();
