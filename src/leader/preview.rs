@@ -797,7 +797,7 @@ pub fn run_preview(
         Ok(read) => read,
         Err(e) => return Preview::failed("sample", vec![ApiError::new(e)], pipeline_names),
     };
-    let mut plan = match plan::compile::compile_steps(pipeline_cfg, &meta, req.stops_early) {
+    let mut plan = match plan::compile::compile_steps(pipeline_cfg, &meta, req.stops_early, plan::optimize::optimize) {
         Ok(plan) => plan,
         Err(e) => {
             // `compile` runs one pipeline in isolation and so never sets `CompileError::pipeline`; the pipeline

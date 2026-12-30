@@ -1,6 +1,6 @@
 //! Generated pipelines against the compiler. Each seed writes a program of steps over a parsed record -- code, eval,
 //! drop, rename, remove, unroll, each parser, lookup, a step's filter and an `if` step -- typed as it is written so
-//! most compile, and holds four properties that need no expected output:
+//! most compile, and holds five properties that need no expected output:
 //!
 //! 1. Compiling it gives a plan or compile errors, and never panics.
 //! 2. Each record comes out of a batch of all of them as it comes out alone.
@@ -9,7 +9,8 @@
 //!    as a method, each step written as the code it lowers to, each open object declared with its type, each write under
 //!    a record key by a computed key -- gives the same records. A name resolved to the wrong slot breaks this, where no
 //!    assertion on the resolution path can see it.
-//! 4. The program broken in one place -- a write of another type, an operator on an operand it does not take, a
+//! 4. The program compiled without the optimizer gives the same records and exceptions.
+//! 5. The program broken in one place -- a write of another type, an operator on an operand it does not take, a
 //!    condition that is not `bool`, a local declared twice in its block -- is refused.
 //!
 //! The generator asks the engine what it accepts: a call is a row of `stdfuncs::ROWS` and an operator a pair of
@@ -30,7 +31,7 @@ use smeltr::core::error::{ErrorSink, ExceptionKind};
 use smeltr::core::id::FunctionId;
 use smeltr::ops::stdfuncs::{Arg, Param, ROWS, StdFunc};
 use smeltr::ops::{BinOp, UnOp};
-use smeltr::plan::compile::{Plan, compile};
+use smeltr::plan::compile::{Plan, compile, compile_simple};
 use smeltr::plan::config::{
     CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupSource, LookupStep,
     LookupTable, MatchKind, Multiplicity, ParserKind, PipelineConfig, Step, TimeSource,
@@ -3316,6 +3317,23 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
             "row {i} alone gives {} and in a batch {}\n  {}",
             row(&alone),
             row(&together),
+            show(&source)
+        ));
+    }
+    // What the optimizer skips changes nothing.
+    let simple = compile_simple(&with_table(source.clone()), &SourceMeta::KAFKA).expect("it compiled");
+    let simple = records(&simple, DOCS);
+    if let Some(stopped) = timed_out(&simple) {
+        return Ok(Some(stopped));
+    }
+    if simple.0 != together {
+        let i = (0..)
+            .find(|&i| simple.0.get(i) != together.get(i))
+            .expect("the records differ");
+        let was = simple.0.get(i).map_or("nothing".to_string(), Value::to_string);
+        return Err(format!(
+            "optimized record {i} is {} where it was {was}\n  {}",
+            together.get(i).unwrap_or(&Value::Null),
             show(&source)
         ));
     }

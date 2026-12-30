@@ -17,7 +17,7 @@ use crate::plan::tree::{self, Place, at_or_under};
 use crate::plan::verify::verify;
 
 /// Rewrites `plan` to run faster with the same results. The verifier checks the plan after each pass.
-pub(super) fn optimize(plan: &mut Plan) {
+pub(crate) fn optimize(plan: &mut Plan) {
     fold_loops(&mut plan.instrs, &mut plan.slot_layout, &mut plan.provenance);
     verify(plan, "fold_loops");
     parse_into_columns(plan);
@@ -385,7 +385,7 @@ fn parse_into_types(plan: &mut Plan) {
                 .iter_mut()
                 .filter(|o| o.unclaimed && reads.get(&o.slot) == Some(&1))
             {
-                let Some(conversion) = conversion_on_every_row(ir, *guard, output.slot) else {
+                let Some(conversion) = conversion_on_every_row(ir, output.slot) else {
                     continue;
                 };
                 let IrKind::Coerce { to, time, .. } = &conversion.kind else {
@@ -425,8 +425,8 @@ fn every_parse(instrs: &mut [Instr], tries: &mut Vec<SlotId>, f: &mut impl FnMut
     }
 }
 
-/// The part of `ir` that converts `column` to a type a parse reads, where `ir` runs it on every row in `guard`.
-fn conversion_on_every_row(ir: &mut Ir, guard: Option<SlotId>, column: SlotId) -> Option<&mut Ir> {
+/// The part of `ir` that converts `column` to a type a parse reads, where `ir` runs it on every row it runs on.
+fn conversion_on_every_row(ir: &mut Ir, column: SlotId) -> Option<&mut Ir> {
     if let IrKind::Coerce { to, value, .. } = &ir.kind
         && matches!(value.kind, IrKind::Field(s) if s == column)
     {
@@ -436,7 +436,7 @@ fn conversion_on_every_row(ir: &mut Ir, guard: Option<SlotId>, column: SlotId) -
         );
         return scalar.then_some(ir);
     }
-    let find = |ir| conversion_on_every_row(ir, guard, column);
+    let find = |ir| conversion_on_every_row(ir, column);
     match &mut ir.kind {
         IrKind::Binary {
             op: BinOp::And | BinOp::Or | BinOp::Coalesce,
@@ -449,7 +449,6 @@ fn conversion_on_every_row(ir: &mut Ir, guard: Option<SlotId>, column: SlotId) -
         IrKind::ConcatN(parts) => parts.iter_mut().find_map(find),
         // The rest of a coalesce runs only on the rows where its first is null.
         IrKind::CoalesceN(parts) => parts.first_mut().and_then(find),
-        IrKind::Ternary { cond, then, .. } if matches!(cond.kind, IrKind::Field(c) if Some(c) == guard) => find(then),
         _ => None,
     }
 }

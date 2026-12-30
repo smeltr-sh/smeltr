@@ -5,7 +5,7 @@ pub(crate) mod dot;
 pub mod exec;
 pub mod fields;
 mod lower;
-mod optimize;
+pub(crate) mod optimize;
 pub mod output;
 pub mod parse_call;
 pub mod resolve;

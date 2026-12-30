@@ -184,19 +184,19 @@ fn guarded_assignment_desugars_to_ternary_retain() {
     assert_eq!(p.tree.leaf("x"), Some(blend.out));
 }
 
-/// A name written in an `if` costs one instruction, whose value is already the one after the `if`.
+/// A write in an `if` only computes, and each name written there merges once, where the paths meet.
 #[test]
-fn a_write_in_an_if_is_one_instruction() {
+fn a_name_written_in_an_if_merges_once_where_the_paths_meet() {
     let evals = |steps: Vec<Step>| {
         let p = ok(steps);
         p.instrs.iter().filter(|i| matches!(i.op, Op::Eval { .. })).count()
     };
     let parsed = |body: &str| evals(vec![json("flag: bool; x: i64; y: i64;"), code(1, body)]);
     let one = parsed("if (flag) { x = x + 1; }");
-    assert_eq!(parsed("if (flag) { x = x + 1; y = y + 2; }"), one + 1);
+    assert_eq!(parsed("if (flag) { x = x + 1; y = y + 2; }"), one + 2);
     // A name first written there is null where the `if` does not run.
     let new = |body: &str| evals(vec![code(0, &format!("n = length(_raw); if (n > 1) {{ {body} }}"))]);
-    assert_eq!(new("x = n + 1; y = x + 2;"), new("x = n + 1;") + 1);
+    assert_eq!(new("x = n + 1; y = x + 2;"), new("x = n + 1;") + 2);
     assert_eq!(new("x = n + 1; x = x + 2;"), new("x = n + 1;") + 1);
 }
 

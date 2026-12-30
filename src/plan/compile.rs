@@ -77,10 +77,9 @@ pub struct Instr {
     pub op: Op,
     pub out: SlotId,
     pub out_ty: DataType,
-    /// The rows this instruction's result is for. A row barrier's row loop skips the rest; a vectorized kernel runs
-    /// on every row and has its guard compiled into a blend, and what it notes on a masked row is retracted after
-    /// it (`plan::exec::retract_masked`). Set on a row barrier and on an instruction lifted ahead of the guarded
-    /// expression that reads it; only that expression reads it, so where the guard takes no row it is not computed.
+    /// The rows this instruction's result is for; what it gives on the others is nothing anything may use. A row
+    /// barrier's row loop skips the others. A vectorized kernel runs on every row, or on none where the guard takes none,
+    /// and what it notes on a masked row is retracted after it (`plan::exec::retract_masked`).
     pub(crate) guard: Option<SlotId>,
     /// Filled by liveness: this slot is dead, so reuse its buffers.
     pub reuse: Option<SlotId>,
@@ -512,9 +511,6 @@ struct Compiler<'p> {
     regions: Vec<Region>,
     /// What `type_at` asks: the type of an expression where a step begins.
     probe: Option<std::rc::Rc<Probe>>,
-    /// The versions a block wrote that have the value from before the block on every row the block does not run on. Each
-    /// maps to the block's mask and the version from before the block, `None` where that was null.
-    kept: HashMap<SlotId, (SlotId, Option<SlotId>)>,
     /// What the Parser step being compiled gives its parse. Empty where code calls one.
     parser: ParserStep<'p>,
     /// Each name a write of a `ColumnList` lists, with the step that writes it.
@@ -607,7 +603,6 @@ impl<'p> Compiler<'p> {
             exits: Vec::new(),
             stops: Vec::new(),
             probe,
-            kept: HashMap::new(),
             parser: ParserStep::default(),
         }
     }
@@ -658,12 +653,17 @@ impl<'p> Compiler<'p> {
 
 /// Compile one pipeline against the fields `meta` declares, or give the first error in it.
 pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, CompileError> {
-    compile_steps(p, meta, false)
+    compile_steps(p, meta, false, optimize::optimize)
+}
+
+/// [`compile`] without the optimizer: a slower plan that gives the same records, for a test to compare.
+pub fn compile_simple(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, CompileError> {
+    compile_steps(p, meta, false, |_| {})
 }
 
 /// Compiles `p` into the plan a worker runs, or gives the first error in it. `stops_early` says that the pipeline has
 /// more steps than `p`: a later step may still make a field that a `ColumnList` names, so the final record is not
-/// checked for it.
+/// checked for it. `passes` then makes the plan cost less.
 #[tracing::instrument(
     level = "trace",
     target = "pipelines",
@@ -671,7 +671,12 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, CompileErr
     skip_all,
     fields(pipeline = %p.name)
 )]
-pub(crate) fn compile_steps(p: &PipelineConfig, meta: &SourceMeta, stops_early: bool) -> Result<Plan, CompileError> {
+pub(crate) fn compile_steps(
+    p: &PipelineConfig,
+    meta: &SourceMeta,
+    stops_early: bool,
+    passes: fn(&mut Plan),
+) -> Result<Plan, CompileError> {
     let ingest = ingest_fields(meta);
     let mut c = Compiler::new(p, &ingest, None);
 
@@ -733,7 +738,7 @@ pub(crate) fn compile_steps(p: &PipelineConfig, meta: &SourceMeta, stops_early: 
     let mut seen = HashSet::new();
     plan.warnings.retain(|w| seen.insert(w.clone()));
     verify(&plan, "compiling");
-    optimize::optimize(&mut plan);
+    passes(&mut plan);
     let mut instrs = std::mem::take(&mut plan.instrs);
     let mut names = None;
     name_tries(&mut instrs, &mut || {
@@ -1269,8 +1274,8 @@ impl Compiler<'_> {
 
     /// Merges `paths`, the ways rows reach this point: each name then has, on each row, the version from the path that
     /// row took. Each path is its name tree and the rows that took it. A row takes the last path whose rows contain it,
-    /// and the first path where none does.
-    fn join(&mut self, paths: Vec<(Object, Option<SlotId>)>, id: FunctionId) -> Result<(), CompileError> {
+    /// and the first path where none does. The rows that `here`'s guard selects are all that go on from here.
+    fn join(&mut self, paths: Vec<(Object, Option<SlotId>)>, here: Here) -> Result<(), CompileError> {
         let mut paths = paths.into_iter();
         self.reached = false;
         if let Some((tree, _)) = paths.next() {
@@ -1282,7 +1287,7 @@ impl Compiler<'_> {
                 tree,
                 rows.expect("only the first path takes the rest of the rows"),
                 "",
-                id,
+                here,
             )?;
         }
         Ok(())
@@ -1301,40 +1306,21 @@ impl Compiler<'_> {
 
     /// Merges one path into the name tree: `rows` take the versions `tree` has at and under `name`, and the other rows
     /// keep theirs.
-    fn meet(&mut self, mut tree: Object, rows: SlotId, name: &str, id: FunctionId) -> Result<(), CompileError> {
-        self.align(&mut tree, "", name, id)?;
+    fn meet(&mut self, mut tree: Object, rows: SlotId, name: &str, here: Here) -> Result<(), CompileError> {
+        self.align(&mut tree, "", name, here.id)?;
         for place in self.places_of(&tree, name) {
             let Some(((theirs, ty, free), ours)) = self.versions_at(&place, &mut tree) else {
                 continue;
             };
-            let before = match ours.kind {
-                IrKind::Field(slot) => Some(Some(slot)),
-                IrKind::Literal(Value::Null) => Some(None),
-                _ => None,
-            };
-            if let (IrKind::Field(theirs), Some(before), false) = (&theirs.kind, before, free)
-                && self.keeps(*theirs, before, rows)
-            {
-                self.syms.put_place(&place, *theirs);
-                continue;
-            }
             let null = [&theirs, &ours].iter().all(|ir| self.syms.is_always_null(ir));
             let rows = Ir::new(DataType::Bool, Span::default(), IrKind::Field(rows));
             let ir = flatten(blend(Some(rows), theirs, ours));
-            self.bind_version(&place, ir, &ty, free, id);
-            if let Some(slot) = self.syms.slot_of(&place).filter(|_| null) {
+            let slot = self.bind_version(&place, ir, &ty, free, here);
+            if null {
                 self.syms.note_null(slot);
             }
         }
         Ok(())
-    }
-
-    /// Whether `version`, which a block wrote, already has the value of `before` on every row the block does not run
-    /// on, so that merging the paths needs no instruction. `rows` is the block's mask, which was made before anything
-    /// the block wrote.
-    fn keeps(&self, version: SlotId, before: Option<SlotId>, rows: SlotId) -> bool {
-        let made = std::iter::successors(Some(version), |s| self.kept.get(s).and_then(|&(_, before)| before));
-        (made.take_while(|&s| s > rows)).any(|s| self.kept.get(&s).is_some_and(|&(_, replaced)| replaced == before))
     }
 
     /// The two versions to merge at `place`, `tree`'s and the name tree's, with the type they merge to and whether that
@@ -1368,15 +1354,15 @@ impl Compiler<'_> {
         (value.unwrap_or_else(|| null_ir(DataType::Null, span)), free)
     }
 
-    /// Binds `place` to `ir`, converted to `ty`, on every row. `free` says that the next write may give it another
-    /// type.
-    fn bind_version(&mut self, place: &Place, ir: Ir, ty: &DataType, free: bool, id: FunctionId) {
+    /// Binds `place` to `ir`, converted to `ty`, on the rows that `here`'s guard selects. `free` says that the next write
+    /// may give it another type. Gives its slot.
+    fn bind_version(&mut self, place: &Place, ir: Ir, ty: &DataType, free: bool, here: Here) -> SlotId {
         let ir = flatten(coerce_ir(ir, ty, None, Span::default()).expect("a type takes what meets it"));
-        let slot = self.syms.bind_place(place, ty.clone(), Origin::Temp);
-        self.emit(Op::Eval { ir }, slot, ty.clone(), id);
+        let slot = self.bind(place, ir, Origin::Temp, here);
         if free {
             self.syms.free.insert(slot);
         }
+        slot
     }
 
     /// The places at or under `name` that merging `tree` into the name tree may change. The locals whose block has
@@ -1453,7 +1439,7 @@ impl Compiler<'_> {
             flatten(whole?),
             &DataType::Variant,
             true,
-            id,
+            Here { guard: None, id },
         );
         Ok(())
     }
@@ -1765,7 +1751,7 @@ impl<'p> Compiler<'p> {
         if self.value_type(name) != DataType::Null {
             let place = Place::Unclaimed(above.to_string());
             let held = self.version(&place).0;
-            self.bind_resolved(&place, flatten(without_key(held, &key)), here)?;
+            self.bind_resolved(&place, flatten(without_key(held, &key)), here);
         }
         self.note_written(above, here)
     }
@@ -1933,7 +1919,7 @@ impl<'p> Compiler<'p> {
     }
 
     /// Puts `writes` at `target` in place of everything that was at or under it.
-    fn bind_writes(&mut self, target: &str, mut writes: Vec<(Place, Ir)>, here: Here) -> Result<(), CompileError> {
+    fn bind_writes(&mut self, target: &str, writes: Vec<(Place, Ir)>, here: Here) -> Result<(), CompileError> {
         for (place, value) in &writes {
             // A merge writes each field it leaves alone with the slot that field already has, so there is nothing of the
             // author's to check.
@@ -1944,14 +1930,6 @@ impl<'p> Compiler<'p> {
             self.note_column_description(place.name(), value, here.id)?;
         }
         self.name_outputs(&writes);
-        if self.tries > 0 {
-            writes = (writes.into_iter())
-                .map(|(place, ir)| {
-                    let name = place.name().to_string();
-                    (place, self.once(ir, Some(name), here))
-                })
-                .collect();
-        }
         if let Some(e) = self.syms.write_refused(target) {
             return fail(Some(here.id), e.message);
         }
@@ -1971,24 +1949,32 @@ impl<'p> Compiler<'p> {
             }
         }
         for (place, ir) in writes {
-            self.bind_resolved(&place, ir, here)?;
+            self.bind_resolved(&place, ir, here);
         }
         self.note_written(target, here)
     }
 
-    /// Records a write at or under `name` for each `try`, `catch` and `finally` around it, so that a row an exception
-    /// stops later keeps what it wrote before that.
+    /// Merges a write at or under `name` with what was there, for each `try`, `catch` and `finally` around it, so that a
+    /// row an exception stops later keeps what it wrote before that. The write is then what they merged, where that has
+    /// its type.
     fn note_written(&mut self, name: &str, here: Here) -> Result<(), CompileError> {
         let depth = self.outer.len();
-        for i in 0..self.stops.len() {
+        for i in (0..self.stops.len()).rev() {
             if self.stops[i].depth == depth {
                 let written = self.syms.root.clone();
                 self.syms.root = self.stops[i].tree.clone();
                 match here.guard {
-                    Some(rows) => self.meet(written.clone(), rows, name, here.id)?,
+                    Some(rows) => self.meet(written.clone(), rows, name, Here { guard: None, ..here })?,
                     None => self.syms.root = written.clone(),
                 }
-                self.stops[i].tree = std::mem::replace(&mut self.syms.root, written);
+                let merged = std::mem::replace(&mut self.syms.root, written);
+                for (place, slot) in merged.places() {
+                    let same = |s| self.syms.type_of(s) == self.syms.type_of(slot) && !self.syms.free.contains(&slot);
+                    if self.syms.slot_of(&place).is_some_and(same) {
+                        self.syms.put_place(&place, slot);
+                    }
+                }
+                self.stops[i].tree = merged;
             }
         }
         Ok(())
@@ -2051,55 +2037,39 @@ impl<'p> Compiler<'p> {
         }
     }
 
-    /// Binds `place` to `r` on the rows that `here`'s guard selects. The other rows keep the value they have.
-    fn bind_resolved(&mut self, place: &Place, ir: Ir, here: Here) -> Result<(), CompileError> {
-        let Here { guard, id } = here;
+    /// Binds `place` to a new version, `ir` on the rows that `here`'s guard selects. Where paths meet, `join` gives the
+    /// other rows theirs.
+    fn bind_resolved(&mut self, place: &Place, ir: Ir, here: Here) {
+        let id = here.id;
         let held = self.syms.slot_of(place);
         let shares = |s: SlotId| !self.in_loop() && !self.syms.free.contains(&s);
         match ir.kind {
             // A spread lays a name's own value back: nothing to write.
-            IrKind::Field(s) if held == Some(s) => return Ok(()),
+            IrKind::Field(s) if held == Some(s) => return,
             IrKind::Field(s) if shares(s) => {
                 self.syms.put_place(place, s);
                 let made = self.syms.origins.len();
                 self.syms.aliases.push((s, place.clone(), made, id));
-                return Ok(());
+                return;
             }
             _ => {}
         }
         let null = self.syms.is_always_null(&ir);
-        // The version this write replaces, whose value every row the block does not run on keeps.
-        let version = matches!(place, Place::Leaf(_)).then(|| self.version(place).0);
-        let before = version.and_then(|version| match version.kind {
-            IrKind::Literal(Value::Null) => Some(None),
-            IrKind::Field(s) if version.ty == ir.ty => Some(Some(s)),
-            _ => None,
-        });
-        // What runs, runs only on the rows of its path, so no other row takes an exception from it.
-        let ir = match guard {
-            Some(rows) if before.is_some() || !matches!(ir.kind, IrKind::Literal(_) | IrKind::Field(_)) => {
-                let rows = Ir::new(DataType::Bool, ir.span, IrKind::Field(rows));
-                let other = match before.flatten() {
-                    Some(s) => Ir::new(ir.ty.clone(), ir.span, IrKind::Field(s)),
-                    None => null_ir(DataType::Null, ir.span),
-                };
-                flatten(blend(Some(rows), ir, other))
-            }
-            _ => ir,
-        };
+        let slot = self.bind(place, ir, Origin::Function(id), here);
+        if null {
+            self.syms.note_null(slot);
+        }
+    }
+
+    /// Writes `ir`, computed on the rows that `here`'s guard selects, to a new version of `place`. Gives its slot.
+    fn bind(&mut self, place: &Place, ir: Ir, origin: Origin, here: Here) -> SlotId {
         let ty = match place {
             Place::Unclaimed(_) => DataType::Variant,
             Place::Leaf(_) => ir.ty.clone(),
         };
-        let out = self.syms.bind_place(place, ty.clone(), Origin::Function(id));
-        if null {
-            self.syms.note_null(out);
-        }
-        if let (Some(rows), Some(before)) = (guard, before) {
-            self.kept.insert(out, (rows, before));
-        }
-        self.emit(Op::Eval { ir }, out, ty, id);
-        Ok(())
+        let slot = self.syms.bind_place(place, ty.clone(), origin);
+        self.emit_under(here.guard, Op::Eval { ir }, slot, ty, here.id);
+        slot
     }
 
     /// Carries out `try { body } catch (var: kinds) { catch } ... finally { finally }`. A row leaves the body at its
@@ -2223,7 +2193,7 @@ impl<'p> Compiler<'p> {
         if let Some((partly, None)) = paths.first_mut() {
             *partly = stopped;
         }
-        self.join(paths, id)?;
+        self.join(paths, Here { guard: None, id })?;
         if !finally.is_empty() {
             self.open_stop();
             let mask = self.tried(false, entered, finally, id)?;
@@ -2324,7 +2294,7 @@ impl<'p> Compiler<'p> {
         if !left.is_empty() {
             let ended = self.reached.then(|| (self.syms.root.clone(), Some(mask)));
             let left = left.into_iter().map(|exit| (exit.tree, Some(exit.rows)));
-            self.join(left.chain(ended).collect(), id)?;
+            self.join(left.chain(ended).collect(), Here { guard: None, id })?;
         }
         let out = self.syms.temp(DataType::Bool, Origin::Temp);
         self.emit(Op::End { mask }, out, DataType::Bool, id);
@@ -2640,18 +2610,19 @@ impl<'p> Compiler<'p> {
 
     /// Gives `place`, before a loop, the type that what it has and `ty`, what a trip leaves there, meet at.
     fn start_as(&mut self, place: &Place, ty: &DataType, free: bool, id: FunctionId) -> Result<(), CompileError> {
+        let here = Here { guard: None, id };
         match (place, self.syms.node(place.name())) {
             // A trip reads what the trip before it wrote, so what was null before the loop may hold a value in it.
             (Place::Unclaimed(_), _) => {
                 let (ir, _) = self.version(place);
-                self.bind_version(place, ir, &DataType::Variant, false, id);
+                self.bind_version(place, ir, &DataType::Variant, false, here);
             }
             (Place::Leaf(name), Some(Node::Object(_))) => self.flatten_object(name, id)?,
             (Place::Leaf(name), _) => {
                 let (ir, held_free) = self.version(place);
-                self.open_path(name, Here { guard: None, id });
+                self.open_path(name, here);
                 let met = ir.ty.unify(ty);
-                self.bind_version(place, ir, &met, free || held_free, id);
+                self.bind_version(place, ir, &met, free || held_free, here);
             }
         }
         Ok(())
@@ -2843,7 +2814,7 @@ impl<'p> Compiler<'p> {
                 // Each accumulator fills a slot of its own.
                 let taken = |s: &SlotId| *s < first || accumulators.1.iter().any(|(_, now)| now == s);
                 if !matches!(now.kind, IrKind::Field(s) if now.ty == ty && !taken(&s)) {
-                    c.bind_version(&place, now, &ty, free, id);
+                    c.bind_version(&place, now, &ty, free, Here { guard: None, id });
                 }
                 let now = c.syms.slot_of(&place).expect("bound above");
                 if free {
@@ -2892,7 +2863,7 @@ impl<'p> Compiler<'p> {
                 self.reached = true;
             }
         }
-        self.join(paths, f)?;
+        self.join(paths, Here { guard: outer, id: f })?;
         self.reached &= reached;
         Ok(())
     }

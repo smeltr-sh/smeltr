@@ -15,8 +15,8 @@ use smeltr::core::buffer::BufferPool;
 use smeltr::core::column::DataType;
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
-use smeltr::plan::compile::compile;
-use smeltr::plan::config::{DeclaredField, LookupSource, LookupTable};
+use smeltr::plan::compile::{Plan, compile, compile_simple};
+use smeltr::plan::config::{CompileError, DeclaredField, LookupSource, LookupTable, PipelineConfig};
 use smeltr::plan::fields::{Placement, SourceMeta};
 use smeltr::plan::output::run_to_json_marked;
 
@@ -84,8 +84,27 @@ impl<'de> serde::de::Visitor<'de> for OnceEach {
 // -- running ----------------------------------------------------------------
 
 /// What `code` gives for each of `input`'s rows it does not drop: the record, and the text of its exceptions. Else its
-/// compile errors.
+/// compile errors. Without the optimizer each record is the same, and has an exception where it has one with it.
 fn run(code: &str, input: &[&str]) -> Result<Vec<(Value, String)>, String> {
+    let got = run_as(compile, code, input);
+    let raised = |got: &Result<Vec<(Value, String)>, String>| {
+        (got.clone()).map(|rows| {
+            rows.into_iter()
+                .map(|(row, notes)| (row, !notes.is_empty()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let simple = run_as(compile_simple, code, input);
+    assert_eq!(raised(&got), raised(&simple), "`{code}` without the optimizer");
+    got
+}
+
+/// `run`, by the plan `compile` makes.
+fn run_as(
+    compile: fn(&PipelineConfig, &SourceMeta) -> Result<Plan, CompileError>,
+    code: &str,
+    input: &[&str],
+) -> Result<Vec<(Value, String)>, String> {
     let mut p = pipeline(vec![harness::code(0, code.trim())]);
     let codes = LookupSource::Inline {
         headers: vec!["code".into(), "message".into(), "level".into()],
@@ -1043,6 +1062,10 @@ cases! {
             (r#"{"t": {"w": 2}}"#, Some(r#"v is "big", which could not convert to i64 in t.size"#)),
             (r#"{"t": {"w": 2}}"#, None),
         ]);
+    writes_in_nested_ifs_read_one_another:
+        r#"f: bool; g: bool; Object.assign($, json(_raw)); n = 1; m = 1; if (f) { m = n + 1; if (g) { n = m * 2; m = n + m; } n = n + m; } delete(f, g);"#,
+        [r#"{"f": true, "g": true}"#, r#"{"f": true}"#, r#"{"g": true}"#],
+        Rows(&[(r#"{"n": 10, "m": 6}"#, None), (r#"{"n": 3, "m": 2}"#, None), (r#"{"n": 1, "m": 1}"#, None)]);
     // -- a value that raises an exception is null, and the write writes it; in a `try` the record leaves before the write
     a_value_that_raises_writes_null: r#"s: str; Object.assign($, json(_raw)); n = 1; n = s as i64; delete(s);"#,
         [r#"{"s": "bob"}"#], Rows(&[(r#"{}"#, Some(r#"s is "bob", which could not convert to i64 in n"#))]);
