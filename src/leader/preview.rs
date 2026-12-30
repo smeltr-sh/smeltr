@@ -2667,7 +2667,7 @@ mod tests {
         let mut record = crate::io::RecordObject::new();
         record.insert("_raw".into(), serde_json::Value::String(raw));
         let body =
-            "let s = json(_raw); items: array<{i: i64}> = s.items; delete(_raw); unroll(items, false); $ = items;";
+            "let s = json(_raw); items: array<{i: i64}> = s.items; delete(_raw); unroll(items, false); $ := items;";
         let config = serde_json::json!({"version": 1,
             "sources": [{"id": "in", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
             "destinations": [{"id": "out", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t"}],

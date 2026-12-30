@@ -428,8 +428,13 @@ cases! {
             (r#"{"user": 7}"#, Some("7, which could not convert to {a: i64, p: {n: i64, ...}, ...} in o"))]);
     o4a_a_plain_write_of_a_variant_keeps_the_other_keys_in_an_array: "Object.assign($, json(_raw)) a = [{n: 1}]; if ($.v != null) { a = $.v; }",
         [r#"{"v": [{"n": "2", "m": 3}]}"#, "{}"], Rows(&[(r#"{"v": [{"n": "2", "m": 3}], "a": [{"n": 2, "m": 3}]}"#, None), (r#"{"a": [{"n": 1}]}"#, None)]);
-    o4b_a_closed_declaration_drops_the_other_keys: "Object.assign($, json(_raw)) o: {a: i64} = $.user;",
-        [r#"{"user": {"a": "3", "b": 4}}"#], Rows(&[(r#"{"user": {"a": "3", "b": 4}, "o": {"a": 3}}"#, None)]);
+    o4b_a_declaration_keeps_the_other_keys: "Object.assign($, json(_raw)) o: {a: i64} = $.user;",
+        [r#"{"user": {"a": "3", "b": 4}}"#], Rows(&[(r#"{"user": {"a": "3", "b": 4}, "o": {"a": 3, "b": 4}}"#, None)]);
+    o4c_a_declaration_keeps_the_other_keys_at_every_depth: "Object.assign($, json(_raw)) o: {p: {n: i64}, q: array<{m: i64}>} = $.user;",
+        [r#"{"user": {"p": {"n": "1", "x": 2}, "q": [{"m": "3", "y": 4}]}}"#],
+        Rows(&[(r#"{"user": {"p": {"n": "1", "x": 2}, "q": [{"m": "3", "y": 4}]}, "o": {"p": {"n": 1, "x": 2}, "q": [{"m": 3, "y": 4}]}}"#, None)]);
+    o4d_a_declaration_keeps_the_other_keys_of_a_known_object: "o: {a: f64} = {a: 1, b: 2}; y = o.b;",
+        ["{}"], Rows(&[(r#"{"o": {"a": 1.0, "b": 2}, "y": 2}"#, None)]);
     l1_a_plain_write_of_a_variant_converts: "Object.assign($, json(_raw)) x: i64 = 0; x = $.v;",
         [r#"{"v": "5"}"#, r#"{"v": 2.5}"#],
         Rows(&[(r#"{"v": "5", "x": 5}"#, None), (r#"{"v": 2.5}"#, Some("2.5, which could not convert to i64 in x"))]);
@@ -466,13 +471,13 @@ cases! {
         ["{}"], Rows(&[(r#"{"o": {"a": 1, "b": 2}}"#, None)]);
 
     // -- objects: open and closed
-    a_closed_conversion_drops_other_keys: "Object.assign($, json(_raw)) u: {name: str} = u;",
+    a_closed_conversion_drops_other_keys: "Object.assign($, json(_raw)) u = u as {name: str};",
         [USER], Rows(&[(r#"{"u": {"name": "a"}}"#, None)]);
     an_open_conversion_keeps_other_keys: "Object.assign($, json(_raw)) u: {name: str, ...} = u;",
         [USER], Rows(&[(r#"{"u": {"name": "a", "age": 3}}"#, None)]);
-    an_open_object_is_not_implicitly_closed:
-        "Object.assign($, json(_raw)) function n(p: {name: str}): str { return p.name; } u: {name: str, ...} = u; x = n(u);",
-        [USER], Error(&["`u`", "`n(u as {name: str})`"]);
+    an_argument_keeps_the_keys_its_type_does_not_name:
+        "Object.assign($, json(_raw)) function n(p: {name: str}): array<str> { return keys(p); } u: {name: str, ...} = u; x = n(u);",
+        [USER], Rows(&[(r#"{"u": {"name": "a", "age": 3}, "x": ["name", "age"]}"#, None)]);
     a_closed_conversion_drops_other_keys_in_an_array: "Object.assign($, json(_raw)) o: array<{a: i64, ...}> = o; c = o as array<{a: i64}>;",
         [r#"{"o": [{"a": 1, "z": 9}, {"z": 9}]}"#, r#"{"o": [{"a": 2}]}"#, r#"{"o": []}"#],
         Rows(&[(r#"{"o": [{"a": 1, "z": 9}, {"z": 9}], "c": [{"a": 1}, null]}"#, None), (r#"{"o": [{"a": 2}], "c": [{"a": 2}]}"#, None), (r#"{"o": [], "c": []}"#, None)]);
@@ -855,8 +860,8 @@ cases! {
         Rows(&[(r#"{"a": {"n": "5"}, "b": {"n": "5"}, "c": {"n": "7", "w": "x"}, "d": {"n": "7", "w": "x"}}"#, None)]);
     a_merge_refuses_a_parse_of_another_type: r#"n: i64; Object.assign($, grok(_raw, ["n=%{WORD:n}"]));"#,
         ["n=5"], Error(&["`n` is i64, and this merges str into it"]);
-    a_type_that_drops_keys_of_a_parse_is_refused: r#"o: {n: i64} = json(_raw);"#,
-        ["{}"], Error(&["is {n: i64}, and `json(_raw)` is {...}", "`o: {n: i64} = json(_raw) as {n: i64}`"]);
+    a_declaration_keeps_the_other_keys_of_a_parse: r#"o: {n: i64, p: {m: i64}} = json(_raw);"#,
+        [r#"{"n": "5", "k": "x", "p": {"m": "6", "z": 7}}"#], Rows(&[(r#"{"o": {"n": 5, "k": "x", "p": {"m": 6, "z": 7}}}"#, None)]);
     a_value_that_does_not_fit_the_shape_of_a_parse_is_an_exception: r#"o = grok(_raw, ["n=%{WORD:n}"]) as {n: i64, ...};"#,
         ["n=x"], Rows(&[("{}", Some(r#"_raw.n is "x", which could not convert to i64 in o.n"#))]);
     a_spread_of_a_call_names_the_value_first: "Object.assign($, json(_raw)) let u = _raw; x = {...parseUrl(u), b: 1};",

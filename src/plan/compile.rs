@@ -1459,17 +1459,6 @@ impl Compiler<'_> {
     }
 }
 
-/// `ty` with every object in it open.
-fn opened(ty: DataType) -> DataType {
-    match ty {
-        DataType::Array(element) => DataType::Array(Box::new(opened(*element))),
-        DataType::Struct(fields, _) => {
-            DataType::Struct(fields.into_iter().map(|(key, ty)| (key, opened(ty))).collect(), true)
-        }
-        other => other,
-    }
-}
-
 /// The names `body`'s statements assign, nested blocks included, each with whether the write names a computed key.
 fn assigned(body: &[Stmt], out: &mut Vec<(String, bool)>) {
     Stmt::find_map::<()>(body, &|s| !matches!(s, Stmt::Function { .. }), &mut |s| {
@@ -1867,9 +1856,7 @@ impl<'p> Compiler<'p> {
         if holds_null(&held) && held.meets(&ir.ty) && held.unify(&ir.ty) != DataType::Variant {
             return Ok(ir);
         }
-        // Only the row knows a variant's keys, and each one the type does not name is kept.
-        let to = if ir.ty == DataType::Variant { opened(held) } else { held };
-        assign_ir(ir, &to, &assignment(name, target), None, value)
+        assign_ir(ir, &held, &assignment(name, target), None, value)
     }
 
     /// Finds a field that `writes` may change without naming it: its type is set, and the write lays keys that only the

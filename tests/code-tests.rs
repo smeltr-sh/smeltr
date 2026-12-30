@@ -7121,14 +7121,18 @@ fn an_open_conversion_of_a_variant_keeps_the_keys_it_does_not_name() {
     assert_eq!(rows[1]["p"], json!({"a": 0}));
 }
 
-/// A closed conversion of a variant, `q: {name: str} = q`, keeps the fields it names and drops each other key,
-/// silently, as a parser's closed object does.
+/// A declaration over a variant, `q: {name: str} = q`, gives the keys it names a type and keeps each other key. An `as`
+/// drops them, silently.
 #[test]
-fn a_closed_conversion_of_a_variant_drops_the_keys_it_does_not_name() {
-    let plan = ok(vec![code(0, JSON), code(1, "q = $.user; q: {name: str} = q;")]);
+fn a_declaration_over_a_variant_keeps_the_keys_it_does_not_name() {
+    let plan = ok(vec![
+        code(0, JSON),
+        code(1, "q = $.user; q: {name: str} = q; c = q as {name: str};"),
+    ]);
     let docs = [r#"{"user": {"name": "ann", "age": 5}}"#, r#"{"user": {"name": "bo"}}"#];
     let rows = run(&plan, &docs);
-    assert_eq!(rows[0]["q"], json!({"name": "ann"}), "{rows:?}");
+    assert_eq!(rows[0]["q"], json!({"name": "ann", "age": 5}), "{rows:?}");
+    assert_eq!(rows[0]["c"], json!({"name": "ann"}), "{rows:?}");
     assert_eq!(rows[1]["q"], json!({"name": "bo"}), "{rows:?}");
     let errors = run_scoped_on(&plan, &docs, None);
     assert!(errors.entries().is_empty(), "{:?}", errors.entries());
@@ -7697,37 +7701,21 @@ fn a_path_under_a_variant_is_converted_not_declared() {
     }
 }
 
-/// An open object does not stand where a closed type is declared: a literal that spreads one is open, as is a JSON
-/// object, and a variant's keys only the row knows.
+/// A declared object type names the keys it gives a type, and an object with other keys passes it with all of them: a
+/// literal that spreads an open object, a choice, and an argument.
 #[test]
-fn a_declared_closed_type_refuses_an_open_value() {
-    for (body, want) in [
-        ("function f(): {a: str} { return {...w}; } out = f();", "not {a: str}"),
-        (
-            "function f(c: bool): {a: str} { return c ? {...w} : {a: \"x\"}; } out = f(true);",
-            "not {a: str}",
-        ),
-        (
-            "function f(): {a: str} { return null ?? {...w}; } out = f();",
-            "not {a: str}",
-        ),
-        ("function f(): {a: str} { return {...o}; } out = f();", "not {a: str}"),
-        (
-            "function f(p: {a: str}): str { return p.a; } out = f(o);",
-            "`o` is {a: str, ...}, but `f` takes {a: str}. To drop `o`'s other keys, write `f(o as {a: str})`",
-        ),
+fn a_declared_object_type_takes_an_object_with_other_keys() {
+    for body in [
+        "function f(): {a: str} { return {...o}; } out = f();",
+        "function f(c: bool): {a: str} { return c ? {...o} : {a: \"x\"}; } out = f(true);",
+        "function f(): {a: str} { return null ?? {...o}; } out = f();",
+        "function f(p: {a: str}): {a: str} { return p; } out = f(o);",
+        "function f(): {a: str, ...} { let r = {a: \"y\", b: 2}; return r; } out = f();",
     ] {
-        let e = err(vec![
-            code(0, &json("o: {a: str, ...}; pairs: array<{key: str, value: str}>;")),
-            build(1, "w"),
-            code(2, body),
-        ]);
-        assert!(e.contains(want), "{body}: {e}");
+        let plan = ok(vec![code(0, &json("o: {a: str, ...};")), code(1, body)]);
+        let rows = run(&plan, &[r#"{"o":{"a":"y","b":2}}"#]);
+        assert_eq!(rows[0]["out"], json!({"a": "y", "b": 2}), "{body}: {rows:?}");
     }
-    ok(vec![
-        code(0, &json("o: {a: str, ...};")),
-        code(1, "function f(): {a: str, ...} { return {a: \"x\"}; } out = f();"),
-    ]);
 }
 
 /// A variant holds a value of any type, a time, a span and bytes among them, exactly: written by a key only the row

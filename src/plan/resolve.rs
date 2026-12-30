@@ -990,7 +990,7 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: 
 
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
 /// refuses it. The compiler knows the type of any value but a variant, so a wrong type is an error here, and only a
-/// variant is converted, on each row. `time` says how a variant's datetimes are read, and `value` is what the code
+/// variant is converted, on each row. The keys that `to` does not name are kept. `time` says how a variant's datetimes are read, and `value` is what the code
 /// assigns.
 pub(crate) fn assign_ir(
     ir: Ir,
@@ -1002,7 +1002,31 @@ pub(crate) fn assign_ir(
     if ir.ty != DataType::Variant && !fits(&ir.ty, to) {
         return Err(CompileError::new(None, wrong_type(site, value, &ir.ty, to)));
     }
-    coerce_ir(ir, to, time, value.span)
+    let to = with_other_keys(&ir.ty, to);
+    coerce_ir(ir, &to, time, value.span)
+}
+
+/// The type of a value of type `from` once it is assigned where the type is `to`: each key that `to` names has the type
+/// `to` gives it, and each other key that the value has, or may have, is kept.
+fn with_other_keys(from: &DataType, to: &DataType) -> DataType {
+    use DataType::*;
+    match (from, to) {
+        (Array(from), Array(to)) => Array(Box::new(with_other_keys(from, to))),
+        (Variant, Array(to)) => Array(Box::new(with_other_keys(from, to))),
+        (Variant, Struct(..)) => with_other_keys(&Struct(Vec::new(), true), to),
+        (Struct(from, from_open), Struct(to, to_open)) => {
+            let mut fields = from.clone();
+            for (key, to) in to {
+                match fields.iter_mut().find(|(name, _)| name == key) {
+                    Some((_, held)) => *held = with_other_keys(held, to),
+                    None if *from_open => fields.push((key.clone(), with_other_keys(&Variant, to))),
+                    None => fields.push((key.clone(), to.clone())),
+                }
+            }
+            Struct(fields, *from_open || *to_open)
+        }
+        _ => to.clone(),
+    }
 }
 
 /// The compile error for `value`, of type `from`, at `site`, which has the type `to`. It says how to convert the value,
