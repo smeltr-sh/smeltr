@@ -83,9 +83,6 @@ pub struct SymbolTable {
     pub(crate) warnings: Vec<CompileError>,
     /// The slots bound to a local, rather than to the record's field.
     pub(crate) local_slots: HashSet<SlotId>,
-    /// Each copy that shares a slot rather than fill one: the slot, the name it was put at, how many slots there
-    /// were then, so a later write of that name is told from an earlier one, and the step that made the copy.
-    pub(crate) aliases: Vec<(SlotId, Place, usize, FunctionId)>,
     /// Each name code deleted, with how many slots there were then.
     pub(crate) deleted: Vec<(String, usize)>,
     /// Each open local, innermost last.

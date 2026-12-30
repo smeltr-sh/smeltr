@@ -43,17 +43,14 @@ fn object_type(o: &Object, layout: &Slots<DataType>) -> DataType {
 }
 
 /// The step that wrote the field at `keys` of what `plan` writes: the one that bound its leaf, or the unclaimed
-/// fields of the object holding it, or the last to copy a value there (`Plan::aliases`). `None` where the source gave
-/// it.
+/// fields of the object holding it. `None` where the source gave it.
 pub(crate) fn writer(plan: &Plan, keys: &[String]) -> Option<FunctionId> {
     let mut at = &plan.tree;
-    let mut name = String::new();
     let mut slot = None;
     for key in keys {
         match at.fields.get(key) {
             Some(tree::Node::Object(o)) => at = o,
             Some(tree::Node::Leaf(s)) => {
-                tree::push_key(&mut name, key);
                 slot = Some(*s);
                 break;
             }
@@ -62,18 +59,8 @@ pub(crate) fn writer(plan: &Plan, keys: &[String]) -> Option<FunctionId> {
                 break;
             }
         }
-        tree::push_key(&mut name, key);
     }
-    let slot = slot?;
-    let copied = plan
-        .aliases
-        .iter()
-        .rev()
-        .find(|(s, place, ..)| *s == slot && place.name() == name);
-    if let Some((.., f)) = copied {
-        return Some(*f);
-    }
-    match plan.provenance.get(slot)?.origin {
+    match plan.provenance.get(slot?)?.origin {
         crate::plan::resolve::Origin::Function(f) => Some(f),
         _ => None,
     }

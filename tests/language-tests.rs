@@ -1074,7 +1074,7 @@ cases! {
     a_fallback_to_the_name_keeps_its_value: r#"s: str; Object.assign($, json(_raw)); n = 1; n = (s as i64) ?? n; delete(s);"#,
         [r#"{"s": "bob"}"#], Rows(&[(r#"{"n": 1}"#, Some(r#"s is "bob", which could not convert to i64 in n"#))]);
     a_value_that_raises_is_null_in_a_let: r#"s: str; Object.assign($, json(_raw)); n = 1; let t = s as i64; n = t; delete(s);"#,
-        [r#"{"s": "bob"}"#], Rows(&[(r#"{}"#, Some(r#"s is "bob", which could not convert to i64 in n"#))]);
+        [r#"{"s": "bob"}"#], Rows(&[(r#"{}"#, Some(r#"s is "bob", which could not convert to i64 in t"#))]);
     a_merge_skips_a_value_that_raises: r#"s: str; Object.assign($, json(_raw)); o = {n: 1, b: 2}; Object.assign(o, {n: s as i64}); delete(s);"#,
         [r#"{"s": "bob"}"#], Rows(&[(r#"{"o": {"n": 1, "b": 2}}"#, Some(r#"s is "bob", which could not convert to i64 in o.n"#))]);
     a_try_leaves_before_the_write: r#"s: str; Object.assign($, json(_raw)); n = 1; t = {n: 1}; k = "n"; try { n = 2; n = (s as i64) ?? 0; } catch { } try { t[k] = s as i64; } catch { } try { t.n = s as i64; } catch { } delete(k); delete(s);"#,

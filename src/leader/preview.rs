@@ -12,7 +12,7 @@ use crate::core::buffer::{self, BufferPool};
 use crate::core::column::DataType;
 use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind};
-use crate::core::id::{DestId, FunctionId, Id, SlotId};
+use crate::core::id::{DestId, FunctionId, SlotId};
 use crate::core::time::DateTime;
 use crate::format::record::RecordView;
 use crate::io::delta::schema;
@@ -1293,7 +1293,6 @@ fn keep_bindings(plan: &mut Plan) {
         .iter()
         .filter(|o| o.place.is_some())
         .map(|o| o.slot)
-        .chain(plan.aliases.iter().map(|(slot, ..)| *slot))
         .collect();
     for instr in &mut plan.instrs {
         if instr.reuse.is_some_and(|s| named.contains(&s)) {
@@ -1314,29 +1313,14 @@ struct Touched<'p> {
 fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>>) -> Touched<'p> {
     let rows = batch.rows();
     let mut changed = vec![Vec::new(); rows];
-    // Every binding of a name in the order the compiler made it: a copy, made when there were `at` slots, comes
-    // before the slot numbered `at`.
-    let mut bindings: Vec<(usize, &'p Place, SlotId, Option<FunctionId>)> = plan
-        .provenance
-        .iter()
-        .filter_map(|o| {
-            let step = match o.origin {
-                Origin::Function(f) => Some(f),
-                _ => None,
-            };
-            Some((2 * o.slot.index() + 1, o.place.as_ref()?, o.slot, step))
-        })
-        .chain(
-            plan.aliases
-                .iter()
-                .map(|(slot, place, at, f)| (2 * at, place, *slot, Some(*f))),
-        )
-        .collect();
-    bindings.sort_by_key(|(order, ..)| *order);
     let mut bound: HashMap<&Place, SlotId> = HashMap::new();
-    for (_, place, slot, step) in bindings {
+    // The compiler numbers slots in the order it binds them.
+    for origin in plan.provenance.iter() {
+        let (Some(place), slot) = (&origin.place, origin.slot) else {
+            continue;
+        };
         let before = bound.insert(place, slot);
-        let Some(step) = step else {
+        let Origin::Function(step) = origin.origin else {
             continue;
         };
         let now = batch.peek(slot);

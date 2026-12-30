@@ -381,9 +381,6 @@ pub struct Plan {
     /// A compiler temporary is bound to no name. Config cannot reach it, and it is never a leaf of `tree`, so the
     /// serializer never writes it. The name it shows here is for reading the plan.
     pub provenance: Slots<SlotOrigin>,
-    /// Each copy that shares its value's slot at another place, which `provenance` does not see: the slot, the place,
-    /// how many slots there were when it was made, and the step that made it.
-    pub(crate) aliases: Vec<(SlotId, Place, usize, FunctionId)>,
     /// What compiles but looks like a mistake, each naming its step. The preview returns them with its records.
     pub warnings: Vec<CompileError>,
     /// Each column that a step names in a `ColumnList`.
@@ -431,33 +428,18 @@ impl Plan {
         SlotId::at(self.slot_layout.len() + 1)
     }
 
-    /// The name an exception cites for each slot, as the author wrote it. A copy shares its source's slot, so a slot
-    /// may have several names: the one it was made for wins while the slot is still at that name.
+    /// The name an exception cites for each slot, as the author wrote it: the place it was bound at, or for a value
+    /// computed whole before its pieces are bound, the name it was computed for. An object's unclaimed fields are named
+    /// for the object.
     pub fn slot_names(&self) -> HashMap<SlotId, String> {
-        let mut names: HashMap<SlotId, String> = HashMap::new();
-        for (name, slot) in self.tree.leaves() {
-            let own = self
-                .provenance
-                .get(slot)
-                .is_some_and(|o| o.place == Some(Place::Leaf(name.clone())));
-            if own || !names.contains_key(&slot) {
-                names.insert(slot, name);
-            }
-        }
-        // A value computed whole before its pieces are bound is named for the name it was computed for.
-        for o in &self.provenance {
-            // An object's unclaimed fields are named for the object.
-            if let Some(place) = &o.place {
-                names.entry(o.slot).or_insert_with(|| place.name().to_string());
-            }
-        }
-        // A local the inliner renamed is named as the user wrote it. An inlined function's temporaries carry no name a
-        // user wrote.
-        for n in names.values_mut() {
-            *n = crate::expr::inline::user_names(n).into_owned();
-        }
-        names.retain(|_, n| !is_reserved(n));
-        names
+        (self.provenance.iter())
+            .filter_map(|o| {
+                // A local the inliner renamed is named as the user wrote it. An inlined function's temporaries carry no
+                // name a user wrote.
+                let name = crate::expr::inline::user_names(o.place.as_ref()?.name()).into_owned();
+                (!is_reserved(&name)).then_some((o.slot, name))
+            })
+            .collect()
     }
 
     /// The tag field's column: what a route's `when` reads and the serializer writes, under the route's tag field,
@@ -711,7 +693,6 @@ pub(crate) fn compile_steps(
         slot_layout: c.syms.layout,
         instrs: c.instrs,
         provenance: c.syms.origins,
-        aliases: c.syms.aliases,
         warnings: c.syms.warnings,
         listed_columns: c.listed_columns,
         column_descriptions: (c.column_descriptions.into_iter())
@@ -881,8 +862,7 @@ fn same(a: &Ir, b: &Ir) -> bool {
 
 /// A warning for each value the author's code writes that nothing reads: no instruction reads it, and it is not in the
 /// record at the end. Only an expression's own write counts, under a name code can spell, so a parse's outputs and the
-/// engine's own slots are never named. A copy shares its value's slot (`aliases`), so the warning gives the last name
-/// to let the value go. Null written where nothing was, as a declaration writes it, loses no value.
+/// engine's own slots are never named. Null written where nothing was, as a declaration writes it, loses no value.
 fn unread_writes(
     plan: &Plan,
     locals: &HashSet<SlotId>,
@@ -916,45 +896,23 @@ fn unread_writes(
     for slot in written {
         let o = &plan.provenance[slot];
         let Origin::Function(f) = o.origin else { continue };
-        let Some(made_for) = o.place.as_ref().filter(|place| spelled(place)) else {
+        let Some(place) = o.place.as_ref().filter(|place| spelled(place)) else {
             continue;
         };
         if read.contains(&slot) || held.contains(&slot) || nulls.contains(&slot) {
             continue;
         }
-        // Each place the value was put at, from the slot after which a write there replaces it.
-        let places: Vec<(&Place, usize)> = std::iter::once((made_for, slot.index() + 1))
-            .chain(
-                plan.aliases
-                    .iter()
-                    .filter(|(s, n, ..)| *s == slot && spelled(n))
-                    .map(|(_, place, at, _)| (place, *at)),
-            )
-            .collect();
-        let rewritten = places
-            .iter()
-            .filter_map(|&(place, from)| {
-                let again = plan
-                    .provenance
-                    .as_slice()
-                    .get(from..)?
-                    .iter()
-                    .position(|later| later.place.as_ref() == Some(place))?;
-                Some((from + again, place))
-            })
-            .max();
-        let last = places.last().map_or(made_for, |&(place, _)| place);
+        let later = |other: &SlotOrigin| other.slot > slot && other.place.as_ref() == Some(place);
         // A field `$ = {…}` or `unroll` cleared is neither written again nor deleted: nothing is said of it.
-        let message = if let Some((_, name)) = rewritten {
-            format!("`{name}` is written again before anything reads it")
-        } else if let Some((place, _)) = (places.iter().rev()).find(|(place, from)| {
-            deleted
-                .iter()
-                .any(|(name, at)| at >= from && tree::at_or_under(place.name(), name))
-        }) {
+        let message = if plan.provenance.iter().any(later) {
+            format!("`{place}` is written again before anything reads it")
+        } else if deleted
+            .iter()
+            .any(|(name, at)| *at > slot.index() && tree::at_or_under(place.name(), name))
+        {
             format!("`{place}` is deleted before anything reads it")
         } else if locals.contains(&slot) {
-            format!("the local `{last}` is never read")
+            format!("the local `{place}` is never read")
         } else {
             continue;
         };
@@ -1232,9 +1190,8 @@ impl Compiler<'_> {
         self.emit(Op::Eval { ir }, slot, DataType::Variant, id);
     }
 
-    /// Readies what `body` assigns before a loop runs `body`. Each place gets a slot of its own, because a loop feeds an
-    /// accumulator's slot trip by trip, which would change any other name that shares it. An object that a trip writes
-    /// by a key only the row knows is open from the first trip. `var` is the loop's own variable, which is left as it is.
+    /// Readies what `body` assigns before a loop runs `body`: an object that a trip writes by a key only the row knows
+    /// is open from the first trip. `var` is the loop's own variable, which is left as it is.
     fn ready_loop(&mut self, body: &[Stmt], var: Option<&str>, id: FunctionId) -> Result<(), CompileError> {
         let mut names = Vec::new();
         assigned(body, &mut names);
@@ -1246,30 +1203,8 @@ impl Compiler<'_> {
             if keyed && unclaimed.is_some_and(|slot| slot.is_none_or(|slot| self.syms.is_null(slot))) {
                 self.start_as(&Place::Unclaimed(name.clone()), &DataType::Variant, false, id)?;
             }
-            for place in self.places_at(&name) {
-                self.unshare(&place, id);
-            }
         }
         Ok(())
-    }
-
-    /// Give `place` a copy of its slot where another place shares the slot.
-    fn unshare(&mut self, place: &Place, id: FunctionId) {
-        let Some(slot) = self.syms.slot_of(place) else {
-            return;
-        };
-        if !self.syms.root().places().iter().any(|(p, s)| *s == slot && p != place) {
-            return;
-        }
-        let ty = self.syms.type_of(slot).clone();
-        let copy = self.syms.alloc(place.clone(), ty.clone(), Origin::Function(id));
-        // A copy of a local's value is the local's, so an unread one is said to be the local's.
-        if self.syms.is_local(place.name()) {
-            self.syms.local_slots.insert(copy);
-        }
-        let ir = Ir::new(ty.clone(), Span::default(), IrKind::Field(slot));
-        self.emit(Op::Eval { ir }, copy, ty, id);
-        self.syms.put_place(place, copy);
     }
 
     /// Merges `paths`, the ways rows reach this point: each name then has, on each row, the version from the path that
@@ -2040,22 +1975,12 @@ impl<'p> Compiler<'p> {
     /// Binds `place` to a new version, `ir` on the rows that `here`'s guard selects. Where paths meet, `join` gives the
     /// other rows theirs.
     fn bind_resolved(&mut self, place: &Place, ir: Ir, here: Here) {
-        let id = here.id;
-        let held = self.syms.slot_of(place);
-        let shares = |s: SlotId| !self.in_loop() && !self.syms.free.contains(&s);
-        match ir.kind {
-            // A spread lays a name's own value back: nothing to write.
-            IrKind::Field(s) if held == Some(s) => return,
-            IrKind::Field(s) if shares(s) => {
-                self.syms.put_place(place, s);
-                let made = self.syms.origins.len();
-                self.syms.aliases.push((s, place.clone(), made, id));
-                return;
-            }
-            _ => {}
+        // A spread lays a name's own value back: nothing to write.
+        if matches!(ir.kind, IrKind::Field(s) if self.syms.slot_of(place) == Some(s)) {
+            return;
         }
         let null = self.syms.is_always_null(&ir);
-        let slot = self.bind(place, ir, Origin::Function(id), here);
+        let slot = self.bind(place, ir, Origin::Function(here.id), here);
         if null {
             self.syms.note_null(slot);
         }
@@ -3689,17 +3614,18 @@ mod tests {
             warnings("x = 1; delete(x)"),
             ["`x` is deleted before anything reads it"]
         );
-        // `g` shares the value of `a`, which the unroll reads.
         assert_eq!(
             warnings("a = [1, 2]; let g = a; unroll(a, false); g = [3];"),
-            ["the local `g` is never read"]
+            [
+                "`g` is written again before anything reads it",
+                "the local `g` is never read"
+            ]
         );
         // A local written again is read after, but not its first value.
         assert_eq!(
             warnings("let n = 0; n = parseInt(_raw); x = n"),
             ["`n` is written again before anything reads it"]
         );
-        // A copy shares its value: the name that lets it go is the one said.
         assert_eq!(
             warnings("let n = parseInt(_raw); x = n; x = 2"),
             ["`x` is written again before anything reads it"]
