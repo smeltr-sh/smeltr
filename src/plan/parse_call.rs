@@ -27,8 +27,8 @@ use crate::format::grok_pattern::Holds;
 use crate::format::grok_scan::Matcher;
 use crate::plan::compile::{Call, Here, Instr, Op, Output, ParseObject, ParserStep, auto_time, read_formats};
 use crate::plan::config::{
-    CompileError, CsvConfig, DeclaredField, GrokConfig, GrokPatterns, KvConfig, LookupOutput, LookupSource,
-    LookupTable, MatchKind, Multiplicity, ParserKind, TimeSource,
+    CompileError, CsvConfig, DeclaredField, GrokConfig, GrokPatterns, KvConfig, LookupOutput, LookupTable, MatchKind,
+    Multiplicity, ParserKind, TimeSource,
 };
 use crate::plan::lower;
 use crate::plan::resolve::{
@@ -601,92 +601,9 @@ impl ParseCall<'_> {
             }
         }
 
-        let loaded = match &table.source {
-            LookupSource::Csv { file, delimiter } => file
-                .map_stored()
-                .and_then(|(map, stored)| {
-                    let (shown, key) = (file.shown(), args.key_column.as_str());
-                    crate::lookup::RowTable::from_csv(&shown, map, stored.as_deref(), *delimiter, key, args.match_kind)
-                })
-                .map(crate::lookup::Table::Row),
-            LookupSource::Inline { headers, rows } => {
-                crate::lookup::RowTable::build(headers.clone(), rows.clone(), args.key_column.as_str(), args.match_kind)
-                    .map(crate::lookup::Table::Row)
-            }
-            LookupSource::Mmdb { file } => {
-                if args.match_kind != crate::plan::config::MatchKind::Cidr {
-                    return fail(
-                        "an MMDB lookup source must use CIDR matching (it has no other \
-                         notion of a key column) -- its own IP trie is the match"
-                            .to_string(),
-                    );
-                }
-                if args.multiplicity == crate::plan::config::Multiplicity::All {
-                    return fail(
-                        "an MMDB lookup finds at most one record by construction (its \
-                         trie descent), so \"all matches\" has nothing to return more \
-                         than \"best match\" already would"
-                            .to_string(),
-                    );
-                }
-                file.map()
-                    .and_then(|map| crate::lookup::mmdb::MmdbTable::from_map(&file.shown(), map))
-                    .map(crate::lookup::Table::Mmdb)
-            }
-        };
-        let loaded = match loaded {
-            Ok(loaded) => loaded,
-            Err(e) => return fail(format!("lookup: {e}")),
-        };
-
-        // The loader admits only these, but a `PipelineConfig` is built by hand too, and the executor's
-        // conversion has no arm for anything else.
-        for o in outputs.iter() {
-            let scalar = matches!(
-                o.ty,
-                DataType::Str | DataType::I64 | DataType::F64 | DataType::Bool | DataType::DateTime | DataType::Variant
-            );
-            if !scalar || (o.time_source.is_some() != (o.ty == DataType::DateTime)) {
-                return fail(format!(
-                    "lookup output `{}` is {}, but an output is one value: str, i64, f64, bool, datetime or variant",
-                    o.field, o.ty
-                ));
-            }
-        }
-
-        // Every text an output can take that is known before a record is read is checked here: its default, and a row
-        // table's cells. An MMDB record's shape and values are known only at run time.
-        for o in outputs.iter() {
-            let misfits = |text: &str| !crate::lookup::fits(text, &o.ty, o.time_source.as_ref());
-            if let Some(default) = o.default.as_ref().filter(|default| misfits(default)) {
-                return fail(format!(
-                    "lookup output `{}` has the default {default:?}, which cannot be parsed as {}",
-                    o.field, o.ty
-                ));
-            }
-            let crate::lookup::Table::Row(t) = &loaded else {
-                continue;
-            };
-            let Some(col) = t.column(&o.source) else {
-                return fail(format!(
-                    "lookup output `{}` reads column `{}`, which is not one of \
-                         this table's columns",
-                    o.field, o.source
-                ));
-            };
-            if o.ty == DataType::Str || t.all_fit(col, &o.ty) {
-                continue;
-            }
-            if let Some((n, cell)) = t.cells(col).enumerate().find(|(_, cell)| misfits(cell)) {
-                return fail(format!(
-                    "lookup output `{}` is {}, but column `{}` of this table holds {cell:?} at row {}",
-                    o.field,
-                    o.ty,
-                    o.source,
-                    n + 1
-                ));
-            }
-        }
+        let loaded = crate::lookup::Table::load(&table.source, &args.key_column, args.match_kind, args.multiplicity)
+            .or_else(|e| fail(format!("lookup: {e}")))?;
+        loaded.check(&outputs).or_else(|e| fail(e.0))?;
 
         let mut object = Object::default();
         let defaults = outputs.iter().map(|o| o.default.clone()).collect();

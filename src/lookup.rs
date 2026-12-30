@@ -35,7 +35,7 @@ use crate::memory_bank::MemoryAccount;
 use crate::ops::convert::{parse_bool, parse_f64, parse_i64};
 use crate::ops::timeparse;
 use crate::plan::compile::Output;
-use crate::plan::config::{MatchKind, Multiplicity, TimeSource};
+use crate::plan::config::{LookupOutput, LookupSource, MatchKind, Multiplicity, TimeSource};
 use crate::regex_cache::{CachedRegex, ThreadCaches};
 use crate::sync::Mutex;
 
@@ -389,7 +389,7 @@ fn hash(bytes: &[u8]) -> u64 {
 
 impl RowTable {
     /// A table already in memory: `LookupSource::Inline`'s.
-    pub(crate) fn build(
+    fn build(
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
         key_column: &str,
@@ -411,7 +411,7 @@ impl RowTable {
     /// in errors. `stored` is the file's place in the lookup store, when it has one: its index is kept beside it. A
     /// file is a whole document read once, so the first line names the columns, unlike `ParserKind::Csv` over `_raw`,
     /// where every line is a record. Quoting is `format::csv_scan`'s RFC 4180.
-    pub(crate) fn from_csv(
+    fn from_csv(
         shown: &str,
         file: memmap2::Mmap,
         stored: Option<&Path>,
@@ -495,12 +495,12 @@ impl RowTable {
         .expect("checked at open")
     }
 
-    pub(crate) fn column(&self, name: &str) -> Option<usize> {
+    fn column(&self, name: &str) -> Option<usize> {
         self.headers.iter().position(|h| h == name)
     }
 
     /// Every cell of column `col`, top to bottom.
-    pub(crate) fn cells(&self, col: usize) -> impl Iterator<Item = &str> {
+    fn cells(&self, col: usize) -> impl Iterator<Item = &str> {
         let cells = self.view().cells;
         (0..self.layout.rows).map(move |r| std::str::from_utf8(cells.get(r, col)).unwrap_or("\u{fffd}"))
     }
@@ -511,7 +511,7 @@ impl RowTable {
     }
 
     /// Whether every cell of column `col` is known to read as `ty`, without reading them. `false` says nothing.
-    pub(crate) fn all_fit(&self, col: usize, ty: &DataType) -> bool {
+    fn all_fit(&self, col: usize, ty: &DataType) -> bool {
         fits_all(self.view().types[col], ty)
     }
 }
@@ -990,7 +990,7 @@ pub struct Lookup {
 /// for a number or bool, `parseTime`'s for a datetime. `Str` takes anything. The compiler checks this for
 /// every default and every cell in a typed row-table column, so an MMDB value is the only one a worker converts that
 /// can fail to fit.
-pub(crate) fn fits(text: &str, ty: &DataType, time_source: Option<&TimeSource>) -> bool {
+fn fits(text: &str, ty: &DataType, time_source: Option<&TimeSource>) -> bool {
     match ty {
         DataType::Str | DataType::Variant => true,
         DataType::I64 => parse_i64(text).is_some(),
@@ -1013,6 +1013,83 @@ pub(crate) enum Table {
 }
 
 impl Table {
+    /// Loads the table of `source` for a lookup by `match_kind` in `key_column`, which takes `multiplicity` rows.
+    pub(crate) fn load(
+        source: &LookupSource,
+        key_column: &str,
+        match_kind: MatchKind,
+        multiplicity: Multiplicity,
+    ) -> Result<Table, LookupError> {
+        let refuse = |why: &str| Err(LookupError(why.to_string()));
+        match source {
+            LookupSource::Csv { file, delimiter } => {
+                let (map, stored) = file.map_stored()?;
+                let stored = stored.as_deref();
+                RowTable::from_csv(&file.shown(), map, stored, *delimiter, key_column, match_kind).map(Table::Row)
+            }
+            LookupSource::Inline { headers, rows } => {
+                RowTable::build(headers.clone(), rows.clone(), key_column, match_kind).map(Table::Row)
+            }
+            LookupSource::Mmdb { .. } if match_kind != MatchKind::Cidr => refuse(
+                "an MMDB lookup source must use CIDR matching (it has no other notion of a key column) -- its own IP \
+                 trie is the match",
+            ),
+            LookupSource::Mmdb { .. } if multiplicity == Multiplicity::All => refuse(
+                "an MMDB lookup finds at most one record by construction (its trie descent), so \"all matches\" has \
+                 nothing to return more than \"best match\" already would",
+            ),
+            LookupSource::Mmdb { file } => mmdb::MmdbTable::from_map(&file.shown(), file.map()?).map(Table::Mmdb),
+        }
+    }
+
+    /// Checks that each of `outputs` is one value and reads a column of this table, and that every text it can take that
+    /// is known before a record is read fits its type: its default, and a row table's cells. An MMDB record's shape and
+    /// values are known only at run time.
+    pub(crate) fn check(&self, outputs: &[LookupOutput]) -> Result<(), LookupError> {
+        for o in outputs {
+            let fail = |why: String| Err(LookupError(format!("lookup output `{}` {why}", o.field)));
+            // The loader admits only these, but a `PipelineConfig` is built by hand too, and the executor's conversion
+            // has no arm for anything else.
+            let scalar = matches!(
+                o.ty,
+                DataType::Str | DataType::I64 | DataType::F64 | DataType::Bool | DataType::DateTime | DataType::Variant
+            );
+            if !scalar || (o.time_source.is_some() != (o.ty == DataType::DateTime)) {
+                return fail(format!(
+                    "is {}, but an output is one value: str, i64, f64, bool, datetime or variant",
+                    o.ty
+                ));
+            }
+            let misfits = |text: &str| !fits(text, &o.ty, o.time_source.as_ref());
+            if let Some(default) = o.default.as_ref().filter(|default| misfits(default)) {
+                return fail(format!(
+                    "has the default {default:?}, which cannot be parsed as {}",
+                    o.ty
+                ));
+            }
+            let Table::Row(t) = self else {
+                continue;
+            };
+            let Some(col) = t.column(&o.source) else {
+                return fail(format!(
+                    "reads column `{}`, which is not one of this table's columns",
+                    o.source
+                ));
+            };
+            if o.ty == DataType::Str || t.all_fit(col, &o.ty) {
+                continue;
+            }
+            if let Some((n, cell)) = t.cells(col).enumerate().find(|(_, cell)| misfits(cell)) {
+                let row = n + 1;
+                return fail(format!(
+                    "is {}, but column `{}` of this table holds {cell:?} at row {row}",
+                    o.ty, o.source
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Its patterns, when it is a regex table.
     pub(crate) fn regex(&self) -> Option<&RegexTable> {
         match self {
