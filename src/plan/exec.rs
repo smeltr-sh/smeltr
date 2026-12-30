@@ -838,7 +838,7 @@ fn explode_array(
 /// `Op::Unroll`: replace the batch with one row per element of `array`, via `Batch::gather`. A row that is dropped, or
 /// whose array is empty or absent, contributes no rows. An unroll never sits under a guard.
 ///
-/// The `clear` slots, `array` among them, are released before the gather: duplicating an N-element array (or `_raw`)
+/// The `clear` slots, `array` among them unless a field still holds it, are released before the gather: duplicating an N-element array (or `_raw`)
 /// into each of its N output rows is quadratic in the fan-out of one record.
 fn run_unroll(
     array: SlotId,

@@ -20,7 +20,7 @@ use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::parse_block_shaped;
 use crate::ops::BinOp;
 use crate::plan::config::{
-    CompileError, FunctionKind, GrokPatterns, LookupOutput, LookupTable, ParserKind, PipelineConfig, Step, TimeSource,
+    CompileError, FunctionKind, GrokPatterns, LookupTable, ParserKind, PipelineConfig, Step, TimeSource,
 };
 use crate::plan::fields::{COLUMN_DESCRIPTIONS, ColumnList, Placement, SourceMeta};
 use crate::plan::lower;
@@ -737,20 +737,7 @@ pub(crate) fn compile_steps(p: &PipelineConfig, meta: &SourceMeta, stops_early: 
         compiled_patterns,
     };
     if !stops_early {
-        for (step, list, name) in &plan.listed_columns {
-            if let Some(why) = column_misfit(&plan, *list, name) {
-                return fail(Some(*step), format!("`{}` {why}", list.field()));
-            }
-        }
-        let record = crate::plan::dictionary::record_type(&plan, crate::plan::config::DEFAULT_TAG_FIELD);
-        for (path, (step, _)) in &plan.column_descriptions {
-            if !crate::plan::dictionary::has_field(&record, path) {
-                let why = format!(
-                    "`{COLUMN_DESCRIPTIONS}` describes `{path}`, which is not a field of the pipeline's record"
-                );
-                plan.warnings.push(CompileError::new(Some(*step), why));
-            }
-        }
+        check_final_record(&mut plan)?;
     }
     let unread = unread_writes(&plan, &c.syms.local_slots, &c.syms.nulls, &plan.aliases);
     plan.warnings.extend(unread);
@@ -775,6 +762,25 @@ pub(crate) fn compile_steps(p: &PipelineConfig, meta: &SourceMeta, stops_early: 
     liveness(&mut plan);
     verify(&plan, "liveness");
     Ok(plan)
+}
+
+/// Checks what the pipeline's code says of its final record: a `ColumnList` that names what cannot be such a column is a
+/// compile error, and a description of a field the record lacks is a warning.
+fn check_final_record(plan: &mut Plan) -> Result<(), CompileError> {
+    for (step, list, name) in &plan.listed_columns {
+        if let Some(why) = column_misfit(plan, *list, name) {
+            return fail(Some(*step), format!("`{}` {why}", list.field()));
+        }
+    }
+    let record = crate::plan::dictionary::record_type(plan, crate::plan::config::DEFAULT_TAG_FIELD);
+    for (path, (step, _)) in &plan.column_descriptions {
+        if !crate::plan::dictionary::has_field(&record, path) {
+            let why =
+                format!("`{COLUMN_DESCRIPTIONS}` describes `{path}`, which is not a field of the pipeline's record");
+            plan.warnings.push(CompileError::new(Some(*step), why));
+        }
+    }
+    Ok(())
 }
 
 /// The type of `name`, a field of `plan`'s final record with a dot before each field inside an object: `None` when the
@@ -2613,10 +2619,10 @@ impl<'p> Compiler<'p> {
                  then filter or drop the rows",
             );
         }
-        let Some(array_slot) = self.syms.lookup(field) else {
+        let Some(array) = self.syms.lookup(field) else {
             return fail(Some(id), format!("unroll field `{field}` is not bound"));
         };
-        let array_ty = self.syms.layout[array_slot].clone();
+        let array_ty = self.syms.type_of(array).clone();
         let DataType::Array(element_ty) = array_ty else {
             return fail(
                 Some(id),
@@ -2624,55 +2630,23 @@ impl<'p> Compiler<'p> {
             );
         };
         let element_ty = *element_ty;
-
-        let out_slot = self
-            .syms
-            .alloc(Place::Leaf(field.to_string()), element_ty.clone(), Origin::Function(id));
-
-        // A `__`-prefixed name is control state, or a local of the step: neither is a parent field.
-        let places = self.syms.root().places();
-        let (kept, leaving): (Vec<_>, Vec<_>) = places
-            .iter()
-            .cloned()
-            .partition(|(p, _)| keep_parent_fields || tree::is_internal(p.name()));
-        let mut clear: Vec<SlotId> = leaving.iter().map(|(_, s)| *s).chain([array_slot]).collect();
-        clear.sort();
-        clear.dedup();
-        // A name the unroll keeps takes a slot of its own where it shares one the unroll empties: the array
-        // it consumes, or a parent field it clears.
-        for (place, slot) in &kept {
-            if clear.contains(slot) && *place != Place::Leaf(field.to_string()) {
-                self.unshare(place, id);
-            }
-        }
-        // A slot past the prefix that no name holds is dead, so no row copies it: a staging slot a parse wrote, a
-        // temporary.
-        let held: HashSet<SlotId> = places.iter().map(|(_, s)| *s).collect();
-        let past_prefix = crate::core::batch::PREFIX_SLOTS..out_slot.index();
-        clear.extend(past_prefix.map(SlotId::at).filter(|s| !held.contains(s)));
-        self.emit(
-            Op::Unroll {
-                array: array_slot,
-                clear,
-            },
-            out_slot,
-            element_ty,
-            id,
-        );
-        // Every other field leaves the record, the object over `field` too, and `field` is bound afresh.
-        for head in leaving
-            .iter()
-            .map(|(p, _)| tree::head(p.name()))
-            .filter(|h| !h.is_empty())
-        {
-            self.syms.unbind(head);
-        }
+        let place = Place::Leaf(field.to_string());
+        let element = self.syms.alloc(place, element_ty.clone(), Origin::Function(id));
+        // `liveness` says which slots to clear.
+        let clear = Vec::new();
+        self.emit(Op::Unroll { array, clear }, element, element_ty, id);
         if !keep_parent_fields {
+            for (place, _) in self.syms.root().places() {
+                // A `__`-prefixed name is control state, or a local of the step: neither is a parent field.
+                if !tree::is_internal(place.name()) && !place.name().is_empty() {
+                    self.syms.unbind(tree::head(place.name()));
+                }
+            }
             self.open_new("", id);
         }
-        let element = field_ir(out_slot, Span::default(), &self.syms);
-        let write = self.split(field, element, Here { guard: None, ..here });
-        self.bind_writes(field, write, Here { guard: None, ..here })
+        let element = field_ir(element, Span::default(), &self.syms);
+        let write = self.split(field, element, here);
+        self.bind_writes(field, write, here)
     }
 
     /// Compiles a block's statements in order. A name the block `let`s is a local from its `let` to the end of the
@@ -2721,77 +2695,90 @@ impl<'p> Compiler<'p> {
     fn statement_parts(&mut self, stmt: &Stmt, here: Here) -> Result<(), CompileError> {
         let Here { guard, id } = here;
         // A caught exception is read, never written: `throw` gives back what its `catch` took.
-        let written: Vec<&String> = match stmt {
-            Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Unroll { field: target, .. } => {
-                vec![target]
-            }
-            _ => Vec::new(),
-        };
-        let caught = |n: &&String| (self.syms.local_index(n)).is_some_and(|i| self.catch_scopes.contains(&i));
-        if let Some(n) = written.into_iter().find(caught) {
+        if let Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Unroll { field: target, .. } =
+            stmt
+            && (self.syms.local_index(target)).is_some_and(|i| self.catch_scopes.contains(&i))
+        {
             return fail(
                 Some(id),
-                format!("`{n}` is a caught exception, which is read and never written"),
+                format!("`{target}` is a caught exception, which is read and never written"),
             );
         }
-        {
-            match stmt {
-                // `expr::inline::expand` removes these before compilation.
-                Stmt::Function { name, .. } => fail(
-                    Some(id),
-                    format!("internal: `function {name}` reached the compiler un-inlined"),
-                ),
-                Stmt::Return(_) => fail(Some(id), "internal: `return` reached the compiler un-inlined"),
-                Stmt::Leave { to, .. } => self.leave(*to, here),
-                Stmt::If { .. } | Stmt::For { .. } | Stmt::While { .. } | Stmt::Try { .. } | Stmt::Body(_) => {
-                    self.construct_stmt(stmt, here)
-                }
-                // A `let` puts the name's own binding from before it out of reach, whatever its value binds. The scope
-                // puts it back when the block ends.
-                Stmt::Let { name, value, .. } => self.assign(name, value, true, false, here),
-                Stmt::Assign { target, value, .. } if self.folding.last().is_some_and(|f| f.accs.contains(target)) => {
-                    self.fold_write(target, value, here)
-                }
-                Stmt::Assign {
-                    target, value, retypes, ..
-                } => self.assign(target, value, false, *retypes, here),
-                Stmt::Declare { name, ty, .. } => self.declare(name, ty, id),
-                // Checked, then discarded: there are no side effects.
-                Stmt::Expr(e) => {
-                    self.answer_cut(e, id);
-                    self.expr_ast(e, here).map(|_| ())
-                }
-                // A computed key writes a position of an array, or a key of an open object. A literal key is a name the
-                // parser folds into the target.
-                Stmt::IndexAssign {
-                    target, index, value, ..
-                } => {
-                    if matches!(self.value_type(target), DataType::Array(_)) {
-                        let write = ExprKind::SetElement {
-                            array: Box::new(Expr::new(index.span, ExprKind::Field(target.clone()))),
-                            index: Box::new(index.clone()),
-                            value: Box::new(value.clone()),
-                        };
-                        self.assign(target, &Expr::new(value.span, write), false, false, here)
-                    } else {
-                        self.keyed_write(target, index, value, here)
-                    }
-                }
-                Stmt::Drop(_) => {
-                    if self.in_loop() {
-                        return fail(
-                            Some(id),
-                            "`drop()` cannot appear inside a loop: it drops the row, which no trip owns; set a flag \
-                             in the loop and `if (flag) drop()` after it",
-                        );
-                    }
-                    // Unguarded, every row still in the pipeline leaves it.
-                    let rows = guard.unwrap_or(SLOT_LIVE);
-                    self.leave(Region::Pipeline, Here { guard: Some(rows), id })
-                }
-                Stmt::Unroll { field, keep, .. } => self.unroll(field, *keep, here),
-                Stmt::Throw(e) => self.throw(e, here),
+        match stmt {
+            // `expr::inline::expand` removes these before compilation.
+            Stmt::Function { name, .. } => fail(
+                Some(id),
+                format!("internal: `function {name}` reached the compiler un-inlined"),
+            ),
+            Stmt::Return(_) => fail(Some(id), "internal: `return` reached the compiler un-inlined"),
+            Stmt::Leave { to, .. } => self.leave(*to, here),
+            // A row the condition fails before the loop takes no trip; after that `trip` tests it at each trip's end.
+            Stmt::While { cond, body, next } => {
+                let cond_ir = self.expr_ast(cond, here)?;
+                let cond_ir = self.condition(cond_ir, WHILE_CONDITION, id)?;
+                self.branches(guard, cond_ir, [true, false], id, |c, _, mask| {
+                    let taken = Here {
+                        guard: Some(mask),
+                        ..here
+                    };
+                    c.settle_loop(id, |c| c.while_loop(cond, body, next, taken))
+                })
             }
+            Stmt::If { cond, then, else_ } => self.if_stmt(cond, [then, else_], "an `if` condition", here),
+            Stmt::Body(body) => self.region(Region::Body, guard, None, body, id),
+            Stmt::For {
+                var, iterable, body, ..
+            } => {
+                let (array_slot, element_ty) = self.resolve_array_iterable(iterable, here)?;
+
+                self.settle_loop(id, |c| c.for_loop(var, (array_slot, &element_ty), body, here))
+            }
+            Stmt::Try { body, catches, finally } => self.try_catch(body, catches, finally, here),
+            // A `let` puts the name's own binding from before it out of reach, whatever its value binds. The scope
+            // puts it back when the block ends.
+            Stmt::Let { name, value, .. } => self.assign(name, value, true, false, here),
+            Stmt::Assign { target, value, .. } if self.folding.last().is_some_and(|f| f.accs.contains(target)) => {
+                self.fold_write(target, value, here)
+            }
+            Stmt::Assign {
+                target, value, retypes, ..
+            } => self.assign(target, value, false, *retypes, here),
+            Stmt::Declare { name, ty, .. } => self.declare(name, ty, id),
+            // Checked, then discarded: there are no side effects.
+            Stmt::Expr(e) => {
+                self.answer_cut(e, id);
+                self.expr_ast(e, here).map(|_| ())
+            }
+            // A computed key writes a position of an array, or a key of an open object. A literal key is a name the
+            // parser folds into the target.
+            Stmt::IndexAssign {
+                target, index, value, ..
+            } => {
+                if matches!(self.value_type(target), DataType::Array(_)) {
+                    let write = ExprKind::SetElement {
+                        array: Box::new(Expr::new(index.span, ExprKind::Field(target.clone()))),
+                        index: Box::new(index.clone()),
+                        value: Box::new(value.clone()),
+                    };
+                    self.assign(target, &Expr::new(value.span, write), false, false, here)
+                } else {
+                    self.keyed_write(target, index, value, here)
+                }
+            }
+            Stmt::Drop(_) => {
+                if self.in_loop() {
+                    return fail(
+                        Some(id),
+                        "`drop()` cannot appear inside a loop: it drops the row, which no trip owns; set a flag \
+                         in the loop and `if (flag) drop()` after it",
+                    );
+                }
+                // Unguarded, every row still in the pipeline leaves it.
+                let rows = guard.unwrap_or(SLOT_LIVE);
+                self.leave(Region::Pipeline, Here { guard: Some(rows), id })
+            }
+            Stmt::Unroll { field, keep, .. } => self.unroll(field, *keep, here),
+            Stmt::Throw(e) => self.throw(e, here),
         }
     }
 
@@ -2959,36 +2946,6 @@ impl<'p> Compiler<'p> {
             budget: None,
         };
         self.emit_loop(compiled, around, here)
-    }
-
-    /// Compiles a statement that has a block of its own: an `if`, a `try`, a loop or an inlined function's body.
-    fn construct_stmt(&mut self, stmt: &Stmt, here: Here) -> Result<(), CompileError> {
-        let Here { guard, id } = here;
-        match stmt {
-            // A row the condition fails before the loop takes no trip; after that `trip` tests it at each trip's end.
-            Stmt::While { cond, body, next } => {
-                let cond_ir = self.expr_ast(cond, here)?;
-                let cond_ir = self.condition(cond_ir, WHILE_CONDITION, id)?;
-                self.branches(guard, cond_ir, [true, false], id, |c, _, mask| {
-                    let taken = Here {
-                        guard: Some(mask),
-                        ..here
-                    };
-                    c.settle_loop(id, |c| c.while_loop(cond, body, next, taken))
-                })
-            }
-            Stmt::If { cond, then, else_ } => self.if_stmt(cond, [then, else_], "an `if` condition", here),
-            Stmt::Body(body) => self.region(Region::Body, guard, None, body, id),
-            Stmt::For {
-                var, iterable, body, ..
-            } => {
-                let (array_slot, element_ty) = self.resolve_array_iterable(iterable, here)?;
-
-                self.settle_loop(id, |c| c.for_loop(var, (array_slot, &element_ty), body, here))
-            }
-            Stmt::Try { body, catches, finally } => self.try_catch(body, catches, finally, here),
-            _ => unreachable!("only an `if`, a `try`, a loop or a body opens a region"),
-        }
     }
 
     /// Compiles a `for` whose trips do not depend on one another to one pass over every element (`Op::ArrayFold`).
@@ -3234,21 +3191,6 @@ impl<'p> Compiler<'p> {
         Ok((body, accumulators))
     }
 
-    /// The mask, in a slot, of the rows that `outer` selects and on which `inner` is true. A row on which `inner` is
-    /// null or no Bool is not in it.
-    fn and_guard(&mut self, outer: Option<SlotId>, inner: Ir, f: FunctionId) -> SlotId {
-        let slot = self.syms.temp(DataType::Bool, Origin::Guard);
-        self.emit(
-            Op::Eval {
-                ir: guard_ir(outer, inner),
-            },
-            slot,
-            DataType::Bool,
-            f,
-        );
-        slot
-    }
-
     /// Compiles an `if` under `outer`: `block` compiles each arm of `arms`, 0 for `then` and 1 for `else`, for the rows
     /// that take it, and the paths are merged after. A row whose condition is null or no Bool takes the `else`.
     fn branches(
@@ -3314,61 +3256,43 @@ impl<'p> Compiler<'p> {
     /// Compiles the steps of a pipeline or of an `If` step in order, on the rows `guard` selects.
     fn block(&mut self, body: &[Step], guard: Option<SlotId>) -> Result<(), CompileError> {
         for step in body {
-            self.answer_probe(match step {
-                Step::If { id, .. } => *id,
-                Step::Function(f) => f.id,
-            });
             match step {
                 Step::If { id, cond, then, else_ } => {
-                    let at_condition = |e: &mut CompileError| _ = e.field.get_or_insert("condition");
-                    let cond_ir = self.placed(at_condition, |c| {
-                        let ir = c.expr(cond, *id)?;
-                        let ir = c.condition(ir, "an `if` condition", *id)?;
-                        c.note_constant(&ir, cond, *id);
-                        Ok(ir)
-                    })?;
+                    self.answer_probe(*id);
+                    let cond = self.step_condition(cond, "an `if` condition", "condition", *id)?;
                     let arms = [then, else_];
-                    self.branches(guard, cond_ir, [true, !else_.is_empty()], *id, |c, arm, mask| {
+                    self.branches(guard, cond, [true, !else_.is_empty()], *id, |c, arm, mask| {
                         c.block(arms[arm], Some(mask))
                     })?;
                 }
                 Step::Function(f) => {
+                    self.answer_probe(f.id);
                     if f.disabled {
                         continue;
                     }
-                    let at_filter = |e: &mut CompileError| _ = e.field.get_or_insert("filter");
-                    let filter = match &f.filter {
-                        None => None,
-                        Some(src) => self.placed(at_filter, |c| {
-                            let ir = c.expr(src, f.id)?;
-                            let ir = c.condition(ir, "a filter", f.id)?;
-                            // A filter of `true` is the field's own placeholder: every row, as no filter is.
-                            if matches!(ir.kind, IrKind::Literal(Value::Bool(true))) {
-                                return Ok(None);
-                            }
-                            c.note_constant(&ir, src, f.id);
-                            Ok(Some(c.and_guard(guard, ir, f.id)))
-                        })?,
-                    };
-                    // A filter is an `if` around the step, so a name the step first writes is declared ahead of it
-                    // from the record's key, and the rows the filter skips keep the key.
-                    let skipped = filter.map(|_| (self.syms.root.clone(), None));
-                    let here = Here {
-                        guard: filter.or(guard),
-                        id: f.id,
-                    };
+                    // A filter of `true` is the field's own placeholder: every row, as no filter is.
+                    let filter = (f.filter.as_deref().filter(|src| src.trim() != "true"))
+                        .map(|src| self.step_condition(src, "a filter", "filter", f.id))
+                        .transpose()?;
                     let at_text = |e: &mut CompileError| {
                         if let Some(field) = text_field(&f.kind) {
                             e.field.get_or_insert(field);
                         }
                     };
                     self.placed(at_text, |c| {
-                        c.function(&f.kind, here, guard)?;
-                        // The rows the filter leaves out take none of the step's writes.
-                        match skipped {
-                            Some(skipped) => c.join(vec![skipped, (c.syms.root.clone(), here.guard)], f.id),
-                            None => Ok(()),
+                        let mut after = Vec::new();
+                        let mut run = |c: &mut Self, guard| {
+                            after = c.function(&f.kind, Here { guard, id: f.id })?;
+                            Ok(())
+                        };
+                        // A filter is an `if` around the step.
+                        match filter {
+                            None => run(c, guard)?,
+                            Some(cond) => {
+                                c.branches(guard, cond, [true, false], f.id, |c, _, mask| run(c, Some(mask)))?;
+                            }
                         }
+                        c.code_block(&after, Here { guard, id: f.id })
                     })?;
                 }
             }
@@ -3376,16 +3300,33 @@ impl<'p> Compiler<'p> {
         Ok(())
     }
 
-    /// Compiles one step as the code it means. `here`'s guard is the step's filter and the guard around it. `outer` is
-    /// the guard around it alone, for what runs after the step.
-    fn function(&mut self, kind: &FunctionKind, here: Here, outer: Option<SlotId>) -> Result<(), CompileError> {
+    /// The condition `src` that a step has in its setting `field`. `what` names it in the error where it is not a Bool.
+    fn step_condition(
+        &mut self,
+        src: &str,
+        what: &str,
+        field: &'static str,
+        id: FunctionId,
+    ) -> Result<Ir, CompileError> {
+        let at_field = |e: &mut CompileError| _ = e.field.get_or_insert(field);
+        self.placed(at_field, |c| {
+            let ir = c.expr(src, id)?;
+            let ir = c.condition(ir, what, id)?;
+            c.note_constant(&ir, src, id);
+            Ok(ir)
+        })
+    }
+
+    /// Compiles one step as the code it means, on the rows of `here`'s guard. Gives the statements to run after it, on the
+    /// rows its filter leaves out too.
+    fn function(&mut self, kind: &FunctionKind, here: Here) -> Result<Vec<Stmt>, CompileError> {
         let Here { id, .. } = here;
         let kind = match lower::names(kind) {
             Ok(kind) => kind,
             Err(message) => return fail(Some(id), message),
         };
         let lowered = match &kind {
-            FunctionKind::Comment { .. } => return Ok(()),
+            FunctionKind::Comment { .. } => return Ok(Vec::new()),
             // Each assignment is a one-line code block, and compiles as one.
             FunctionKind::Eval { assignments } => {
                 for (index, (target, src)) in assignments.iter().enumerate() {
@@ -3404,7 +3345,7 @@ impl<'p> Compiler<'p> {
                         c.code(&[assign], here)
                     })?;
                 }
-                return Ok(());
+                return Ok(Vec::new());
             }
             FunctionKind::Code { body } => {
                 let cut = self.probe_cut(id);
@@ -3421,7 +3362,8 @@ impl<'p> Compiler<'p> {
                     let text = span.slice(body);
                     self.warn_at(id, span, format!("the result of `{text}` is not used"));
                 }
-                return self.code(&stmts, here);
+                self.code(&stmts, here)?;
+                return Ok(Vec::new());
             }
             FunctionKind::Drop { cond } => {
                 let cond = match cond.trim() {
@@ -3450,29 +3392,9 @@ impl<'p> Compiler<'p> {
                 lower::parser(input, into, kind, declared, |n| self.held(n))
             }
             FunctionKind::Lookup(step) => {
-                // A Lookup step declares its outputs, and the object they go in, before the lookup runs, as a parser
-                // does, so this arm types them. `lookup_call` then takes each output's type from the declaration this
-                // arm made, as the type its name holds, so the two agree.
-                let fields = match self.tables.get(&step.table) {
-                    Some(Ok(t)) => t.fields.as_slice(),
-                    _ => &[],
-                };
-                let mut typed = Vec::with_capacity(step.outputs.len());
-                for path in &step.outputs {
-                    let field = match tree::parse_name(path) {
-                        Ok(field) => field,
-                        Err(message) => return fail(Some(id), message),
-                    };
-                    let declared = fields.iter().find(|f| f.name == *path);
-                    typed.push(LookupOutput {
-                        source: path.clone(),
-                        field,
-                        default: None,
-                        ty: declared.map_or(DataType::Variant, |d| d.ty.clone()),
-                        time_source: declared.and_then(|d| d.time_source.clone()),
-                    });
-                }
-                lower::lookup(step, &typed, |n| self.held(n))
+                let table = self.tables.get(&step.table).and_then(|t| t.as_ref().ok());
+                let fields = table.map_or(&[][..], |t| &t.fields);
+                lower::lookup(step, fields, |n| self.held(n)).map_err(|message| CompileError::new(Some(id), message))?
             }
             FunctionKind::Unroll {
                 field,
@@ -3491,9 +3413,8 @@ impl<'p> Compiler<'p> {
             Err(e) => return fail(Some(id), e.message),
         };
         self.code_block(&body, here)?;
-        self.code_block(&after, Here { guard: outer, ..here })?;
         self.parser = ParserStep::default();
-        Ok(())
+        Ok(after)
     }
 
     /// Compiles the code `stmts`, with each function it calls written out in place.
@@ -3518,9 +3439,9 @@ impl<'p> Compiler<'p> {
 }
 
 /// Tells each instruction what the last read of each slot allows: which dead slot it may reuse, whether its literal may
-/// stay one value, and what an `Unroll` need not copy. A slot is dead after its last read. An ingest slot and a slot of
-/// `tree` are read by the serializer after the last instruction, so they are never dead. `__source.bytes` is the
-/// exception: an `Unroll` need not copy it once no step reads it.
+/// stay one value, and what an `Unroll` need not copy. A slot is dead after its last read. The runtime's own slots and
+/// the slots of `tree` are read after the last instruction, so they are never dead. `__source.bytes` is the exception: an
+/// `Unroll` need not copy it once no step reads it. No instruction reuses a slot that ingest fills.
 fn liveness(plan: &mut Plan) {
     let n = plan.instrs.len();
     let mut last_read: Slots<usize> = plan.slot_layout.iter().map(|_| usize::MAX).collect();
@@ -3546,24 +3467,19 @@ fn liveness(plan: &mut Plan) {
     // preview or a capture shows none on them.
     let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES);
     let runtime_filled = plan.ingest_slots;
-    for slot in plan
-        .tree
-        .slots()
-        .into_iter()
-        .chain(plan.slot_layout.ids().take(runtime_filled))
-    {
+    for slot in (plan.tree.slots().into_iter()).chain(plan.slot_layout.ids().take(crate::core::batch::PREFIX_SLOTS)) {
         if Some(slot) != payload {
             last_read[slot] = n;
         }
     }
 
-    // An unroll copies each slot it keeps to every row it makes, so it releases one nothing reads after it: a local the
-    // rest of the step leaves alone is not copied.
+    // An unroll copies each slot it keeps to every row it makes, so it clears each one that nothing reads after it: the
+    // array it takes apart, a parent field that left the record, a local the rest of the step leaves alone.
     for (i, instr) in plan.instrs.iter_mut().enumerate().take(n) {
         let out = instr.out;
         if let Op::Unroll { clear, .. } = &mut instr.op {
             for (s, &lr) in last_read.entries().take_while(|(s, _)| *s < out) {
-                if (lr <= i || lr == usize::MAX) && !clear.contains(&s) {
+                if lr <= i || lr == usize::MAX {
                     clear.push(s);
                 }
             }

@@ -861,6 +861,12 @@ cases! {
         ["n=x"], Rows(&[("{}", Some(r#"_raw.n is "x", which could not convert to i64 in o.n"#))]);
     a_spread_of_a_call_names_the_value_first: "Object.assign($, json(_raw)) let u = _raw; x = {...parseUrl(u), b: 1};",
         [r#"{"a": 1}"#], Error(&["`let v = …; {...v}`"]);
+    a_spread_takes_a_parse: "x = {...json(_raw), b: 2};",
+        [r#"{"a": 1, "b": 1}"#], Rows(&[(r#"{"x": {"a": 1, "b": 2}}"#, None)]);
+    a_parse_is_a_value_inside_an_expression: "n = (json(_raw).a as i64) + 1; s = toString(json(_raw).b as i64);",
+        [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"n": 2, "s": "2"}"#, None)]);
+    a_parse_on_one_side_of_a_choice_runs_on_its_rows: r#"let t = _raw; x = startsWith(t, "{") ? json(t).a : null;"#,
+        [r#"{"a": "y"}"#, "plain"], Rows(&[(r#"{"x": "y"}"#, None), ("{}", None)]);
     a_spread_takes_a_named_undeclared: "Object.assign($, json(_raw)) let r = undeclared($); x = {...r, b: 1}; $ = {x: x};",
         [r#"{"a": 1}"#], Rows(&[(r#"{"x": {"a": 1, "b": 1}}"#, None)]);
     a_spread_is_no_statement: "{...json(_raw)}",

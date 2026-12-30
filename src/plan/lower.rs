@@ -7,9 +7,7 @@ use std::borrow::Cow;
 use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
 use crate::expr::parse::{declared, move_stmts, parse_type, read_as};
-use crate::plan::config::{
-    DeclaredField, FunctionKind, LookupOutput, LookupStep, MatchKind, Multiplicity, ParserKind, TimeSource,
-};
+use crate::plan::config::{DeclaredField, FunctionKind, LookupStep, MatchKind, Multiplicity, ParserKind, TimeSource};
 use crate::plan::tree;
 use crate::plan::tree::is_under;
 
@@ -245,8 +243,13 @@ fn rebuild(input: &str, kind: &ParserKind) -> Option<Stmt> {
     Some(Stmt::write(input.to_string(), value))
 }
 
-/// `Object.assign(into, lookup(table, input, {…}) as T)`, `T` an object of `outputs`, `step`'s, each at its type.
-pub(crate) fn lookup(step: &LookupStep, outputs: &[LookupOutput], held: impl Fn(&str) -> Held) -> Lowered {
+/// `Object.assign(into, lookup(table, input, {…}) as T)`, `T` an object of `step`'s outputs, each at the type that
+/// `declared`, the table's fields, gives it. `Err` says which output does not read as a name.
+pub(crate) fn lookup(
+    step: &LookupStep,
+    declared: &[DeclaredField],
+    held: impl Fn(&str) -> Held,
+) -> Result<Lowered, String> {
     let LookupStep {
         input,
         into,
@@ -254,6 +257,7 @@ pub(crate) fn lookup(step: &LookupStep, outputs: &[LookupOutput], held: impl Fn(
         match_kind,
         multiplicity,
         key_column,
+        outputs,
         ..
     } = step;
     let mut options = vec![
@@ -273,22 +277,23 @@ pub(crate) fn lookup(step: &LookupStep, outputs: &[LookupOutput], held: impl Fn(
         Multiplicity::All => options.push(("all", boolean(true))),
     }
     let mut fields = object(Vec::new());
-    for o in outputs {
-        let default = o.default.as_deref().map_or(null(), string);
-        let keys: Vec<_> = tree::segments(&o.field).collect();
-        put(&mut fields, &keys, array(vec![string(&o.source), default]));
+    let mut typed = Vec::with_capacity(outputs.len());
+    for path in outputs {
+        let name = tree::parse_name(path)?;
+        let keys: Vec<_> = tree::segments(&name).collect();
+        put(&mut fields, &keys, string(path));
+        let field = declared.iter().find(|f| f.name == *path);
+        let ty = field.map_or(DataType::Variant, |f| f.ty.clone());
+        let ty = match multiplicity {
+            Multiplicity::All => DataType::Array(Box::new(ty)),
+            Multiplicity::Best | Multiplicity::First => ty,
+        };
+        typed.push((name, ty, field.and_then(|f| f.time_source.as_ref())));
     }
     options.push(("fields", fields));
     let parse = call("lookup", vec![string(table), field(input), object(options)]);
-    let all = *multiplicity == Multiplicity::All;
-    let typed = outputs.iter().map(|o| {
-        let ty = match all {
-            true => DataType::Array(Box::new(o.ty.clone())),
-            false => o.ty.clone(),
-        };
-        (o.field.as_str(), ty, o.time_source.as_ref())
-    });
-    assign(into, typed, parse, held)
+    let typed = typed.iter().map(|(name, ty, time)| (name.as_str(), ty.clone(), *time));
+    Ok(assign(into, typed, parse, held))
 }
 
 /// `Object.assign(into, parse as T)`, or `into := parse as T` where `into` is unbound: `T` is an open object of
