@@ -75,6 +75,28 @@ fn main() {
     let edits = uncommitted(&manifest);
     println!("cargo:rustc-env=SMELTR_VERSION={}", compute_version(&manifest, &edits));
     println!("cargo:rustc-env=SMELTR_RELEASE={}", release(&manifest, &edits));
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        put_fips_dlls_on_path(&out_dir);
+    }
+}
+
+/// On Windows the AWS-LC FIPS module is DLLs. Cargo puts a build script's link directories on the `PATH` of what
+/// `cargo test` and `cargo run` start, but only those whose path begins with the target directory's. `aws-lc-fips-sys`
+/// gives its directory in Windows' short 8.3 form, which may not begin that way. So this copies the DLLs to `out_dir`
+/// and gives Cargo that directory.
+fn put_fips_dlls_on_path(out_dir: &Path) {
+    let (_, built) = std::env::vars()
+        .find(|(name, _)| name.starts_with("DEP_AWS_LC_RS_") && name.ends_with("_LIBDIR"))
+        .expect("aws-lc-rs names the directory its libraries are in");
+    for entry in std::fs::read_dir(&built).expect("read AWS-LC's library directory") {
+        let dll = entry.expect("read AWS-LC's library directory").path();
+        let copy = out_dir.join(dll.file_name().expect("a directory entry has a name"));
+        // Windows refuses to write over a DLL that a running program has loaded, so a current copy is left alone.
+        if dll.extension().is_some_and(|e| e == "dll") && newest_mtime(&copy) < newest_mtime(&dll) {
+            std::fs::copy(&dll, &copy).expect("copy an AWS-LC DLL");
+        }
+    }
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
 }
 
 /// Adds the frontend's output to `src`'s table as `(name, path, bytes)`, sorted, or its placeholder when it was not
