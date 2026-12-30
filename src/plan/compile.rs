@@ -1681,17 +1681,8 @@ impl<'p> Compiler<'p> {
             Ok(laid) => laid,
             Err(e) => return fail(Some(id), e.message),
         };
-        for (place, ir) in self.split(name, laid, here) {
-            // The record's own fields are the engine's, and no key names them.
-            if name.is_empty() && tree::is_internal(tree::head(place.name())) {
-                continue;
-            }
-            match place {
-                Place::Leaf(leaf) => self.bind_writes(&leaf.clone(), vec![(Place::Leaf(leaf), ir)], here)?,
-                place => self.bind_resolved(&place, flatten(ir), here)?,
-            }
-        }
-        self.note_written(name, here)
+        let writes = self.split(name, laid, here);
+        self.bind_writes(name, writes, here)
     }
 
     /// Makes `ir` safe to read more than once: computes it into a slot, named `name` where it has a name, unless it is
