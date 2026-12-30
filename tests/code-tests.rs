@@ -4146,6 +4146,14 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
     }
 }
 
+/// A `finally`'s local ends with it, in a loop too.
+#[test]
+fn a_finally_may_have_a_local_in_a_loop() {
+    let body = "let n = 0; for (let x of [1, 2]) { try { n = n + x; } finally { let y = x; n = n + y; } } out = n;";
+    let plan = ok(vec![code(0, body)]);
+    assert_eq!(run(&plan, &["{}"])[0]["out"], json!(6));
+}
+
 /// A body that reads its accumulator, or prepends text to it, depends on the trip before, and runs trip by trip. So does
 /// one that passes a value from one accumulator to another.
 #[test]

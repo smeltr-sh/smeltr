@@ -2363,8 +2363,13 @@ impl Writer<'_> {
                     Some(into) => (into.clone(), "message".to_string()),
                     None => ("$".to_string(), self.name(l.out)),
                 };
+                // What `plan::lower` writes: an object nothing has written is the lookup's own.
+                let (open, close) = match l.fresh && l.into.is_some() {
+                    true => (format!("{into} := "), ""),
+                    false => (format!("Object.assign({into}, "), ")"),
+                };
                 out.push_str(&format!(
-                    "Object.assign({into}, lookup(\"{}\", {}, {{match: \"exact\", column: \"code\", {pick}fields: {{{key}: [\"message\", {default}]}}}}) as {}); ",
+                    "{open}lookup(\"{}\", {}, {{match: \"exact\", column: \"code\", {pick}fields: {{{key}: [\"message\", {default}]}}}}) as {}{close}; ",
                     TABLE.0,
                     self.name(l.input),
                     self.shape([(l.out, key.clone())]),

@@ -120,7 +120,7 @@ fn fold_loop(l: &Loop, layout: &mut Slots<DataType>, provenance: &mut Slots<Slot
         held.insert(instr.out, Some(added));
     }
     let folds = l.accumulators.iter().map(|&(seed, out)| {
-        let Added { op, value, ran, .. } = held[&out].filter(|added| added.seed == seed)?;
+        let Added { op, value, ran, .. } = held.get(&out).copied().flatten().filter(|added| added.seed == seed)?;
         Some(Fold {
             op,
             seed,

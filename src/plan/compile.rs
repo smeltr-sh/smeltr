@@ -727,7 +727,7 @@ pub(crate) fn compile_steps(p: &PipelineConfig, meta: &SourceMeta, stops_early: 
     if !stops_early {
         check_final_record(&mut plan)?;
     }
-    let unread = unread_writes(&plan, &c.syms.local_slots, &c.syms.nulls, &plan.aliases);
+    let unread = unread_writes(&plan, &c.syms.local_slots, &c.syms.nulls, &c.syms.deleted);
     plan.warnings.extend(unread);
     // A function's code is compiled at each call, which repeats a warning about it.
     let mut seen = HashSet::new();
@@ -882,7 +882,7 @@ fn unread_writes(
     plan: &Plan,
     locals: &HashSet<SlotId>,
     nulls: &HashSet<SlotId>,
-    aliases: &[(SlotId, Place, usize, FunctionId)],
+    deleted: &[(String, usize)],
 ) -> Vec<CompileError> {
     let mut read = HashSet::new();
     every_read(&plan.instrs, &mut |s| {
@@ -920,7 +920,7 @@ fn unread_writes(
         // Each place the value was put at, from the slot after which a write there replaces it.
         let places: Vec<(&Place, usize)> = std::iter::once((made_for, slot.index() + 1))
             .chain(
-                aliases
+                plan.aliases
                     .iter()
                     .filter(|(s, n, ..)| *s == slot && spelled(n))
                     .map(|(_, place, at, _)| (place, *at)),
@@ -942,6 +942,12 @@ fn unread_writes(
         // A field `$ = {…}` or `unroll` cleared is neither written again nor deleted: nothing is said of it.
         let message = if let Some((_, name)) = rewritten {
             format!("`{name}` is written again before anything reads it")
+        } else if let Some((place, _)) = (places.iter().rev()).find(|(place, from)| {
+            deleted
+                .iter()
+                .any(|(name, at)| at >= from && tree::at_or_under(place.name(), name))
+        }) {
+            format!("`{place}` is deleted before anything reads it")
         } else if locals.contains(&slot) {
             format!("the local `{last}` is never read")
         } else {
@@ -1263,14 +1269,8 @@ impl Compiler<'_> {
         let mut paths = paths.into_iter();
         self.reached = false;
         if let Some((tree, _)) = paths.next() {
-            self.syms.root = tree;
+            self.go_on_with(tree);
             self.reached = true;
-            let names: Vec<String> = self.syms.root.fields.keys().cloned().collect();
-            for name in names {
-                if self.is_closed_local(&name) {
-                    self.syms.unbind(&name);
-                }
-            }
         }
         for (tree, rows) in paths {
             self.meet(
@@ -1281,6 +1281,17 @@ impl Compiler<'_> {
             )?;
         }
         Ok(())
+    }
+
+    /// Makes `tree`, which a path left, the name tree, without the locals whose block has ended.
+    fn go_on_with(&mut self, tree: Object) {
+        self.syms.root = tree;
+        let names: Vec<String> = self.syms.root.fields.keys().cloned().collect();
+        for name in names {
+            if self.is_closed_local(&name) {
+                self.syms.unbind(&name);
+            }
+        }
     }
 
     /// Merges one path into the name tree: `rows` take the versions `tree` has at and under `name`, and the other rows
@@ -1754,6 +1765,7 @@ impl<'p> Compiler<'p> {
         }
         self.open_path(name, here);
         self.syms.unbind(name);
+        self.syms.deleted.push((name.to_string(), self.syms.origins.len()));
         let (above, key) = tree::parent(name);
         if self.value_type(name) != DataType::Null {
             let place = Place::Unclaimed(above.to_string());
@@ -2238,7 +2250,8 @@ impl<'p> Compiler<'p> {
             let mask = self.tried(false, entered, finally, id)?;
             self.end(mask, id)?;
             // An exception stops a `finally` where it happens, as it stops a body.
-            self.syms.root = self.close_stop();
+            let stopped = self.close_stop();
+            self.go_on_with(stopped);
             for exit in &mut self.exits[left..] {
                 exit.tree = self.syms.root.clone();
             }
@@ -3726,13 +3739,10 @@ mod tests {
             warnings("x = 1; delete(x)"),
             ["`x` is deleted before anything reads it"]
         );
-        // The copy of `g` the unroll makes is the local's.
+        // `g` shares the value of `a`, which the unroll reads.
         assert_eq!(
             warnings("a = [1, 2]; let g = a; unroll(a, false); g = [3];"),
-            [
-                "`g` is written again before anything reads it",
-                "the local `g` is never read"
-            ]
+            ["the local `g` is never read"]
         );
         // A local written again is read after, but not its first value.
         assert_eq!(

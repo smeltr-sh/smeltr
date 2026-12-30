@@ -85,6 +85,8 @@ pub struct SymbolTable {
     /// Each copy that shares a slot rather than fill one: the slot, the name it was put at, how many slots there
     /// were then, so a later write of that name is told from an earlier one, and the step that made the copy.
     pub(crate) aliases: Vec<(SlotId, Place, usize, FunctionId)>,
+    /// Each name code deleted, with how many slots there were then.
+    pub(crate) deleted: Vec<(String, usize)>,
     /// Each open local, innermost last.
     open: Vec<Scope>,
     /// Slots null on every row: each was bound to null, or to a copy of another such slot, where nothing or only null
@@ -173,7 +175,7 @@ impl SymbolTable {
         for (i, (place, ty)) in ingest.iter().enumerate() {
             let slot = t.layout.push(ty.clone());
             // The prefix is the runtime's own, and is no part of the record.
-            let place = Some(place).filter(|_| i >= crate::core::batch::PREFIX_SLOTS);
+            let place = (i >= crate::core::batch::PREFIX_SLOTS).then_some(place);
             if let Some(place) = place {
                 t.put_place(place, slot);
             }
