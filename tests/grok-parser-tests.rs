@@ -203,17 +203,15 @@ fn a_custom_pattern_extends_the_built_in_library() {
 
 #[test]
 fn an_unknown_pattern_reference_is_a_compile_error_not_a_runtime_panic() {
-    let errs = compile_err(vec![code(
+    compile_err(vec![code(
         0,
         r#"x: str; Object.assign($, grok(_raw, ["%{NOT_A_REAL_PATTERN:x}"]));"#,
     )]);
-    assert!(!errs.is_empty());
 }
 
 #[test]
 fn an_empty_pattern_list_is_a_compile_error() {
-    let errs = compile_err(vec![code(0, "Object.assign($, grok(_raw, []));")]);
-    assert!(!errs.is_empty());
+    compile_err(vec![code(0, "Object.assign($, grok(_raw, []));")]);
 }
 
 #[test]

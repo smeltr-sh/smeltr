@@ -432,7 +432,7 @@ pub fn compile_topology_with(
             }
             // A save compiles every routed pipeline in one call, so a bare `function` id needs `p.id` alongside it to
             // say which pipeline it came from.
-            Err(e) => errors.extend(e.into_iter().map(|err| err.in_pipeline(p.id))),
+            Err(e) => errors.push(e.in_pipeline(p.id)),
         }
     }
 

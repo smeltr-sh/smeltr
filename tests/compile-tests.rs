@@ -30,16 +30,11 @@ fn pipeline(body: Vec<Step>) -> PipelineConfig {
 }
 
 fn ok(body: Vec<Step>) -> Plan {
-    compile(&pipeline(body), &smeltr::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| {
-        panic!(
-            "compile failed: {}",
-            e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")
-        )
-    })
+    compile(&pipeline(body), &smeltr::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| panic!("compile failed: {e}"))
 }
 
-/// The errors a config that must not compile produces.
-fn err(body: Vec<Step>) -> Vec<smeltr::plan::config::CompileError> {
+/// The error a config that must not compile produces.
+fn err(body: Vec<Step>) -> smeltr::plan::config::CompileError {
     compile(&pipeline(body), &smeltr::plan::fields::SourceMeta::KAFKA)
         .err()
         .unwrap_or_else(|| panic!("expected a compile error"))
@@ -262,7 +257,7 @@ fn a_type_mismatch_inside_a_guard_is_a_compile_error() {
         json("flag: bool; n: i64;"),
         code(1, r#"if (flag) { n = "not a number"; }"#),
     ]);
-    assert!(e[0].message.contains("`n`"), "{:?}", e);
+    assert!(e.message.contains("`n`"), "{:?}", e);
 }
 
 /// A guarded rename is `move(a, b)` on the rows the guard selects: those rows get `b` from `a` and lose `a`, and the
@@ -303,8 +298,7 @@ fn unroll_inside_a_conditional_is_a_compile_error() {
     ] {
         let e = err(vec![parser(), guarded]);
         assert!(
-            e.iter().any(|e| e.function == Some(FunctionId::new(1))
-                && e.message.contains("Unroll cannot appear inside a conditional")),
+            e.function == Some(FunctionId::new(1)) && e.message.contains("Unroll cannot appear inside a conditional"),
             "{e:?}"
         );
     }
@@ -322,8 +316,7 @@ fn unroll_inside_a_conditional_is_a_compile_error() {
 fn an_unknown_field_is_a_compile_error_unless_the_root_is_open() {
     let e = err(vec![code(1, "x = whatever.key;")]);
     assert!(
-        e.iter()
-            .any(|e| e.function == Some(FunctionId::new(1)) && e.message.contains("`whatever.key` is not a field")),
+        e.function == Some(FunctionId::new(1)) && e.message.contains("`whatever.key` is not a field"),
         "{e:?}"
     );
 
@@ -340,7 +333,7 @@ fn an_unknown_field_is_a_compile_error_unless_the_root_is_open() {
 #[test]
 fn type_error_reports_the_function() {
     let e = err(vec![json("s: str; n: i64;"), code(1, "x = s + n;")]);
-    assert_eq!(e[0].function, Some(FunctionId::new(1)));
+    assert_eq!(e.function, Some(FunctionId::new(1)));
 }
 
 /// A rename is `b = a`, then `a` is gone: it replaces what `b` held.
@@ -364,8 +357,7 @@ fn renaming_onto_a_bound_name_replaces_it() {
 fn a_write_under_a_scalar_is_a_compile_error() {
     let e = err(vec![code(0, r#"source = "x"; source.ip = "192.168.1.1";"#)]);
     assert!(
-        e.iter()
-            .any(|e| e.function == Some(FunctionId::new(0)) && e.message.contains("`source` is str and has no fields")),
+        e.function == Some(FunctionId::new(0)) && e.message.contains("`source` is str and has no fields"),
         "{e:?}"
     );
 }
@@ -375,9 +367,8 @@ fn a_write_under_a_scalar_is_a_compile_error() {
 fn a_scalar_written_over_its_dotted_child_is_a_compile_error() {
     let e = err(vec![code(0, r#"source.ip = "192.168.1.1"; source = "x";"#)]);
     assert!(
-        e.iter().any(|e| e
-            .message
-            .contains("is str, not {ip: str}; to change the type of `source`, write `source := ")),
+        e.message
+            .contains("is str, not {ip: str}; to change the type of `source`, write `source := "),
         "{e:?}"
     );
 }
@@ -395,8 +386,7 @@ fn sibling_dotted_fields_do_not_warn() {
 fn a_rename_under_a_scalar_is_a_compile_error() {
     let e = err(vec![code(0, r#"source = "x"; y = 1;"#), code(1, "move(y, source.ip);")]);
     assert!(
-        e.iter()
-            .any(|e| e.function == Some(FunctionId::new(1)) && e.message.contains("`source` is str and has no fields")),
+        e.function == Some(FunctionId::new(1)) && e.message.contains("`source` is str and has no fields"),
         "{e:?}"
     );
 }
@@ -406,8 +396,7 @@ fn a_rename_under_a_scalar_is_a_compile_error() {
 fn parse_error_is_attributed() {
     let e = err(vec![json("a: i64;"), code(1, "x = a +;")]);
     assert!(
-        e.iter()
-            .any(|x| x.message.contains("parse error") && x.function == Some(FunctionId::new(1))),
+        e.message.contains("parse error") && e.function == Some(FunctionId::new(1)),
         "{e:?}"
     );
 }
@@ -472,8 +461,7 @@ fn a_key_the_object_does_not_have_is_a_compile_error_unless_the_object_is_open()
         let read = code(1, &format!("out = {expr};"));
         let e = err(vec![code(0, r#"geo = {city: "x", country: "y"};"#), read.clone()]);
         assert!(
-            e.iter()
-                .any(|e| e.function == Some(FunctionId::new(1)) && e.message.contains("`geo.nosuch` is not a field")),
+            e.function == Some(FunctionId::new(1)) && e.message.contains("`geo.nosuch` is not a field"),
             "{expr}: {e:?}"
         );
 
@@ -512,8 +500,7 @@ fn a_dotted_read_of_a_locally_built_object_reads_its_path() {
 fn assigning_a_scalar_over_a_declared_object_is_a_compile_error() {
     let e = err(vec![json("source.ip: str;"), code(1, r#"source = "x";"#)]);
     assert!(
-        e.iter()
-            .any(|e| e.function == Some(FunctionId::new(1)) && e.message.contains("is str, not {ip: str, ...}")),
+        e.function == Some(FunctionId::new(1)) && e.message.contains("is str, not {ip: str, ...}"),
         "{e:?}"
     );
 }
@@ -531,8 +518,7 @@ fn a_path_under_a_declared_scalar_is_a_compile_error() {
         code(2, "out = host.name;"),
     ]);
     assert!(
-        e.iter()
-            .any(|e| e.function == Some(FunctionId::new(2)) && e.message.contains("`host` is str and has no fields")),
+        e.function == Some(FunctionId::new(2)) && e.message.contains("`host` is str and has no fields"),
         "{e:?}"
     );
 }
@@ -646,9 +632,9 @@ fn an_undeclared_field_is_refused_where_it_is_read() {
         (2, "if (flag) { y = 1; }", "condition is a variant"),
     ] {
         let e = err(vec![json(""), code(step, read)]);
-        assert_eq!(e[0].function, Some(FunctionId::new(step)), "{e:?}");
-        assert!(e[0].message.contains(want), "{e:?}");
-        assert!(e[0].message.contains("give it a type first"), "{e:?}");
+        assert_eq!(e.function, Some(FunctionId::new(step)), "{e:?}");
+        assert!(e.message.contains(want), "{e:?}");
+        assert!(e.message.contains("give it a type first"), "{e:?}");
     }
 }
 
@@ -670,9 +656,9 @@ fn a_variant_is_refused_where_it_is_read() {
             ),
             code(step, read),
         ]);
-        assert_eq!(e[0].function, Some(FunctionId::new(step)), "{e:?}");
-        assert!(e[0].message.contains(name), "{e:?}");
-        assert!(e[0].message.contains("give it a type first"), "{e:?}");
+        assert_eq!(e.function, Some(FunctionId::new(step)), "{e:?}");
+        assert!(e.message.contains(name), "{e:?}");
+        assert!(e.message.contains("give it a type first"), "{e:?}");
     }
 }
 
@@ -681,7 +667,7 @@ fn a_declared_type_is_still_enforced() {
     // Declaring a type is a promise the parser coerces to, so the checker can
     // rely on it — and reject misuse.
     let e = err(vec![json("name: str;"), code(1, "x = name + 1;")]);
-    assert!(e[0].message.contains("str"), "{:?}", e);
+    assert!(e.message.contains("str"), "{:?}", e);
 }
 
 /// A declared path and a declared field read alike, whichever declared them.
@@ -710,13 +696,13 @@ fn unroll_rebinds_the_field_to_its_element_type() {
 #[test]
 fn unroll_on_an_unbound_field_is_a_compile_error() {
     let e = err(vec![code(0, "unroll(ghost);")]);
-    assert!(e[0].message.contains("not bound"), "{:?}", e);
+    assert!(e.message.contains("not bound"), "{:?}", e);
 }
 
 #[test]
 fn unroll_on_a_non_array_field_is_a_compile_error() {
     let e = err(vec![json("status: i64;"), code(1, "unroll(status);")]);
-    assert!(e[0].message.contains("Array"), "{:?}", e);
+    assert!(e.message.contains("Array"), "{:?}", e);
 }
 
 // ---------------------------------------------------------------------------
@@ -756,11 +742,8 @@ const HOST_CODE: &str = r#"host: str; Object.assign($, csv(_raw, ["host", "code"
 
 #[test]
 fn a_csv_rejects_an_unknown_name_downstream() {
-    let errs = err(vec![code(0, HOST_CODE), code(1, "out = hsot;")]);
-    assert!(
-        errs.iter().any(|e| e.message.contains("`hsot` is not a field")),
-        "{errs:?}"
-    );
+    let e = err(vec![code(0, HOST_CODE), code(1, "out = hsot;")]);
+    assert!(e.message.contains("`hsot` is not a field"), "{e:?}");
 }
 
 /// A csv step's column is a header: one key, or under `splitDots` a path split at its dots.
@@ -849,12 +832,8 @@ fn a_csv_parse_into_a_local_of_a_function_compiles() {
 #[test]
 fn a_step_cannot_take_a_name_code_cannot() {
     for name in ["__inl1", "__loc_x"] {
-        let errs = err(vec![csv_step(&["id", name])]);
-        assert!(
-            errs.iter()
-                .any(|e| e.message.contains("reserves for its own temporaries")),
-            "{name}: {errs:?}"
-        );
+        let e = err(vec![csv_step(&["id", name])]);
+        assert!(e.message.contains("reserves for its own temporaries"), "{name}: {e:?}");
     }
     ok(vec![csv_step(&["id", "__live"])]);
     let rename = func(
@@ -863,12 +842,8 @@ fn a_step_cannot_take_a_name_code_cannot() {
             pairs: vec![("_raw".into(), "__loc_x".into())],
         },
     );
-    let errs = err(vec![rename]);
-    assert!(
-        errs.iter()
-            .any(|e| e.message.contains("reserves for its own temporaries")),
-        "{errs:?}"
-    );
+    let e = err(vec![rename]);
+    assert!(e.message.contains("reserves for its own temporaries"), "{e:?}");
 }
 
 /// A parser may write a source's metadata, as an Eval may.

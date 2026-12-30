@@ -105,8 +105,7 @@ fn run(code: &str, input: &[&str]) -> Result<Vec<(Value, String)>, String> {
             .to_vec(),
     };
     p.lookup_tables.insert("codes".into(), Ok(codes));
-    let plan =
-        compile(&p, &SourceMeta::KAFKA).map_err(|e| e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; "))?;
+    let plan = compile(&p, &SourceMeta::KAFKA).map_err(|e| e.to_string())?;
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
     let mut batch = raw_batch(&plan, input, &mut pool);
@@ -1700,7 +1699,7 @@ fn a_topic_takes_a_field_first_written_in_the_same_if() {
 /// The topic `code` sends each of `input` to, as its destination reads it.
 fn topics(code: &str, input: &[&str]) -> Vec<Option<&'static str>> {
     let plan = compile(&pipeline(vec![harness::code(0, code)]), &SourceMeta::KAFKA)
-        .unwrap_or_else(|e| panic!("`{code}`: {}", e[0]));
+        .unwrap_or_else(|e| panic!("`{code}`: {e}"));
     let slot = plan.placement_slots[Placement::Topic as usize];
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();

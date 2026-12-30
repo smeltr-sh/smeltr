@@ -34,8 +34,7 @@ fn refusal(json: &str) -> String {
 
 /// Compiles `pipeline` and runs `docs` through it as `_raw`.
 fn run_pipeline(pipeline: &smeltr::plan::config::PipelineConfig, docs: &[&str]) -> Vec<serde_json::Value> {
-    let plan = compile(pipeline, &smeltr::plan::fields::SourceMeta::KAFKA)
-        .unwrap_or_else(|e| panic!("compile: {}", join_errors(&e)));
+    let plan = compile(pipeline, &smeltr::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| panic!("compile: {e}"));
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
     let mut batch = Batch::new(&plan.slot_layout, docs.len(), 0);
@@ -215,7 +214,9 @@ fn a_second_parser_cannot_declare_a_bound_name_another_type() {
       }]
     }"#;
     let system = load_str(json).unwrap_or_else(|e| panic!("load failed: {e}"));
-    let e = join_errors(&compile(&system.pipelines[0], &smeltr::plan::fields::SourceMeta::KAFKA).unwrap_err());
+    let e = compile(&system.pipelines[0], &smeltr::plan::fields::SourceMeta::KAFKA)
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("`ts` is already datetime"), "{e}");
 }
 
@@ -369,8 +370,7 @@ fn a_routing_field_set_before_a_parser_survives_it() {
 
 /// A declaration in code of a key no parser declared is a compile error that names the conversion. Neither parser
 /// declares `ts`, so the key passes through in the record's unclaimed fields: `ts: i64;` in the code step after them
-/// is an error that points at `ts: i64 = ts`. The read in `yr = ts + 1` is then a variant read of those fields, and a
-/// sum needs a type, so it is a second error. Each error names that step.
+/// is an error that points at `ts: i64 = ts`. The error names that step.
 #[test]
 fn a_declaration_in_code_of_a_key_no_parser_declared_does_not_compile() {
     let json = r#"{
@@ -387,27 +387,15 @@ fn a_declaration_in_code_of_a_key_no_parser_declared_does_not_compile() {
     }"#;
     let system = load_str(json).unwrap_or_else(|e| panic!("load failed: {e}"));
     let pipeline = &system.pipelines[0];
-    let errs = compile(pipeline, &smeltr::plan::fields::SourceMeta::KAFKA)
+    let err = compile(pipeline, &smeltr::plan::fields::SourceMeta::KAFKA)
         .expect_err("a declaration of a name nothing bound must not compile");
     let conversion = "`ts` may be a key of the record; to give it a type, write `ts: i64 = ts`";
-    assert!(
-        errs.iter().any(|e| e.message.contains(conversion)),
-        "{}",
-        join_errors(&errs)
+    assert!(err.message.contains(conversion), "{err}");
+    assert_eq!(
+        system.step_id_for(Some(pipeline.id), err.function).as_deref(),
+        Some("e"),
+        "{err}"
     );
-    for e in &errs {
-        assert!(
-            e.message.contains("`ts` may be a key of the record") || e.message.contains("`ts` is a variant"),
-            "{}",
-            join_errors(&errs)
-        );
-        assert_eq!(
-            system.step_id_for(Some(pipeline.id), e.function).as_deref(),
-            Some("e"),
-            "{}",
-            join_errors(&errs)
-        );
-    }
 }
 
 /// A declaration is a definite write, so a later parser leaves the name alone.

@@ -449,12 +449,8 @@ fn check(seed: u64, reached: &mut Coverage) -> Result<(), String> {
 
 /// Each row's `out` from running `body` on the messages `texts` in `_raw`, and the exceptions they raised.
 fn run(body: &str, texts: &[&str]) -> Result<(Vec<Option<Value>>, ErrorSink), String> {
-    let plan = compile(&harness::pipeline(vec![harness::code(0, body)]), &SourceMeta::KAFKA).map_err(|errs| {
-        format!(
-            "{body} does not compile: {}",
-            errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ")
-        )
-    })?;
+    let plan = compile(&harness::pipeline(vec![harness::code(0, body)]), &SourceMeta::KAFKA)
+        .map_err(|err| format!("{body} does not compile: {err}"))?;
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
     let mut batch = harness::raw_batch(&plan, texts, &mut pool);

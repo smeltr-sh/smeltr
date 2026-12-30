@@ -15,12 +15,7 @@ use crate::harness;
 fn run(expr: &str, hex: &[&str]) -> (Vec<Value>, Vec<&'static str>) {
     let body = format!("let b = parseBytes(_raw, \"hex\"); out = {expr}; delete(_raw);");
     let config = harness::pipeline(vec![harness::code(0, &body)]);
-    let plan = compile(&config, &SourceMeta::KAFKA).unwrap_or_else(|errs| {
-        panic!(
-            "`{expr}` does not compile: {}",
-            errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ")
-        )
-    });
+    let plan = compile(&config, &SourceMeta::KAFKA).unwrap_or_else(|err| panic!("`{expr}` does not compile: {err}"));
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
     let mut batch = harness::raw_batch(&plan, hex, &mut pool);
@@ -43,7 +38,7 @@ fn refused(expr: &str) -> String {
     let body = format!("let b = parseBytes(_raw, \"hex\"); out = {expr};");
     match compile(&harness::pipeline(vec![harness::code(0, &body)]), &SourceMeta::KAFKA) {
         Ok(_) => panic!("`{expr}` compiled"),
-        Err(errs) => errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "),
+        Err(err) => err.to_string(),
     }
 }
 
@@ -142,7 +137,7 @@ fn unpack_writes_into_the_record() {
     let body = "Object.assign($, unpack(parseBytes(_raw, \"hex\"), {a: \"u16\", b: \"i16\"}, {order: \"little\"})); \
                 delete(_raw);";
     let config = harness::pipeline(vec![harness::code(0, body)]);
-    let plan = compile(&config, &SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{}", e[0]));
+    let plan = compile(&config, &SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{e}"));
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
     let mut batch = harness::raw_batch(&plan, &["0100ffff"], &mut pool);

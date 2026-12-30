@@ -205,8 +205,8 @@ fn an_empty_array_literal_takes_the_type_a_write_gives() {
 
 #[test]
 fn indexing_a_struct_with_an_unknown_field_is_a_compile_error() {
-    let errs = compile_err(vec![code(0, r#"obj = { a: 1 }; x = obj["nope"];"#)]);
-    assert!(errs.iter().any(|e| e.to_string().contains("nope")));
+    let err = compile_err(vec![code(0, r#"obj = { a: 1 }; x = obj["nope"];"#)]);
+    assert!(err.to_string().contains("nope"));
 }
 
 /// A `__source` field every record of a batch shares is one value, and a declaration spreads it into each row.

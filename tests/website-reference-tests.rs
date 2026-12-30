@@ -354,12 +354,8 @@ const NOT_IN_THE_OPERATOR_ENUMS: [&str; 4] = [".", "?:", "[]", "$[]"];
 /// the serializer omits a null field.
 fn evaluate(expr: &str, given: &[String]) -> (Option<serde_json::Value>, Vec<&'static str>) {
     let body: String = given.iter().map(|g| format!("{g};\n")).collect();
-    let plan = compile(&out_is(&body, expr), &SourceMeta::KAFKA).unwrap_or_else(|errs| {
-        panic!(
-            "`{expr}` does not compile: {}",
-            errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ")
-        )
-    });
+    let plan = compile(&out_is(&body, expr), &SourceMeta::KAFKA)
+        .unwrap_or_else(|err| panic!("`{expr}` does not compile: {err}"));
 
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
@@ -574,8 +570,8 @@ fn every_documented_example_produces_its_documented_result() {
 #[test]
 fn the_types_table_matches_the_engine() {
     let r = reference();
-    let errs = compile(&out_is("let v: nosuch = 1;\n", "v"), &SourceMeta::KAFKA).expect_err("an unknown type compiles");
-    let message = errs.iter().map(|e| e.to_string()).collect::<String>();
+    let err = compile(&out_is("let v: nosuch = 1;\n", "v"), &SourceMeta::KAFKA).expect_err("an unknown type compiles");
+    let message = err.to_string();
     let list = message
         .split_once("(expected ")
         .and_then(|(_, rest)| rest.rsplit_once(')'))
@@ -790,8 +786,7 @@ fn run_code(
     let example = serde_json::json!({ "id": "example", "name": "example", "steps": steps });
     let file = serde_json::json!({ "version": 1, "pipelines": [example], "lookupTables": lookup_tables });
     let system = smeltr::config_file::load_str(&file.to_string()).map_err(|e| e.to_string())?;
-    let plan = compile(&system.pipelines[0], &SourceMeta::KAFKA)
-        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "))?;
+    let plan = compile(&system.pipelines[0], &SourceMeta::KAFKA).map_err(|e| e.to_string())?;
     let texts: Vec<&str> = inputs.iter().map(String::as_str).collect();
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
@@ -994,8 +989,7 @@ fn run_steps(
         file["exceptions"] = serde_json::json!({ "categories": categories });
     }
     let system = smeltr::config_file::load_str(&file.to_string()).map_err(|e| e.to_string())?;
-    let plan = compile(&system.pipelines[0], &SourceMeta::KAFKA)
-        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "))?;
+    let plan = compile(&system.pipelines[0], &SourceMeta::KAFKA).map_err(|e| e.to_string())?;
     let texts: Vec<String> = input
         .iter()
         .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))

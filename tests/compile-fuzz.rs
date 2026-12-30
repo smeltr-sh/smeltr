@@ -3358,10 +3358,9 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
             continue;
         }
         let plan = compile(&with_table(rewritten.clone()), &SourceMeta::KAFKA).map_err(|e| {
-            let e: Vec<String> = e.iter().map(|x| x.to_string()).collect();
             format!(
                 "with {what} it is refused: {}\n  {}\nwas\n  {}",
-                e.join("; "),
+                e,
                 show(&rewritten),
                 show(&source)
             )

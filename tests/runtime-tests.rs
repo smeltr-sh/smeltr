@@ -735,11 +735,8 @@ fn a_route_condition_on_topic_splits_a_poll_and_offsets_commit_per_topic() {
 fn a_source_declaring_no_metadata_refuses_a_pipeline_that_reads_it() {
     use smeltr::plan::fields::SourceMeta;
     let plan = compile(&pipeline(0, vec![code(0, "t = __source.topic;")]), &SourceMeta::NONE);
-    let errs = plan.expect_err("__source.topic is not a field this source carries");
-    assert!(
-        errs.iter().any(|e| e.to_string().contains("__source.topic")),
-        "{errs:?}"
-    );
+    let err = plan.expect_err("__source.topic is not a field this source carries");
+    assert!(err.to_string().contains("__source.topic"), "{err:?}");
 }
 
 // -- delivery rules ---------------------------------------------------------

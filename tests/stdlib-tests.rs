@@ -16,7 +16,7 @@ use smeltr::plan::config::{CompileError, PipelineConfig, Step};
 use crate::harness;
 use harness::*;
 
-fn compile_err(body: Vec<Step>) -> Vec<CompileError> {
+fn compile_err(body: Vec<Step>) -> CompileError {
     let p = PipelineConfig {
         id: 0,
         name: "test".into(),
@@ -300,17 +300,14 @@ fn regex_match_is_case_insensitive_with_the_i_flag() {
 
 #[test]
 fn a_bare_regex_literal_outside_match_replace_is_a_compile_error() {
-    let errs = compile_err(vec![code(0, r#"hit = "x" == /x/;"#)]);
-    assert!(
-        errs.iter().any(|e| e.to_string().contains("match, replace")),
-        "{errs:?}"
-    );
+    let err = compile_err(vec![code(0, r#"hit = "x" == /x/;"#)]);
+    assert!(err.to_string().contains("match, replace"), "{err:?}");
 }
 
 #[test]
 fn an_unknown_stdlib_function_is_a_compile_error() {
-    let errs = compile_err(vec![code(0, "hit = totallyMadeUp(1);")]);
-    assert!(errs.iter().any(|e| e.to_string().contains("totallyMadeUp")), "{errs:?}");
+    let err = compile_err(vec![code(0, "hit = totallyMadeUp(1);")]);
+    assert!(err.to_string().contains("totallyMadeUp"), "{err:?}");
 }
 
 #[test]
@@ -367,14 +364,14 @@ fn slice_supports_negative_indices_end_to_end() {
 
 #[test]
 fn string_predicate_on_a_non_text_argument_is_a_compile_error() {
-    let errs = compile_err(vec![code(
+    let err = compile_err(vec![code(
         0,
         r#"
         n = 1;
         hit = startsWith(n, "x");
         "#,
     )]);
-    assert!(errs.iter().any(|e| e.to_string().contains("startsWith")), "{errs:?}");
+    assert!(err.to_string().contains("startsWith"), "{err:?}");
 }
 
 #[test]
@@ -483,14 +480,14 @@ fn min_max_widen_to_f64_end_to_end_on_a_mixed_pair() {
 
 #[test]
 fn min_on_a_non_numeric_argument_is_a_compile_error() {
-    let errs = compile_err(vec![code(
+    let err = compile_err(vec![code(
         0,
         r#"
         s = "x";
         hit = min(s, 1);
         "#,
     )]);
-    assert!(errs.iter().any(|e| e.to_string().contains("min")));
+    assert!(err.to_string().contains("min"));
 }
 
 #[test]
@@ -639,11 +636,8 @@ fn regex_family_follows_javascript_end_to_end() {
 #[test]
 fn a_flag_that_does_nothing_is_a_compile_error() {
     for src in ["match(\"aa\", /a/g)", "test(\"aa\", /a/y)", "split(\"aa\", /a/u)"] {
-        let errs = compile_err(vec![code(0, &format!("m = {src};"))]);
-        assert!(
-            errs.iter().any(|e| e.to_string().contains("unknown regex flag")),
-            "{src}: {errs:?}"
-        );
+        let err = compile_err(vec![code(0, &format!("m = {src};"))]);
+        assert!(err.to_string().contains("unknown regex flag"), "{src}: {err:?}");
     }
 }
 
@@ -917,8 +911,8 @@ fn a_null_starting_position_is_a_null_answer() {
 
 #[test]
 fn an_array_function_refuses_an_element_of_the_wrong_type() {
-    let errs = compile_err(vec![code(0, r#"bad = includes([1, 2], "x");"#)]);
-    assert!(errs.iter().any(|e| e.to_string().contains("includes")), "{errs:?}");
+    let err = compile_err(vec![code(0, r#"bad = includes([1, 2], "x");"#)]);
+    assert!(err.to_string().contains("includes"), "{err:?}");
 }
 
 /// A null where an index or a count goes is a null row, not a panic: a
@@ -977,8 +971,8 @@ fn an_unknown_unit_written_as_a_literal_is_a_compile_error() {
         "duration(1, \"months\")",
         "countIn(duration(1, \"s\"), \"fortnight\")",
     ] {
-        let errs = compile_err(vec![code(0, &format!("x = {src};"))]);
-        let msg = errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ");
+        let err = compile_err(vec![code(0, &format!("x = {src};"))]);
+        let msg = err.to_string();
         assert!(msg.contains("is not a unit of time"), "{src}: {msg}");
         assert!(
             msg.contains("vary in length"),
@@ -1177,11 +1171,8 @@ fn a_format_a_unit_and_a_header_are_read_from_the_record() {
 fn an_array_of_structs_is_refused_by_the_array_functions() {
     let parser = || code(0, "pairs: array<{k: str}>; Object.assign($, json(_raw));");
     for expr in ["sort(pairs)", "join(pairs, \",\")", "includes(pairs, 1)"] {
-        let errs = compile_err(vec![parser(), code(1, &format!("bad = {expr};"))]);
-        assert!(
-            errs.iter().any(|e| e.to_string().contains("array of scalars")),
-            "{expr}: {errs:?}"
-        );
+        let err = compile_err(vec![parser(), code(1, &format!("bad = {expr};"))]);
+        assert!(err.to_string().contains("array of scalars"), "{expr}: {err:?}");
     }
     // `at` is the exception: it is what `pairs[0]` is, and an element of a declared array of objects is exactly what
     // the declaration is for. `plan::resolve::resolve_element_access` types it from the declaration rather than from an
@@ -1326,8 +1317,8 @@ fn bracket_and_at_are_the_same_call_on_every_receiver() {
         let a = compile_err(then(geo.clone(), bracket));
         let b = compile_err(then(geo, call));
         assert_eq!(
-            a.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
-            b.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
+            a.to_string(),
+            b.to_string(),
             "`{bracket}` and `{call}` must be refused identically"
         );
     }
@@ -1388,10 +1379,10 @@ fn a_variadic_call_is_refused_for_arity_or_for_a_mismatched_tail() {
         // `clamp` is not variadic: three arguments is its meaning, not a repetition.
         ("clamp(1, 2, 3, 4)", "takes 3 arguments"),
     ] {
-        let errs = compile_err(vec![code(0, &format!("bad = {expr};"))]);
+        let err = compile_err(vec![code(0, &format!("bad = {expr};"))]);
         assert!(
-            errs.iter().any(|e| e.to_string().contains(wanted)),
-            "`{expr}` should be refused with {wanted:?}: {errs:?}"
+            err.to_string().contains(wanted),
+            "`{expr}` should be refused with {wanted:?}: {err:?}"
         );
     }
 }
@@ -1419,10 +1410,10 @@ fn plus_joins_two_arrays_and_refuses_a_scalar() {
         "\"c\" + split(\"a,b\", \",\")",
         "split(\"a,b\", \",\") + 1",
     ] {
-        let errs = compile_err(vec![code(0, &format!("bad = {expr};"))]);
+        let err = compile_err(vec![code(0, &format!("bad = {expr};"))]);
         assert!(
-            errs.iter().any(|e| e.to_string().contains("not defined")),
-            "`{expr}` should not compile: {errs:?}"
+            err.to_string().contains("not defined"),
+            "`{expr}` should not compile: {err:?}"
         );
     }
 }
@@ -1488,11 +1479,8 @@ fn remove_takes_out_the_element_at_a_position_that_counts_from_either_end() {
         ]
     );
 
-    let errs = compile_err(vec![code(0, r#"bad = remove(split("a", ","), "0");"#)]);
-    assert!(
-        errs.iter().any(|e| e.to_string().contains("is not defined")),
-        "an index is i64: {errs:?}"
-    );
+    let err = compile_err(vec![code(0, r#"bad = remove(split("a", ","), "0");"#)]);
+    assert!(err.to_string().contains("is not defined"), "an index is i64: {err:?}");
 }
 
 /// `resize` gives an array exactly `size` positions: its first `size`, or its own followed by positions that hold
@@ -1612,10 +1600,10 @@ fn insert_puts_values_at_a_position_that_counts_from_either_end() {
         ("insert(split(\"a\", \",\"), 1)", "takes 3 or more arguments"),
         ("insert(split(\"a\", \",\"), \"b\", \"c\")", "is not defined"),
     ] {
-        let errs = compile_err(vec![code(0, &format!("bad = {expr};"))]);
+        let err = compile_err(vec![code(0, &format!("bad = {expr};"))]);
         assert!(
-            errs.iter().any(|e| e.to_string().contains(wanted)),
-            "`{expr}` should be refused with {wanted:?}: {errs:?}"
+            err.to_string().contains(wanted),
+            "`{expr}` should be refused with {wanted:?}: {err:?}"
         );
     }
 }

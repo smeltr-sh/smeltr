@@ -643,8 +643,7 @@ fn route_plan(
     let p = (system.pipelines.iter())
         .find(|p| p.id == r.pipeline)
         .ok_or_else(|| format!("this config has no pipeline {:?}", r.pipeline))?;
-    let plan = plan::compile::compile(p, &meta)
-        .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))?;
+    let plan = plan::compile::compile(p, &meta).map_err(|e| e.to_string())?;
     Ok((plan, meta))
 }
 
@@ -800,14 +799,11 @@ pub fn run_preview(
     };
     let mut plan = match plan::compile::compile_steps(pipeline_cfg, &meta, req.stops_early) {
         Ok(plan) => plan,
-        Err(errs) => {
+        Err(e) => {
             // `compile` runs one pipeline in isolation and so never sets `CompileError::pipeline`; the pipeline
             // being compiled is `pipeline_cfg` regardless, so it is named directly here rather than through `e`.
-            let messages = errs
-                .iter()
-                .map(|e| ApiError::from_compile(e, system.step_id_for(Some(pipeline_cfg.id), e.function)))
-                .collect();
-            return Preview::failed("compile", messages, pipeline_names);
+            let error = ApiError::from_compile(&e, system.step_id_for(Some(pipeline_cfg.id), e.function));
+            return Preview::failed("compile", vec![error], pipeline_names);
         }
     };
     if req.attribution {

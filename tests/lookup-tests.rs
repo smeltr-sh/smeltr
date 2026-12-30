@@ -45,16 +45,11 @@ fn pipeline_with(body: Vec<Step>, tables: &[(&str, LookupSource)]) -> PipelineCo
 
 /// `harness::compile_ok`, with `tables` as the bundle's lookup tables.
 fn compile_ok_with(body: Vec<Step>, tables: &[(&str, LookupSource)]) -> Plan {
-    compile(&pipeline_with(body, tables), &SourceMeta::KAFKA).unwrap_or_else(|e| {
-        panic!(
-            "compile failed: {}",
-            e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")
-        )
-    })
+    compile(&pipeline_with(body, tables), &SourceMeta::KAFKA).unwrap_or_else(|e| panic!("compile failed: {e}"))
 }
 
 /// `harness::compile_err`, with `tables` as the bundle's lookup tables.
-fn compile_err_with(body: Vec<Step>, tables: &[(&str, LookupSource)]) -> Vec<CompileError> {
+fn compile_err_with(body: Vec<Step>, tables: &[(&str, LookupSource)]) -> CompileError {
     compile(&pipeline_with(body, tables), &SourceMeta::KAFKA).expect_err("expected a compile error")
 }
 
@@ -283,64 +278,61 @@ fn a_lookup_step_writes_an_mmdb_path_nested() {
 
 #[test]
 fn a_missing_lookup_file_is_a_compile_error() {
-    let errs = compile_err_with(
+    let err = compile_err_with(
         vec![code(
             0,
             r#"Object.assign($, lookup("codes", __source.offset, {column: "code", fields: {out: "message"}}));"#,
         )],
         &[("codes", csv("/does/not/exist/smeltr-lookup.csv"))],
     );
-    assert!(errs[0].message.contains("lookup: "), "{errs:?}");
+    assert!(err.message.contains("lookup: "), "{err:?}");
 
-    let errs = compile_err_with(
+    let err = compile_err_with(
         vec![code(
             0,
             r#"Object.assign($, lookup("geo", "10.1.5.5", {match: "cidr", fields: {out: "city"}}));"#,
         )],
         &[("geo", mmdb("/does/not/exist/smeltr-lookup.mmdb"))],
     );
-    assert!(errs[0].message.contains("lookup: "), "{errs:?}");
+    assert!(err.message.contains("lookup: "), "{err:?}");
 }
 
 #[test]
 fn a_malformed_lookup_file_is_a_compile_error() {
     let path = temp_lookup_file("only-one-header\nonly-one-field-here\n");
-    let errs = compile_err_with(
+    compile_err_with(
         vec![code(
             0,
             r#"Object.assign($, lookup("t", __source.offset, {column: "only-one-header", fields: {out: "nosuch"}}));"#,
         )],
         &[("t", csv(&path))],
     );
-    assert!(!errs.is_empty());
     std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn an_unbound_input_field_is_a_compile_error() {
     let path = temp_lookup_file("a,b\n1,2\n");
-    let errs = compile_err_with(
+    compile_err_with(
         vec![code(
             0,
             r#"Object.assign($, lookup("t", no_such_field, {column: "a", fields: {out: "b"}}));"#,
         )],
         &[("t", csv(&path))],
     );
-    assert!(!errs.is_empty());
     std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn an_unknown_output_column_is_a_compile_error() {
     let path = temp_lookup_file("a,b\n1,2\n");
-    let errs = compile_err_with(
+    compile_err_with(
         vec![code(
             0,
             r#"Object.assign($, lookup("t", __source.offset, {column: "a", fields: {out: "no_such_column"}}));"#,
         )],
         &[("t", csv(&path))],
     );
-    assert!(!errs.is_empty());
     std::fs::remove_file(path).unwrap();
 }
 
@@ -366,12 +358,10 @@ fn a_variant_key_is_refused_until_it_is_given_a_type() {
         )
     };
 
-    let errs = compile_err_with(vec![json(), build(), table(2)], &hosts);
+    let err = compile_err_with(vec![json(), build(), table(2)], &hosts);
     assert!(
-        errs.iter()
-            .any(|e| e.to_string().contains("lookup input `ip` is a variant")
-                && e.to_string().contains("`ip: str = ip;`")),
-        "{errs:?}"
+        err.to_string().contains("lookup input `ip` is a variant") && err.to_string().contains("`ip: str = ip;`"),
+        "{err:?}"
     );
 
     let plan = compile_ok_with(vec![json(), build(), code(2, "ip: str = ip;"), table(3)], &hosts);
@@ -478,8 +468,8 @@ fn a_default_that_does_not_fit_the_type_is_a_compile_error() {
     );
     let refusal = |declared: &str, call: &str| {
         let body = format!("k = \"z\"; Object.assign($, {call} as {{n: {declared}, ...}});");
-        let errs = compile_err_with(vec![code(0, &body)], &[row.clone(), geo.clone()]);
-        errs[0].message.clone()
+        let err = compile_err_with(vec![code(0, &body)], &[row.clone(), geo.clone()]);
+        err.message.clone()
     };
     for (ty, default) in [
         ("i64", "abc"),
@@ -520,23 +510,23 @@ fn a_datetime_default_is_checked_by_its_format() {
     let table = [("t", inline(&["k", "t"], &[]))];
     let rows = Env::new().run_raw(&compile_ok_with(body("31/12/2026"), &table), &[""]);
     assert_eq!(rows[0]["t"], "2026-12-31T00:00:00.000000Z", "{}", rows[0]);
-    let errs = compile_err_with(body("2026-12-31"), &table);
+    let err = compile_err_with(body("2026-12-31"), &table);
     assert_eq!(
-        errs[0].message,
+        err.message,
         "lookup output `t` has the default \"2026-12-31\", which cannot be parsed as datetime"
     );
 }
 
 #[test]
 fn a_row_table_cell_that_does_not_fit_the_type_is_a_compile_error() {
-    let errs = compile_err_with(
+    let err = compile_err_with(
         vec![code(
             0,
             r#"app = "ssl"; Object.assign($, lookup("apps", app, {column: "name", first: true, fields: {risk: "risk"}}) as {risk: i64, ...});"#,
         )],
         &[("apps", inline(&["name", "risk"], &[&["ssl", "4"], &["dns", "n/a"]]))],
     );
-    let msg = &errs[0].message;
+    let msg = &err.message;
     assert!(msg.contains("`risk` is i64"), "{msg}");
     assert!(msg.contains("\"n/a\" at row 2"), "{msg}");
 }
@@ -569,14 +559,14 @@ fn an_mmdb_value_that_does_not_fit_is_null_with_a_field_parse_failure() {
 
 #[test]
 fn a_table_with_two_columns_of_one_name_is_a_compile_error() {
-    let errs = compile_err_with(
+    let err = compile_err_with(
         vec![code(
             0,
             r#"k = "a"; Object.assign($, lookup("t", k, {column: "k", first: true, fields: {v: "v"}}));"#,
         )],
         &[("t", inline(&["k", "v", "v"], &[&["a", "1", "2"]]))],
     );
-    assert!(errs[0].message.contains("two columns named `v`"), "{}", errs[0].message);
+    assert!(err.message.contains("two columns named `v`"), "{}", err.message);
 }
 
 #[test]

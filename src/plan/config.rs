@@ -705,6 +705,12 @@ impl CompileError {
         }
     }
 
+    /// In step or function `id`.
+    pub(crate) fn of(mut self, id: FunctionId) -> Self {
+        self.function = Some(id);
+        self
+    }
+
     pub(crate) fn in_pipeline(mut self, id: usize) -> Self {
         self.pipeline = Some(id);
         self

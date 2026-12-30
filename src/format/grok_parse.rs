@@ -111,12 +111,7 @@ mod tests {
             grok_patterns: Default::default(),
             produces,
         };
-        compile(&p, &crate::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| {
-            panic!(
-                "compile failed: {}",
-                e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")
-            )
-        })
+        compile(&p, &crate::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| panic!("compile failed: {e}"))
     }
 
     fn parse_fields(plan: &Plan) -> Vec<Output> {

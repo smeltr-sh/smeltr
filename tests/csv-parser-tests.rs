@@ -425,12 +425,11 @@ fn a_declared_name_is_null_when_the_column_table_is_empty() {
 /// overwrote the kept one.
 #[test]
 fn two_columns_of_one_name_are_refused() {
-    let errs = compile_err(vec![code(0, r#"x: i64; Object.assign($, csv(_raw, ["x", "x"]));"#)]);
-    assert_eq!(errs.len(), 1, "{errs:?}");
+    let err = compile_err(vec![code(0, r#"x: i64; Object.assign($, csv(_raw, ["x", "x"]));"#)]);
     assert!(
-        errs[0].to_string().contains("more than one column is named `x`"),
+        err.to_string().contains("more than one column is named `x`"),
         "{:?}",
-        errs[0]
+        err
     );
 }
 

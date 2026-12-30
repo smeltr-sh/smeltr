@@ -189,16 +189,11 @@ pub fn compile_ok(body: Vec<Step>) -> Plan {
 }
 
 pub fn compile_ok_for(meta: SourceMeta, body: Vec<Step>) -> Plan {
-    compile(&pipeline(body), &meta).unwrap_or_else(|e| {
-        panic!(
-            "compile failed: {}",
-            e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")
-        )
-    })
+    compile(&pipeline(body), &meta).unwrap_or_else(|e| panic!("compile failed: {e}"))
 }
 
 /// The errors a body is expected to fail with.
-pub fn compile_err(body: Vec<Step>) -> Vec<CompileError> {
+pub fn compile_err(body: Vec<Step>) -> CompileError {
     compile(&pipeline(body), &SourceMeta::KAFKA).expect_err("expected this body to be refused")
 }
 
