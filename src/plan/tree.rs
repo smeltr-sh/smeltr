@@ -489,6 +489,19 @@ impl Object {
         at.fields.insert_mut(last.to_string(), node);
     }
 
+    /// Puts `slot` at `place`, making each object on the way, the one whose unclaimed fields it is included.
+    pub(crate) fn put_place(&mut self, place: &Place, slot: SlotId) {
+        match place {
+            Place::Leaf(name) => self.put(name, Node::Leaf(slot)),
+            Place::Unclaimed(name) => {
+                if self.object(name).is_none() {
+                    self.put(name, Node::Object(Object::default()));
+                }
+                self.object_mut(name).expect("made above").unclaimed = Some(slot);
+            }
+        }
+    }
+
     /// This object without its top-level fields whose names start with `__` (`is_internal`): the engine's own and the
     /// open locals.
     pub(crate) fn without_internal(&self) -> Object {

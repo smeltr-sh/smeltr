@@ -23,7 +23,7 @@ use crate::ops::objectops::ObjectOp;
 use crate::ops::stdfuncs::{Arg, Param, Ret, StdFunc};
 use crate::ops::{BinOp, UnOp, table};
 use crate::plan::config::{CompileError, TimeSource};
-use crate::plan::parse_call::PARSE_FNS;
+use crate::plan::parse_call::{Calls, PARSE_FNS, ParseCall};
 use crate::plan::tree::{self, Node, Object, Place};
 
 /// Where a slot came from.
@@ -53,13 +53,16 @@ pub enum Origin {
     Temp,
 }
 
-/// Interned compile-time constants.
-#[derive(Clone, Default, Debug)]
-pub(crate) struct ResourceBuilder {
+/// What an expression shares with the rest of the plan: its interned compile-time constants, and the parses and lookups
+/// it calls.
+#[derive(Clone, Default)]
+pub(crate) struct ResourceBuilder<'p> {
     pub(crate) patterns: ById<PatternId, PatternSrc>,
+    /// `None` outside a pipeline's code, where nothing can be parsed or looked up.
+    pub(crate) calls: Option<Calls<'p>>,
 }
 
-impl ResourceBuilder {
+impl ResourceBuilder<'_> {
     /// The id of the pattern `p`, the same for equal patterns, so that each is compiled once and shared by every batch.
     /// A regex is always a literal, which is what makes this possible.
     fn intern(&mut self, p: &PatternSrc) -> PatternId {
@@ -313,7 +316,11 @@ impl SymbolTable {
                     self.root.take(name);
                 }
             }
-            Place::Unclaimed(name) => self.set_unclaimed(name, None),
+            Place::Unclaimed(name) => {
+                if let Some(object) = self.root.object_mut(name) {
+                    object.unclaimed = None;
+                }
+            }
         }
     }
 
@@ -330,12 +337,7 @@ impl SymbolTable {
 
     /// Put the slot `slot` at `place`, in place of whatever was there: a copy, which moves no data.
     pub(crate) fn put_place(&mut self, place: &Place, slot: SlotId) {
-        match place {
-            Place::Leaf(name) => {
-                self.root.put(name, Node::Leaf(slot));
-            }
-            Place::Unclaimed(name) => self.set_unclaimed(name, Some(slot)),
-        }
+        self.root.put_place(place, slot);
     }
 
     /// The type of `slot`.
@@ -346,19 +348,6 @@ impl SymbolTable {
     /// The slot the next allocation takes.
     pub(crate) fn next_slot(&self) -> SlotId {
         self.layout.next_id()
-    }
-
-    /// Makes `slot` the unclaimed fields of the object `name`, or takes them away with `None`. A name that is no object
-    /// yet becomes one.
-    pub(crate) fn set_unclaimed(&mut self, name: &str, slot: Option<SlotId>) {
-        if self.root.object(name).is_none() {
-            if slot.is_none() {
-                return;
-            }
-            self.root.put(name, Node::Object(Object::default()));
-        }
-        let o = self.root.object_mut(name).expect("made above");
-        o.unclaimed = slot;
     }
 
     /// A fresh slot of type `ty` for a value of `place`, bound to nothing: what an instruction writes before a write binds
@@ -427,6 +416,18 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
                  function (match, replace, test, split), not as a value on its own"
                     .to_string(),
             ));
+        }
+
+        // A parse reads each key at the type its object is converted to.
+        ExprKind::Coerce { ty, value } | ExprKind::Check { ty, value, .. }
+            if matches!(ty, DataType::Struct(_, open) if *open || matches!(e.kind, ExprKind::Coerce { .. }))
+                && let Some(call) = ParseCall::of(value) =>
+        {
+            call.resolve(ty, syms, res)?
+        }
+
+        ExprKind::Call { .. } if let Some(call) = ParseCall::of(e) => {
+            call.resolve(&DataType::Struct(Vec::new(), true), syms, res)?
         }
 
         ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, None, e.span)?,
@@ -788,23 +789,11 @@ fn resolve_call(
         let operand = resolve(&arg_exprs[0], syms, res)?;
         return Ok(is_null_ir(operand, &arg_exprs[0], span, syms));
     }
-    // `toString` of something already a `Str` is that value. Elided here, where the argument's type is known, rather
-    // than handled in the kernel: `Column` is deliberately not `Clone` (it owns pooled buffers), so a kernel could only
-    // satisfy this by copying the string data column every batch. Template literals wrap every `${...}` in `toString`
-    // so a hole can hold any scalar, which would otherwise make interpolating a plain string the most expensive kind.
-    if method == "toString" && arg_exprs.len() == 1 {
-        let ir = resolve(&arg_exprs[0], syms, res)?;
-        if matches!(ir.ty, DataType::Str) {
-            return Ok(ir);
-        }
-        // Not a string -- fall through to the ordinary path, which re-resolves the argument. Cheap: resolution is
-        // compile-time.
-    }
     if let Some(op) = ObjectOp::by_name(method) {
         return resolve_object_op(op, &arg_exprs, span, syms, res);
     }
     let Some(func) = StdFunc::by_name(method) else {
-        if PRELUDE_FUNCTIONS.contains(&method) || PARSE_FNS.contains(&name) {
+        if PRELUDE_FUNCTIONS.contains(&method) {
             return Err(CompileError::new(
                 None,
                 format!("`{method}` runs only in a code block, which expands the functions it calls"),
@@ -853,6 +842,10 @@ fn resolve_call(
             arg_kinds.push(Arg::Ty(ir.ty.clone()));
             arg_irs.push(ir);
         }
+    }
+    // Text is its own `toString`. A template literal wraps every `${...}` in one, so a hole can hold any scalar.
+    if func == StdFunc::ToString && arg_kinds == [Arg::Ty(DataType::Str)] {
+        return Ok(arg_irs.remove(0));
     }
     let Some(result_ty) = func.result_type(&arg_kinds) else {
         for (ir, a) in arg_irs.iter().zip(arg_exprs.iter()) {
@@ -1244,13 +1237,14 @@ pub(crate) fn resolve_object(
         }
         let mut over = match &value.kind {
             ExprKind::Object(entries) => resolve_object(entries, record, value.span, syms, res)?,
-            ExprKind::Field(_) => resolve(value, syms, res)?,
-            _ => {
-                return fail(
-                    "a spread takes a name or an object literal; name the value first, `let v = …; {...v}`".to_string(),
-                );
-            }
+            _ => resolve(value, syms, res)?,
         };
+        // Each key is read from the value, which must be computed once.
+        if !matches!(over.kind, IrKind::Object { .. } | IrKind::Literal(_)) && !reads_slot(&over) {
+            return fail(
+                "a spread takes a name or an object literal; name the value first, `let v = …; {...v}`".to_string(),
+            );
+        }
         // `$` leaves `__destination` out, and a merge into the record reaches it.
         if record
             && matches!(&value.kind, ExprKind::Field(name) if name == tree::ROOT)
@@ -1283,7 +1277,7 @@ fn make_object(fields: BTreeMap<String, Ir>, unclaimed: Option<Ir>, span: Span, 
 }
 
 /// The object `o` of the name tree: a read of each slot it has, at every depth.
-fn object_ir(o: &Object, span: Span, syms: &SymbolTable) -> Ir {
+pub(crate) fn object_ir(o: &Object, span: Span, syms: &SymbolTable) -> Ir {
     let fields = (o.fields.iter())
         .map(|(key, node)| {
             let ir = match node {
@@ -1702,17 +1696,18 @@ fn path_under<'k>(
         let index = str_ir(key, span);
         ir = match &ir.ty {
             DataType::Variant => read_at(DataType::Variant, ir, index, span),
-            DataType::Struct(fields, open) => match (fields.iter().find(|(n, _)| n == key), open) {
-                (Some((_, ty)), _) => read_at(ty.clone(), ir, index, span),
-                (None, true) => {
-                    let unclaimed = Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(ir)));
-                    read_at(DataType::Variant, unclaimed, index, span)
+            DataType::Struct(_, open) => {
+                let open = *open;
+                let (fields, unclaimed) = object_parts(ir);
+                match (fields.into_iter().find(|(name, _)| name == key), unclaimed) {
+                    (Some((_, field)), _) => field,
+                    (None, Some(unclaimed)) if open => read_at(DataType::Variant, unclaimed, index, span),
+                    _ => {
+                        let name = tree::child(&receiver, key);
+                        return Err(CompileError::new(None, format!("`{name}` is not a field")));
+                    }
                 }
-                (None, false) => {
-                    let name = tree::child(&receiver, key);
-                    return Err(CompileError::new(None, format!("`{name}` is not a field")));
-                }
-            },
+            }
             t => {
                 return Err(CompileError::new(
                     None,

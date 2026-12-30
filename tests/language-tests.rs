@@ -859,7 +859,7 @@ cases! {
         ["{}"], Error(&["is {n: i64}, and `json(_raw)` is {...}", "`o: {n: i64} = json(_raw) as {n: i64}`"]);
     a_value_that_does_not_fit_the_shape_of_a_parse_is_an_exception: r#"o = grok(_raw, ["n=%{WORD:n}"]) as {n: i64, ...};"#,
         ["n=x"], Rows(&[("{}", Some(r#"_raw.n is "x", which could not convert to i64 in o.n"#))]);
-    a_spread_of_a_call_names_the_value_first: "Object.assign($, json(_raw)) x = {...undeclared($), b: 1};",
+    a_spread_of_a_call_names_the_value_first: "Object.assign($, json(_raw)) let u = _raw; x = {...parseUrl(u), b: 1};",
         [r#"{"a": 1}"#], Error(&["`let v = …; {...v}`"]);
     a_spread_takes_a_named_undeclared: "Object.assign($, json(_raw)) let r = undeclared($); x = {...r, b: 1}; $ = {x: x};",
         [r#"{"a": 1}"#], Rows(&[(r#"{"x": {"a": 1, "b": 1}}"#, None)]);

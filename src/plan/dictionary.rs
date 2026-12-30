@@ -6,7 +6,7 @@ use crate::core::column::DataType;
 use crate::core::id::{FunctionId, Slots};
 use crate::plan::compile::Plan;
 use crate::plan::fields::SourceMeta;
-use crate::plan::tree::{self, Node, Object, Place};
+use crate::plan::tree::{self, Node, Object};
 
 /// The record `plan` writes: every field the serializer writes, so the engine's own `__` fields are left out and
 /// `tag_field` is in, since any row may carry it. An object is open where it holds unclaimed fields.
@@ -26,17 +26,7 @@ pub fn source_record_type(meta: &SourceMeta) -> DataType {
     let mut layout = Slots::new();
     for (entry, ty) in meta.record().iter() {
         let slot = layout.push(ty.clone());
-        match entry.place() {
-            Place::Leaf(name) => {
-                root.put(&name, Node::Leaf(slot));
-            }
-            Place::Unclaimed(name) => {
-                if root.object(&name).is_none() {
-                    root.put(&name, Node::Object(Object::default()));
-                }
-                root.object_mut(&name).expect("put above").unclaimed = Some(slot);
-            }
-        }
+        root.put_place(&entry.place(), slot);
     }
     object_type(&root, &layout)
 }

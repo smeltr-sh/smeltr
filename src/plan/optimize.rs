@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::core::column::DataType;
 use crate::core::id::SlotId;
-use crate::expr::ast::Value;
+use crate::expr::ast::{Region, Value};
 use crate::expr::ir::{Ir, IrKind, Layer, map_children};
 use crate::ops::BinOp;
 use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, auto_time, every_read};
@@ -130,7 +130,7 @@ fn parse_into_columns(plan: &mut Plan) {
     let taken_whole = |slot| whole.contains_key(&slot);
 
     let mut columns: HashMap<(SlotId, String), SlotId> = HashMap::new();
-    every_parse(&mut plan.instrs, &mut |instrs, at| {
+    every_parse(&mut plan.instrs, &mut Vec::new(), &mut |instrs, at, _| {
         let function = instrs[at].function;
         let Op::Call {
             outputs,
@@ -206,7 +206,11 @@ fn parse_into_types(plan: &mut Plan) {
         provenance,
         ..
     } = plan;
-    every_parse(instrs, &mut |instrs, at| {
+    every_parse(instrs, &mut Vec::new(), &mut |instrs, at, in_try| {
+        // An exception the parse raises there stops the row before its keys are converted.
+        if in_try {
+            return;
+        }
         let (parse, after) = instrs[at..].split_first_mut().expect("it is at `at`");
         let Op::Call { guard, outputs, .. } = &mut parse.op else {
             return;
@@ -243,16 +247,23 @@ fn parse_into_types(plan: &mut Plan) {
     });
 }
 
-/// Calls `f` for each parse in `instrs`, inside loops too, with the instructions it is among and its position there.
-fn every_parse(instrs: &mut [Instr], f: &mut impl FnMut(&mut [Instr], usize)) {
+/// Calls `f` for each parse in `instrs`, inside loops too, with the instructions it is among, its position there, and
+/// whether it is in a `try`. `tries` are the masks of the `try`s around `instrs`.
+fn every_parse(instrs: &mut [Instr], tries: &mut Vec<SlotId>, f: &mut impl FnMut(&mut [Instr], usize, bool)) {
     for at in 0..instrs.len() {
+        let out = instrs[at].out;
         match &mut instrs[at].op {
-            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_parse(body, f),
+            Op::Begin {
+                region: Region::Try { .. },
+                ..
+            } => tries.push(out),
+            Op::End { mask } => tries.retain(|open| open != mask),
+            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_parse(body, tries, f),
             // Where keys split at their dots, two keys may give one output's name, and the unclaimed fields join them.
             Op::Call {
                 call: Call::Parse { kind, .. },
                 ..
-            } if !kind.split_dots() => f(instrs, at),
+            } if !kind.split_dots() => f(instrs, at, !tries.is_empty()),
             _ => {}
         }
     }

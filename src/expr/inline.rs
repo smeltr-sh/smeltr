@@ -21,7 +21,6 @@ use crate::expr::parse::{self, Depth};
 use crate::expr::unpack;
 use crate::ops::{BinOp, UnOp};
 use crate::plan::parse_call::ParseCall;
-use crate::plan::resolve::describe_expr;
 use crate::plan::{resolve, tree};
 
 /// The functions every pipeline has, written as a pipeline's own are.
@@ -86,28 +85,6 @@ pub(crate) const RESERVED_PREFIXES: [&str; 2] = ["__inl", LOCAL_PREFIX];
 /// The new name carries the user's name, which every message gives.
 const LOCAL_PREFIX: &str = "__loc";
 
-/// The prefix of a local that has what a parse gives, named for its call (`as_name`). `lexical` counts from 1.
-const PARSE_PREFIX: &str = "__loc0";
-
-/// Where `as_name` puts a character that a name cannot have: the private use area, which no text means anything by.
-const MOVED: u32 = 0xE000;
-
-/// `code` as a name, which `user_names` gives back as it was.
-fn as_name(code: &str) -> String {
-    let moved = |c: char| match c.is_ascii() && !c.is_ascii_alphanumeric() {
-        true => char::from_u32(MOVED + u32::from(c)).expect("the private use area has every number"),
-        false => c,
-    };
-    code.chars().map(moved).collect()
-}
-
-/// The character that `as_name` moved to `c`.
-fn moved_back(c: char) -> char {
-    (u32::from(c).checked_sub(MOVED))
-        .and_then(|c| u8::try_from(c).ok())
-        .map_or(c, char::from)
-}
-
 /// `text` with every local `lexical` renamed under the name the user wrote.
 pub(crate) fn user_names(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains(LOCAL_PREFIX) {
@@ -130,7 +107,7 @@ pub(crate) fn user_names(text: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     out.push_str(rest);
-    std::borrow::Cow::Owned(out.chars().map(moved_back).collect())
+    std::borrow::Cow::Owned(out)
 }
 
 /// `null` typed as `ty`: the seed of a function's result, and a field a returned object lacks.
@@ -369,11 +346,6 @@ pub(crate) fn is_temporary(name: &str) -> bool {
     name.starts_with("__inl")
 }
 
-/// Whether `name` is a local that has what a parse gives.
-pub(crate) fn is_parsed(name: &str) -> bool {
-    name.starts_with(PARSE_PREFIX)
-}
-
 /// Rejects any name under `RESERVED_PREFIXES`, before any rewrite runs.
 fn check_reserved_names(stmts: &[Stmt]) -> Result<(), InlineError> {
     let Some((name, span)) = reserved_name(stmts) else {
@@ -529,6 +501,12 @@ fn layout_call(name: &str, args: &[Expr], span: Span) -> Option<(&'static str, V
     let f = layout(method).filter(|_| recv != "Object")?;
     let recv = Expr::new(span, ExprKind::Field(recv.to_string()));
     Some((f, std::iter::once(recv).chain(args.iter().cloned()).collect()))
+}
+
+/// Whether `e`, which reads what `hoisted` computes, may be computed on the rows that do not take it. A parse or a
+/// lookup may not: it raises exceptions, and is slow.
+fn runs_anywhere(hoisted: &[Stmt], e: &Expr) -> bool {
+    hoisted.is_empty() && e.find_map(&mut |e| ParseCall::of(e).map(|_| ())).is_none()
 }
 
 /// `e`, leaving a null in its place.
@@ -759,31 +737,6 @@ impl Inliner {
 
     fn rewrite_inner(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let span = e.span;
-        // An open object type declared for what a parse gives is its shape, as one written with `as` is. A closed one
-        // would drop keys, which only `as` does.
-        if let ExprKind::Check { ty, value, .. } = &mut e.kind
-            && matches!(ty, DataType::Struct(_, true))
-            && ParseCall::of(value).is_some()
-        {
-            let (ty, parse) = (ty.clone(), value.clone());
-            **value = Expr::new(span, ExprKind::Coerce { ty, value: parse });
-        }
-        // Every parse is a local's value, read where the parse was written.
-        if ParseCall::shaped(e).is_some() {
-            self.next_tmp += 1;
-            let mut value = e.clone();
-            let call = match &mut value.kind {
-                ExprKind::Coerce { value, .. } => value,
-                _ => &mut value,
-            };
-            let local = format!("{PARSE_PREFIX}{}_{}", self.next_tmp, as_name(&describe_expr(call)));
-            for arg in call.children_mut() {
-                self.rewrite(arg, out)?;
-            }
-            out.push(Stmt::local(local.clone(), value));
-            *e = Expr::new(span, ExprKind::Field(local));
-            return Ok(());
-        }
         match &e.kind {
             ExprKind::Call { name, args } => {
                 if let Some((f, args)) = layout_call(name, args, span) {
@@ -831,7 +784,7 @@ impl Inliner {
         let (mut taken, mut not) = (Vec::new(), Vec::new());
         self.branch(then, &mut taken)?;
         self.branch(else_, &mut not)?;
-        if !taken.is_empty() || !not.is_empty() {
+        if !runs_anywhere(&taken, then) || !runs_anywhere(&not, else_) {
             let span = e.span;
             let (cond, then, else_) = (take(cond), take(then), take(else_));
             *e = self.select(span, cond, (taken, then), (not, else_), out);
@@ -849,7 +802,7 @@ impl Inliner {
         self.rewrite(lhs, out)?;
         let mut taken = Vec::new();
         self.branch(rhs, &mut taken)?;
-        if taken.is_empty() {
+        if runs_anywhere(&taken, rhs) {
             return Ok(());
         }
         // `null ?? rhs` is `rhs` on every row: there is no `lhs` to hold, and a local holding only `null` has no type.
