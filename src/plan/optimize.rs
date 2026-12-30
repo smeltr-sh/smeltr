@@ -7,7 +7,6 @@ use crate::core::id::SlotId;
 use crate::expr::ast::Value;
 use crate::expr::ir::{Ir, IrKind, Layer, map_children};
 use crate::ops::BinOp;
-use crate::ops::objectops::ObjectOp;
 use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, auto_time, every_read};
 use crate::plan::resolve::{Origin, SlotOrigin};
 use crate::plan::tree::{self, Place, at_or_under};
@@ -29,18 +28,13 @@ fn read_counts(plan: &Plan) -> HashMap<SlotId, usize> {
     reads
 }
 
-/// The slot and the key of a read of one key, by its name, from the unclaimed fields in a slot.
+/// The slot and the key of a read of one key, by its name, from the variant or the unclaimed fields in a slot.
 fn key_read(ir: &Ir) -> Option<(SlotId, &str)> {
-    let (object, key) = match &ir.kind {
-        IrKind::ObjectOp {
-            op: ObjectOp::Get,
-            args,
-        } => (&args[0], &args[1]),
-        IrKind::Index { base, index } if base.ty == DataType::Variant => (&**base, &**index),
-        _ => return None,
+    let IrKind::Index { base, index } = &ir.kind else {
+        return None;
     };
-    match (&object.kind, &key.kind) {
-        (IrKind::Field(slot), IrKind::Literal(Value::Str(key))) => Some((*slot, key)),
+    match (&base.kind, &index.kind) {
+        (IrKind::Field(slot), IrKind::Literal(Value::Str(key))) if base.ty == DataType::Variant => Some((*slot, key)),
         _ => None,
     }
 }

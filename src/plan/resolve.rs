@@ -574,7 +574,13 @@ fn resolve_object_op(
                 ),
             });
         }
-        return Ok(object_call(op, ir, span));
+        // It names no field, so every key is one of its unclaimed fields.
+        return Ok(make_object(
+            BTreeMap::new(),
+            Some(object_call(op, ir, span)),
+            span,
+            syms,
+        ));
     }
     let Some((object, keys)) = args.split_first() else {
         return fail(format!("`{word}` takes an object"));
@@ -594,32 +600,15 @@ fn resolve_object_op(
     if !op.accepts(&ir.ty) {
         return fail(format!("`{word}` takes an object, found {}", ir.ty.spell()));
     }
-    let DataType::Struct(fields, _) = ir.ty.clone() else {
-        unreachable!("`accepts` takes only an object here");
-    };
     match op {
         ObjectOp::Keys | ObjectOp::Declared | ObjectOp::Undeclared if !keys.is_empty() => {
             fail(format!("`{word}` takes one object"))
         }
-        ObjectOp::Declared => Ok(Ir::new(
-            DataType::Struct(fields, false),
-            span,
-            IrKind::Object {
-                fields: object_parts(ir).0,
-                unclaimed: None,
-            },
-        )),
+        ObjectOp::Declared => Ok(make_object(parts_by_key(ir).0, None, span, syms)),
         ObjectOp::Undeclared => {
-            let (_, unclaimed) = object_parts(ir);
-            let names: Vec<String> = fields.into_iter().map(|(name, _)| name).collect();
-            Ok(Ir::new(
-                DataType::Struct(Vec::new(), true),
-                span,
-                IrKind::Object {
-                    fields: Vec::new(),
-                    unclaimed: unclaimed.map(|u| Box::new(names.iter().fold(u, |u, key| without_key(u, key)))),
-                },
-            ))
+            let (fields, unclaimed) = parts_by_key(ir);
+            let unclaimed = unclaimed.map(|u| fields.keys().fold(u, |u, key| without_key(u, key)));
+            Ok(make_object(BTreeMap::new(), unclaimed, span, syms))
         }
         ObjectOp::Keys => Ok(object_call(op, ir, span)),
         ObjectOp::Entries => {
@@ -642,7 +631,7 @@ fn resolve_object_op(
             }
             Ok(omit_ir(ir, &key_irs, span))
         }
-        ObjectOp::NestedEntries | ObjectOp::FromEntries | ObjectOp::Get | ObjectOp::Lay => {
+        ObjectOp::NestedEntries | ObjectOp::FromEntries | ObjectOp::Lay => {
             unreachable!("not called by a name here")
         }
     }
@@ -904,7 +893,7 @@ pub(crate) fn refuse_variant(ir: &Ir, e: &Expr, syms: &SymbolTable) -> Result<()
     }
     Err(CompileError::new(
         None,
-        match named_expr(e).filter(|n| !crate::expr::inline::is_temporary(n)) {
+        match named_expr(e) {
             Some(name) => {
                 let hint = conversion_hint(&name, syms);
                 undeclared_use(&name, &hint, syms).unwrap_or_else(|| format!("`{name}` {}", variant_use(Some(&hint))))
@@ -932,16 +921,16 @@ fn conversion_hint(name: &str, syms: &SymbolTable) -> String {
     format!("`{above}: {ty} = {above};`")
 }
 
-/// The name `e` reads. `None` for any other expression.
+/// The name `e` reads, where the user wrote it. `None` for any other expression.
 fn named_expr(e: &Expr) -> Option<String> {
     match &e.kind {
-        ExprKind::Field(name) => Some(name.clone()),
+        ExprKind::Field(name) if !crate::expr::inline::is_temporary(name) => Some(name.clone()),
         _ => None,
     }
 }
 
-/// How `e` reads in an error: its name where it has one (`named_expr`), a literal as written, a call as `f(...)`,
-/// and "the value" for anything else.
+/// How `e` reads in an error: its name where it has one (`named_expr`), a literal, a call and an operator as
+/// written, and "the value" for anything else.
 pub(crate) fn describe_expr(e: &Expr) -> String {
     if let Some(name) = named_expr(e) {
         return name;
@@ -955,6 +944,13 @@ pub(crate) fn describe_expr(e: &Expr) -> String {
         ExprKind::Call { name, args } => {
             let args: Vec<String> = args.iter().map(describe_expr).collect();
             format!("{name}({})", args.join(", "))
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let side = |e: &Expr| match e.kind {
+                ExprKind::Binary { .. } => format!("({})", describe_expr(e)),
+                _ => describe_expr(e),
+            };
+            format!("{} {} {}", side(lhs), op.symbol(), side(rhs))
         }
         ExprKind::Coerce { ty, value } => format!("{} as {}", describe_expr(value), ty.spell()),
         ExprKind::Array(items) => {
@@ -1018,7 +1014,10 @@ pub(crate) fn assign_ir(
 /// where a conversion can give one, and how to change the type, where the site is a name.
 pub(crate) fn wrong_type(site: &Site, value: &Expr, from: &DataType, to: &DataType) -> String {
     let (shown, from_s, to_s) = (describe_expr(value), from.spell(), to.spell());
-    let converted = format!("{shown} as {to_s}");
+    let converted = match value.kind {
+        ExprKind::Binary { .. } => format!("({shown}) as {to_s}"),
+        _ => format!("{shown} as {to_s}"),
+    };
     let (verb, converted, retyped) = match site {
         Site::Argument { .. } | Site::Return(_) => ("is", Some(converted), None),
         Site::Declaration(name) => ("is", Some(format!("{name}: {to_s} = {converted}")), None),
@@ -1441,7 +1440,7 @@ fn spread_ir(value: Ir) -> Ir {
 /// no place in the code, because the code does not name the key.
 fn key_of(unclaimed: &Ir, key: &str) -> Result<Ir, CompileError> {
     let span = Span::default();
-    let at_key = |ir: Ir| get_ir(ir, str_ir(key, span), span);
+    let at_key = |ir: Ir| read_at(DataType::Variant, ir, str_ir(key, span), span);
     let spreads = (layers(unclaimed.clone()).into_iter()).map(|layer| match layer {
         Layer::Spread(value) => Some(at_key(value)),
         Layer::Key(..) => None,
@@ -1542,51 +1541,54 @@ fn null_test(value: Ir, span: Span) -> Ir {
 }
 
 /// Resolves a read of `name`. A name a route lays over the record (`SymbolTable::laid`) reads its own slot where that
-/// has a value, else what the record has there.
+/// has a value, else what the record has there. A name that nothing has is a compile error, except a `__destination`
+/// setting, which is null until the code writes it.
 fn read_ir(name: &str, span: Span, syms: &mut SymbolTable) -> Result<Ir, CompileError> {
     if let Some(&(_, slot)) = syms.laid.iter().find(|(n, _)| n == name) {
         let laid = field_ir(slot, span, syms);
         std::mem::swap(&mut syms.root, &mut syms.under);
-        let own = tree_read_ir(name, span, syms);
+        let own = value_ir(name, span, syms);
         std::mem::swap(&mut syms.root, &mut syms.under);
-        return match own {
-            Ok(own) => Ok(blend(None, laid, own)),
-            Err(_) => Ok(laid),
-        };
+        return Ok(match own {
+            Ok(Some(own)) => blend(None, laid, own),
+            _ => laid,
+        });
     }
-    tree_read_ir(name, span, syms)
-}
-
-/// Resolves a read of `name` from the name tree: a leaf, a whole object, or a key of the variant or the unclaimed
-/// fields above it. A name nothing binds is a compile error, and so is a key an object is known not to have.
-fn tree_read_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Ir, CompileError> {
-    match syms.named(name).1 {
-        Some(Node::Leaf(slot)) => Ok(field_ir(slot, span, syms)),
-        Some(Node::Object(o)) => Ok(object_ir(&o, span, syms)),
-        None => match open_member_ir(name, span, syms)? {
-            Some(ir) => Ok(ir),
-            None => member_ir(name, span, syms)?.ok_or_else(|| syms.unresolved(name)),
-        },
+    match value_ir(name, span, syms)? {
+        Some(value) => Ok(value),
+        None if tree::is_destination(name) => Ok(null_ir(DataType::Variant, span)),
+        None => Err(syms.unresolved(name)),
     }
 }
 
-/// Resolves a read of `name` from the unclaimed fields of the deepest object on its path. `None` where that object has
-/// the field, or is known to have no other key.
-fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
-    let (o, at, rest) = syms.root().deepest(name);
-    if syms.no_keys(o) && !tree::is_destination(name) {
-        return Ok(None);
+/// What `name` has on each row: its slot, its object, or what the value or the unclaimed fields above it have at its
+/// key. `None` where the compiler knows that nothing has it. A path under a value that is no object is a compile error.
+pub(crate) fn value_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
+    let (name, node) = syms.named(name);
+    if let Some(Node::Object(o)) = node {
+        return Ok(Some(object_ir(&o, span, syms)));
     }
+    let (object, at, rest) = syms.root().deepest(name);
     let mut keys = tree::segments(rest);
     let key = keys.next().expect("a name has a segment");
-    if o.fields.contains_key(key.as_ref()) {
-        return Ok(None);
-    }
-    let ir = match o.unclaimed {
-        Some(u) if !tree::is_destination(name) => get_ir(field_ir(u, span, syms), str_ir(&key, span), span),
-        _ => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),
+    let value = match (object.fields.get(key.as_ref()), object.unclaimed) {
+        (Some(Node::Leaf(slot)), _) => field_ir(*slot, span, syms),
+        // The record's data never has a field of the engine's or a local, nor a `__destination` setting.
+        (None, Some(unclaimed))
+            if !syms.is_null(unclaimed)
+                && !(at.is_empty() && tree::is_internal(&key))
+                && !tree::is_destination(name) =>
+        {
+            read_at(
+                DataType::Variant,
+                field_ir(unclaimed, span, syms),
+                str_ir(&key, span),
+                span,
+            )
+        }
+        _ => return Ok(None),
     };
-    path_under(ir, &tree::child(at, &key), keys, span).map(Some)
+    path_under(value, &tree::child(at, &key), keys, span).map(Some)
 }
 
 /// The value at `index` in `base`, of type `ty`.
@@ -1622,7 +1624,7 @@ fn computed_key_read(object: Ir, key: Ir, key_expr: &Expr, syms: &SymbolTable, s
     object_key(&key, key_expr, syms)?;
     Ok(match object.kind {
         IrKind::Object { .. } | IrKind::Field(_) => read_key(object, &key, span),
-        _ => get_ir(object, key, span),
+        _ => read_at(DataType::Variant, object, key, span),
     })
 }
 
@@ -1634,25 +1636,12 @@ fn read_key(o: Ir, key: &Ir, span: Span) -> Ir {
     let named: Vec<Ir> = fields.iter().map(|(name, _)| key_names(key, name, span)).collect();
     let mut out = match unclaimed {
         None => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),
-        Some(u) => get_ir(u, unclaimed_key(key, named.clone(), span), span),
+        Some(u) => read_at(DataType::Variant, u, unclaimed_key(key, named.clone(), span), span),
     };
     for ((_, field), named) in fields.into_iter().zip(named).rev() {
         out = choose(&named, variant(field), out, span);
     }
     out
-}
-
-/// The value at `key` in `objects`, a variant object on each row: a variant, null where the row's object has no
-/// such key.
-fn get_ir(objects: Ir, key: Ir, span: Span) -> Ir {
-    Ir::new(
-        DataType::Variant,
-        span,
-        IrKind::ObjectOp {
-            op: ObjectOp::Get,
-            args: vec![objects, key],
-        },
-    )
 }
 
 /// Whether `key`, a key only the row knows, is `name` on each row.
@@ -1698,29 +1687,10 @@ pub(crate) fn field_ir(slot: SlotId, span: Span, syms: &SymbolTable) -> Ir {
     Ir::new(syms.type_of(slot).clone(), span, IrKind::Field(slot))
 }
 
-/// Resolves a read of `name` as a key under the leaf above it: a variant gives a variant, and an object its field. A
-/// path under a scalar is a compile error. `None` where no leaf is above it.
-pub(crate) fn member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
-    let Some((above, slot)) = syms.leaf_above(name) else {
-        return Ok(None);
-    };
-    if matches!(syms.type_of(slot), DataType::Array(_) | DataType::Null) {
-        return Ok(None);
-    }
-    let ir = field_ir(slot, span, syms);
-    path_under(
-        ir,
-        above,
-        tree::segments(name).skip(tree::segments(above).count()),
-        span,
-    )
-    .map(Some)
-}
-
 /// Reads `keys` in turn under `ir`, the value of `receiver`: a variant gives a variant, and an object its field, or the
 /// key of its unclaimed fields where it is open. A path under a scalar is a compile error, and so is a key a closed
 /// object lacks.
-pub(crate) fn path_under<'k>(
+fn path_under<'k>(
     mut ir: Ir,
     receiver: &str,
     keys: impl Iterator<Item = Cow<'k, str>>,
@@ -1736,7 +1706,7 @@ pub(crate) fn path_under<'k>(
                 (Some((_, ty)), _) => read_at(ty.clone(), ir, index, span),
                 (None, true) => {
                     let unclaimed = Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(ir)));
-                    get_ir(unclaimed, index, span)
+                    read_at(DataType::Variant, unclaimed, index, span)
                 }
                 (None, false) => {
                     let name = tree::child(&receiver, key);

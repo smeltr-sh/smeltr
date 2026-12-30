@@ -6468,6 +6468,14 @@ fn a_write_to_a_bound_leaf_keeps_its_type() {
             ][..],
         ),
         (
+            "x = 1; x = (x + 1) * 2.5;",
+            &[
+                "is i64, and `(x + 1) * 2.5` is f64",
+                "to convert the value, write `x = ((x + 1) * 2.5) as i64`",
+                "to change the type of `x`, write `x := (x + 1) * 2.5`",
+            ][..],
+        ),
+        (
             "x = 1; x = 2.5;",
             &[
                 "is i64, and `2.5` is f64",
@@ -6597,7 +6605,7 @@ fn a_typed_local_converts_and_a_parameter_and_return_are_checked() {
     for (body, want) in [
         (
             "function twice(p: i64): i64 { return p * 2; } out = twice(s);",
-            "`s` is str, but `twice` takes i64",
+            "argument `p` of `twice` is i64, and `s` is str",
         ),
         (
             "function f(p: i64): str { return p; } out = f(1);",
@@ -6612,13 +6620,12 @@ fn a_typed_local_converts_and_a_parameter_and_return_are_checked() {
         assert!(e.contains(want), "{body}\n  expected `{want}`, got: {e}");
         assert!(!e.contains("__inl"), "an internal name leaked: {e}");
     }
-    // An object carrying a field the parameter's type does not name does not fit it.
-    let e = err(vec![code(
+    // An object with a field that the parameter's type does not name fits it.
+    let plan = ok(vec![code(
         0,
         "function f(p: {x: i64}): i64 { return p.x; } q = {x: 1, k: 2}; out = f(q);",
     )]);
-    assert!(e.contains("`q` is {k: i64, x: i64}, but `f` takes {x: i64}"), "{e}");
-    assert!(!e.contains("__inl"), "an internal name leaked: {e}");
+    assert_eq!(cols(&run(&plan, &["{}"]), &["out"]), rows![[1]]);
 }
 
 /// An `i64` met by an `f64` widens to `f64` wherever two values meet: a ternary, an array literal, `min`, a write to

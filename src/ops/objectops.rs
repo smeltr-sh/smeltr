@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 
 use crate::core::buffer;
-use crate::core::column::{Column, DataType, Scalar, StrBuilder, VarType};
+use crate::core::column::{Column, DataType, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
 use crate::core::variant::{self, Encoded};
 use crate::format::row_value::{Read, RowValue};
@@ -36,9 +36,6 @@ pub enum ObjectOp {
     Declared,
     /// `undeclared(o)`: `o`'s unclaimed fields, without its fields. The compiler lowers it to an object, as `omit`.
     Undeclared,
-    /// The value at the key argument 1 gives in unclaimed fields, argument 0: a variant, null where the row's object
-    /// has no such key.
-    Get,
     /// Argument 1 laid over argument 0, two variants: where both are objects, their keys merged, else the last of them
     /// that is not null.
     Lay,
@@ -64,7 +61,7 @@ impl ObjectOp {
             ObjectOp::Omit => Some("omit"),
             ObjectOp::Declared => Some("declared"),
             ObjectOp::Undeclared => Some("undeclared"),
-            ObjectOp::NestedEntries | ObjectOp::Get | ObjectOp::Lay => None,
+            ObjectOp::NestedEntries | ObjectOp::Lay => None,
         }
     }
 
@@ -78,9 +75,8 @@ impl ObjectOp {
     pub(crate) fn result_type(self, args: &[&DataType]) -> Option<DataType> {
         let value = match (self, args) {
             (ObjectOp::Keys, [DataType::Struct(..)]) => return Some(DataType::Array(Box::new(DataType::Str))),
-            (ObjectOp::FromEntries, [pairs]) if self.accepts(pairs) => return Some(DataType::Struct(Vec::new(), true)),
-            (ObjectOp::Get, [DataType::Variant, DataType::Str | DataType::Null])
-            | (ObjectOp::Lay, [DataType::Variant, DataType::Variant]) => return Some(DataType::Variant),
+            (ObjectOp::FromEntries, [pairs]) if self.accepts(pairs) => return Some(DataType::Variant),
+            (ObjectOp::Lay, [DataType::Variant, DataType::Variant]) => return Some(DataType::Variant),
             (ObjectOp::NestedEntries, [DataType::Struct(..)]) => DataType::Variant,
             (ObjectOp::Entries, [DataType::Struct(fields, open)]) => {
                 let start = if *open { DataType::Variant } else { DataType::Null };
@@ -178,8 +174,8 @@ fn entry_list<'a>(
     Column::list_from_parts(offsets, child, validity, rows)
 }
 
-/// `fromEntries(pairs)` over `pairs`, an array of `{key: str, value: T}`: a struct column with no fields and the
-/// pairs as its unclaimed fields.
+/// `fromEntries(pairs)` over `pairs`, an array of `{key: str, value: T}`: the unclaimed fields of an
+/// object with those keys.
 pub(crate) fn from_entries(ctx: &mut Ctx, pairs: &Column) -> Column {
     let rows = pairs.len();
     let objects: Vec<Option<Tag<'_>>> = match pairs.list() {
@@ -202,8 +198,7 @@ pub(crate) fn from_entries(ctx: &mut Ctx, pairs: &Column) -> Column {
         }
         Err(_) => vec![None; rows],
     };
-    let unclaimed = tag::encode_column(&objects, ctx.pool);
-    Column::struct_with_unclaimed_fields(Vec::new(), Some(unclaimed), rows)
+    tag::encode_column(&objects, ctx.pool)
 }
 
 /// `ObjectOp::Lay`: `over` laid over `beneath` on every row, a variant column.
@@ -221,53 +216,6 @@ pub(crate) fn lay(ctx: &mut Ctx, beneath: &Column, over: &Column) -> Column {
                 Some(value) => b.push_encoded(ctx.pool, value),
                 None => b.push_null(),
             },
-        }
-    }
-    b.finish()
-}
-
-/// The value at `key` in `objects`, unclaimed fields, on every row: a variant column.
-pub(crate) fn get(ctx: &mut Ctx, objects: &Column, key: &Column) -> Column {
-    let rows = objects.len();
-    let mut b = StrBuilder::new(ctx.pool, VarType::Variant, rows);
-    // A variant's member is read in place, with no copy of its object.
-    if let Ok(v) = objects.variant() {
-        // A key named in the step is one text on every row, read once.
-        let one = match key.constant_value() {
-            Some(Scalar::Str(k)) => Some(k.as_str()),
-            _ => None,
-        };
-        for row in 0..rows {
-            let member = match (one, v.validity.is_valid(row)) {
-                (_, false) => None,
-                (Some(k), true) => variant::member(v.get(row), k),
-                (None, true) => match tag::row_tag(key, row) {
-                    Some(Tag::Str(key)) => variant::member(v.get(row), &key),
-                    _ => None,
-                },
-            };
-            match member {
-                Some(m) => b.push_encoded(ctx.pool, m),
-                None => b.push_null(),
-            }
-        }
-        return b.finish();
-    }
-    let mut buf = Vec::new();
-    for row in 0..rows {
-        let found = match (tag::row_tag(objects, row), tag::row_tag(key, row)) {
-            (Some(Tag::Object(fields)), Some(Tag::Str(key))) => {
-                fields.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
-            }
-            _ => None,
-        };
-        match found {
-            Some(v) => {
-                buf.clear();
-                tag::encode(&v, &mut buf);
-                b.push_grow(ctx.pool, &buf);
-            }
-            None => b.push_null(),
         }
     }
     b.finish()
@@ -375,32 +323,6 @@ mod tests {
         let want = [Some(merged), Some("7"), Some(object), Some(object), None, Some("{}")];
         assert_eq!(got, want.map(|w| w.map(str::to_string)));
         for c in [beneath, over, out] {
-            c.reclaim(ctx.pool);
-        }
-    }
-
-    /// A key named in the step reads the same members as the same key given as a value on every row, and a null
-    /// object or a missing key is null.
-    #[test]
-    fn a_constant_key_reads_what_a_key_per_row_reads() {
-        let mut pool = BufferPool::new();
-        let mut errors = ErrorSink::new();
-        let object = |k: &'static str, v: i64| Some(Tag::Object(vec![(Cow::Borrowed(k), Tag::I64(v))]));
-        let objects = tag::encode_column(&[object("a", 1), None, object("b", 2)], &mut pool);
-        let one = Column::constant(Scalar::Str("a".into()), 3);
-        let mut each = StrBuilder::new(&mut pool, VarType::Str, 3);
-        each.reserve(&mut pool, 3);
-        for _ in 0..3 {
-            each.push(b"a");
-        }
-        let each = each.finish();
-        let mut ctx = Ctx::new(&mut pool, &mut errors);
-        let (by_one, by_each) = (get(&mut ctx, &objects, &one), get(&mut ctx, &objects, &each));
-        for got in [&by_one, &by_each] {
-            let rows: Vec<Option<Tag<'_>>> = (0..3).map(|row| tag::row_tag(got, row)).collect();
-            assert_eq!(rows, [Some(Tag::I64(1)), None, None]);
-        }
-        for c in [objects, one, each, by_one, by_each] {
             c.reclaim(ctx.pool);
         }
     }

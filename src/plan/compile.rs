@@ -30,8 +30,8 @@ use crate::plan::optimize;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
     Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, binop_result, blend, coerce_ir, describe_expr,
-    field_ir, holds_null, is_builtin, is_condition, lay_key, member_ir, null_ir, object_key, object_parts, path_under,
-    reads_slot, refuse_variant, resolve, resolve_object, undeclared_use, variant_use, without_key, wrong_type,
+    field_ir, holds_null, is_builtin, is_condition, lay_key, null_ir, object_key, object_parts, reads_slot,
+    refuse_variant, resolve, resolve_object, undeclared_use, value_ir, variant_use, without_key, wrong_type,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 use crate::plan::verify::verify;
@@ -835,16 +835,6 @@ fn may_hold_nan(ty: &DataType) -> bool {
     )
 }
 
-/// A condition as a message quotes it: a comparison by its sides and operator.
-fn condition_text(e: &Expr) -> String {
-    match &e.kind {
-        ExprKind::Binary { op, lhs, rhs } => {
-            format!("{} {} {}", describe_expr(lhs), op.symbol(), describe_expr(rhs))
-        }
-        _ => describe_expr(e),
-    }
-}
-
 /// Finds the statements that do nothing: adds to `idle` each statement of `stmts` that only gives a value, at any depth
 /// and in an arrow's body too.
 fn idle_statements(stmts: &[Stmt], idle: &mut Vec<Span>) {
@@ -1577,21 +1567,17 @@ impl Compiler<'_> {
         Some(((theirs, ty, free), ours))
     }
 
-    /// What `place` has now, and whether its type is free. Where nothing is bound, that is the record's key of that
-    /// name, the member of the variant above it, or null.
+    /// What `place` has now, and whether its type is free. A name nothing binds may be a key of what is above it, whose
+    /// type is free. A place that nothing has is null.
     fn version(&self, place: &Place) -> (Ir, bool) {
         let span = Span::default();
-        let null = Ir::new(DataType::Null, span, IrKind::Literal(Value::Null));
-        match (self.syms.slot_of(place), place) {
-            (Some(slot), Place::Leaf(_)) => (field_ir(slot, span, &self.syms), self.syms.free.contains(&slot)),
-            (Some(slot), Place::Unclaimed(_)) => (field_ir(slot, span, &self.syms), false),
-            (None, Place::Leaf(name)) => {
-                let key = self.record_key(name, span).map(|(_, key)| key);
-                let member = || member_ir(name, span, &self.syms).ok().flatten();
-                key.or_else(member).map_or((null, false), |value| (value, true))
-            }
-            (None, Place::Unclaimed(_)) => (null, false),
-        }
+        let slot = self.syms.slot_of(place);
+        let value = match place {
+            Place::Leaf(name) if self.syms.object(name).is_none() => value_ir(name, span, &self.syms).ok().flatten(),
+            _ => slot.map(|slot| field_ir(slot, span, &self.syms)),
+        };
+        let free = value.is_some() && slot.is_none_or(|slot| self.syms.free.contains(&slot));
+        (value.unwrap_or_else(|| null_ir(DataType::Null, span)), free)
     }
 
     /// Binds `place` to `ir`, converted to `ty`, on every row. `free` says that the next write may give it another
@@ -1640,9 +1626,9 @@ impl Compiler<'_> {
             if !name.is_empty() && !tree::overlaps(&child, name) || self.is_closed_local(&child) {
                 continue;
             }
-            let ours = self.has_value(&child);
+            let ours = self.value_type(&child) != DataType::Null;
             std::mem::swap(&mut self.syms.root, tree);
-            let theirs = self.has_value(&child);
+            let theirs = self.value_type(&child) != DataType::Null;
             std::mem::swap(&mut self.syms.root, tree);
             for (this, other) in [(ours, theirs), (theirs, ours)] {
                 if matches!(self.syms.node(&child), Some(Node::Object(_))) {
@@ -1661,13 +1647,10 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Whether `name` has a value that is not an object: one a step bound, or the record's key.
-    fn has_value(&self, name: &str) -> bool {
-        match self.syms.node(name) {
-            Some(Node::Leaf(slot)) => *self.syms.type_of(*slot) != DataType::Null,
-            Some(Node::Object(_)) => false,
-            None => self.record_key(name, Span::default()).is_some(),
-        }
+    /// The type of the value `name` has that is not an object: one a step bound, or a key of what is above it. Null where
+    /// it has none.
+    fn value_type(&self, name: &str) -> DataType {
+        self.version(&Place::Leaf(name.to_string())).0.ty
     }
 
     /// Makes the object `name` one value, a variant, so that it can be merged with a value that is no object.
@@ -1686,12 +1669,6 @@ impl Compiler<'_> {
         );
         Ok(())
     }
-}
-
-/// The member of the unclaimed fields in `u` at `path`: a key, and a key under it at each dot.
-fn member(u: SlotId, path: &str, span: Span) -> Ir {
-    let unclaimed = Ir::new(DataType::Variant, span, IrKind::Field(u));
-    path_under(unclaimed, "", tree::segments(path), span).expect("a variant has a member at every key")
 }
 
 /// Replaces each object type in `declared` by its leaves, since a slot never has an object. Also gives the objects,
@@ -1785,34 +1762,6 @@ impl Compiler<'_> {
     /// still run on every row, and an exception it raises outside `reach` is taken back (`plan::exec::retract_masked`).
     fn emit_under(&mut self, reach: Option<SlotId>, op: Op, out: SlotId, out_ty: DataType, f: FunctionId) {
         self.instrs.push(Instr::new(op, out, out_ty, reach, f));
-    }
-
-    /// The value the record may have at `name`, which no step bound: the slot of the unclaimed fields it is in, and the
-    /// read of it. `None` where no unclaimed fields can have it.
-    fn record_key(&self, name: &str, span: Span) -> Option<(SlotId, Ir)> {
-        let (object, at, rest) = self.syms.deepest(name);
-        let u = object.unclaimed.filter(|u| !self.syms.is_null(*u))?;
-        // A local's own object holds keys; the record's unclaimed fields hold none of a local's.
-        let local = self.syms.is_local(name);
-        let keyed = if local {
-            !at.is_empty()
-        } else {
-            !tree::is_internal(name)
-        };
-        let held = keyed && self.syms.leaf_above(name).is_none();
-        held.then(|| (u, member(u, rest, span)))
-    }
-
-    /// Whether `name` is an array, so that `name[i] = x` writes a position and not a key.
-    fn holds_array(&self, name: &str) -> bool {
-        let ty = match self.syms.lookup(name) {
-            Some(s) => self.syms.type_of(s).clone(),
-            None => match member_ir(name, Span::default(), &self.syms) {
-                Ok(Some(ir)) => ir.ty,
-                _ => return false,
-            },
-        };
-        matches!(ty, DataType::Array(_))
     }
 
     /// Carries out `name: type;`: gives `name`, which nothing binds yet, a type. Its value is null until one is
@@ -2056,7 +2005,7 @@ impl Compiler<'_> {
         self.open_path(name, here);
         self.syms.unbind(name);
         let (above, key) = tree::parent(name);
-        if self.record_key(name, Span::default()).is_some() {
+        if self.value_type(name) != DataType::Null {
             let place = Place::Unclaimed(above.to_string());
             let held = self.version(&place).0;
             self.bind_resolved(&place, flatten(without_key(held, &key)), here)?;
@@ -3304,7 +3253,7 @@ impl Compiler<'_> {
                 Stmt::IndexAssign {
                     target, index, value, ..
                 } => {
-                    if self.holds_array(target) {
+                    if matches!(self.value_type(target), DataType::Array(_)) {
                         let write = ExprKind::SetElement {
                             array: Box::new(Expr::new(index.span, ExprKind::Field(target.clone()))),
                             index: Box::new(index.clone()),
@@ -3835,7 +3784,7 @@ impl Compiler<'_> {
         let cond_ir = self.condition(cond_ir, what, id)?;
         // `while (true)` is a loop that ends at a `break`.
         if what != WHILE_CONDITION || !matches!(cond_ir.kind, IrKind::Literal(Value::Bool(true))) {
-            self.note_constant(&cond_ir, &condition_text(cond), id);
+            self.note_constant(&cond_ir, &describe_expr(cond), id);
         }
         let present = [!arms[0].is_empty() || arms[1].is_empty(), !arms[1].is_empty()];
         self.branches(guard, cond_ir, present, id, |c, arm, mask| {
@@ -4049,7 +3998,7 @@ impl Compiler<'_> {
             Some(node) => lower::Held::Bound(node_type(&self.syms, node)),
             // `$` is the record, which the tree names `""`.
             None if name == tree::ROOT => lower::Held::Bound(node_type(&self.syms, &Node::Object(self.syms.record()))),
-            None if self.record_key(name, Span::default()).is_some() => lower::Held::Key,
+            None if self.value_type(name) != DataType::Null => lower::Held::Key,
             None => lower::Held::Free,
         }
     }

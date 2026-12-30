@@ -96,7 +96,11 @@ fn renamed_field_resolves_to_the_original_slot() {
     let bound = |name: &str| p.tree.leaf(name);
     assert_eq!(bound("dst"), Some(written));
     assert_eq!(bound("src"), None);
-    assert_eq!(instrs_for(&p, 1), 0, "Rename must emit nothing");
+    assert_eq!(
+        instrs_for(&p, 1),
+        1,
+        "a rename only takes its old key out of the unclaimed fields"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +353,11 @@ fn renaming_onto_a_bound_name_replaces_it() {
     let parsed = ok(vec![json("a: i64; b: i64;")]);
     let a_parsed = parsed.tree.leaf("a").expect("the parser binds `a`");
     assert_eq!(b, a_parsed, "`b` is `a`'s column");
-    assert_eq!(instrs_for(&p, 1), 0, "Rename must emit nothing");
+    assert_eq!(
+        instrs_for(&p, 1),
+        1,
+        "a rename only takes its old key out of the unclaimed fields"
+    );
 }
 
 /// A name is a leaf or an object, never both: once `source` is a scalar, a write to `source.ip` is a compile error on
