@@ -17,13 +17,12 @@ use crate::core::time::DateTime;
 use crate::format::record::RecordView;
 use crate::io::delta::schema;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
-use crate::ops::arrayops::{elem_at, elem_cmp};
+use crate::ops::arrayops::{Elem, elem_at, elem_cmp};
 use crate::plan;
 use crate::plan::compile::{Plan, column_misfit, column_type};
 use crate::plan::config::CompileError;
 use crate::plan::fields::{ColumnList, SourceMeta};
 use crate::plan::output::{RowFilter, run_to_json_marked};
-use crate::plan::resolve::Origin;
 use crate::plan::tree::{self, Place};
 use crate::schema::Schema;
 use axum::http::StatusCode;
@@ -1285,44 +1284,40 @@ fn find_long_text(
     }
 }
 
-/// Clear every `reuse` that would hand away a binding of a name, so `touched` can read each binding after the run.
-/// Compiler temporaries are still reused.
+/// Clear every `reuse` that would hand away what `touched` reads after the run: a binding of a name, and the rows that
+/// reach a step. Other temporaries are still reused.
 fn keep_bindings(plan: &mut Plan) {
-    let named: HashSet<SlotId> = plan
-        .provenance
-        .iter()
-        .filter(|o| o.place.is_some())
-        .map(|o| o.slot)
-        .collect();
+    let named = (plan.provenance.iter()).filter(|o| o.place.is_some()).map(|o| o.slot);
+    let reached = plan.steps.iter().filter_map(|(_, before, _)| before.rows);
+    let kept: HashSet<SlotId> = named.chain(reached).collect();
     for instr in &mut plan.instrs {
-        if instr.reuse.is_some_and(|s| named.contains(&s)) {
+        if instr.reuse.is_some_and(|s| kept.contains(&s)) {
             instr.reuse = None;
         }
     }
 }
 
-/// What each step did to each row, read from a run of a plan `keep_bindings` kept: a step that binds a name changed it
-/// on a row where the new value differs from the one bound before. A value is compared whole, so a step that changes
-/// one field of an object changed the object. Which step dropped each row, the run noted (`Ctx::noting_drops`).
-struct Touched<'p> {
+/// What each step did to each row, read from a run of a plan `keep_bindings` kept: a step changed a name on a row that
+/// reached it where the value after the step differs from the one before. A value is compared whole, so a step that
+/// changes one field of an object changed the object. Which step dropped each row, the run noted (`Ctx::noting_drops`).
+struct Touched {
     /// Per row, each name a step changed, with the step, in the order they ran.
-    changed: Vec<Vec<(&'p Place, FunctionId)>>,
+    changed: Vec<Vec<(Place, FunctionId)>>,
     dropped_by: Vec<Option<FunctionId>>,
 }
 
-fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>>) -> Touched<'p> {
+fn touched(plan: &Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>>) -> Touched {
     let rows = batch.rows();
     let mut changed = vec![Vec::new(); rows];
-    let mut bound: HashMap<&Place, SlotId> = HashMap::new();
-    // The compiler numbers slots in the order it binds them.
-    for origin in plan.provenance.iter() {
-        let (Some(place), slot) = (&origin.place, origin.slot) else {
-            continue;
-        };
-        let before = bound.insert(place, slot);
-        let Origin::Function(step) = origin.origin else {
-            continue;
-        };
+    let written = plan.steps.iter().flat_map(|(step, before, after)| {
+        let was: HashMap<Place, SlotId> = before.tree.places().into_iter().collect();
+        let now = after.places().into_iter();
+        now.filter_map(move |(place, slot)| {
+            let was = was.get(&place).copied();
+            (was != Some(slot)).then_some((*step, before.rows, place, was, slot))
+        })
+    });
+    for (step, reached, place, before, slot) in written {
         let now = batch.peek(slot);
         let differs = match before.map(|s| batch.peek(s)) {
             // A first binding changed the rows it gives a value. An object's every row is one.
@@ -1346,7 +1341,7 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>
             }
             Some(was) => {
                 // Unclaimed fields serialize as an object's own keys, under no name.
-                let at = match place {
+                let at = match &place {
                     Place::Unclaimed(_) => Place::Unclaimed(String::new()),
                     Place::Leaf(_) => Place::Leaf("v".to_string()),
                 };
@@ -1357,8 +1352,11 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>
                 (0..rows).map(|row| was.row(row) != now.row(row)).collect()
             }
         };
-        for (changed, _) in changed.iter_mut().zip(differs).filter(|(_, differs)| *differs) {
-            changed.push((place, step));
+        let ran = |row| reached.is_none_or(|rows| matches!(elem_at(batch.peek(rows), row), Some(Elem::Bool(true))));
+        for (row, _) in differs.into_iter().enumerate().filter(|(_, differs)| *differs) {
+            if ran(row) {
+                changed[row].push((place.clone(), step));
+            }
         }
     }
     Touched { changed, dropped_by }
@@ -1366,7 +1364,7 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>
 
 /// `touched` written onto `rows`, each name spread over the leaves of the row at it as the editor names them, and each
 /// step named by the step of the pipeline it is in: a called pipeline's steps by the call (`calls_of`).
-fn attribute(calls: &HashMap<String, String>, plan: &Plan, touched: Touched<'_>, rows: &mut [(RowOut, bool)]) {
+fn attribute(calls: &HashMap<String, String>, plan: &Plan, touched: Touched, rows: &mut [(RowOut, bool)]) {
     let step = |f: FunctionId| {
         let id = plan.step_ids.get(f)?;
         Some(calls.get(id).unwrap_or(id).clone())
@@ -2172,7 +2170,7 @@ mod tests {
                 "time + duration(1, \"d\")",
             ),
             ("span", "duration(length(_raw), \"s\")", "span + duration(1, \"s\")"),
-            ("list", "[_raw]", "[_raw, _raw]"),
+            ("list", "[_raw]", "list.push(\"z\")"),
         ];
         for (name, first, other) in fields {
             let step = |id: &str, body: String| serde_json::json!({"id": id, "type": "code", "body": body}).to_string();
@@ -2180,8 +2178,14 @@ mod tests {
                 step("made", format!("{name} = {first};")),
                 step("same", format!("{name} = _raw == \"b\" ? {name} : {name};")),
                 step("other", format!("{name} = _raw == \"b\" ? {other} : {name};")),
+                serde_json::json!({"id": "gate", "type": "if", "condition": "_raw == \"b\"", "then": [
+                    {"id": "in_if", "type": "code", "body": format!("{name} = {other};")},
+                ]})
+                .to_string(),
+                step("in_code", format!("if (_raw == \"b\") {{ {name} = {other}; }}")),
+                step("dropped", format!("if (_raw == \"c\") {{ {name} = {other}; drop(); }}")),
             ];
-            let rows = attributed(&steps.join(","), &["a", "b"]).rows;
+            let rows = attributed(&steps.join(","), &["a", "b", "c"]).rows;
             let marked = |row: usize| {
                 rows[row]
                     .steps
@@ -2192,7 +2196,10 @@ mod tests {
             };
             assert_eq!(
                 (marked(0), marked(1)),
-                (vec!["made".into()], vec!["made".into(), "other".into()]),
+                (
+                    vec!["made".into()],
+                    ["made", "other", "in_if", "in_code"].map(String::from).to_vec()
+                ),
                 "{name}"
             );
         }

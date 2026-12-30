@@ -598,7 +598,10 @@ fn run_loop(
             wave.put(s, v, ctx.pool);
         }
 
-        leaving.extend(run_wave(layout, &spec.body, &mut wave, &active, ctx, scope));
+        let errors = ctx.errors.len();
+        let left = run_wave(layout, &spec.body, &mut wave, ctx, scope);
+        ctx.errors.remap_rows_from(errors, |i| vec![active[i as usize]]);
+        leaving.extend(left.into_iter().map(|(i, to)| (active[i as usize], to)));
 
         // Read before the accumulators are taken.
         let stayed = spread::selected(&wave, Some(spec.stay), None);
@@ -747,11 +750,9 @@ fn run_wave(
     layout: &Slots<DataType>,
     body: &[Instr],
     wave: &mut Batch,
-    active: &[u32],
     ctx: &mut Ctx,
     scope: MetricsScope,
 ) -> Vec<(u32, Region)> {
-    let start = ctx.errors.len();
     let outer = std::mem::take(&mut ctx.leaving);
     ctx.regions.push(None);
     for instr in body {
@@ -767,9 +768,7 @@ fn run_wave(
     }
     let begun = ctx.regions.pop();
     debug_assert!(matches!(begun, Some(None)), "a loop body closes every region it opens");
-    ctx.errors.remap_rows_from(start, |row| vec![active[row as usize]]);
-    let leaving = std::mem::replace(&mut ctx.leaving, outer);
-    leaving.into_iter().map(|(r, to)| (active[r as usize], to)).collect()
+    std::mem::replace(&mut ctx.leaving, outer)
 }
 
 /// The exploded batch the vectorized loops evaluate over: one pseudo-row per (row, element). `referenced` slots are
@@ -917,18 +916,40 @@ fn run_array_fold(
         taken,
         ctx,
     );
-    let leaving = run_wave(layout, &spec.body, &mut exploded, &element_row, ctx, scope);
-    debug_assert!(leaving.is_empty(), "nothing in a vectorized body leaves the loop");
+    let errors = ctx.errors.len();
+    let leaving = run_wave(layout, &spec.body, &mut exploded, ctx, scope);
+    // Each element ran. The row takes them up to the first on which it left the loop.
+    let mut reached = selected(exploded.peek(spec.stay));
+    for span in offsets.windows(2) {
+        let mut stays = true;
+        for element in &mut reached[span[0] as usize..span[1] as usize] {
+            stays &= std::mem::replace(element, stays);
+        }
+    }
+    ctx.errors.retract_from(errors, |i| reached[i as usize]);
+    ctx.errors.remap_rows_from(errors, |i| vec![element_row[i as usize]]);
 
     for fold in &spec.folds {
         // What a kernel notes is the accumulator's.
         ctx.field = Some(fold.out);
-        let kept = fold.ran.map(|r| selected(exploded.peek(r)));
-        let keep = |i: usize| kept.as_ref().is_none_or(|k| k[i]);
-        let mapped = Column::owned(exploded.take_dead(fold.value), ctx.pool);
+        // Each element's writes stand one after another, as elements of their own.
+        let each = fold.writes.len();
+        let masks: Vec<_> = (fold.writes.iter())
+            .map(|&(_, mask)| selected(exploded.peek(mask)))
+            .collect();
+        let kept: Vec<bool> = (0..reached.len() * each)
+            .map(|i| reached[i / each] && masks[i % each][i / each])
+            .collect();
+        let offsets: Vec<u32> = offsets.iter().map(|&end| end * each as u32).collect();
+        let values: Vec<&Column> = fold.writes.iter().map(|&(value, _)| exploded.peek(value)).collect();
+        let written: Vec<(u32, u32)> = (0..kept.len())
+            .map(|i| ((i % each) as u32, (i / each) as u32))
+            .collect();
+        let mapped = assemble(&values, &written, values[0].data_type(), ctx);
+        let keep = |i: usize| kept[i];
         let seed_col = batch.peek(fold.seed);
         let result = match fold.op {
-            FoldOp::Push => fold_push(seed_col, mapped, kept.as_deref(), &offsets, rows, ctx),
+            FoldOp::Push => fold_push(seed_col, mapped, &kept, &offsets, rows, ctx),
             FoldOp::Last => fold_last(mapped, &offsets, rows, &keep, seed_col, ctx),
             FoldOp::Add | FoldOp::Mul => {
                 // The compiler holds seed and map to one type. An unbound seed is null on every row and stays null
@@ -977,6 +998,12 @@ fn run_array_fold(
         batch.put(fold.out, result, ctx.pool);
     }
     exploded.reclaim(ctx.pool);
+    // A row that left a region around the loop leaves it here, in the loop's batch.
+    for (element, to) in leaving {
+        if reached[element as usize] {
+            leave(batch, ctx, &[element_row[element as usize]], Some(to));
+        }
+    }
 }
 
 /// Whether the write ran on any of `row`'s elements.
@@ -997,16 +1024,9 @@ fn selected(col: &Column) -> Vec<bool> {
 }
 
 /// `FoldOp::Push`: each row's seed, then each of its elements' values, as `push` appends them, a null as a position:
-/// where `kept` is, only the elements it selects. A row that appends nothing keeps its seed, null included. Where
-/// every seed is empty and there is no filter, the values are the elements as they stand.
-fn fold_push(
-    seed_col: &Column,
-    mapped: Column,
-    kept: Option<&[bool]>,
-    offsets: &[u32],
-    rows: usize,
-    ctx: &mut Ctx,
-) -> Column {
+/// only the elements `kept` selects. A row that appends nothing keeps its seed, null included. Where every seed is
+/// empty and every element is kept, the values are the elements as they stand.
+fn fold_push(seed_col: &Column, mapped: Column, kept: &[bool], offsets: &[u32], rows: usize, ctx: &mut Ctx) -> Column {
     let out_ty = match (seed_col.data_type(), mapped.data_type()) {
         (DataType::Array(e), m) => e.unify(&m),
         (_, m) => m,
@@ -1017,7 +1037,7 @@ fn fold_push(
             .filter(|l| l.validity.is_valid(row))
             .map(|l| (l.offsets[row] as usize, l.offsets[row + 1] as usize))
     };
-    let appends = |i: usize| kept.is_none_or(|k| k[i]);
+    let appends = |i: usize| kept[i];
     let mut validity = Validity::alloc_null(ctx.pool, rows);
     for row in 0..rows {
         if ran(offsets, row, &appends) || seed_span(row).is_some() {
@@ -1025,7 +1045,7 @@ fn fold_push(
         }
     }
     let seeds_empty = (0..rows).all(|row| seed_span(row).is_none_or(|(s, e)| s == e));
-    if seeds_empty && kept.is_none() && mapped.data_type() == out_ty {
+    if seeds_empty && !kept.contains(&false) && mapped.data_type() == out_ty {
         let mut offsets_buf = ctx.pool.take((rows + 1) * 4);
         offsets_buf.as_mut_slice::<u32>().copy_from_slice(offsets);
         return Column::list_from_parts(offsets_buf, mapped, validity, rows);

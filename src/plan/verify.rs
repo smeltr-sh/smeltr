@@ -165,7 +165,12 @@ impl Check<'_> {
                 _ => binop_result(*op, &lhs.ty, &rhs.ty).as_ref() == Ok(ty),
             },
             IrKind::Unary { op, operand } => unop_result(*op, &operand.ty).as_ref() == Ok(ty),
-            IrKind::Ternary { cond, then, else_ } => is_condition(&cond.ty) && alike(&[then, else_]),
+            IrKind::Select { arms, else_ } => {
+                else_.ty == *ty
+                    && arms
+                        .iter()
+                        .all(|(cond, value)| is_condition(&cond.ty) && value.ty == *ty)
+            }
             IrKind::ConcatN(parts) | IrKind::CoalesceN(parts) => parts.iter().all(|part| part.ty == *ty),
             IrKind::AndN(parts) | IrKind::OrN(parts) => {
                 *ty == DataType::Bool && parts.iter().all(|part| is_condition(&part.ty))
@@ -281,13 +286,14 @@ mod tests {
     #[test]
     fn an_expression_of_the_wrong_type_is_caught() {
         let mut plan = plan("a = length(_raw) > 1 ? 1 : 2;");
-        let Op::Eval { ir } = &mut plan.instrs[0].op else {
-            panic!("{:?}", plan.instrs[0]);
-        };
-        let IrKind::Ternary { then, .. } = &mut ir.kind else {
-            panic!("{ir:?}");
-        };
-        then.ty = DataType::F64;
+        let arms = plan.instrs.iter_mut().find_map(|instr| match &mut instr.op {
+            Op::Eval { ir } => match &mut ir.kind {
+                IrKind::Select { arms, .. } => Some(arms),
+                _ => None,
+            },
+            _ => None,
+        });
+        arms.expect("the two sides meet")[0].1.ty = DataType::F64;
         let found = check(&plan).expect_err("a branch of another type");
         assert!(found.contains("is not"), "{found}");
     }

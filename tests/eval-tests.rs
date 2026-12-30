@@ -51,9 +51,8 @@ fn ternary(ty: DataType, c: Ir, t: Ir, e: Ir) -> Ir {
     Ir::new(
         ty,
         Span::default(),
-        IrKind::Ternary {
-            cond: Box::new(c),
-            then: Box::new(t),
+        IrKind::Select {
+            arms: vec![(c, t)],
             else_: Box::new(e),
         },
     )
@@ -389,7 +388,7 @@ fn a_skipped_blend_of_null_keeps_the_blends_type() {
     );
     let out = env.run(&ir, &b);
     assert_eq!(out.data_type(), DataType::Str);
-    assert!(out.is_unbound(), "both rows are null");
+    assert!((0..2).all(|row| !out.is_valid(row)), "both rows are null");
     out.reclaim(&mut env.pool);
     b.reclaim(&mut env.pool);
 }

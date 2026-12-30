@@ -1319,6 +1319,20 @@ fn a_loop_accumulating_a_filtered_length_folds() {
     assert_eq!(run(&plan, &[doc])[0]["out"], json!(3));
 }
 
+/// A local that holds an accumulator's value from before a write is not that accumulator, so the loop runs trip by trip.
+#[test]
+fn a_loop_that_adds_to_an_older_value_of_its_accumulator_does_not_fold() {
+    let plan = ok(vec![
+        code(0, &json("xs: array<i64>;")),
+        code(
+            1,
+            "let n = 0; for (let x of xs) { let t = n; n = n + 100; n = t + x; } out = n;",
+        ),
+    ]);
+    assert!(!plan.barriers.is_empty());
+    assert_eq!(run(&plan, &[r#"{"xs":[1,2,3]}"#])[0]["out"], json!(6));
+}
+
 /// A guarded map gives a masked row null, and so does a guarded `Array` assignment.
 #[test]
 fn a_guarded_array_assignment_blends_per_row() {
@@ -3470,7 +3484,7 @@ fn a_return_inside_a_for_stops_visiting_elements() {
         cols(&rows, &["out", "touched"]),
         rows![[20, 1], [30, 3], [(-1), 2], [(-1), 0],]
     );
-    assert_few_steps(&plan, &long_nums_doc(""), "a return on element 1");
+    assert!(plan.barriers.is_empty(), "one pass over the elements");
 }
 
 // -- `break` and `continue` -------------------------------------------------
@@ -3495,7 +3509,19 @@ fn break_and_continue_in_a_for_loop() {
     ];
     assert_eq!(cols(&run(&stop, &docs), &["total"]), rows![[3], [10], [0]]);
     assert_eq!(cols(&run(&skip, &docs), &["total"]), rows![[6], [10], [0]]);
-    assert_few_steps(&stop, &long_nums_doc(",\"limit\":0"), "a break on element 1");
+    for plan in [stop, skip] {
+        assert!(plan.barriers.is_empty(), "one pass over the elements");
+    }
+    // A `break` on what the trips before it left runs trip by trip.
+    let summed = ok(vec![
+        code(0, &json("nums: array<i64>; limit: i64;")),
+        code(
+            1,
+            "total = 0; for (let x of nums) { if (total > limit) { break; } total = total + x; }",
+        ),
+    ]);
+    assert_eq!(cols(&run(&summed, &docs), &["total"]), rows![[23], [10], [1]]);
+    assert_few_steps(&summed, &long_nums_doc(",\"limit\":0"), "a break on element 2");
 }
 
 /// `break` leaves a `while` (plain or called condition) without spinning to the budget; `continue` takes the next trip.
@@ -3977,10 +4003,6 @@ fn refused_constructs_are_compile_errors() {
             "`return` is only valid inside a `function` body",
         ),
         (
-            "function g(): {a: i64, b: i64} { return {a: 1, b: 2}; } function f(k: i64): {a: i64} { if (k <= 0) { return g(); } return f(k - 1); } out = f(2);",
-            "has a field `b` its type does not name",
-        ),
-        (
             "let i = 0; let j = 0; while (i < 3) { let k = j + 1; }",
             "assigns nothing",
         ),
@@ -4115,6 +4137,37 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
             "t2 = t;",
         ),
         (
+            "let o = [0];",
+            "for (let x of xs) { if (x == 3) { o = push(o, x); } else if (x > 3) { o = push(o, -x); } }",
+            "o2 = o;",
+        ),
+        (
+            "let o = [0];",
+            "for (let x of xs) { if (x == 1) { o = push(o, x); continue; } if (x > 3) { o = push(o, -x); break; } }",
+            "o2 = o;",
+        ),
+        // A row takes no element after the one that ends its loop, nor that element's exceptions.
+        (
+            "let o = [0]; let n = 0;",
+            "for (let x of xs) { n = n + 1; if (x == 3) { break; } o = push(o, x); }",
+            "o2 = o; n2 = n;",
+        ),
+        (
+            "let o = [0];",
+            r#"for (let x of xs) { o = push(o, x); if (x == 3) { break; } let n = parseInt(x == null ? "z" : "5"); }"#,
+            "o2 = o;",
+        ),
+        (
+            "function first(xs) { for (let x of xs) { if (x > 1) { return x; } } return -1; }",
+            "out = first(xs);",
+            "",
+        ),
+        (
+            "let o = [0]; let last = 0;",
+            r#"try { for (let x of xs) { o = push(o, x); last = parseInt(x == 3 ? "z" : "5"); } } catch (e) { why = e.message; }"#,
+            "o2 = o; last2 = last;",
+        ),
+        (
             "let good = [0]; let bad = 0;",
             r#"for (let x of xs) {
                 try { let t = x == 3 ? "z" : "5"; let n = parseInt(t); good = push(good, n); } catch (e) { bad = bad + 1; }
@@ -4132,16 +4185,17 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
         ("", "out = groups.map(g => g.xs.filter(x => x > 1));", ""),
     ];
     for (before, lp, after) in cases {
-        let answers = |lp: String, folds: bool| {
-            let plan = ok(vec![
-                code(0, &json("xs: array<i64>; groups: array<{xs: array<i64>}>;")),
-                code(1, &format!("{before} {lp} {after}")),
-            ]);
+        let steps = pipeline(vec![
+            code(0, &json("xs: array<i64>; groups: array<{xs: array<i64>}>;")),
+            code(1, &format!("{before} {lp} {after}")),
+        ]);
+        let answers = |plan: Plan, folds: bool| {
             assert_eq!(plan.barriers.is_empty(), folds, "{lp}");
             run(&plan, &docs)
         };
-        let general = answers(format!("try {{ {lp} }} catch (e) {{}}"), false);
-        assert_eq!(answers(lp.to_string(), true), general, "{lp}");
+        let meta = smeltr::plan::fields::SourceMeta::KAFKA;
+        let general = answers(smeltr::plan::compile::compile_simple(&steps, &meta).unwrap(), false);
+        assert_eq!(answers(compile(&steps, &meta).unwrap(), true), general, "{lp}");
     }
 }
 
@@ -4305,6 +4359,32 @@ fn a_float_folds_overflow_names_it() {
         .map(|e| (e.kind.label(), e.field.and_then(|f| names.get(&f).cloned())))
         .collect();
     assert_eq!(got, [("Overflow", Some("total".to_string()))]);
+}
+
+/// A function's value has the fields its return type names and any other the function gives it, whichever `return` a row
+/// takes.
+#[test]
+fn a_returned_object_keeps_the_keys_its_type_does_not_name() {
+    for body in [
+        "function f(n: i64): {x: i64} { return {x: n, more: 2}; } o = f(1);",
+        "function f(n: i64): {x: i64} { if (n > 0) { return {x: n, more: 2}; } else { return {x: 0}; } } o = f(1);",
+        "function g(): {x: i64, more: i64} { return {x: 1, more: 2}; }
+         function f(k: i64): {x: i64} { if (k <= 0) { return g(); } return f(k - 1); } o = f(2);",
+    ] {
+        let got = &run(&ok(vec![code(0, body)]), &["{}"])[0]["o"];
+        assert_eq!(*got, json!({"x": 1, "more": 2}), "{body}");
+    }
+}
+
+/// One `return` may give an object and another a value of another type.
+#[test]
+fn a_function_may_return_an_object_or_another_value() {
+    let plan = ok(vec![
+        code(0, &json("n: i64;")),
+        code(1, "function f(n) { if (n > 1) { return {a: n}; } return n; } o = f(n);"),
+    ]);
+    let rows = run(&plan, &[r#"{"n": 2}"#, r#"{"n": 1}"#]);
+    assert_eq!((&rows[0]["o"], &rows[1]["o"]), (&json!({"a": 2}), &json!(1)));
 }
 
 /// An operator folding a variant accumulator is refused, as it is in the general loop.
@@ -6930,15 +7010,11 @@ fn a_returned_object_is_checked_field_by_field() {
     for (body, want) in [
         (
             "function f(n: i64): {x: str} { return {x: n}; } o = f(1);",
-            "field `x` of the return of `f` is str, and",
+            "the return of `f` is {x: str}, and",
         ),
         (
             "function f(n: i64): {k: {v: str}} { return {k: {v: n}}; } o = f(1);",
-            "field `k.v` of the return of `f` is str, and",
-        ),
-        (
-            "function f(n: i64): {x: i64} { return {x: n, extra: n}; } o = f(1);",
-            "the return of `f` has a field `extra` its type does not name",
+            "the return of `f` is {k: {v: str}}, and",
         ),
     ] {
         let e = err(vec![code(0, body)]);

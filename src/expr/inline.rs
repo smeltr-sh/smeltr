@@ -20,7 +20,6 @@ use crate::expr::ast::{Expr, ExprKind, Function, Parameter, Region, Site, Span, 
 use crate::expr::parse::{self, Depth};
 use crate::expr::unpack;
 use crate::ops::{BinOp, UnOp};
-use crate::plan::parse_call::ParseCall;
 use crate::plan::{resolve, tree};
 
 /// The functions every pipeline has, written as a pipeline's own are.
@@ -70,11 +69,8 @@ struct Inliner {
     arrow_written: HashSet<String>,
     /// Calls inlined so far, bounded by `MAX_INLINED_CALLS`.
     inlined: usize,
-    /// How deep in the tree being made the inliner is, bounded by `parse::MAX_DEPTH`.
+    /// How deep the inliner's own recursion is, bounded by `parse::MAX_DEPTH`. The tree it makes is no deeper.
     depth: Depth,
-    /// How deep the statements pushed onto the `out` being filled stand: a statement hoisted out of an expression
-    /// stands there, not where the expression does.
-    out_depth: u32,
 }
 
 /// The prefixes this pass mints temporaries under. A bare `__` cannot be reserved: `__destination.topic` is a user-set control
@@ -164,96 +160,9 @@ fn checked(ty: &DataType, value: Expr, site: Site) -> Expr {
     }
 }
 
-/// Check every `return` of `function` in `stmts` against `ret` where it is written, so each branch meets the declared
-/// type on its own.
-fn check_returns(stmts: &mut [Stmt], ret: &DataType, function: &str) -> Result<(), InlineError> {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Return(e) => *e = check_return(ret, e.clone(), function)?,
-            Stmt::Function { .. } => {}
-            s => {
-                for b in s.blocks_mut() {
-                    check_returns(b, ret, function)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Check every assignment to `target` in `stmts` against `ret` as a `return` of `function`. A recursive function's
-/// returns are checked this way, after their calls are inlined, so a returned call's object literal is checked field
-/// by field.
-fn check_assigned(stmts: &mut [Stmt], target: &str, ret: &DataType, function: &str) -> Result<(), InlineError> {
-    for stmt in stmts {
-        if let Stmt::Assign { target: t, value, .. } = stmt
-            && t == target
-        {
-            *value = check_return(ret, value.clone(), function)?;
-        }
-        for b in stmt.blocks_mut() {
-            check_assigned(b, target, ret, function)?;
-        }
-    }
-    Ok(())
-}
-
-/// A `return` of `function` checked against `ret`. An object literal bound to the result is its paths, so under an
-/// object type each of its fields is checked on its own.
-fn check_return(ret: &DataType, value: Expr, function: &str) -> Result<Expr, InlineError> {
-    let site = format!("the return of `{function}`");
-    match (ret, &value.kind) {
-        (DataType::Struct(..), ExprKind::Object(_)) => check_fields(ret, value, &site, ""),
-        _ => Ok(checked(ret, value, Site::Return(site))),
-    }
-}
-
-/// An object literal returned where the object type `ty` is declared, `prefix` the path to it. Each field is checked
-/// against the type's, nested where both nest. A field the type names and the literal lacks is a typed null,
-/// and one it does not name is an error. A literal holding a spread is checked whole.
-fn check_fields(ty: &DataType, value: Expr, site: &str, prefix: &str) -> Result<Expr, InlineError> {
-    let DataType::Struct(fields, _) = ty else {
-        unreachable!("called with an object type")
-    };
-    let span = value.span;
-    let ExprKind::Object(pairs) = value.kind else {
-        unreachable!("called on an object literal")
-    };
-    if pairs.iter().any(|(k, _)| k.is_none()) {
-        let value = Expr::new(span, ExprKind::Object(pairs));
-        return Ok(checked(ty, value, Site::Return(site.to_string())));
-    }
-    let mut checked_pairs = Vec::with_capacity(fields.len());
-    for (k, v) in pairs {
-        let k = k.expect("a literal with no spread");
-        let path = tree::join(prefix, &k);
-        let Some((_, t)) = fields.iter().find(|(n, _)| tree::spell(n) == k) else {
-            return Err(InlineError {
-                span: v.span,
-                message: format!("{site} has a field `{path}` its type does not name"),
-            });
-        };
-        let v = match (t, &v.kind) {
-            (DataType::Struct(..), ExprKind::Object(_)) => check_fields(t, v, site, &path)?,
-            _ => checked(t, v, Site::Return(format!("field `{path}` of {site}"))),
-        };
-        checked_pairs.push((Some(k), v));
-    }
-    for (k, t) in fields {
-        let k = tree::spell(k).into_owned();
-        if checked_pairs.iter().any(|(n, _)| n.as_ref() == Some(&k)) {
-            continue;
-        }
-        let v = match t {
-            DataType::Struct(..) => {
-                let empty = Expr::new(span, ExprKind::Object(Vec::new()));
-                check_fields(t, empty, site, &tree::join(prefix, &k))?
-            }
-            t => typed_null(t, span),
-        };
-        checked_pairs.push((Some(k), v));
-    }
-    Ok(Expr::new(span, ExprKind::Object(checked_pairs)))
+/// `value`, which `function` returns, checked against the type it declares, where it declares one.
+fn returned(function: &str, ty: Option<&DataType>, value: &Expr) -> Expr {
+    check_optional(ty, value.clone(), Site::Return(format!("the return of `{function}`")))
 }
 
 /// The first `name: type;` in `stmts` whose name is one of `locals`, a function's parameters and body locals: a
@@ -503,12 +412,6 @@ fn layout_call(name: &str, args: &[Expr], span: Span) -> Option<(&'static str, V
     Some((f, std::iter::once(recv).chain(args.iter().cloned()).collect()))
 }
 
-/// Whether `e`, which reads what `hoisted` computes, may be computed on the rows that do not take it. A parse or a
-/// lookup may not: it raises exceptions, and is slow.
-fn runs_anywhere(hoisted: &[Stmt], e: &Expr) -> bool {
-    hoisted.is_empty() && e.find_map(&mut |e| ParseCall::of(e).map(|_| ())).is_none()
-}
-
 /// `e`, leaving a null in its place.
 fn take(e: &mut Expr) -> Expr {
     let null = Expr::new(e.span, ExprKind::Literal(Value::Null));
@@ -578,7 +481,6 @@ impl Inliner {
     /// `stmts`, expanded in a scope of their own.
     fn block(&mut self, stmts: &[Stmt]) -> Result<Vec<Stmt>, InlineError> {
         self.scopes.push(Scope::new());
-        self.out_depth += 1;
         let mut out = Vec::with_capacity(stmts.len());
         let expanded = stmts.iter().try_for_each(|stmt| match stmt {
             Stmt::Function { .. } => Ok(()),
@@ -589,12 +491,10 @@ impl Inliner {
             _ => self.stmt(stmt, &mut out),
         });
         self.scopes.pop();
-        self.out_depth -= 1;
         expanded.map(|()| out)
     }
 
-    /// Runs `f` `levels` deeper in the tree being made, or refuses past the parser's bound. Each body is within that
-    /// bound alone, but a call's value stands where the call was, so the bodies of calls nested in one another add up.
+    /// Runs `f` `levels` deeper, or refuses past the parser's bound. The bodies of calls nested in one another add up.
     fn deeper<T>(
         &mut self,
         span: Span,
@@ -610,28 +510,7 @@ impl Inliner {
 
     fn stmt(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let span = stmt.head_span().unwrap_or_default();
-        self.statement(span, 1, |i| i.stmt_inner(stmt, out))
-    }
-
-    /// Runs `f` `levels` below where a statement pushed onto `out` stands, wherever the expression being expanded is.
-    fn statement<T>(
-        &mut self,
-        span: Span,
-        levels: u32,
-        f: impl FnOnce(&mut Self) -> Result<T, InlineError>,
-    ) -> Result<T, InlineError> {
-        let at = std::mem::take(&mut self.depth);
-        let r = self.deeper(span, self.out_depth - 1 + levels, f);
-        self.depth = at;
-        r
-    }
-
-    /// Rewrites `e`, hoisting its statements onto `list`, which stands one level below `out`'s statements.
-    fn branch(&mut self, e: &mut Expr, list: &mut Vec<Stmt>) -> Result<(), InlineError> {
-        self.out_depth += 1;
-        let r = self.rewrite(e, list);
-        self.out_depth -= 1;
-        r
+        self.deeper(span, 1, |i| i.stmt_inner(stmt, out))
     }
 
     fn stmt_inner(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
@@ -670,6 +549,23 @@ impl Inliner {
                 Some((name, args)) => self.call_stmt(&name, &args, *span, out),
                 None => self.each(stmt, out),
             },
+            // Each arm writes the target itself, so an exception there names it.
+            Stmt::Assign {
+                value:
+                    Expr {
+                        kind: ExprKind::Ternary { cond, then, else_ },
+                        ..
+                    },
+                ..
+            } => {
+                let arm = |side: &Expr| {
+                    let mut write = stmt.clone();
+                    *write.exprs_mut()[0] = side.clone();
+                    vec![write]
+                };
+                let (cond, then, else_) = ((**cond).clone(), arm(then), arm(else_));
+                self.each(&Stmt::If { cond, then, else_ }, out)
+            }
             Stmt::Function { .. } | Stmt::Return(_) => {
                 unreachable!("handled by `block` before reaching here")
             }
@@ -726,25 +622,16 @@ impl Inliner {
         self.deeper(e.span, 1, |i| i.rewrite_inner(e, out))
     }
 
-    /// Runs `f`, whose value replaces the expression being rewritten, at that expression's own level.
-    fn in_place<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let at = self.depth;
-        self.depth = at.shallower();
-        let r = f(self);
-        self.depth = at;
-        r
-    }
-
     fn rewrite_inner(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let span = e.span;
         match &e.kind {
             ExprKind::Call { name, args } => {
                 if let Some((f, args)) = layout_call(name, args, span) {
-                    *e = self.in_place(|i| i.layout_value(f, &args, span, out))?;
+                    *e = self.layout_value(f, &args, span, out)?;
                     return Ok(());
                 }
                 if let Some((name, args)) = self.callee(name, args, span) {
-                    *e = self.in_place(|i| i.call_value(&name, &args, span, out))?;
+                    *e = self.call_value(&name, &args, span, out)?;
                     return Ok(());
                 }
             }
@@ -769,98 +656,61 @@ impl Inliner {
             } => return self.logic(e, out),
             _ => {}
         }
-        for c in e.children_mut() {
-            self.rewrite(c, out)?;
+        // Operands run left to right. Where one runs statements, each is computed into a local at its turn.
+        let mut runs = Vec::new();
+        for operand in e.children_mut() {
+            let mut before = Vec::new();
+            self.rewrite(operand, &mut before)?;
+            runs.push(before);
+        }
+        if runs.iter().any(|before| !before.is_empty()) {
+            for (operand, mut before) in e.children_mut().into_iter().zip(runs) {
+                out.append(&mut before);
+                self.hold(operand, out);
+            }
         }
         Ok(())
     }
 
-    /// `cond ? then : else_`. A branch whose calls expand to statements runs them only on the rows that take it.
+    /// `cond ? then : else_`, as a local that `value = cond ? then : else_;` writes.
     fn ternary(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
-        let ExprKind::Ternary { cond, then, else_ } = &mut e.kind else {
-            unreachable!("called on a ternary")
-        };
-        self.rewrite(cond, out)?;
-        let (mut taken, mut not) = (Vec::new(), Vec::new());
-        self.branch(then, &mut taken)?;
-        self.branch(else_, &mut not)?;
-        if !runs_anywhere(&taken, then) || !runs_anywhere(&not, else_) {
-            let span = e.span;
-            let (cond, then, else_) = (take(cond), take(then), take(else_));
-            *e = self.select(span, cond, (taken, then), (not, else_), out);
-        }
-        Ok(())
+        let value = self.tmp("value");
+        let read = Expr::new(e.span, ExprKind::Field(value.clone()));
+        out.push(Stmt::local(value.clone(), seed(None, e.span)));
+        let write = Stmt::write(value, std::mem::replace(e, read));
+        self.stmt(&write, out)
     }
 
-    /// `lhs && rhs`, `lhs || rhs` or `lhs ?? rhs`. Where `rhs`'s calls expand to statements, they run only on the rows
-    /// `lhs` leaves undecided: JavaScript stops at the first `false`, `true` or non-null.
+    /// `lhs && rhs`, `lhs || rhs` or `lhs ?? rhs`, where `rhs` is a `?:` that computes it only on the rows `lhs` leaves
+    /// undecided.
     fn logic(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
+        let span = e.span;
         let ExprKind::Binary { op, lhs, rhs } = &mut e.kind else {
             unreachable!("called on an operator")
         };
-        let op = *op;
         self.rewrite(lhs, out)?;
-        let mut taken = Vec::new();
-        self.branch(rhs, &mut taken)?;
-        if runs_anywhere(&taken, rhs) {
-            return Ok(());
-        }
-        // `null ?? rhs` is `rhs` on every row: there is no `lhs` to hold, and a local holding only `null` has no type.
-        if op == BinOp::Coalesce && matches!(lhs.kind, ExprKind::Literal(Value::Null)) {
-            out.append(&mut taken);
-            *e = take(rhs);
-            return Ok(());
-        }
-        let span = e.span;
-        let left = self.tmp("left");
-        out.push(Stmt::local(left.clone(), take(lhs)));
-        let read = Expr::new(span, ExprKind::Field(left));
-        let not = |e| Expr::unary(span, UnOp::Not, e);
-        let unless_null = || Expr::binary(span, BinOp::Coalesce, read.clone(), lit_bool(false, span));
-        // The rows `lhs` leaves undecided: null reads as false.
-        let undecided = match op {
-            BinOp::And => unless_null(),
-            BinOp::Or => not(unless_null()),
-            _ => Expr::new(
-                span,
-                ExprKind::Call {
-                    name: "isNull".into(),
-                    args: vec![read.clone()],
-                },
-            ),
-        };
-        // Only the right side is guarded. The operator is the one written, over a right side that holds nothing where
-        // `lhs` decides.
+        self.hold(lhs, out);
+        let left = (**lhs).clone();
+        let right = take(rhs);
         let none = Expr::new(span, ExprKind::Literal(Value::Null));
-        let right = self.select(span, undecided, (taken, take(rhs)), (Vec::new(), none), out);
-        **lhs = read;
-        **rhs = right;
-        Ok(())
+        let (cond, then, else_) = match op {
+            BinOp::And => (left, right, none),
+            BinOp::Or => (left, none, right),
+            _ => {
+                let (name, args) = ("isNull".into(), vec![left]);
+                (Expr::new(span, ExprKind::Call { name, args }), right, none)
+            }
+        };
+        let (cond, then, else_) = (Box::new(cond), Box::new(then), Box::new(else_));
+        **rhs = Expr::new(span, ExprKind::Ternary { cond, then, else_ });
+        self.ternary(rhs, out)
     }
 
-    /// An `if` on `test` whose arms run their statements and write their value to a local, which is what it gives.
-    fn select(
-        &mut self,
-        span: Span,
-        test: Expr,
-        (mut taken, then): (Vec<Stmt>, Expr),
-        (mut not, else_): (Vec<Stmt>, Expr),
-        out: &mut Vec<Stmt>,
-    ) -> Expr {
-        let value = self.tmp("value");
-        let assign = |v: Expr| Stmt::write(value.clone(), v);
-        taken.push(assign(then));
-        not.push(assign(else_));
-        out.push(Stmt::local(
-            value.clone(),
-            Expr::new(span, ExprKind::Literal(Value::Null)),
-        ));
-        out.push(Stmt::If {
-            cond: test,
-            then: taken,
-            else_: not,
-        });
-        Expr::new(span, ExprKind::Field(value))
+    /// Computes `e` into a local, which `e` then reads.
+    fn hold(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) {
+        let local = self.tmp("left");
+        let read = Expr::new(e.span, ExprKind::Field(local.clone()));
+        out.push(Stmt::local(local, std::mem::replace(e, read)));
     }
 
     /// Whether a call of `name` is the outermost of a declared function that calls itself by name, which expands to a
@@ -917,17 +767,10 @@ impl Inliner {
             return Ok(());
         }
         let (body, caller) = self.enter(name, &bound, args, span, out)?;
-        let leading = body.split_last().map_or(&body[..], |(_, leading)| leading);
-        let ran = if !body.iter().any(contains_return) {
-            body.iter().try_for_each(|stmt| self.stmt(stmt, out))
-        } else if !leading.iter().any(contains_return) && tail_shaped(&body) {
-            let ret = bound.function.ret.as_ref();
-            self.body_value(name, &body, ret, span, out)
-                .map(|value| out.push(Stmt::Expr(value)))
-        } else {
-            let body = leave_at_return(&body, &mut |e| vec![Stmt::Expr(e.clone())]);
-            self.block(&body).map(|body| out.push(Stmt::Body(body)))
-        };
+        let body = leave_at_return(&body, &mut |e| {
+            vec![Stmt::Expr(returned(name, bound.function.ret.as_ref(), e))]
+        });
+        let ran = self.block(&body).map(|body| out.push(Stmt::Body(body)));
         self.leave(caller);
         ran
     }
@@ -977,7 +820,7 @@ impl Inliner {
                 params.insert(param.clone(), value);
                 continue;
             }
-            let arg = self.statement(span, 1 + u32::from(ty.is_some()), |i| i.expr(arg, out))?;
+            let arg = self.expr(arg, out)?;
             // A local the inliner made is one nothing in this call can write, unless an arrow written beside it does: a
             // parameter the body leaves alone is it.
             if let (None, ExprKind::Field(n)) = (ty, &arg.kind)
@@ -1029,9 +872,6 @@ impl Inliner {
                 span,
                 message: format!("`{bad}` is {what} of `{name}`: its type is its signature's or its value's"),
             });
-        }
-        if let Some(ret) = &f.ret {
-            check_returns(&mut body, ret, name)?;
         }
         let caller = std::mem::replace(&mut self.scopes, scopes);
         self.scopes.push(params);
@@ -1155,7 +995,7 @@ impl Inliner {
                 functions.insert(param.clone(), value);
                 continue;
             }
-            let arg = self.statement(span, 1 + u32::from(ty.is_some()), |i| i.expr(arg, out))?;
+            let arg = self.expr(arg, out)?;
             out.push(Stmt::local(
                 local.clone(),
                 check_optional(ty.as_ref(), arg, argument(name, param)),
@@ -1213,7 +1053,7 @@ impl Inliner {
                     }
                 }
                 _ => {
-                    written.push(Stmt::write(ret.clone(), e.clone()));
+                    written.push(Stmt::write(ret.clone(), returned(name, ret_ty.as_ref(), e)));
                     written.push(assign_true(&done, span));
                 }
             }
@@ -1222,15 +1062,9 @@ impl Inliner {
         let caller = std::mem::replace(&mut self.scopes, scopes);
         self.scopes.push(functions);
         self.active.push((name.to_string(), name.to_string()));
-        // The body stands in a `Body` inside the `while`'s block: two levels below the loop.
-        self.out_depth += 1;
         let r = self.block(&body);
-        self.out_depth -= 1;
         self.leave(caller);
-        let mut body = r?;
-        if let Some(ret_ty) = &ret_ty {
-            check_assigned(&mut body, &ret, ret_ty, name)?;
-        }
+        let body = r?;
 
         out.push(Stmt::While {
             cond: Expr::unary(span, UnOp::Not, Expr::new(span, ExprKind::Field(done))),
@@ -1240,52 +1074,9 @@ impl Inliner {
         Ok(Expr::new(span, ExprKind::Field(ret)))
     }
 
-    /// The value a body returns, hoisting its statements onto `out`. A trailing `return`, or an `if`/`else` whose
-    /// branches both return (folded to a ternary), needs no exit tracking.
+    /// The value a body returns, hoisting its statements onto `out`: a local, which each `return` writes before it leaves
+    /// the `Body`.
     fn body_value(
-        &mut self,
-        name: &str,
-        body: &[Stmt],
-        ret: Option<&DataType>,
-        span: Span,
-        out: &mut Vec<Stmt>,
-    ) -> Result<Expr, InlineError> {
-        let Some((last, leading)) = body.split_last() else {
-            return Err(InlineError {
-                span,
-                message: format!("`{name}` has an empty body, so a call to it has no value"),
-            });
-        };
-
-        if leading.iter().any(contains_return) || !tail_shaped(body) {
-            return self.early_return_value(name, body, ret, span, out);
-        }
-
-        for stmt in leading {
-            self.stmt(stmt, out)?;
-        }
-
-        match last {
-            Stmt::Return(e) => self.expr(e, out),
-            Stmt::If { cond, then, else_ } if !else_.is_empty() => self.deeper(span, 1, |i| {
-                let cond = i.expr(cond, out)?;
-                let then = i.body_value(name, then, ret, span, out)?;
-                let else_ = i.body_value(name, else_, ret, span, out)?;
-                let (cond, then, else_) = (Box::new(cond), Box::new(then), Box::new(else_));
-                Ok(Expr::new(span, ExprKind::Ternary { cond, then, else_ }))
-            }),
-            _ => Err(InlineError {
-                span,
-                message: format!(
-                    "`{name}` must end in `return <expr>;` (or an `if`/`else` where both \
-                     branches do) -- a call has to have a value"
-                ),
-            }),
-        }
-    }
-
-    /// A body with an early `return`: a result local each `return` writes before it leaves the `Body`.
-    fn early_return_value(
         &mut self,
         name: &str,
         body: &[Stmt],
@@ -1294,52 +1085,22 @@ impl Inliner {
         out: &mut Vec<Stmt>,
     ) -> Result<Expr, InlineError> {
         must_return(name, body, span)?;
-
         let ret = self.tmp("ret");
-        // `let`-declared, so a local: absent from output and from the internal-fields view. An object
-        // literal bound to a name is its paths, so a function returning one seeds the union of every return's
-        // leaves as nulls, and each guarded return then writes into them; a null seed would be the value read back.
-        // The result is seeded null, typed as the function declares, so every guarded return blends into that type.
-        let returns = return_exprs(body);
-        let objects = returns.iter().filter(|e| matches!(e.kind, ExprKind::Object(_))).count();
-        let seed = if objects == 0 {
-            seed(ret_ty, span)
-        } else if objects == returns.len() {
-            null_shape(&returns, ret_ty.unwrap_or(&DataType::Null), span)
-        } else {
-            return Err(InlineError {
-                span,
-                message: format!(
-                    "`{name}` returns an object literal from one `return` and something else from another; with \
-                     an early return every `return` must be an object literal, or none"
-                ),
-            });
-        };
-        out.push(Stmt::local(ret.clone(), seed));
-        let body = leave_at_return(body, &mut |e| vec![Stmt::write(ret.clone(), e.clone())]);
+        out.push(Stmt::local(ret.clone(), seed(ret_ty, span)));
+        let body = leave_at_return(body, &mut |e| vec![Stmt::write(ret.clone(), returned(name, ret_ty, e))]);
         out.push(Stmt::Body(self.block(&body)?));
         Ok(Expr::new(span, ExprKind::Field(ret)))
     }
 
-    /// Emits a `while`. A condition that hoists statements is computed into a flag, before the loop and again in
-    /// `next`: `while (f(x)) { B }` becomes `<f(x)>; let c = ...; while (c) { B }` with `next` `<f(x)>; c = ...`.
+    /// Emits a `while`, its condition computed into a flag before the loop and again in `next`: `while (f(x)) { B }`
+    /// becomes `<f(x)>; let c = ...; while (c) { B }` with `next` `<f(x)>; c = ...`.
     fn emit_while(&mut self, cond: &Expr, body: Vec<Stmt>, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let span = cond.span;
-        let mut head = Vec::new();
-        let first = self.expr(cond, &mut head)?;
-        if head.is_empty() {
-            out.push(Stmt::While {
-                cond: first,
-                body,
-                next: Vec::new(),
-            });
-            return Ok(());
-        }
+        let first = self.expr(cond, out)?;
         let flag = self.tmp("cond");
-        out.extend(head);
         out.push(Stmt::local(flag.clone(), first));
         let (mut next, mut again) = (Vec::new(), cond.clone());
-        self.branch(&mut again, &mut next)?;
+        self.rewrite(&mut again, &mut next)?;
         next.push(Stmt::write(flag.clone(), again));
         out.push(Stmt::While {
             cond: Expr::new(span, ExprKind::Field(flag)),
@@ -1386,69 +1147,8 @@ fn assign_true(name: &str, span: Span) -> Stmt {
     Stmt::write(name.to_string(), lit_bool(true, span))
 }
 
-/// Every `return`'s expression in `body`, in source order.
-fn return_exprs(body: &[Stmt]) -> Vec<&Expr> {
-    let mut out = Vec::new();
-    Stmt::find_map::<()>(body, &|s| !matches!(s, Stmt::Function { .. }), &mut |s| {
-        if let Stmt::Return(e) = s {
-            out.push(e);
-        }
-        None
-    });
-    out
-}
-
-/// An object literal holding every leaf path the literals in `shapes` hold, each leaf `null`. A key that is an object
-/// in one shape and a scalar in another is an object: the leaves under it are what a return writes. A spread's keys
-/// are only known where the call compiles, so it seeds nothing.
-fn null_shape(shapes: &[&Expr], ty: &DataType, span: Span) -> Expr {
-    // Every return was checked against `ty`, so each key is a field it names; a typed null gives the leaf its type.
-    let field_ty = |k: &str| match ty {
-        DataType::Struct(fields, _) => fields.iter().find(|(n, _)| tree::spell(n) == k).map(|(_, t)| t.clone()),
-        _ => None,
-    };
-    let mut keys: Vec<String> = Vec::new();
-    for shape in shapes {
-        if let ExprKind::Object(pairs) = &shape.kind {
-            for k in pairs.iter().filter_map(|(k, _)| k.as_ref()) {
-                if !keys.contains(k) {
-                    keys.push(k.clone());
-                }
-            }
-        }
-    }
-    let fields = keys
-        .into_iter()
-        .map(|k| {
-            let nested: Vec<&Expr> = shapes
-                .iter()
-                .filter_map(|shape| match &shape.kind {
-                    ExprKind::Object(pairs) => pairs.iter().find(|(n, _)| n.as_ref() == Some(&k)).map(|(_, v)| v),
-                    _ => None,
-                })
-                .filter(|v| matches!(v.kind, ExprKind::Object(_)))
-                .collect();
-            let value = match (nested.is_empty(), field_ty(&k)) {
-                (true, Some(t)) => typed_null(&t, span),
-                (true, None) => Expr::new(span, ExprKind::Literal(Value::Null)),
-                (false, t) => null_shape(&nested, &t.unwrap_or(DataType::Null), span),
-            };
-            (Some(k), value)
-        })
-        .collect();
-    Expr::new(span, ExprKind::Object(fields))
-}
-
 fn lit_bool(v: bool, span: Span) -> Expr {
     Expr::new(span, ExprKind::Literal(Value::Bool(v)))
-}
-
-fn tail_shaped(body: &[Stmt]) -> bool {
-    match body.split_last() {
-        Some((Stmt::Return(_), _)) => true,
-        Some((Stmt::If { then, else_, .. }, _)) if !else_.is_empty() => tail_shaped(then) && tail_shaped(else_),
-        _ => false,
-    }
 }
 
 /// Whether every path through `stmts` reaches a `return`.
@@ -1707,74 +1407,47 @@ mod tests {
         }
     }
 
-    /// Each function's body passes the parser's bound alone, but a call's value stands where the call was, so calls
-    /// nested in one another's values are refused once the tree they make together nests past it.
+    /// Calls nested in one another add up their depth, wherever in a body each stands, and are refused past the bound.
     #[test]
-    fn inlined_values_are_bounded_as_nesting_is() {
-        let chain = |calls: usize| {
-            let fs: String = (1..calls)
-                .map(|k| {
-                    format!(
-                        "function f{k}(v: i64): i64 {{ return f{}(v){}; }} ",
-                        k + 1,
-                        " + 1".repeat(100)
-                    )
-                })
-                .collect();
+    fn nested_calls_add_up_their_depth() {
+        let chain = |calls: usize, body: fn(usize, &str) -> String| {
+            let fs: String = (1..calls).map(|k| body(k, &" + 1".repeat(100))).collect();
             format!("{fs}function f{calls}(v: i64): i64 {{ return v; }} y = f1(x);")
         };
-        assert!(expand(&parse::parse_block(&chain(2)).unwrap()).is_ok());
-        let Err(e) = expand(&parse::parse_block(&chain(3)).unwrap()) else {
-            panic!("calls past the bound expanded");
-        };
-        assert!(e.message.contains("nests more than"), "{}", e.message);
-    }
-
-    /// An `if`/`else` a call folds into its value nests that value one level deeper for each `else if`.
-    #[test]
-    fn a_folded_body_counts_its_branches() {
-        let arms: String = (0..120).map(|i| format!("if (v == {i}) return {i}; else ")).collect();
-        let call = |under: usize| {
-            format!(
-                "function g(v: i64): i64 {{ {arms}return 0; }} y = {}g(x);",
-                "- ".repeat(under)
-            )
-        };
-        assert!(expand(&parse::parse_block(&call(1)).unwrap()).is_ok());
-        let Err(e) = expand(&parse::parse_block(&call(100)).unwrap()) else {
-            panic!("a value past the bound expanded");
-        };
-        assert!(e.message.contains("nests more than"), "{}", e.message);
-    }
-
-    /// The statements a call hoists stand beside the statement it stands in, however deep in an expression the call is.
-    #[test]
-    fn hoisted_statements_count_from_their_statement() {
-        let ifs = format!("{}z = 1;{}", "if (a) {".repeat(100), "}".repeat(100));
-        let src = format!(
-            "function g(v: i64): i64 {{ {ifs} return v; }} y = g(x){};",
-            " + 1".repeat(40)
-        );
-        if let Err(e) = expand(&parse::parse_block(&src).unwrap()) {
-            panic!("{}", e.message);
+        let bodies: [fn(usize, &str) -> String; 2] = [
+            |k, sum| format!("function f{k}(v: i64): i64 {{ return f{}(v){sum}; }} ", k + 1),
+            |k, sum| {
+                format!(
+                    "function f{k}(v: i64): i64 {{ let t = f{}(v){sum}; return t; }} ",
+                    k + 1
+                )
+            },
+        ];
+        for body in bodies {
+            assert!(expand(&parse::parse_block(&chain(1, body)).unwrap()).is_ok());
+            let Err(e) = expand(&parse::parse_block(&chain(20, body)).unwrap()) else {
+                panic!("calls past the bound expanded");
+            };
+            assert!(e.message.contains("nests more than"), "{}", e.message);
         }
     }
 
-    /// A typed parameter's argument stands under its type check, beside the statement the call stands in.
+    /// A call's body stands as deep as the call does: the depth of the expression the call is in and that of its body
+    /// add up.
     #[test]
-    fn a_typed_argument_counts_its_check() {
-        let call = |ty: &str, n: usize| {
-            let minus = "- ".repeat(n);
+    fn a_calls_body_counts_from_where_the_call_stands() {
+        let ifs = format!("{}z = 1;{}", "if (a) {".repeat(100), "}".repeat(100));
+        let call = |terms: usize| {
             format!(
-                "function h(v: i64): i64 {{ return {minus}v; }} function g(v{ty}): i64 {{ return v; }} y = g(h(x));"
+                "function g(v: i64): i64 {{ {ifs} return v; }} y = g(x){};",
+                " + 1".repeat(terms)
             )
         };
-        let deepest = |ty: &str| {
-            (0..=parse::MAX_DEPTH as usize)
-                .rev()
-                .find(|&n| parse::parse_block(&call(ty, n)).is_ok_and(|b| expand(&b).is_ok()))
+        assert!(expand(&parse::parse_block(&call(1)).unwrap()).is_ok());
+        let Err(e) = expand(&parse::parse_block(&call(40)).unwrap()) else {
+            panic!("a body past the bound expanded");
         };
-        assert_eq!(deepest(": i64"), deepest("").map(|n| n - 1));
+        assert!(e.message.contains("nests more than"), "{}", e.message);
     }
 
     /// A function that calls itself last becomes a loop, and its body stands two levels below the loop.
@@ -1793,22 +1466,12 @@ mod tests {
         assert!(e.message.contains("nests more than"), "{}", e.message);
     }
 
-    #[test]
-    fn a_depth_past_the_bound_is_refused() {
-        let mut inliner = Inliner {
-            out_depth: parse::MAX_DEPTH + 2,
-            ..Default::default()
-        };
-        assert!(inliner.statement(Span::default(), 1, |_| Ok(())).is_err());
-    }
-
-    /// Code at the parser's bound expands: only a call's value standing where the call was adds depth.
+    /// Code at the parser's bound expands: only a call adds depth.
     #[test]
     fn code_at_the_parsers_bound_expands() {
-        let shapes: [fn(usize) -> String; 3] = [
+        let shapes: [fn(usize) -> String; 2] = [
             |n| format!("x = 1{};", " + 1".repeat(n)),
             |n| format!("{}x = 1;{}", "if (a) {".repeat(n), "}".repeat(n)),
-            |n| format!("function h(v: i64): i64 {{ return {}v; }} y = h(x);", "- ".repeat(n)),
         ];
         for shape in shapes {
             let deepest = (0..=parse::MAX_DEPTH as usize)

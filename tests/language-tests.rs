@@ -791,6 +791,12 @@ cases! {
 
     a_try_stops_at_its_first_failure: r#"s: str; Object.assign($, json(_raw)) n: i64 = null; m: str = null; k: i64 = null; try { n = parseInt(s); m = `${s}!`; } catch { m = "bad"; } k = parseInt(s);"#,
         [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "m": "bad"}"#, Some(r#"s is "x", which could not convert to i64 in k"#))]);
+    a_name_deleted_before_the_failure_stays_deleted: r#"s: str; Object.assign($, json(_raw)) try { x = 1; delete(x); n: i64 = parseInt(s); } catch { c = 1; }"#,
+        [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "c": 1}"#, None)]);
+    each_try_and_catch_keeps_what_it_wrote_before_it_stopped: r#"s: str; Object.assign($, json(_raw)) a: i64 = 0; try { try { a = 1; a = parseInt(s); a = 2; } catch { a = a + 10; a = parseInt(s); a = 3; } } catch { b = a; }"#,
+        [r#"{"s": "x"}"#, r#"{"s": "7"}"#], Rows(&[(r#"{"s": "x", "a": 11, "b": 11}"#, None), (r#"{"s": "7", "a": 2}"#, None)]);
+    a_break_through_a_finally_keeps_what_both_wrote: r#"s: str; Object.assign($, json(_raw)) let k = 0; try { for (let x of [1, 2, 3]) { try { k = x; if (x == 2) { break; } k = k + 10; } finally { k = k + 100; } } n: i64 = parseInt(s); } catch { out = k; }"#,
+        [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "out": 102}"#, None)]);
     a_try_without_a_failure_runs_its_body: r#"s: str; Object.assign($, json(_raw)) n: i64 = null; m: str = null; k: i64 = null; try { n = parseInt(s); m = `${s}!`; } catch { m = "bad"; } k = parseInt(s);"#,
         [r#"{"s": "7"}"#], Rows(&[(r#"{"s": "7", "n": 7, "m": "7!", "k": 7}"#, None)]);
     a_try_stops_inside_a_nested_if: r#"s: str; t: bool; Object.assign($, json(_raw)) n: i64 = null; m: str = null; try { if (t) { n = parseInt(s); m = "after"; } } catch { m = "bad"; }"#,
@@ -1070,9 +1076,9 @@ cases! {
     a_value_that_raises_writes_null: r#"s: str; Object.assign($, json(_raw)); n = 1; n = s as i64; delete(s);"#,
         [r#"{"s": "bob"}"#], Rows(&[(r#"{}"#, Some(r#"s is "bob", which could not convert to i64 in n"#))]);
     a_fallback_replaces_a_value_that_raises: r#"s: str; Object.assign($, json(_raw)); n = 1; n = (s as i64) ?? 0; delete(s);"#,
-        [r#"{"s": "bob"}"#], Rows(&[(r#"{"n": 0}"#, Some(r#"s is "bob", which could not convert to i64 in n"#))]);
+        [r#"{"s": "bob"}"#], Rows(&[(r#"{"n": 0}"#, Some(r#"s is "bob", which could not convert to i64"#))]);
     a_fallback_to_the_name_keeps_its_value: r#"s: str; Object.assign($, json(_raw)); n = 1; n = (s as i64) ?? n; delete(s);"#,
-        [r#"{"s": "bob"}"#], Rows(&[(r#"{"n": 1}"#, Some(r#"s is "bob", which could not convert to i64 in n"#))]);
+        [r#"{"s": "bob"}"#], Rows(&[(r#"{"n": 1}"#, Some(r#"s is "bob", which could not convert to i64"#))]);
     a_value_that_raises_is_null_in_a_let: r#"s: str; Object.assign($, json(_raw)); n = 1; let t = s as i64; n = t; delete(s);"#,
         [r#"{"s": "bob"}"#], Rows(&[(r#"{}"#, Some(r#"s is "bob", which could not convert to i64 in t"#))]);
     a_merge_skips_a_value_that_raises: r#"s: str; Object.assign($, json(_raw)); o = {n: 1, b: 2}; Object.assign(o, {n: s as i64}); delete(s);"#,
@@ -1596,8 +1602,17 @@ cases! {
     // -- a blend of types that do not meet is a variant
     a_blend_declares_an_unbound_name_variant: r#"f: bool; Object.assign($, json(_raw)) v = f ? "a" : 1;"#,
         [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"f": true, "v": "a"}"#, None), (r#"{"f": false, "v": 1}"#, None)]);
-    a_choice_of_two_types_converts_to_the_names_type: r#"f: bool; Object.assign($, json(_raw)) v: str = ""; v = f ? "a" : 1;"#,
-        [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"f": true, "v": "a"}"#, None), (r#"{"f": false, "v": "1"}"#, None)]);
+    each_side_of_a_choice_must_fit_the_names_type: r#"f: bool; Object.assign($, json(_raw)) v: str = ""; v = f ? "a" : 1;"#,
+        [r#"{"f": true}"#], Error(&["`v` is str, and `1` is i64"]);
+    // -- operands run left to right
+    a_read_left_of_a_call_reads_what_was_there_before_it: "function f(): i64 { x = x + 10; return x; } x: i64 = 1; r = x + f();",
+        ["{}"], Rows(&[(r#"{"x": 11, "r": 12}"#, None)]);
+    each_operand_reads_what_the_calls_left_of_it_wrote: "function f(): i64 { x = x + 10; return x; } x: i64 = 1; r = [x, f(), x, f(), x];",
+        ["{}"], Rows(&[(r#"{"x": 21, "r": [1, 11, 11, 21, 21]}"#, None)]);
+    only_the_side_a_row_takes_runs: r#"c: bool; function f(): i64 { x = x + 10; return x; } Object.assign($, json(_raw)) x: i64 = 1; r = x + (c ? f() : 0);"#,
+        [r#"{"c": true}"#, r#"{"c": false}"#], Rows(&[(r#"{"c": true, "x": 11, "r": 12}"#, None), (r#"{"c": false, "x": 1, "r": 1}"#, None)]);
+    a_finally_with_no_catch_passes_on_what_the_row_wrote: r#"s: str; Object.assign($, json(_raw)) a: i64 = 0; try { for (let x of [1, 2]) { try { a = x; if (x == 3) { break; } a = a + parseInt(s); } finally { a = a + 100; } } } catch { b = a; }"#,
+        [r#"{"s": "x"}"#, r#"{"s": "7"}"#], Rows(&[(r#"{"s": "x", "a": 101, "b": 101}"#, None), (r#"{"s": "7", "a": 109}"#, None)]);
     a_choice_of_two_types_converts_to_a_declared_type: r#"f: bool; Object.assign($, json(_raw)) v: str = f ? "a" : 1;"#,
         [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"f": true, "v": "a"}"#, None), (r#"{"f": false, "v": "1"}"#, None)]);
     a_choice_of_two_types_makes_a_new_name_a_variant: r#"f: bool; Object.assign($, json(_raw)) v = f ? "a" : 1;"#,

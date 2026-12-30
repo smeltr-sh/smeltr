@@ -465,7 +465,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
                 if *op == BinOp::Coalesce {
                     return Ok(Ir {
                         span: e.span,
-                        ..blend(None, l, r)
+                        ..coalesce(l, r)
                     });
                 }
                 let t = binop_result(*op, &l.ty, &r.ty).map_err(|err| CompileError::new(None, err))?;
@@ -510,7 +510,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
             }
             Ir {
                 span: e.span,
-                ..blend(Some(c), t, f)
+                ..select(vec![(c, t)], f)
             }
         }
 
@@ -710,13 +710,13 @@ fn unclaimed_key(key: &Ir, taken: Vec<Ir>, span: Span) -> Ir {
     )
 }
 
-/// `blend` leaf by leaf, so that each leaf of an object stays its own column. The object keeps the fields of `else_`,
+/// `select` leaf by leaf, so that each leaf of an object stays its own column. The object keeps the fields of `else_`,
 /// and null for `then` nulls each of them. `cond` runs once a leaf, so it must be cheap.
 fn choose(cond: &Ir, then: Ir, else_: Ir, span: Span) -> Ir {
     if !matches!(else_.ty, DataType::Struct(..)) {
         return Ir {
             span,
-            ..blend(Some(cond.clone()), then, else_)
+            ..select(vec![(cond.clone(), then)], else_)
         };
     }
     let null = |ty: &DataType| null_ir(ty.clone(), span);
@@ -1511,7 +1511,7 @@ pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
         let op = ObjectOp::Lay;
         return Ok(Ir::new(DataType::Variant, span, IrKind::ObjectOp { op, args }));
     }
-    Ok(blend(None, top, beneath))
+    Ok(coalesce(top, beneath))
 }
 
 /// Whether `value` is null. An object is where all its fields and unclaimed fields are, and each is tested where it is.
@@ -1539,7 +1539,7 @@ fn read_ir(name: &str, span: Span, syms: &mut SymbolTable) -> Result<Ir, Compile
         let own = value_ir(name, span, syms);
         std::mem::swap(&mut syms.root, &mut syms.under);
         return Ok(match own {
-            Ok(Some(own)) => blend(None, laid, own),
+            Ok(Some(own)) => coalesce(laid, own),
             _ => laid,
         });
     }
@@ -1920,27 +1920,30 @@ fn is_written_out(ir: &Ir) -> bool {
     matches!(&ir.kind, IrKind::Array(_)) || matches!(&ir.kind, IrKind::Literal(value) if *value != Value::Null)
 }
 
-/// `cond ? then : else_`, or `then ?? else_` with no condition. Its type is what the two sides meet at, and a pair that
-/// does not meet is a variant, which keeps each row's value as it is.
-pub(crate) fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Ir {
-    let (ty, span) = (then.ty.unify(&else_.ty), then.span);
+/// Each row's value from the first of `arms` whose condition is true on it, and `else_` where none is. Its type is what
+/// the values meet at, and values that do not meet are a variant, which keeps each row's value as it is.
+pub(crate) fn select(arms: Vec<(Ir, Ir)>, else_: Ir) -> Ir {
+    let (ty, span) = (
+        arms.iter().fold(else_.ty.clone(), |ty, (_, value)| ty.unify(&value.ty)),
+        arms[0].1.span,
+    );
+    let met = |ir| coerce_ir(ir, &ty, None, span).expect("a type takes what meets it");
+    let arms = arms.into_iter().map(|(cond, value)| (cond, met(value))).collect();
+    let else_ = Box::new(met(else_));
+    Ir::new(ty, span, IrKind::Select { arms, else_ })
+}
+
+/// `value ?? beneath`, at the type the two meet at, as `select`'s is.
+fn coalesce(value: Ir, beneath: Ir) -> Ir {
+    let (ty, span) = (value.ty.unify(&beneath.ty), value.span);
+    // What is beneath a value that is null on no row is never read.
+    if value.ty == ty && is_written_out(&value) {
+        return value;
+    }
     let met = |ir| Box::new(coerce_ir(ir, &ty, None, span).expect("a type takes what meets it"));
-    let (then, else_) = (met(then), met(else_));
-    let kind = match cond {
-        Some(c) => IrKind::Ternary {
-            cond: Box::new(c),
-            then,
-            else_,
-        },
-        // What is beneath a value that is null on no row is never read.
-        None if then.ty == ty && is_written_out(&then) => return *then,
-        None => IrKind::Binary {
-            op: BinOp::Coalesce,
-            lhs: then,
-            rhs: else_,
-        },
-    };
-    Ir::new(ty, span, kind)
+    let (lhs, rhs) = (met(value), met(beneath));
+    let op = BinOp::Coalesce;
+    Ir::new(ty, span, IrKind::Binary { op, lhs, rhs })
 }
 
 #[cfg(test)]
@@ -2649,16 +2652,19 @@ mod tests {
         assert!(is_widened(lhs) && rhs.ty == DataType::F64, "{ir:?}");
         let ir = lower("c ? f : n", &mut t).unwrap();
         assert_eq!(ir.ty, DataType::F64);
-        let IrKind::Ternary { then, else_, .. } = &ir.kind else {
+        let IrKind::Select { arms, else_ } = &ir.kind else {
             panic!("{ir:?}")
         };
-        assert!(then.ty == DataType::F64 && is_widened(else_), "{ir:?}");
+        assert!(arms[0].1.ty == DataType::F64 && is_widened(else_), "{ir:?}");
         let ir = lower("c ? s : n", &mut t).unwrap();
         assert_eq!(ir.ty, DataType::Variant);
-        let IrKind::Ternary { then, else_, .. } = &ir.kind else {
+        let IrKind::Select { arms, else_ } = &ir.kind else {
             panic!("{ir:?}")
         };
-        assert!(then.ty == DataType::Variant && else_.ty == DataType::Variant, "{ir:?}");
+        assert!(
+            arms[0].1.ty == DataType::Variant && else_.ty == DataType::Variant,
+            "{ir:?}"
+        );
         let ir = lower("[n, f]", &mut t).unwrap();
         let IrKind::Array(items) = &ir.kind else {
             panic!("{ir:?}")

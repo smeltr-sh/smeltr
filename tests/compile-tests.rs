@@ -179,7 +179,7 @@ fn guarded_assignment_desugars_to_ternary_retain() {
         },
     ]);
     // `x = flag ? 999 : x`, where the rows the `if` takes and those it skips meet.
-    let blends = |op: &Op| matches!(op, Op::Eval { ir } if matches!(ir.kind, IrKind::Ternary { .. }));
+    let blends = |op: &Op| matches!(op, Op::Eval { ir } if matches!(ir.kind, IrKind::Select { .. }));
     let blend = p.instrs.iter().rfind(|i| blends(&i.op)).expect("the two meet");
     assert_eq!(p.tree.leaf("x"), Some(blend.out));
 }
@@ -198,6 +198,25 @@ fn a_name_written_in_an_if_merges_once_where_the_paths_meet() {
     let new = |body: &str| evals(vec![code(0, &format!("n = length(_raw); if (n > 1) {{ {body} }}"))]);
     assert_eq!(new("x = n + 1; y = x + 2;"), new("x = n + 1;") + 2);
     assert_eq!(new("x = n + 1; x = x + 2;"), new("x = n + 1;") + 1);
+}
+
+/// However many paths meet, each name they wrote takes one merge, which has an arm for each path.
+#[test]
+fn a_name_that_many_paths_wrote_merges_once() {
+    let body = "try { x = parseInt(s); x = x + 1; y = x * 2; x = y - 3; } catch { }";
+    let p = ok(vec![json("s: str;"), code(1, body)]);
+    let mut arms: Vec<usize> = (p.instrs.iter())
+        .filter_map(|i| match &i.op {
+            Op::Eval { ir } => match &ir.kind {
+                IrKind::Select { arms, .. } => Some(arms.len()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    arms.sort_unstable();
+    // Where the rows stopped, `y` has one write and `x` three. Each then meets the rows that got to the end.
+    assert_eq!(arms, [1, 1, 1, 3]);
 }
 
 /// A key that code reads by its name from a parse is a column the parse fills, in the type the code converts it to, and

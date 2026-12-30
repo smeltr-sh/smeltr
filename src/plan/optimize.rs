@@ -9,10 +9,9 @@ use crate::expr::ir::{Ir, IrKind, Layer, map_children};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::StdFunc;
 use crate::plan::compile::{
-    ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, auto_time, every_eval, every_read, guard_ir, is_true,
-    negate, walk_slots,
+    ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, auto_time, every_eval, every_read,
 };
-use crate::plan::resolve::{Origin, SlotOrigin, blend, coerce_ir, new_slot, null_ir};
+use crate::plan::resolve::{Origin, SlotOrigin, coerce_ir, new_slot, null_ir};
 use crate::plan::tree::{self, Place, at_or_under};
 use crate::plan::verify::verify;
 
@@ -27,20 +26,18 @@ pub(crate) fn optimize(plan: &mut Plan) {
 }
 
 /// Runs each `for` whose trips do not depend on one another as one pass over every element (`Op::ArrayFold`). `in_try`
-/// says that `instrs` run in a `try`, where an exception in one trip ends the trips after it.
+/// says that `instrs` run in a `try`.
 fn fold_loops(instrs: &mut [Instr], in_try: bool, layout: &mut Slots<DataType>, provenance: &mut Slots<SlotOrigin>) {
-    let mut tries = Vec::new();
+    // For each region open, whether it is a `try`. The first is what is around `instrs`.
+    let mut open = vec![in_try];
     for instr in instrs {
         match &mut instr.op {
-            Op::Begin {
-                region: Region::Try { .. },
-                ..
-            } => tries.push(instr.out),
-            Op::End { mask } => tries.retain(|open| open != mask),
+            Op::Begin { region, .. } => open.push(matches!(region, Region::Try { .. })),
+            Op::End { .. } => _ = open.pop(),
             Op::Loop(l) => {
-                let in_try = in_try || !tries.is_empty();
+                let in_try = open.contains(&true);
                 fold_loops(&mut l.body, in_try, layout, provenance);
-                if !in_try && let Some(fold) = fold_loop(l, layout, provenance) {
+                if let Some(fold) = fold_loop(l, in_try, layout, provenance) {
                     instr.op = Op::ArrayFold(fold);
                 }
             }
@@ -49,115 +46,99 @@ fn fold_loops(instrs: &mut [Instr], in_try: bool, layout: &mut Slots<DataType>, 
     }
 }
 
-/// What a trip has made of an accumulator so far: `value`, on the elements where `ran` is true, every element without
-/// it, is what `op` adds to `seed`, what the trips before left.
-#[derive(Clone, Copy)]
-struct Added {
-    seed: SlotId,
-    op: FoldOp,
-    value: SlotId,
-    ran: Option<SlotId>,
-}
-
-/// `l` as one pass. `None` where a row can leave it early, or where a trip uses what the trips before it left other than
-/// to add its own value to it.
-fn fold_loop(l: &Loop, layout: &mut Slots<DataType>, provenance: &mut Slots<SlotOrigin>) -> Option<ArrayFold> {
+/// `l` as one pass: each write to an accumulator, with its mask, in order. `None` where a trip uses what the trips before
+/// it left other than to add to it, or where adding may raise an exception in a `try`, which ends the trips after it.
+/// `in_try` says that `l` is in one.
+fn fold_loop(
+    l: &Loop,
+    in_try: bool,
+    layout: &mut Slots<DataType>,
+    provenance: &mut Slots<SlotOrigin>,
+) -> Option<ArrayFold> {
     let (array, element_slot) = l.array?;
-    // Each slot that holds an accumulator: as the trip began, or with what the trip added.
-    let mut held: HashMap<SlotId, Option<Added>> = l.accumulators.iter().map(|&(before, _)| (before, None)).collect();
+    // The accumulator that each place is, and the one that each slot holds a version of. A local that copies a version
+    // holds it until the next write, and its entry says how many writes were before it.
+    let (mut named, mut held) = (HashMap::new(), HashMap::new());
+    for (at, &(seed, out)) in l.accumulators.iter().enumerate() {
+        named.insert(provenance[out].place.clone()?, at);
+        held.insert(seed, (at, None));
+    }
+    let mut writes = vec![Vec::new(); l.accumulators.len()];
     let mut body = Vec::new();
-    let mut open = Vec::new();
+    let mut open = vec![in_try];
     for instr in &l.body {
         match &instr.op {
-            Op::Begin { region, .. } => open.push(*region),
+            Op::Begin { region, .. } => open.push(matches!(region, Region::Try { .. })),
             Op::End { .. } => _ = open.pop(),
-            // A row that leaves the loop takes no trip after this one.
-            Op::Leave { to, .. } if *to == Region::Loop || !open.contains(to) => return None,
             _ => {}
         }
-        let mut read = None;
-        instr.reads(&mut |s| read = read.or(held.contains_key(&s).then_some(s)));
-        let seed = match read {
-            Some(read) => held[&read].map_or(read, |added| added.seed),
-            None => match l.accumulators.iter().find(|&&(_, after)| after == instr.out) {
-                Some(&(before, _)) => before,
-                None => {
-                    body.push(instr.clone());
-                    continue;
-                }
-            },
+        let SlotOrigin { place, origin, .. } = provenance[instr.out].clone();
+        let at = place.as_ref().and_then(|place| named.get(place).copied());
+        let version = |ir: &Ir| match ir.kind {
+            IrKind::Field(slot) => held.get(&slot).copied(),
+            _ => None,
         };
-        let Op::Eval { ir } = &instr.op else { return None };
-        let as_began = |ir: &Ir| matches!(ir.kind, IrKind::Field(s) if s == seed);
-        let (cond, ir) = match &ir.kind {
-            IrKind::Ternary { cond, then, else_ } if as_began(else_) => (Some((**cond).clone()), &**then),
-            IrKind::Ternary { cond, then, else_ } if as_began(then) => {
-                (Some(negate(is_true((**cond).clone()))), &**else_)
+        let current = |ir: &Ir| version(ir).filter(|&(at, before)| before.is_none_or(|n| n == writes[at].len()));
+        let is_held = |ir: &Ir| at.is_some() && current(ir).map(|(at, _)| at) == at;
+        match (&instr.op, at) {
+            (Op::Eval { ir }, None) if let Some((of, _)) = current(ir) => {
+                held.insert(instr.out, (of, Some(writes[of].len())));
             }
-            _ => (None, ir),
-        };
-        // Named for the accumulator, so what the value notes names it.
-        let place = provenance[instr.out].place.clone();
-        let mut eval = |ir: Ir, place| {
-            let ty = ir.ty.clone();
-            let slot = new_slot(layout, provenance, place, ty.clone(), Origin::Function(instr.function));
-            body.push(Instr::new(Op::Eval { ir }, slot, ty, instr.guard, instr.function));
-            slot
-        };
-        let added = match ir.kind {
-            IrKind::Field(s) if let Some(Some(added)) = held.get(&s) => {
-                let ran = cond.map(|cond| eval(guard_ir(added.ran, cond), None));
-                (added.seed == seed).then_some(Added {
-                    ran: ran.or(added.ran),
-                    ..*added
-                })?
-            }
-            _ => {
-                let (op, value) = added_to(seed, ir)?;
-                let mut crosses = false;
-                for ir in cond.iter().chain([&value]) {
-                    walk_slots(ir, &mut |s| crosses |= held.contains_key(&s));
-                }
-                if crosses {
+            // Paths meet, and the masks already tell which writes each element took.
+            (Op::Eval { ir }, Some(at)) if picks(ir, &is_held) => _ = held.insert(instr.out, (at, None)),
+            (Op::Eval { ir }, Some(at)) if matches!(origin, Origin::Function(_)) => {
+                let (op, value) = added_to(&is_held, ir)?;
+                let may_raise = value.ty.is_numeric() && matches!(op, FoldOp::Add | FoldOp::Mul);
+                if may_raise && open.contains(&true) {
                     return None;
                 }
-                let ran = cond.map(|cond| eval(guard_ir(None, cond), None));
-                let value = match ran {
-                    Some(ran) => {
-                        let ran = Ir::new(DataType::Bool, value.span, IrKind::Field(ran));
-                        let none = null_ir(value.ty.clone(), value.span);
-                        blend(Some(ran), value, none)
-                    }
-                    None => value,
-                };
-                let value = eval(value, place);
-                Added { seed, op, value, ran }
+                // The mask is copied here because a row that leaves the loop later is taken off it.
+                let mask = Ir::new(DataType::Bool, ir.span, IrKind::Field(instr.guard?));
+                let [value, mask] = [(value, place), (mask, None)].map(|(ir, place)| {
+                    let ty = ir.ty.clone();
+                    let slot = new_slot(layout, provenance, place, ty.clone(), origin.clone());
+                    body.push(Instr::new(Op::Eval { ir }, slot, ty, instr.guard, instr.function));
+                    slot
+                });
+                writes[at].push((op, value, mask));
+                held.insert(instr.out, (at, None));
             }
-        };
-        held.insert(instr.out, Some(added));
+            _ => body.push(instr.clone()),
+        }
     }
-    let folds = l.accumulators.iter().map(|&(seed, out)| {
-        let Added { op, value, ran, .. } = held.get(&out).copied().flatten().filter(|added| added.seed == seed)?;
-        Some(Fold {
-            op,
-            seed,
-            value,
-            ran,
-            out,
-        })
+    let mut crosses = false;
+    every_read(&body, &mut |s| crosses |= held.contains_key(&s));
+    if crosses {
+        return None;
+    }
+    let folds = l.accumulators.iter().zip(writes).map(|(&(seed, out), writes)| {
+        let &(op, ..) = writes.first()?;
+        let writes = writes
+            .into_iter()
+            .map(|(other, value, mask)| (other == op).then_some((value, mask)));
+        let writes = writes.collect::<Option<_>>()?;
+        Some(Fold { op, seed, writes, out })
     });
     Some(ArrayFold {
         array,
         element_slot,
         folds: folds.collect::<Option<_>>()?,
+        stay: l.stay,
         body,
     })
 }
 
-/// What `ir` adds to the accumulator in slot `held`, and how. `None` where no kernel folds it. A value that reads `held`
-/// again is given as it is, for the caller to refuse.
-fn added_to(held: SlotId, ir: &Ir) -> Option<(FoldOp, Ir)> {
-    let is_held = |ir: &Ir| matches!(ir.kind, IrKind::Field(s) if s == held);
+/// Whether every value that `ir` may give is one that `is_held` takes, whatever it picks by.
+fn picks(ir: &Ir, is_held: &impl Fn(&Ir) -> bool) -> bool {
+    match &ir.kind {
+        IrKind::Select { arms, else_ } => is_held(else_) && arms.iter().all(|(_, value)| is_held(value)),
+        _ => is_held(ir),
+    }
+}
+
+/// What `ir` adds to the accumulator whose versions `is_held` takes, and how. `None` where no kernel folds it. A value
+/// that reads the accumulator again is given as it is, for the caller to refuse.
+fn added_to(is_held: &impl Fn(&Ir) -> bool, ir: &Ir) -> Option<(FoldOp, Ir)> {
     let joined = |parts: &[Ir], join: fn(Vec<Ir>) -> IrKind| match parts {
         [part] => part.clone(),
         parts => Ir::new(ir.ty.clone(), ir.span, join(parts.to_vec())),
@@ -264,7 +245,10 @@ struct WholeReads {
 fn gives_whole(ir: &Ir, f: &mut impl FnMut(SlotId)) {
     match &ir.kind {
         IrKind::Field(slot) => f(*slot),
-        IrKind::Ternary { then, else_, .. } => [then, else_].into_iter().for_each(|ir| gives_whole(ir, f)),
+        IrKind::Select { arms, else_ } => {
+            let values = arms.iter().map(|(_, value)| value).chain([&**else_]);
+            values.for_each(|ir| gives_whole(ir, f));
+        }
         IrKind::Merge(layers) => (layers.iter()).for_each(|layer| match layer {
             Layer::Spread(ir) => gives_whole(ir, f),
             Layer::Key(..) => {}

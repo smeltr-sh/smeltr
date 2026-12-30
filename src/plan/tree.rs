@@ -301,11 +301,6 @@ pub(crate) fn parent(name: &str) -> (&str, Cow<'_, str>) {
     (&name[..above], key)
 }
 
-/// Whether `a` and `b` are one name, or one holds the other.
-pub(crate) fn overlaps(a: &str, b: &str) -> bool {
-    a == b || ancestors(a).any(|x| x == b) || ancestors(b).any(|x| x == a)
-}
-
 /// Whether `name` is a path under `prefix`: `prefix`, a dot, and more.
 pub(crate) fn is_under(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
@@ -551,9 +546,15 @@ impl Object {
         self.places().into_iter().map(|(_, s)| s).collect()
     }
 
-    /// Every key whose node here is not its node in `other`.
-    pub(crate) fn unlike(&self, other: &Object) -> BTreeSet<String> {
+    /// Every key whose node here is not its node in `other`, of those on the way to `name`, a name under this object.
+    /// `""` is the object itself, and every key is on the way to it.
+    pub(crate) fn unlike(&self, other: &Object, name: &str) -> BTreeSet<String> {
         let mut keys = BTreeSet::new();
+        if !name.is_empty() {
+            let key = split_first(name).0;
+            keys.extend((self.fields.get(&*key) != other.fields.get(&*key)).then(|| key.into_owned()));
+            return keys;
+        }
         for (one, two) in [(self, other), (other, self)] {
             let differs = |(key, node): &(&String, &Node)| two.fields.get(*key) != Some(*node);
             keys.extend(one.fields.iter().filter(differs).map(|(key, _)| key.clone()));

@@ -164,41 +164,27 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
             blend(vals, &takes, &ir.ty, rows, ctx)
         }
 
-        // Both branches evaluate over the whole batch and the result is selected per row, unless no row takes one:
-        // that one is not evaluated, since nothing of it would be selected. A branch's exceptions stay only on the
-        // rows that took it, so a row reads as if its own branch alone had run.
-        IrKind::Ternary { cond, then, else_ } => {
-            let c = eval_val(cond, batch, ctx);
-            let taken = truthy_rows(c.as_col(), rows);
-            let took = bits::popcount(&taken);
-            if took == 0 || took == rows {
+        // Each value evaluates over the whole batch and the result is picked per row. A condition's exceptions stay on the
+        // rows no arm before it took, and a value's on the rows that take it, so a row reads as if only what it reached
+        // had run.
+        IrKind::Select { arms, else_ } => {
+            let mut open = vec![0; bits::words_for(rows)];
+            bits::fill_valid(&mut open, rows);
+            let (mut vals, mut takes) = (Vec::new(), Vec::new());
+            for (cond, value) in arms {
+                let c = eval_on(cond, &open, batch, ctx);
+                let mut take = truthy_rows(c.as_col(), rows);
                 c.release(ctx);
-                let side = eval_val(if took == 0 { else_ } else { then }, batch, ctx);
-                // An unbound side declares its own type, a `null` literal's being `null`; the blend's is the one the
-                // other side would have given it, and a reader such as an array loop dispatches on it.
-                if side.as_col().is_unbound() && side.as_col().data_type() != ir.ty {
-                    side.release(ctx);
-                    return Val::Owned(Column::empty(ir.ty.clone(), rows));
+                for (take, open) in take.iter_mut().zip(&mut open) {
+                    *take &= *open;
+                    *open &= !*take;
                 }
-                return side;
+                vals.push(eval_on(value, &take, batch, ctx));
+                takes.push(take);
             }
-            let then_start = ctx.errors.len();
-            let t = eval_val(then, batch, ctx);
-            let else_start = ctx.errors.len();
-            let e = eval_val(else_, batch, ctx);
-            if ctx.errors.len() > then_start {
-                // The upper range first: dropping from it leaves the lower range's indices where they are.
-                let end = ctx.errors.len();
-                ctx.errors
-                    .retract_range(else_start, end, |row| !bits::get_row(&taken, row as usize));
-                ctx.errors
-                    .retract_range(then_start, else_start, |row| bits::get_row(&taken, row as usize));
-            }
-            c.release(ctx);
-            // A null condition takes `else_`.
-            let mut not_taken: Vec<u64> = taken.iter().map(|t| !t).collect();
-            bits::mask_tail(&mut not_taken, rows);
-            blend(vec![t, e], &[taken, not_taken], &ir.ty, rows, ctx)
+            vals.push(eval_on(else_, &open, batch, ctx));
+            takes.push(open);
+            blend(vals, &takes, &ir.ty, rows, ctx)
         }
 
         // A column already of the type passes through, untouched and uncopied.
@@ -627,6 +613,14 @@ enum ShortCircuit {
     Coalesce,
 }
 
+/// `ir`'s value, with its exceptions kept only on the rows `take` holds.
+fn eval_on<'a>(ir: &Ir, take: &[u64], batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
+    let start = ctx.errors.len();
+    let value = eval_val(ir, batch, ctx);
+    ctx.errors.retract_from(start, |row| bits::get_row(take, row as usize));
+    value
+}
+
 /// The operands of an operator JavaScript short-circuits. Every operand still runs on every row; an operand's
 /// exceptions are then kept only on the rows an earlier operand had not already decided. The open rows are computed
 /// only when an operand marked, so a clean batch pays nothing.
@@ -927,24 +921,28 @@ mod tests {
     fn a_blend_that_changes_no_row_of_an_operand_is_that_operand() {
         let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
         let mut layout = raw_layout();
-        layout.extend([vec![DataType::Variant; 4], vec![DataType::Bool]].concat());
+        layout.extend([vec![DataType::Variant; 4], vec![DataType::Bool; 2]].concat());
         let mut batch = Batch::new(&layout, 3, 0);
         let rows: [&[&str]; 4] = [&["1", "2", "3"], &["1", NULL, "3"], &[NULL, "2", NULL], &[NULL; 3]];
         for (at, rows) in rows.iter().enumerate() {
             let col = variants_of(rows, &mut pool);
             batch.put(slot(at), col, &mut pool);
         }
-        let mut taken = Column::alloc(&mut pool, &DataType::Bool, 3);
-        taken.bool_mut().unwrap().values[0] = 0b101;
-        batch.put(slot(4), taken, &mut pool);
+        for (at, rows) in [(4, 0b101), (5, 0b110)] {
+            let mut taken = Column::alloc(&mut pool, &DataType::Bool, 3);
+            taken.bool_mut().unwrap().values[0] = rows;
+            batch.put(slot(at), taken, &mut pool);
+        }
 
         let field = |at| ir(DataType::Variant, IrKind::Field(slot(at)));
         let or = |a, b| ir(DataType::Variant, IrKind::CoalesceN(vec![field(a), field(b)]));
-        let pick = |a, b| {
-            let cond = Box::new(ir(DataType::Bool, IrKind::Field(slot(4))));
-            let (then, else_) = (Box::new(field(a)), Box::new(field(b)));
-            ir(DataType::Variant, IrKind::Ternary { cond, then, else_ })
+        let select = |values: &[usize], else_| {
+            let conds = [4, 5].map(|at| ir(DataType::Bool, IrKind::Field(slot(at))));
+            let arms = conds.into_iter().zip(values.iter().map(|&at| field(at))).collect();
+            let else_ = Box::new(field(else_));
+            ir(DataType::Variant, IrKind::Select { arms, else_ })
         };
+        let pick = |a, b| select(&[a], b);
         let cases = [
             (or(0, 1), rows[0], Some(0)),
             (or(3, 1), rows[1], Some(1)),
@@ -956,6 +954,8 @@ mod tests {
             (pick(3, 2), rows[2], Some(2)),
             (pick(0, 3), rows[1], None),
             (pick(3, 0), rows[2], None),
+            // A row that two arms want takes the first.
+            (select(&[1, 2], 3), rows[0], None),
         ];
         for (at, (blend, want, shared)) in cases.into_iter().enumerate() {
             let out = eval_for_slot(&blend, &batch, &mut Ctx::new(&mut pool, &mut errors), false);

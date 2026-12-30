@@ -1059,9 +1059,11 @@ fn coalesce_and_ternary_meet_a_struct_field_as_its_columns_hold_it() {
     let ir = Ir::new(
         ta.unify(&tb),
         Span::default(),
-        IrKind::Ternary {
-            cond: Box::new(field(SlotId::at(RAW_SLOTS + 2), DataType::Bool)),
-            then: Box::new(field(SlotId::at(RAW_SLOTS), ta)),
+        IrKind::Select {
+            arms: vec![(
+                field(SlotId::at(RAW_SLOTS + 2), DataType::Bool),
+                field(SlotId::at(RAW_SLOTS), ta),
+            )],
             else_: Box::new(field(SlotId::at(RAW_SLOTS + 1), tb)),
         },
     );

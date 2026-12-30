@@ -41,9 +41,9 @@ pub enum IrKind {
         op: UnOp,
         operand: Box<Ir>,
     },
-    Ternary {
-        cond: Box<Ir>,
-        then: Box<Ir>,
+    /// Each row's value is that of the first arm whose condition is true on it, and `else_` where none is.
+    Select {
+        arms: Vec<(Ir, Ir)>,
         else_: Box<Ir>,
     },
     Call {
@@ -156,10 +156,9 @@ pub(crate) fn map_children(kind: IrKind, f: &mut impl FnMut(Ir) -> Ir) -> IrKind
             op,
             operand: b(operand),
         },
-        IrKind::Ternary { cond, then, else_ } => IrKind::Ternary {
-            cond: b(cond),
-            then: b(then),
-            else_: b(else_),
+        IrKind::Select { arms, else_ } => IrKind::Select {
+            arms: arms.into_iter().map(|(cond, value)| (f(cond), f(value))).collect(),
+            else_: Box::new(f(*else_)),
         },
         IrKind::Index { base, index } => IrKind::Index {
             base: b(base),
@@ -365,20 +364,19 @@ mod tests {
     }
 
     #[test]
-    fn flatten_recurses_under_ternary_and_keeps_the_type() {
+    fn flatten_recurses_under_a_select_and_keeps_the_type() {
         let t = Ir::new(
             Str,
             Span::default(),
-            IrKind::Ternary {
-                cond: Box::new(field(9, Bool)),
-                then: Box::new(chain(BinOp::Add, Str, 3)),
+            IrKind::Select {
+                arms: vec![(field(9, Bool), chain(BinOp::Add, Str, 3))],
                 else_: Box::new(field(3, Str)),
             },
         );
         let f = flatten(t);
         assert_eq!(f.ty, Str);
         match f.kind {
-            IrKind::Ternary { then, .. } => assert!(matches!(then.kind, IrKind::ConcatN(_))),
+            IrKind::Select { arms, .. } => assert!(matches!(arms[0].1.kind, IrKind::ConcatN(_))),
             other => panic!("got {other:?}"),
         }
     }
