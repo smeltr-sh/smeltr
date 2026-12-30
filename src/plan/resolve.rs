@@ -52,10 +52,8 @@ pub(crate) struct ResourceBuilder {
 }
 
 impl ResourceBuilder {
-    /// Intern a pattern, deduplicating identical ones.
-    ///
-    /// The grammar guarantees every regex is a compile-time constant, which is what makes this possible — a pattern
-    /// built from a runtime value could not be compiled once and shared across every batch.
+    /// The id of the pattern `p`, the same for equal patterns, so that each is compiled once and shared by every batch.
+    /// A regex is always a literal, which is what makes this possible.
     fn intern(&mut self, p: &PatternSrc) -> PatternId {
         let held = self.patterns.entries().find(|(_, q)| *q == p).map(|(id, _)| id);
         held.unwrap_or_else(|| self.patterns.push(p.clone()))
@@ -110,13 +108,9 @@ impl SymbolTable {
         }
     }
 
-    /// A table over a *compiled pipeline's output*, for resolving an expression that runs after the pipeline rather
-    /// than inside it — a route's `deliver` rule's `when` (design doc, Runtime stages: "Delivery belongs to routes").
-    ///
-    /// Every name maps to the slot the plan already put it in, so resolution yields `IrKind::Field(slot)` pointing
-    /// straight at the finished batch. Nothing is bound here and nothing may be: this table describes a batch that
-    /// already exists, so `layout` is the plan's own and allocating into it would name a slot the batch has no column
-    /// for. A field reads with the type it had inside the pipeline.
+    /// A table for an expression that runs after the pipeline, on its finished batch: a route's `deliver` rule's `when`
+    /// (design doc, Runtime stages: "Delivery belongs to routes"). Each name reads the slot the plan put it in, at the
+    /// type it had there. Nothing may be bound, because the batch has no column for a new slot.
     pub(crate) fn over_plan_output(
         layout: &[DataType],
         tree: &Object,
@@ -161,6 +155,8 @@ impl SymbolTable {
         }
     }
 
+    /// A table with only what the runtime fills: each of `ingest` at its slot, under its name. The batch's own prefix
+    /// gets slots but no names.
     pub(crate) fn new(ingest: &[(Place, DataType)]) -> SymbolTable {
         let mut t = SymbolTable::default();
         for (i, (place, ty)) in ingest.iter().enumerate() {
@@ -234,13 +230,14 @@ impl SymbolTable {
         self.root.slot(place)
     }
 
+    /// Makes `name` a local, until `close_scope`.
     pub(crate) fn open_scope(&mut self, name: &str) -> Scope {
         let scope = Scope { name: name.to_string() };
         self.open.push(scope.clone());
         scope
     }
 
-    /// Close `scope`: its name is no longer bound.
+    /// Ends the local that `open_scope` made: its name is no longer bound.
     pub(crate) fn close_scope(&mut self, scope: &Scope) {
         if let Some(i) = self.open.iter().rposition(|s| s.name == scope.name) {
             self.open.remove(i);
@@ -280,7 +277,7 @@ impl SymbolTable {
         self.nulls.contains(&slot)
     }
 
-    /// Whether `o` is known to hold no key besides its fields, so a read of another is a compile error.
+    /// Whether the compiler knows every key of `o`, so that a read of any other is a compile error.
     pub(crate) fn no_keys(&self, o: &Object) -> bool {
         o.unclaimed.is_none_or(|u| self.is_null(u))
     }
@@ -290,13 +287,12 @@ impl SymbolTable {
         self.open.len()
     }
 
-    /// Take `name` out of the tree, with everything under it: a read of it after this is a compile error
-    /// (`unresolved`) until a step binds it again.
+    /// Deletes `name` and everything under it: a read of it is a compile error until something binds it again.
     pub(crate) fn unbind(&mut self, name: &str) -> Option<Node> {
         self.root.take(name)
     }
 
-    /// Take the slot at `place` out of the tree: the leaf, or the object's unclaimed fields.
+    /// Deletes only what is at `place`: the leaf, or the object's unclaimed fields.
     pub(crate) fn unbind_place(&mut self, place: &Place) {
         match place {
             Place::Leaf(name) => {
@@ -308,7 +304,8 @@ impl SymbolTable {
         }
     }
 
-    /// Bind `place` to a fresh slot of type `ty`: a leaf, or an object's unclaimed fields, which are a variant.
+    /// Gives `place` a new version: binds it to a fresh slot of type `ty`. An object's unclaimed fields are always a
+    /// variant.
     pub(crate) fn bind_place(&mut self, place: &Place, ty: DataType, origin: Origin) -> SlotId {
         match place {
             Place::Leaf(name) => self.bind(name, ty, origin),
@@ -331,10 +328,12 @@ impl SymbolTable {
         self.root.put(name, node);
     }
 
+    /// The type of `slot`.
     pub(crate) fn type_of(&self, slot: SlotId) -> &DataType {
         &self.layout[slot]
     }
 
+    /// How many slots there are.
     #[cfg(test)]
     pub(crate) fn slot_count(&self) -> usize {
         self.layout.len()
@@ -345,11 +344,8 @@ impl SymbolTable {
         self.layout.next_id()
     }
 
-    /// Bind a name to a **fresh** slot.
-    ///
-    /// SSA: `x = x + 1` does not mutate `x`'s column, it allocates a new one and rebinds the name. The old slot becomes
-    /// dead — which is what makes "mutate in place when a slot is provably dead" a *derivable* optimization rather than
-    /// a hand-audited one. Whatever was at `name` goes: a leaf replaces an object whole.
+    /// Gives `name` a new version: binds it to a fresh slot of type `ty`, in place of whatever was at `name`. A slot is
+    /// written once, so the old version is unchanged and is free for reuse after its last read.
     pub(crate) fn bind(&mut self, name: &str, ty: DataType, origin: Origin) -> SlotId {
         let slot = self.alloc(name.to_string(), ty, origin);
         if self.is_local(name) {
@@ -359,7 +355,7 @@ impl SymbolTable {
         slot
     }
 
-    /// Give the object `name`, made where it is not one yet, a fresh slot for its unclaimed fields.
+    /// Gives the object `name` a new version of its unclaimed fields. A name that is no object yet becomes one.
     pub(crate) fn bind_unclaimed(&mut self, name: &str, origin: Origin) -> SlotId {
         let slot = self.alloc(
             Place::Unclaimed(name.to_string()).to_string(),
@@ -370,8 +366,8 @@ impl SymbolTable {
         slot
     }
 
-    /// Set the slot of the object `name`'s unclaimed fields, making the object where it is not one yet. `None` takes
-    /// them away.
+    /// Makes `slot` the unclaimed fields of the object `name`, or takes them away with `None`. A name that is no object
+    /// yet becomes one.
     pub(crate) fn set_unclaimed(&mut self, name: &str, slot: Option<SlotId>) {
         if self.root.object(name).is_none() {
             if slot.is_none() {
@@ -391,16 +387,13 @@ impl SymbolTable {
         slot
     }
 
-    /// An unnamed slot — a guard column, or a blend's output.
+    /// A fresh slot for a value the author never named: a mask, or a step on the way to a value.
     pub(crate) fn temp(&mut self, ty: DataType, origin: Origin) -> SlotId {
         let slot = self.layout.len();
         self.alloc(format!("<t{slot}>"), ty, origin)
     }
 
-    /// Rename: pure symbol-table surgery. The node at `from` moves to `to`, whole, and whatever was at `to` goes.
-    ///
-    /// **Emits no instruction and moves no data.** The columns stay exactly where they are; only the names pointing at
-    /// them change.
+    /// Renames `from` to `to`, with everything under it, without moving data. Whatever was at `to` goes.
     #[cfg(test)]
     pub(crate) fn rebind(&mut self, from: &str, to: &str) -> Result<(), CompileError> {
         let Some(node) = self.root.take(from) else {
@@ -421,14 +414,13 @@ impl SymbolTable {
         Ok(())
     }
 
-    /// A read of `name`, which nothing bound: a compile error, wherever it appears. A record key a step reads is a
-    /// field its parser declares.
+    /// The compile error for a read of `name`, which nothing bound.
     fn unresolved(&self, name: &str) -> CompileError {
         CompileError::new(None, format!("`{name}` is not a field"))
     }
 
-    /// Why a write at `name` is refused, where a leaf stands above it: a path under a scalar or an array is no
-    /// place to write. A leaf that holds nothing, `null`, gives way to the object, and a variant converts to one.
+    /// The compile error for a write at `name` under a value that cannot have fields. `None` where the write is
+    /// allowed: null gives way to an object, and a variant converts to one.
     pub(crate) fn write_refused(&self, name: &str) -> Option<CompileError> {
         let (above, slot) = self.leaf_above(name)?;
         let ty = self.type_of(slot);
@@ -440,12 +432,14 @@ impl SymbolTable {
     }
 }
 
-/// Lower one expression. The node carries the type the checker judged (`expr::ir::Ir::ty`).
+/// Resolves the expression `e` against the names as they stand: each name to its slot, and every part to its type. An
+/// error points at the innermost expression that raised it.
 pub(crate) fn resolve(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
     // An error points at the innermost expression that raised it.
     resolve_node(e, syms, res).map_err(|err| if err.span.is_some() { err } else { err.at(Some(e.span)) })
 }
 
+/// Resolves `e` as `resolve` does. An error may lack its place, which `resolve` adds.
 fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
     Ok(match &e.kind {
         ExprKind::Literal(v) => Ir::new(
@@ -579,8 +573,8 @@ pub(crate) fn is_builtin(name: &str) -> bool {
         || StdFunc::by_name(name).is_some()
 }
 
-/// Lower `keys`, `entries`, `fromEntries`, `omit`, `declared` and `undeclared`. A value read from a key is one of the
-/// types the object's values meet as, and a value in unclaimed fields is one a variant holds.
+/// Resolves a call of `keys`, `entries`, `fromEntries`, `omit`, `declared` or `undeclared`, and works out its result's
+/// type from the object's.
 fn resolve_object_op(
     op: ObjectOp,
     args: &[Expr],
@@ -718,10 +712,9 @@ fn omit_ir(o: Ir, keys: &[Ir], span: Span) -> Ir {
     })
 }
 
-/// `o` with `value` laid at `key`, one key, the way `o[key] = value` writes it (Language): the field `key`
-/// names takes `fit(name, type, named)`, the value as the field's type where `named` holds, and a null value takes
-/// the field out; else the unclaimed fields of `o`, where it is open, take it. A literal key reaches only its own
-/// field, and a null value there drops the field from the type. The record's internal fields stay as they are.
+/// The object `o` with `value` at `key`, as `o[key] = value` writes it on each row: in the field `key` names, else in
+/// the unclaimed fields where `o` is open. Null takes the key out. `fit` gives the value at a field's type, on the rows
+/// its last argument selects. The record's internal fields stay as they are.
 pub(crate) fn lay_key(
     o: Ir,
     key: &Ir,
@@ -781,8 +774,7 @@ pub(crate) fn lay_key(
     ))
 }
 
-/// `key` where no field takes it, `taken` holding where one does: the key the unclaimed fields have, null where a
-/// field has it.
+/// The key to use in the unclaimed fields: `key`, but null on the rows where `taken` says that a field has it.
 fn unclaimed_key(key: &Ir, taken: Vec<Ir>, span: Span) -> Ir {
     if taken.is_empty() {
         return key.clone();
@@ -796,8 +788,8 @@ fn unclaimed_key(key: &Ir, taken: Vec<Ir>, span: Span) -> Ir {
     )
 }
 
-/// `then` where `cond` holds and `else_` elsewhere. Two objects choose leaf by leaf, so each leaf stays its own
-/// column; a null `then` blanks each of `else_`'s leaves and its unclaimed fields.
+/// `then` on the rows where `cond` is true, and `else_` on the others. Two objects choose leaf by leaf, so each leaf
+/// stays its own column. Null for `then` nulls every leaf of `else_`.
 fn choose(cond: &Ir, then: Ir, else_: Ir, span: Span) -> Ir {
     if !matches!(else_.ty, DataType::Struct(..)) {
         let ty = match then.ty {
@@ -839,18 +831,8 @@ fn choose(cond: &Ir, then: Ir, else_: Ir, span: Span) -> Ir {
     Ir::new(ty, span, IrKind::Object { fields, unclaimed })
 }
 
-/// Lower a `Call`. Both call syntaxes land here as the same node shape — `expr::parse::Parser::postfix` desugars
-/// `['x'].length()` into `Call{name: "length", args: [['x']]}` directly, since it can see the `.` — but `x.length()`
-/// for a bare identifier chain arrives as `Call{name: "x.length", args: []}` instead, because the lexer's
-/// dotted-identifier collapse (`expr::lex`'s doc) already merged `x` and `length` into one token before the parser ever
-/// got a `.` to react to. The `_` arm below undoes that: split the collapsed name at its last `.`, and if the tail
-/// names a real `StdFunc`, treat the head as the receiver — see `StdFunc::by_name`'s doc for the full picture.
-///
-/// A regex argument is interned before the general per-argument recursion reaches it: `ExprKind::Regex` resolving to a
-/// hard error (see that arm's doc, just above) is what keeps a pattern from ever being a value. Which positions those
-/// are comes from the table — a row declares them `Param::Pattern` (`takes_pattern_at`) — so `match`, `replace`, `test`
-/// and `split` need no arm of their own here. `split` is the one position that accepts either, and picks by whether the
-/// argument is written as a regex literal.
+/// Resolves a call of a function or method: checks its arguments, widens them to what the function takes, and works out
+/// the result's type. A regex argument is interned, never evaluated.
 fn resolve_call(
     name: &str,
     args: &[Expr],
@@ -968,7 +950,8 @@ fn resolve_call(
     Ok(Ir::new(result_ty, span, IrKind::Call { func, args: arg_irs }))
 }
 
-/// The error a use of a variant gets. It names the value only where the expression is a name the user wrote.
+/// Refuses `ir` where it is a variant, for a use that must know the type. The compile error names the value where `e`
+/// is a name the user wrote, and says how to give it a type.
 pub(crate) fn refuse_variant(ir: &Ir, e: &Expr, syms: &SymbolTable) -> Result<(), CompileError> {
     if ir.ty != DataType::Variant {
         return Ok(());
@@ -986,8 +969,8 @@ pub(crate) fn refuse_variant(ir: &Ir, e: &Expr, syms: &SymbolTable) -> Result<()
     .at(Some(e.span)))
 }
 
-/// The conversion that gives `name`, a variant, a type: `name: type = name;`, or, for a key under a variant, the
-/// variant's conversion to an open object holding it. Where nothing may be bound, `name as type`.
+/// How to give `name`, a variant, a type, as an error shows it: `name: type = name;`, or for a key under a variant, the
+/// variant's conversion to an object with that key. Where nothing may be bound, it is `name as type`.
 fn conversion_hint(name: &str, syms: &SymbolTable) -> String {
     if syms.reads_only {
         return format!("`{name} as type`");
@@ -1068,8 +1051,8 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: 
     Ok(Ir::new(to.clone(), span, kind))
 }
 
-/// `ir` widened to `ty` where its type meets `ty` as the narrower: the `i64` side of a blend, an `i64` element
-/// beside an `f64`, an argument the result widened. A null reads as any type as it is.
+/// Widens `ir` to `ty`, the wider type it meets another value at: `i64` to `f64`, at any depth, or any value to a
+/// variant. A null needs no widening.
 pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileError> {
     if ir.ty == *ty || ir.ty == DataType::Null || !fits(&ir.ty, ty) {
         return Ok(ir);
@@ -1114,8 +1097,8 @@ fn fits(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// The coercion table's rows (design doc, Language), as a question about types: whether any value of
-/// `from` may coerce to `to`. A `null` holds no value to refuse.
+/// Whether `as` can convert a value of type `from` to `to`, on some row at least (the coercion table in the design doc,
+/// Language). A pair it refuses is a compile error.
 pub(crate) fn coercible(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     // A variant is decoded row by row: a row it does not fit is refused, never the pair.
@@ -1153,8 +1136,8 @@ pub(crate) fn coercible(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// `array[index] = value`, as the array with that position set. The value must meet the element type: a `null` array
-/// or element takes the value's type, and `i64` beside `f64` widens to `f64`. The index is `i64`.
+/// Resolves `array[index] = value`: the array with `value` at that position. The value must fit the element type, and
+/// the index is `i64`.
 fn resolve_set_element(
     array: &Expr,
     index: &Expr,
@@ -1205,7 +1188,8 @@ fn resolve_set_element(
     ))
 }
 
-/// Arity first: a wrong count is the likelier mistake, and a list of types would only obscure it.
+/// The error for a call that no form of the function takes. A wrong number of arguments comes first, because a list of
+/// types would hide it.
 fn call_type_error(func: StdFunc, name: &str, args: &[Arg]) -> String {
     let arities = func.arities();
     // A variadic function has a minimum, not a set: `push(xs)` is short, `push(xs, a, b, c)` never is.
@@ -1240,9 +1224,8 @@ fn call_type_error(func: StdFunc, name: &str, args: &[Arg]) -> String {
     )
 }
 
-/// Intern `arg` as `func`'s regex argument — `arg` must *syntactically* be a regex literal (not an expression that
-/// merely evaluates to one; there is no such thing, see `ExprKind::Regex`'s doc), matching the design doc's "grammar
-/// enforces that patterns are compile-time constants."
+/// Resolves `arg` as the pattern argument of `func`. Only a regex literal is one, because a pattern is compiled once
+/// and never evaluated.
 fn intern_regex_arg(func: &str, arg: &Expr, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
     let ExprKind::Regex(p) = &arg.kind else {
         return Err(CompileError::new(
@@ -1254,14 +1237,9 @@ fn intern_regex_arg(func: &str, arg: &Expr, res: &mut ResourceBuilder) -> Result
     Ok(Ir::new(DataType::Bool, arg.span, IrKind::Regex(id)))
 }
 
-/// Lower an array literal `[e1, e2, ...]`. Fixed arity: every row gets exactly `items.len()` elements, one per source
-/// expression — there is no way to write a variable-length array literal in the grammar, so `expr::eval::eval_array`
-/// can build the child column by interleaving `items.len()` whole-column evaluations rather than needing a general
-/// variable-length list builder.
-///
-/// The items meet as a ternary's branches do: `i64` beside `f64` as `f64`, two objects field by field, `null` as the
-/// other's type, and types that do not meet as a variant. An item may itself be an array or an object, so `[[1]]` is
-/// `array<array<i64>>`. `[]` has no item to take a type from: it is `array<null>`.
+/// Resolves the array literal `[e1, e2, ...]`. The items meet as a ternary's branches do: `i64` beside `f64` as `f64`,
+/// two objects field by field, null as the other's type, and types that do not meet as a variant. `[]` has no item to
+/// take a type from, so it is `array<null>`.
 fn resolve_array(
     items: &[Expr],
     span: Span,
@@ -1283,15 +1261,14 @@ fn resolve_array(
     Ok(Ir::new(result_ty, span, IrKind::Array(elem_irs)))
 }
 
-/// An object literal as a value: the object its entries lay down (`binding::part`), as a name bound to it would be,
-/// built on each row.
+/// Resolves an object literal used as a value: the same object a name bound to it would be, built on each row.
 fn resolve_object(value: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
     let part = binding::part(value, false, syms, res).map_err(|message| CompileError::new(None, message))?;
     part_ir(part, "", value.span, syms, res)
 }
 
-/// `part`, the part at `key` under an object literal, as a value: a leaf's source, or the struct an object's fields
-/// make, carrying its unclaimed fields.
+/// The value `part` makes: a leaf's value, or an object of its fields and unclaimed fields. `key` is where the part is
+/// in the literal.
 fn part_ir(
     part: Part,
     key: &str,
@@ -1343,7 +1320,7 @@ fn part_ir(
     Ok(Ir::new(ty, span, IrKind::Object { fields, unclaimed }))
 }
 
-/// What `source` computes, the value of a place under what lays it down.
+/// The value `source` gives.
 pub(crate) fn source_ir(
     source: &Source,
     syms: &mut SymbolTable,
@@ -1395,8 +1372,8 @@ fn may_be_object(ir: &Ir) -> bool {
     matches!(ir.ty, DataType::Variant | DataType::Struct(..))
 }
 
-/// `top` merged over `beneath`: their keys on the rows where both are objects, else `top ?? beneath`, which is `top`
-/// where that is a value written out in the code over a variant.
+/// `top` merged over `beneath`: their keys on the rows where both are objects, else `top`, or `beneath` where `top` is
+/// null.
 pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
     let span = top.span;
     if beneath.ty == DataType::Variant && !may_be_object(&top) && is_written_out(&top) {
@@ -1420,8 +1397,7 @@ fn keys_ir(source: &Source, syms: &mut SymbolTable, res: &mut ResourceBuilder) -
         .transpose()
 }
 
-/// `isNull(operand)`. An object is null where every leaf is and its unclaimed fields are, so it is the conjunction
-/// over them; the struct a whole read builds carries no validity of its own.
+/// Resolves `isNull(operand)`. An object is null where all its leaves and unclaimed fields are.
 fn is_null_ir(operand: Ir, operand_expr: &Expr, span: Span, syms: &SymbolTable) -> Ir {
     if let ExprKind::Field(name) = &operand_expr.kind
         && let Some(Node::Object(o)) = syms.node(name)
@@ -1439,14 +1415,14 @@ fn is_null_ir(operand: Ir, operand_expr: &Expr, span: Span, syms: &SymbolTable) 
     null_test(operand, span)
 }
 
-/// Whether `value`, which is no object of the tree's, is null.
+/// Whether `value`, which is not bound as an object, is null.
 fn null_test(value: Ir, span: Span) -> Ir {
     let (func, args) = (StdFunc::IsNull, vec![value]);
     Ir::new(DataType::Bool, span, IrKind::Call { func, args })
 }
 
-/// A read of `name`. A name laid over the tree (`SymbolTable::laid`) reads its slot where that holds a value, else what
-/// the tree reads there, or its slot alone where the tree has nothing there.
+/// Resolves a read of `name`. A name a route lays over the record (`SymbolTable::laid`) reads its own slot where that
+/// has a value, else what the record has there.
 fn read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
     if let Some(&(_, slot)) = syms.laid.iter().find(|(n, _)| n == name) {
         let laid = field_ir(slot, span, syms);
@@ -1461,9 +1437,8 @@ fn read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut ResourceBui
     tree_read_ir(name, span, syms, res)
 }
 
-/// `name` read from the tree: a leaf's slot, an object whole, as a copy of it would lay it down, or a member of the leaf
-/// a path meets on its way to `name` (`member_ir`), or of an open object's unclaimed fields (`open_member_ir`). A name
-/// nothing binds is a compile error, and so is a key a closed object does not have.
+/// Resolves a read of `name` from the name tree: a leaf, a whole object, or a key of the variant or the unclaimed
+/// fields above it. A name nothing binds is a compile error, and so is a key an object is known not to have.
 fn tree_read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
     let (at, node) = syms.named(name);
     match node {
@@ -1476,9 +1451,8 @@ fn tree_read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut Resour
     }
 }
 
-/// `name` read through the deepest object on its way to it, where that object is open and has no field of the next
-/// key: the key's value in its unclaimed fields, a variant, and on down the path from there; null for a field of `__destination` the code has not written (`tree::is_destination`). `None` where that
-/// object holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
+/// Resolves a read of `name` from the unclaimed fields of the deepest object on its path. `None` where that object has
+/// the field, or is known to have no other key.
 fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
     let (o, at, rest) = syms.root().deepest(name);
     if syms.no_keys(o) && !tree::is_destination(name) {
@@ -1502,7 +1476,7 @@ fn read_at(ty: DataType, base: Ir, index: Ir, span: Span) -> Ir {
     Ir::new(ty, span, IrKind::Index { base, index })
 }
 
-/// An object's value as its fields, each with what reads it, and its unclaimed fields if it is open.
+/// Splits the object `ir` into its fields, each with what reads it, and its unclaimed fields if it is open.
 fn object_parts(ir: Ir) -> (Vec<(String, Ir)>, Option<Ir>) {
     if let IrKind::Object { fields, unclaimed } = ir.kind {
         return (fields, unclaimed.map(|u| *u));
@@ -1519,11 +1493,8 @@ fn object_parts(ir: Ir) -> (Vec<(String, Ir)>, Option<Ir>) {
     (fields, unclaimed)
 }
 
-/// `o[key]` for a key only the row knows: the field it names, or its key in the unclaimed fields, a variant either
-/// way; null where it names nothing.
-///
-/// An object whose fields are each their own column is read as `lay_key` writes it: a compare per field, and `Get`
-/// only on the unclaimed fields. Any other object is read whole, which encodes every field on every row.
+/// Resolves `o[key]` where only the row knows the key: the field it names, else its key in the unclaimed fields, as a
+/// variant. It is null where the object has no such key.
 fn computed_key_read(object: Ir, key: Ir, key_expr: &Expr, syms: &SymbolTable, span: Span) -> Result<Ir, CompileError> {
     object_key(&key, key_expr, syms)?;
     Ok(match object.kind {
@@ -1532,8 +1503,8 @@ fn computed_key_read(object: Ir, key: Ir, key_expr: &Expr, syms: &SymbolTable, s
     })
 }
 
-/// `key` read under `o`: a ternary chain, each field in turn, the field `key` names taken as a variant, and the
-/// unclaimed fields read where no field has it.
+/// The value at `key` in `o`, as a variant, read by comparing `key` with each field's name. The unclaimed fields are
+/// read only where no field has the name.
 fn read_key(o: Ir, key: &Ir, span: Span) -> Ir {
     let (fields, unclaimed) = object_parts(o);
     let variant = |ir: Ir| coerce_ir(ir, &DataType::Variant, None, span).expect("every value is a variant");
@@ -1574,7 +1545,7 @@ fn key_names(key: &Ir, name: &str, span: Span) -> Ir {
     )
 }
 
-/// Whether `key` may name an object's key: text, or null, which names none.
+/// Refuses a `key` that cannot name an object's key: it must be text, or null, which names none.
 pub(crate) fn object_key(key: &Ir, key_expr: &Expr, syms: &SymbolTable) -> Result<(), CompileError> {
     refuse_variant(key, key_expr, syms)?;
     match &key.ty {
@@ -1591,7 +1562,7 @@ fn str_ir(s: &str, span: Span) -> Ir {
     Ir::new(DataType::Str, span, IrKind::Literal(Value::Str(s.to_string())))
 }
 
-/// The object `o` at `name` read whole, as a copy of it would lay it down.
+/// The value of a read of the whole object `o`, at `name`.
 fn object_ir(
     o: &Object,
     name: &str,
@@ -1602,7 +1573,7 @@ fn object_ir(
     part_ir(Part::Object(binding::copied(o)), name, span, syms, res)
 }
 
-/// Unclaimed fields `unclaimed` with each of `keys` laid over them as null, which takes it out.
+/// The unclaimed fields `unclaimed` without `keys`.
 fn unclaimed_less(unclaimed: Ir, keys: &[String], span: Span) -> Ir {
     if keys.is_empty() {
         return unclaimed;
@@ -1614,14 +1585,13 @@ fn unclaimed_less(unclaimed: Ir, keys: &[String], span: Span) -> Ir {
     Ir::new(DataType::Variant, span, IrKind::Merge(layers))
 }
 
-/// A plain slot reference, typed as the slot is.
+/// A read of `slot`.
 pub(crate) fn field_ir(slot: SlotId, span: Span, syms: &SymbolTable) -> Ir {
     Ir::new(syms.type_of(slot).clone(), span, IrKind::Field(slot))
 }
 
-/// `name` read through the leaf a path meets on its way to it: a variant gives a member, a variant, where the row's
-/// value has it; a struct gives its field, with the field's type. A path under a scalar is a compile error. `None`
-/// where no leaf stands above `name`, or where the leaf is an array or null, which have no member to read.
+/// Resolves a read of `name` as a key under the leaf above it: a variant gives a variant, and an object its field. A
+/// path under a scalar is a compile error. `None` where no leaf is above it.
 pub(crate) fn member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
     let Some((above, slot)) = syms.leaf_above(name) else {
         return Ok(None);
@@ -1639,9 +1609,9 @@ pub(crate) fn member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Op
     .map(Some)
 }
 
-/// `keys` read in turn under `ir`, the value at `receiver`: a variant gives a member, a variant; a struct its field,
-/// or where it is open and has no such field, the key's value in its unclaimed fields. A path under a scalar is a
-/// compile error, and so is a key a closed struct lacks.
+/// Reads `keys` in turn under `ir`, the value of `receiver`: a variant gives a variant, and an object its field, or the
+/// key of its unclaimed fields where it is open. A path under a scalar is a compile error, and so is a key a closed
+/// object lacks.
 pub(crate) fn path_under<'k>(
     mut ir: Ir,
     receiver: &str,
@@ -1677,15 +1647,15 @@ pub(crate) fn path_under<'k>(
     Ok(ir)
 }
 
-/// The pieces an object bound to `name` is: each field of `value`, a struct, a leaf read from it, a struct field an
-/// object, and its unclaimed fields the object's where its type is open. Each by its place, with what fills it. An
-/// object bound to a name is its leaves, wherever it came from: an array's element, a coercion, a parse.
+/// Splits `value`, an object to bind to `name`, into its leaves and unclaimed fields, each with its place and what
+/// reads it. A slot never has an object, wherever the object came from.
 pub(crate) fn split_struct(name: &str, value: &Ir) -> Vec<(Place, Ir)> {
     let mut out = Vec::new();
     split_into(name, value, &mut out);
     out
 }
 
+/// Adds the pieces of `value` at `name` to `out`.
 fn split_into(name: &str, value: &Ir, out: &mut Vec<(Place, Ir)>) {
     let (fields, unclaimed) = object_parts(value.clone());
     for (key, field) in fields {
@@ -1698,8 +1668,8 @@ fn split_into(name: &str, value: &Ir, out: &mut Vec<(Place, Ir)>) {
     out.extend(unclaimed.map(|u| (Place::Unclaimed(name.to_string()), u)));
 }
 
-/// Bind `name` to an array's element, the slot `element`: the slot itself, or, for an element that is an object, the
-/// leaves `split_struct` reads from it, each a fresh slot. The leaves go to `out`, for what visits the elements to fill.
+/// Binds `name`, a loop's variable, to an array's element in the slot `element`. An object's leaves get a slot each,
+/// and `out` says what fills them.
 pub(crate) fn bind_element(
     syms: &mut SymbolTable,
     name: &str,
@@ -1720,25 +1690,9 @@ pub(crate) fn bind_element(
     }
 }
 
-/// Lower an element read: `base[index]`, and `at(base, index)`, which are the same call. Three shapes, chosen by
-/// `base`'s resolved type:
-///
-/// - `Array(T)[I64]` and `Text[I64]` — an element read, lowered to `at`. One implementation of element access, so
-///   `xs[-1]` is the last element exactly as `xs.at(-1)` is, and an out-of-range index is null in both.
-/// - `Struct[...]` — a field read. Unlike an element, the field set is static and heterogeneously typed, so the result
-///   type can only be known if the key is a compile-time constant: `index` must *syntactically* be a string literal (the
-///   same "consumed structurally" treatment `resolve_call` gives `match`/`replace`'s regex argument), and an unknown
-///   field name is a compile error rather than a runtime null — the field set is fully known, so a bad key is a real
-///   mistake, not a legitimate miss the way an out-of-range element index is.
-/// - `Variant[Str | I64]` — what each row's value holds at the key, a variant: a member at a string, an element at a
-///   number, null where the row's value holds nothing there.
-///
-/// `base` of type `null` (an all-null expression) is a compile error: there is no way
-/// to know which of the shapes above applies without a concrete type.
-///
-/// The array and object shapes are here, rather than as `at` rows, because each is typed from the *value* of its key -- the field a
-/// literal names, or the element type of an array the `Array` parameter kind does not cover -- which a `Ret` rule
-/// cannot express. `resolve_call` routes `at` here so the two spellings cannot answer differently.
+/// Resolves `base[index]`, and `at(base, index)`, which is the same read. An array or text gives the element, null
+/// where the index is out of range. An object gives the field, and an unknown name is a compile error where the key is
+/// a literal. A variant gives what each row has at the key, as a variant.
 fn resolve_element_access(
     base: &Expr,
     index: &Expr,
@@ -1852,8 +1806,9 @@ fn resolve_element_access(
 // and nothing else: an operator, a call or a condition given one is a compile error that names the type to give it.
 // Each rule's `Err` is the message.
 
-/// The exception for a use of the variant `name` where it reads from the record's fields the source does not declare
-/// (`SourceMeta::opened`), and nothing in the pipeline gives it a value. `hint` is the declaration that types `name`.
+/// The compile error for a use of the variant `name` that the record may have but the source does not declare
+/// (`SourceMeta::opened`), and that nothing in the pipeline gives a value. `None` for any other name. `hint` is the
+/// declaration that types `name`.
 pub(crate) fn undeclared_use(name: &str, hint: &str, syms: &SymbolTable) -> Option<String> {
     let (object, at, _) = syms.root.deepest(name);
     let ingested = object
@@ -1884,8 +1839,8 @@ pub(crate) fn holds_null(t: &DataType) -> bool {
     }
 }
 
-/// The types an operator takes its operands as: where one holds `null`, the null part takes the other side's type, so
-/// `null < 1` is typed as `1 < 1` and `[] + xs` as `xs + xs`.
+/// The types an operator takes its operands as. Null in one operand takes the other's type, so `null < 1` is typed as
+/// `1 < 1` and `[] + xs` as `xs + xs`.
 fn operand_types(a: &DataType, b: &DataType) -> (DataType, DataType) {
     match a.unify(b) {
         Some(t) if holds_null(a) || holds_null(b) => (t.clone(), t),
@@ -1893,7 +1848,7 @@ fn operand_types(a: &DataType, b: &DataType) -> (DataType, DataType) {
     }
 }
 
-/// Whether `from` holds an `i64` where `to` holds an `f64`, at any depth: a value that widens to meet it.
+/// Whether a value of type `from` has an `i64` where `to` has an `f64`, at any depth.
 fn widens(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     match (from, to) {
@@ -1919,7 +1874,7 @@ fn widen_operand(ir: Ir, other: &DataType, span: Span) -> Result<Ir, CompileErro
     }
 }
 
-/// A binary operator's type, its operands widened as `widen_operand` widens them.
+/// The type of `a op b`, or the message that refuses it.
 pub fn binop_result(op: BinOp, a: &DataType, b: &DataType) -> Result<DataType, String> {
     // `??` treats a null operand as the subject of the test, not a hole, and reads a variant's presence. Its sides
     // meet as a ternary's branches do, and a pair that does not meet is a variant.
@@ -1954,7 +1909,7 @@ pub fn binop_result(op: BinOp, a: &DataType, b: &DataType) -> Result<DataType, S
     }
 }
 
-/// A unary operator's type.
+/// The type of `op t`, or the message that refuses it.
 pub fn unop_result(op: UnOp, t: &DataType) -> Result<DataType, String> {
     match t {
         DataType::Variant => Err(variant_use(None)),
@@ -1975,9 +1930,8 @@ fn is_written_out(ir: &Ir) -> bool {
     matches!(&ir.kind, IrKind::Array(_)) || matches!(&ir.kind, IrKind::Literal(value) if *value != Value::Null)
 }
 
-/// `cond ? then : else_`, or `then ?? else_` with no condition: the one blend, at `then`'s span. Its parts meet as
-/// `DataType::unify` says, `f64` for `i64` with `f64`; a pair that does not meet is a variant, which moves each row's
-/// value as it is (Language).
+/// `cond ? then : else_`, or `then ?? else_` with no condition. Its type is what the two sides meet at, and a pair that
+/// does not meet is a variant, which keeps each row's value as it is.
 pub(crate) fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Result<Ir, CompileError> {
     let (ty, span) = (then.ty.unify(&else_.ty).unwrap_or(DataType::Variant), then.span);
     let (then, else_) = (
@@ -2001,8 +1955,7 @@ pub(crate) fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Result<Ir, Compile
     Ok(Ir::new(ty, span, kind))
 }
 
-/// `cond ? a : b`. The condition must be `Bool` (no truthiness). The branches meet as `DataType::unify` says; a pair
-/// that does not meet, or a variant branch, makes the whole a variant: the blend moves both values and reads neither.
+/// The type of `cond ? then : else_`, or the message that refuses it. The condition must be a Bool.
 fn ternary_result(cond: &DataType, then: &DataType, else_: &DataType) -> Result<DataType, String> {
     if !is_condition(cond) {
         return Err(format!(

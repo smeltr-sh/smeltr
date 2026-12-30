@@ -50,10 +50,10 @@ pub(crate) enum Part<'e> {
     Object(Draft<'e>),
 }
 
-/// What binding `target` to `value` writes: each slot by its place under `target`, and what it takes. An object
-/// literal is a new object, its entries applied in order: a key replaces what is under it, whole, and a spread lays its
-/// source over what is there. A name copies: a leaf's slot, or an object's leaves and unclaimed fields. Anything else
-/// is one leaf. `Err` says why the value cannot bind.
+/// What `target = value` writes: each place at or under `target`, and where its value comes from. An object literal is
+/// a new object whose entries apply in order: a key replaces all of what is under it, and a spread lays its keys over
+/// what is there. A name is copied by its leaves and unclaimed fields. Anything else is one leaf. `Err` says why the
+/// value cannot be assigned.
 pub(crate) fn writes<'e>(
     target: &str,
     value: &'e Expr,
@@ -68,8 +68,8 @@ pub(crate) fn writes<'e>(
     Ok(out)
 }
 
-/// The places `part` lays down at `name`, each with what fills it. An object a literal builds holds no key where
-/// nothing lays any, unless it is written over one `closed` names.
+/// Splits `part` into the places it writes at `name`, each with where its value comes from. An object a literal builds
+/// gets empty unclaimed fields where nothing fills them, unless it is written over an object that `closed` names.
 pub(crate) fn flatten<'e>(
     name: &str,
     part: Part<'e>,
@@ -106,7 +106,8 @@ pub(crate) fn layered(mut layers: Vec<Source<'_>>) -> Option<Source<'_>> {
     }
 }
 
-/// What `value` lays down: an object literal's object, a named object's copy, or one leaf. `Err` says why it cannot.
+/// What `value` is made of: an object's fields for an object literal or a name bound to an object, else one leaf. `Err`
+/// says why it cannot be assigned. `record` says that it is written as the record.
 pub(crate) fn part<'e>(
     value: &'e Expr,
     record: bool,
@@ -133,7 +134,7 @@ pub(crate) fn part<'e>(
     }
 }
 
-/// An object literal's entries, laid in order.
+/// Applies an object literal's entries to `draft`, in order. A key written twice is an error.
 fn lay_entries<'e>(
     draft: &mut Draft<'e>,
     entries: &'e [(Option<String>, Expr)],
@@ -155,8 +156,8 @@ fn lay_entries<'e>(
     Ok(())
 }
 
-/// `...value` laid over `draft`: an object as `Draft::lay` says, and a variant with the keys its value has on each
-/// row. A name that is no field and no key of the record is an error, and so is any other value.
+/// Applies `...value` to `draft`: lays the keys of the object `value` over it. Null lays nothing. Any other value is an
+/// error.
 fn spread<'e>(
     draft: &mut Draft<'e>,
     value: &'e Expr,
@@ -216,9 +217,8 @@ pub(crate) fn copied<'e>(o: &Object) -> Draft<'e> {
 }
 
 impl<'e> Draft<'e> {
-    /// Put `part` at `key`, a path under this object, in place of what was there. An object made on the way keeps the
-    /// rest of what the unclaimed fields hold at its key, as a write under a key does (rule 3). A value on the way is
-    /// no place to write under, as it is not for a write; one that holds nothing, `null`, gives way.
+    /// Applies `key: part` to this object, in place of what was at `key`, a path under it. An object made on the way
+    /// keeps what the unclaimed fields have at its key. A value on the way is an error, but null gives way.
     fn put(&mut self, key: &str, part: Part<'e>) -> Result<(), String> {
         let segs: Vec<Cow<str>> = tree::segments(key).collect();
         let (last, path) = segs.split_last().expect("a key has a segment");
@@ -249,8 +249,8 @@ impl<'e> Draft<'e> {
         Ok(())
     }
 
-    /// Lay the object `over` over this one: each key that is not null is written here as `key = value` would write it,
-    /// and where both hold an object, the same goes for that object's keys.
+    /// Applies the object `over` to this one: each key that is not null is written here as `key = value` would write
+    /// it. Where both are objects at a key, their keys are merged the same way.
     fn lay(&mut self, over: Draft<'e>, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<(), String> {
         let named: Vec<String> = over.fields.keys().cloned().collect();
         for (key, part) in over.fields {
@@ -298,7 +298,7 @@ impl<'e> Draft<'e> {
         Ok(())
     }
 
-    /// A new object at `key`: what the unclaimed fields laid so far hold there, as its own unclaimed fields.
+    /// A new object at `key`, which has the keys that the unclaimed fields laid so far have there.
     fn child(&self, key: &str) -> Draft<'e> {
         Draft {
             fields: BTreeMap::new(),
@@ -313,9 +313,9 @@ impl<'e> Draft<'e> {
         }
     }
 
-    /// Lay `value`, a variant, over this object: each field takes the value's key of its name on the rows the value
-    /// holds one, and the value's keys are laid over the unclaimed fields. A key in `named` is not taken from the
-    /// value. The unclaimed fields always take the whole value, so one that is no object raises one exception, there.
+    /// Applies `value`, a variant whose keys only the row knows, to this object. A field takes the value's key of its
+    /// name on the rows that have one, unless it is in `named`, and the unclaimed fields take the rest. The unclaimed
+    /// fields read the whole value, so a value that is no object raises one exception, there.
     fn lay_keys(&mut self, value: Source<'e>, named: &[String], syms: &SymbolTable) {
         // Unclaimed fields with no key say only that the object is open.
         let has_none = |layer: &Source| matches!(layer, Source::Unclaimed(u) if syms.is_null(*u));
@@ -333,7 +333,8 @@ impl<'e> Draft<'e> {
 }
 
 impl<'e> Part<'e> {
-    /// Lay `value`, a variant, over this part: a leaf takes it where it holds a value, and an object its keys.
+    /// Applies `value`, a variant, to this part: a leaf takes it on the rows where it is not null, and an object takes
+    /// its keys.
     fn lay(&mut self, value: Source<'e>, syms: &SymbolTable) {
         match self {
             Part::Leaf(beneath) => {
@@ -351,7 +352,7 @@ fn takes(record: bool, key: &str) -> bool {
 }
 
 impl Source<'_> {
-    /// Whether it is a key that a spread value may have, or the keys left over, which the code does not name.
+    /// Whether it is a key, or the keys left over, that a spread brings and the code does not name.
     pub(crate) fn is_merged(&self) -> bool {
         match self {
             Source::Over(top, _) => matches!(**top, Source::Member(..)),
@@ -366,7 +367,7 @@ impl Source<'_> {
     }
 }
 
-/// Why a merge cannot lay `key` as `is` over `was`.
+/// The error for a merge that would lay `is` over the field `key`, which is `was`.
 fn unmet(key: &str, is: &str, was: &str) -> String {
     format!(
         "`{key}` is {was}, and this merges {is} into it; to change its type, write `name: type = …` with its whole name"
