@@ -2197,8 +2197,9 @@ async fn timed<T, E: std::fmt::Display>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::io::RecordOf;
     use futures_util::stream::BoxStream;
     use object_store::{CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta};
 
@@ -2530,6 +2531,59 @@ mod tests {
         fn commit(&mut self, _: &[DataFile]) -> Result<(), CommitError> {
             Ok(())
         }
+    }
+
+    /// Writes `row` to the table that `open` opens, changes the table with `meanwhile`, and writes the row again. The
+    /// second commit fails, so the batch is handed over once more, as the egress thread does. Returns why the second
+    /// commit failed, and how many times the table was opened.
+    pub(crate) fn written_again(
+        record: &DataType,
+        row: Columns,
+        open: impl Fn() -> Result<Target, IoError> + Send + Sync + 'static,
+        meanwhile: impl FnOnce(),
+    ) -> (IoError, usize) {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let tables = Tables {
+            default: "t".into(),
+            records: Records::from([(RecordOf::Route(0), record.clone().into())]),
+            sort_order: Vec::new(),
+            open: Box::new({
+                let opens = opens.clone();
+                move |_, _, _, _| {
+                    opens.fetch_add(1, Ordering::Relaxed);
+                    open()
+                }
+            }),
+        };
+        let dest = FileDestination::new(
+            "table",
+            "d",
+            FileConfig {
+                commit_interval: Duration::from_millis(100),
+                head_start: Duration::ZERO,
+                stall_after: Duration::from_secs(10),
+                attributes: Attributes::new(),
+                encoders: 1,
+                parts_in_flight: 1,
+            },
+            Writes::Tables(tables),
+            crate::io::objects::runtime().unwrap(),
+            crate::memory_bank::ample(),
+        );
+        let rows = [OwnedRecord {
+            record_of: Some(RecordOf::Route(0)),
+            columns: Some(row),
+            ..Default::default()
+        }];
+        let write = |batch| {
+            crate::fake::hand_over(&dest, batch, &rows).unwrap();
+            crate::fake::answered(&dest, 1)
+        };
+        write(1).unwrap();
+        meanwhile();
+        let why = write(2).unwrap_err();
+        write(3).unwrap();
+        (why, opens.load(Ordering::Relaxed))
     }
 
     /// A destination that writes lines, with an interval too long to pass in a test. `account` is its egress queue's.

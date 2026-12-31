@@ -2097,7 +2097,7 @@ mod tests {
     use crate::io::settings::{SecretRef, TableChanges};
 
     use super::*;
-    use crate::io::files::Partition;
+    use crate::io::files::{Partition, tests::written_again};
     use crate::io::iceberg::manifest::Status;
     use crate::io::settings::{AccessKey, Compression};
     use crate::io::writers::tests::{lowest_writer, named_by};
@@ -3821,61 +3821,32 @@ mod tests {
     /// each row once.
     #[test]
     fn a_table_dropped_or_replaced_while_a_destination_writes_to_it_is_opened_again() {
-        use crate::io::{OwnedRecord, RecordOf};
         let record = st(&[("a", DataType::Str)]);
-        for replaced in [true, false] {
+        for (replaced, why) in [(true, REPLACED), (false, DROPPED)] {
             let fake = Arc::new(Mutex::new(Fake::default()));
             let url = serve(fake.clone());
-            let config = config(&url, &[]);
-            let (store, opened) = (Arc::new(InMemory::new()), Arc::new(Mutex::new(0)));
-            let open = {
-                let (url, config, record) = (url.clone(), config.clone(), record.clone());
-                let (store, opened) = (store.clone(), opened.clone());
-                move |_: &str, _: &WrittenRecord, _: &ListedColumns, _: Option<String>| {
-                    *opened.lock() += 1;
-                    let committer = committer(&url, &config, &record, &store);
-                    Ok(assemble(&config, &record, committer, store.clone())?.0)
-                }
-            };
-            let tables = Tables {
-                default: config.table.name.clone(),
-                records: Records::from([(RecordOf::Route(0), record.clone().into())]),
-                sort_order: Vec::new(),
-                open: Box::new(open),
-            };
-            let dest = FileDestination::new(
-                "iceberg",
-                "d",
-                FileConfig::new(&destination(&config), Duration::from_millis(100), 1),
-                Writes::Tables(tables),
-                objects::runtime().unwrap(),
-                crate::memory_bank::ample(),
-            );
+            let (config, store) = (config(&url, &[]), Arc::new(InMemory::new()));
             let schema = parquet::Schema::route(&record).unwrap();
             let text = Arc::new(arrow_array::StringArray::from(vec!["x"]));
             let batch = arrow_array::RecordBatch::try_new(schema.arrow().clone(), vec![text]).unwrap();
             let chunk = Arc::new(parquet::Chunk::new(batch, None, Vec::new()));
-            let row = [OwnedRecord {
-                record_of: Some(RecordOf::Route(0)),
-                columns: Some(parquet::Columns { chunk, row: 0 }),
-                ..Default::default()
-            }];
-            crate::fake::hand_over(&dest, 1, &row).unwrap();
-            crate::fake::answered(&dest, 1).unwrap();
-
-            fake.lock().table = None;
-            if replaced {
-                let record = st(&[("first", DataType::Str), ("a", DataType::Str)]);
-                super::tests::open(&mut client(&url), "d", &config, &record).unwrap();
-                fake.lock().table.as_mut().unwrap().table_uuid = OTHER_UUID.into();
-            }
-            // The commit finds the table gone, so the batch is handed over again, as the egress thread does.
-            crate::fake::hand_over(&dest, 2, &row).unwrap();
-            let why = crate::fake::answered(&dest, 1).unwrap_err();
-            assert!(why.message.contains(if replaced { REPLACED } else { DROPPED }), "{why}");
-            crate::fake::hand_over(&dest, 3, &row).unwrap();
-            crate::fake::answered(&dest, 1).unwrap();
-            assert_eq!(*opened.lock(), 2);
+            let open = {
+                let (url, config, record, store) = (url.clone(), config.clone(), record.clone(), store.clone());
+                move || {
+                    let committer = committer(&url, &config, &record, &store);
+                    Ok(assemble(&config, &record, committer, store.clone())?.0)
+                }
+            };
+            let (failed, opens) = written_again(&record, parquet::Columns { chunk, row: 0 }, open, || {
+                fake.lock().table = None;
+                if replaced {
+                    let record = st(&[("first", DataType::Str), ("a", DataType::Str)]);
+                    super::tests::open(&mut client(&url), "d", &config, &record).unwrap();
+                    fake.lock().table.as_mut().unwrap().table_uuid = OTHER_UUID.into();
+                }
+            });
+            assert!(failed.message.contains(why), "{failed}");
+            assert_eq!(opens, 2);
 
             let table = committer(&url, &config, &record, &store);
             let files = live_files(&table);
