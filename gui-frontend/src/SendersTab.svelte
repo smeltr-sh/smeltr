@@ -106,26 +106,26 @@
     read();
   });
 
+  const pastRead = new Latest();
   function readPast() {
-    const asked = opened;
-    if (!asked) return Promise.resolve();
-    return getSourcePast(group, source, asked)
-      .then((answer) => {
-        if (opened !== asked) return;
+    return pastRead.ask(
+      async () => opened && getSourcePast(group, source, opened),
+      (answer) => {
+        if (!answer) return;
         past = answer.ok ? answer : null;
         problem = answer.ok ? '' : errorText(answer.errors);
-      })
-      .catch((e) => {
-        if (opened === asked) problem = errorMessage(e);
-      });
+      },
+      (e) => (problem = errorMessage(e)),
+    );
   }
 
+  // Also asks as a sender closes, which drops any answer still on its way.
   $effect(() => {
-    if (!opened) return;
-    untrack(() => {
-      past = null;
-      problem = '';
-    });
+    if (opened)
+      untrack(() => {
+        past = null;
+        problem = '';
+      });
     readPast();
   });
 
