@@ -957,8 +957,8 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, Compile
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
 /// refuses a value that does not fit (`fits`). `value` is what the code assigns.
 pub(crate) fn assign_ir(ir: Ir, to: &DataType, site: &Site, value: &Expr) -> Result<Ir, CompileError> {
-    if !fits(&ir.ty, to) {
-        return Err(CompileError::new(None, wrong_type(site, value, &ir.ty, to)));
+    if let Some((path, from, to)) = misfit(&ir.ty, to) {
+        return Err(CompileError::new(None, wrong_type(site, &path, value, from, to)));
     }
     coerce_ir(ir, to, value.span)
 }
@@ -985,46 +985,56 @@ fn with_other_keys(from: &DataType, to: &DataType) -> DataType {
     }
 }
 
-/// The compile error for `value`, of type `from`, at `site`, which has the type `to`. It says how to convert the value,
-/// where a conversion can give one, and how to change the type, where the site is a name.
-pub(crate) fn wrong_type(site: &Site, value: &Expr, from: &DataType, to: &DataType) -> String {
+/// The compile error for `value` at `site`, where its key path `path`, of type `from`, meets the type `to`: an empty
+/// path is the value itself. It says how to convert the value, where a conversion can give one, and how to change the
+/// type, where the site is a name.
+fn wrong_type(site: &Site, path: &str, value: &Expr, from: &DataType, to: &DataType) -> String {
     let (shown, from_s, to_s) = (describe_expr(value), from.spell(), to.spell());
     let converted = match value.kind {
         ExprKind::Binary { .. } => format!("({shown}) as {to_s}"),
         _ => format!("{shown} as {to_s}"),
     };
-    let (verb, converted, retyped) = match site {
-        Site::Argument { .. } | Site::Return(_) => ("is", Some(converted), None),
-        Site::Declaration(name) => ("is", Some(format!("{name}: {to_s} = {converted}")), None),
-        Site::Element(name) => ("is", Some(format!("{name} = {converted}")), None),
+    let (whole, converted, retyped) = match site {
+        Site::Argument { .. } | Site::Return(_) => (true, Some(converted), None),
+        Site::Declaration(name) => (true, Some(format!("{name}: {to_s} = {converted}")), None),
+        Site::Element(name) => (true, Some(format!("{name} = {converted}")), None),
         Site::Assignment { name, target } => {
-            let whole = name == target;
-            let retyped = format!("; to change the type of `{name}`, write `{target} := {shown}`");
-            let converted = whole.then(|| format!("{name} = {converted}"));
-            (if whole { "is" } else { "makes it" }, converted, Some(retyped))
+            let retyped = format!(
+                "; to change the type of `{}`, write `{target} := {shown}`",
+                tree::join(name, path)
+            );
+            (name == target, Some(format!("{name} = {converted}")), Some(retyped))
         }
     };
+    // Only the whole value has the written expression as its own, to convert.
+    let whole = whole && path.is_empty();
     let converted = converted
-        .filter(|_| coercible(from, to) && !matches!(value.kind, ExprKind::Object(_) | ExprKind::Coerce { .. }))
+        .filter(|_| whole && coercible(from, to))
+        .filter(|_| !matches!(value.kind, ExprKind::Object(_) | ExprKind::Coerce { .. }))
         .map(|converted| format!("; to convert the value, write `{converted}`"));
     let (converted, retyped) = (converted.unwrap_or_default(), retyped.unwrap_or_default());
-    format!("{site} is {to_s}, and `{shown}` {verb} {from_s}{converted}{retyped}")
+    let verb = if whole { "is" } else { "makes it" };
+    format!(
+        "{} is {to_s}, and `{shown}` {verb} {from_s}{converted}{retyped}",
+        site.at(path)
+    )
 }
 
-/// Whether a value of type `from` may be assigned where the type is `to` without an `as`. The compiler checks the types
-/// it knows, and nothing in such a value may be lost. Only a row knows the type of a variant, so a variant fits any
-/// type and is converted on each row, as `as` converts it. An object type gives the types of the keys it names. It
-/// does not say which keys an object has, so an extra key or a missing one is allowed.
-fn fits(from: &DataType, to: &DataType) -> bool {
+/// Where a value of type `from` may not be assigned where the type is `to` without an `as`: the first key path in it
+/// that does not fit, empty for the value itself, and the two types there. `None` where the value fits. The compiler
+/// checks the types it knows, and nothing in such a value may be lost. Only a row knows the type of a variant, so a
+/// variant fits any type and is converted on each row, as `as` converts it. An object type gives the types of the keys
+/// it names. It does not say which keys an object has, so an extra key or a missing one is allowed.
+fn misfit<'t>(from: &'t DataType, to: &'t DataType) -> Option<(String, &'t DataType, &'t DataType)> {
     use DataType::*;
     match (from, to) {
-        (Null, _) | (Variant, _) | (_, Variant) | (I64, F64) => true,
-        (Array(from), Array(to)) => fits(from, to),
-        (Struct(from_fields, _), Struct(to_fields, _)) => to_fields.iter().all(|(key, to_type)| {
-            let named = from_fields.iter().find(|(name, _)| name == key);
-            named.is_none_or(|(_, from_type)| fits(from_type, to_type))
+        (Null, _) | (Variant, _) | (_, Variant) | (I64, F64) => None,
+        (Array(element), Array(of)) => misfit(element, of).map(|_| (String::new(), from, to)),
+        (Struct(from_fields, _), Struct(to_fields, _)) => to_fields.iter().find_map(|(key, to_type)| {
+            let (_, from_type) = from_fields.iter().find(|(name, _)| name == key)?;
+            misfit(from_type, to_type).map(|(path, from, to)| (tree::join(key, &path), from, to))
         }),
-        _ => from == to,
+        _ => (from != to).then(|| (String::new(), from, to)),
     }
 }
 
@@ -1925,12 +1935,14 @@ mod tests {
         for (from_open, to_open) in [(false, false), (false, true), (true, false), (true, true)] {
             let from = object(&[("a", DataType::I64), ("b", DataType::Str)], from_open);
             let widens = object(&[("a", DataType::F64), ("c", DataType::Bool)], to_open);
-            let misfit = object(&[("a", DataType::Bool)], to_open);
-            assert!(fits(&from, &widens));
-            assert!(!fits(&from, &misfit));
-            assert!(fits(&array(&from), &array(&widens)));
-            assert!(!fits(&array(&from), &array(&misfit)));
-            assert!(fits(&object(&[], from_open), &widens));
+            let wrong = object(&[("a", DataType::Bool)], to_open);
+            let at_a = Some(("a".to_string(), &DataType::I64, &DataType::Bool));
+            assert_eq!(misfit(&from, &widens), None);
+            assert_eq!(misfit(&from, &wrong), at_a);
+            assert_eq!(misfit(&array(&from), &array(&widens)), None);
+            let (arrays, of_wrong) = (array(&from), array(&wrong));
+            assert_eq!(misfit(&arrays, &of_wrong), Some((String::new(), &arrays, &of_wrong)));
+            assert_eq!(misfit(&object(&[], from_open), &widens), None);
         }
     }
 

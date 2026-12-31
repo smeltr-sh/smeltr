@@ -62,6 +62,19 @@ pub(crate) enum Site {
     Element(String),
 }
 
+impl Site {
+    /// How an error names the key path `path` of the value at this site: the site itself where `path` is empty.
+    pub(crate) fn at(&self, path: &str) -> String {
+        match self {
+            _ if path.is_empty() => self.to_string(),
+            Site::Argument { .. } | Site::Return(_) => format!("`{path}` of {self}"),
+            Site::Declaration(name) | Site::Assignment { name, .. } | Site::Element(name) => {
+                format!("`{}`", crate::plan::tree::join(name, path))
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for Site {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {

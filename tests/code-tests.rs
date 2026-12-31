@@ -6946,7 +6946,7 @@ fn a_spread_of_known_objects_has_a_known_shape() {
     for (body, want) in [
         (
             "function g(o: {x: i64, ...}): {x: str, ...} { return {...o}; } s = g(o);",
-            "the return of `g` is {x: str}, and",
+            "`x` of the return of `g` is str, and",
         ),
         ("m = {...n};", "a spread takes an object, not i64"),
     ] {
@@ -6988,11 +6988,11 @@ fn a_returned_object_is_checked_field_by_field() {
     for (body, want) in [
         (
             "function f(n: i64): {x: str} { return {x: n}; } o = f(1);",
-            "the return of `f` is {x: str}, and",
+            "`x` of the return of `f` is str, and",
         ),
         (
             "function f(n: i64): {k: {v: str}} { return {k: {v: n}}; } o = f(1);",
-            "the return of `f` is {k: {v: str}}, and",
+            "`k.v` of the return of `f` is str, and",
         ),
     ] {
         let e = err(vec![code(0, body)]);
