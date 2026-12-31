@@ -473,6 +473,12 @@ cases! {
         [r#"{"v": "5"}"#], Rows(&[(r#"{"v": "5", "x": 5}"#, None)]);
     l1d_a_plain_write_of_a_variant_converts_at_a_field: "Object.assign($, json(_raw)) o = {a: 1}; o.a = $.v; u = {a: 1}; u = {a: $.v};",
         [r#"{"v": "5"}"#], Rows(&[(r#"{"v": "5", "o": {"a": 5}, "u": {"a": 5}}"#, None)]);
+    #[ignore = "a plain write over an object that holds an empty array changes the types of its other fields"]
+    a_write_over_an_object_with_an_empty_array_keeps_its_other_types: r#"o = {a: 1, b: []}; o = {a: 1.5, b: ["x"]};"#,
+        ["{}"], Error(&["`o.a` is i64"]);
+    #[ignore = "a plain write over an object that holds an empty array converts no variant to a field's type"]
+    a_variant_converts_beside_an_empty_array: r#"Object.assign($, json(_raw)) o = {a: 1, b: []}; o = {a: $.v, b: ["x"]};"#,
+        [r#"{"v": "5"}"#], Rows(&[(r#"{"v": "5", "o": {"a": 5, "b": ["x"]}}"#, None)]);
     o5_an_open_object_replaces_a_closed_one: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o := fromEntries(pairs);"#,
         ["{}"], Rows(&[(r#"{"o": {"a": "5", "z": "y"}}"#, None)]);
     o6_as_converts_the_value: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o = fromEntries(pairs) as {a: i64};"#,
@@ -519,6 +525,9 @@ cases! {
         ["{}"], Rows(&[(r#"{"o": {"name": "a"}, "x": "a"}"#, None)]);
     a_field_is_not_named_as_the_unclaimed_fields_are: r#"o = {a: 1}; o["..."] = 2;"#,
         ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
+    #[ignore = "a write under the key `...` compiles, and takes every undeclared key out of the object"]
+    a_path_has_no_key_named_as_the_unclaimed_fields_are: r#"Object.assign($, json(_raw)); a["..."].b = 1;"#,
+        [r#"{"a": {"q": 7}}"#], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
     a_literal_has_no_key_named_as_the_unclaimed_fields_are: r#"o = {"...": 1};"#,
         ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
     a_key_in_the_data_may_be_named_as_the_unclaimed_fields_are: "Object.assign($, json(_raw)); p.q = 1;",
@@ -530,6 +539,12 @@ cases! {
         r#"v: str; Object.assign($, json(_raw)); x: i64 = (v as variant); delete(v);"#,
         [r#"{"v": "big"}"#], Rows(&[("{}", Some(r#"v is "big", which could not convert to i64 in x"#))]);
     a_closed_object_has_only_its_fields: "o = {a: 1}; y = o.b;",
+        ["{}"], Error(&["`o.b`"]);
+    #[ignore = "a null written over an object opens it, so a read of a key it cannot have compiles"]
+    an_object_set_to_null_has_only_its_fields: "o = {a: 1}; o = null; y = o.b;",
+        ["{}"], Error(&["`o.b`"]);
+    #[ignore = "a closed object declared with no value is open, so a read of a key it cannot have compiles"]
+    a_closed_object_declared_with_no_value_has_only_its_fields: "o: {a: i64}; y = o.b;",
         ["{}"], Error(&["`o.b`"]);
     an_open_root_reads_an_undeclared_key: "Object.assign($, json(_raw)) y: str = $.k as str;",
         [r#"{"k": "z"}"#], Rows(&[(r#"{"k": "z", "y": "z"}"#, None)]);
@@ -908,6 +923,32 @@ cases! {
     a_failure_stops_a_finally_where_it_happens: r#"s: str; Object.assign($, json(_raw)) b: i64 = 0; try { b = 0; } finally { $.v = parseInt(s); b = 1; }"#,
         [r#"{"s": "x"}"#, r#"{"s": "7"}"#],
         Rows(&[(r#"{"s": "x", "b": 0}"#, Some(r#"s is "x", which could not convert to i64 in v"#)), (r#"{"s": "7", "b": 1, "v": 7}"#, None)]);
+    #[ignore = "a `finally` runs on past its exception on a row whose `try` body raised, inside another `try`"]
+    a_failure_stops_a_finally_after_its_try_failed: r#"Object.assign($, json(_raw) as {s: str, t: str}); try { try { a = parseInt(s); } finally { b = parseInt(t); c = 1; } } catch { m = true; }"#,
+        [r#"{"s": "x", "t": "y"}"#, r#"{"s": "x", "t": "2"}"#, r#"{"s": "1", "t": "y"}"#],
+        Rows(&[(r#"{"s": "x", "t": "y", "m": true}"#, None), (r#"{"s": "x", "t": "2", "b": 2, "c": 1, "m": true}"#, None), (r#"{"s": "1", "t": "y", "a": 1, "m": true}"#, None)]);
+    #[ignore = "the statement after a `throw` runs on the row it threw, and raises there too"]
+    a_throw_stops_its_row_before_the_next_statement: r#"Object.assign($, json(_raw) as {s: str, t: str}); try { try { a = parseInt(s); } catch (e) { throw e; n = parseInt(t); } } catch (f) { m = f.message; }"#,
+        [r#"{"s": "x", "t": "y"}"#],
+        Rows(&[(r#"{"s": "x", "t": "y", "m": "s is \"x\", which could not convert to i64 in a"}"#, None)]);
+    #[ignore = "the statement after a `try` runs on a row whose exception no `catch` of it took, and raises there too"]
+    an_exception_no_catch_took_stops_its_row_before_the_next_statement: r#"Object.assign($, json(_raw) as {s: str, t: str}); try { try { a = parseInt(s); } catch (e: Overflow) { a = 0; } n = parseInt(t); } catch (f) { m = f.message; }"#,
+        [r#"{"s": "x", "t": "y"}"#, r#"{"s": "1", "t": "y"}"#],
+        Rows(&[(r#"{"s": "x", "t": "y", "m": "s is \"x\", which could not convert to i64 in a"}"#, None), (r#"{"s": "1", "t": "y", "a": 1, "m": "t is \"y\", which could not convert to i64 in n"}"#, None)]);
+    #[ignore = "a `finally` runs on a row that raised in a statement with no write, before the inner `try` began"]
+    a_row_that_raised_in_a_bare_call_does_not_enter_a_nested_try: r#"Object.assign($, json(_raw) as {s: str}); try { json(s); try { n = 1; } finally { f = 1; } } catch { m = true; }"#,
+        [r#"{"s": "{"}"#, r#"{"s": "{}"}"#],
+        Rows(&[(r#"{"s": "{", "m": true}"#, None), (r#"{"s": "{}", "n": 1, "f": 1}"#, None)]);
+    #[ignore = "a row whose `for` array raised still takes the loop's trips, and keeps what they wrote"]
+    a_row_whose_for_array_raised_takes_no_trip: r#"Object.assign($, json(_raw) as {s: str}); n = 0; try { for (let x of [1, parseInt(s)]) { n = 5; } } catch { m = true; }"#,
+        [r#"{"s": "x"}"#, r#"{"s": "1"}"#],
+        Rows(&[(r#"{"s": "x", "n": 0, "m": true}"#, None), (r#"{"s": "1", "n": 5}"#, None)]);
+    #[ignore = "the optimizer keeps only the first value a `push` in a loop adds"]
+    a_push_of_two_values_in_a_loop_adds_both: "Object.assign($, json(_raw) as {xs: array<i64>}); out = []; for (let x of xs) { out = push(out, x, x + 1); }",
+        [r#"{"xs": [1, 5]}"#], Rows(&[(r#"{"xs": [1, 5], "out": [1, 2, 5, 6]}"#, None)]);
+    a_condition_raises_though_each_arm_keeps_the_value: "Object.assign($, json(_raw) as {xs: array<str>}); s = 0; for (let x of xs) { s = (parseInt(x) > 0) ? s : s; }",
+        [r#"{"xs": ["1", "y"]}"#, r#"{"xs": ["1", "2"]}"#],
+        Rows(&[(r#"{"xs": ["1", "y"], "s": 0}"#, Some(r#"x is "y", which could not convert to i64"#)), (r#"{"xs": ["1", "2"], "s": 0}"#, None)]);
     a_while_conditions_failure_is_its_own_rows: r#"s: str; f: bool; Object.assign($, json(_raw)) i: i64 = 0; m: bool = false as bool; if (f) { try { while (parseInt(s) > i) { i = i + 1; } } catch { m = true; } }"#,
         [r#"{"s": "2", "f": false}"#, r#"{"s": "x", "f": true}"#],
         Rows(&[(r#"{"s": "2", "f": false, "i": 0, "m": false}"#, None), (r#"{"s": "x", "f": true, "i": 0, "m": true}"#, None)]);
@@ -1306,6 +1347,10 @@ cases! {
             (r#"{"k": "z", "t": {"z": 5, "in": {"x": 1, "z": 6}}}"#, None),
             (r#"{"k": "new", "t": {"z": 0, "new": 5, "in": {"x": 1, "new": 6}}}"#, None),
         ]);
+    #[ignore = "an object written by a computed key loses the keys that the object there does not have"]
+    an_object_written_by_a_computed_key_keeps_its_new_keys: r#"Object.assign($, json(_raw) as {k: str}); o = {sub: {a: 1}}; o[k] = {a: 2, extra: "x"};"#,
+        [r#"{"k": "sub"}"#, r#"{"k": "new"}"#],
+        Rows(&[(r#"{"k": "sub", "o": {"sub": {"a": 2, "extra": "x"}}}"#, None), (r#"{"k": "new", "o": {"sub": {"a": 1}, "new": {"a": 2, "extra": "x"}}}"#, None)]);
     a_loop_makes_the_records_unclaimed_fields_once: r#"for (let x of [1, 2]) { try { Object.assign($, json(_raw)) } catch (e) { c = 1; } }"#,
         [r#"{"b": 5}"#, "{"], Rows(&[(r#"{"b": 5}"#, None), (r#"{"c": 1}"#, None)]);
     a_guarded_write_under_a_key_keeps_a_value_on_the_rows_it_skips:
