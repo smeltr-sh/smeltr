@@ -629,7 +629,7 @@ mod tests {
         put(&data, MAIN_BRANCH, &west("orders"), "a bundle for west");
 
         // The branch routes to a pipeline it does not carry.
-        create_branch(&data, "work").unwrap();
+        create_branch(&data, "work", None).unwrap();
         let tip = put(
             &data,
             "work",
@@ -726,7 +726,7 @@ mod tests {
         deploy_commit(&data, &main_head(&repo).unwrap(), &Actor::system()).unwrap();
         deploy_commit(&data, &first, &Actor::system()).unwrap();
 
-        create_branch(&data, "work").unwrap();
+        create_branch(&data, "work", None).unwrap();
         put(&data, "work", &west("billing"), "west runs billing");
         open_change(&repo, "work", "Billing", "", &Actor::system()).unwrap();
         let approved = deploy_change(&data, "work", &Actor::system()).unwrap();
@@ -751,7 +751,7 @@ mod tests {
             "a sample from before",
         );
 
-        create_branch(&data, "work").unwrap();
+        create_branch(&data, "work", None).unwrap();
         save(
             &data,
             "work",
@@ -934,7 +934,7 @@ mod tests {
         assert_eq!(deployed(&repo).as_deref(), Some(first.as_str()), "approving deploys");
         assert_eq!(hold(&repo).unwrap(), None);
 
-        create_branch(&data, "two").unwrap();
+        create_branch(&data, "two", None).unwrap();
         save(&data, "two", &[("sources.json", "[{\"id\":\"two\"}]")], "edit sources");
         open_change(&repo, "two", "Second change", "", &Actor::system()).unwrap();
         let second = deploy_change(&data, "two", &Actor::system()).unwrap();
@@ -1011,7 +1011,7 @@ mod tests {
         let mut before = main_head(&repo).unwrap();
         for (n, pipeline) in ["shipping", "billing", "returns"].into_iter().enumerate() {
             let branch = format!("work-{n}");
-            create_branch(&data, &branch).unwrap();
+            create_branch(&data, &branch, None).unwrap();
             put(&data, &branch, &west(pipeline), "west runs another");
             open_change(&repo, &branch, "Another", "", &Actor::system()).unwrap();
             let deployed = deploy_change(&data, &branch, &Actor::system()).unwrap();

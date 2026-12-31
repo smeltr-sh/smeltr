@@ -744,6 +744,81 @@ test('W9: a save is refused where the pipeline changed, whatever was read since,
   await expect.poll(() => nameOn('fork').catch(() => '')).toBe('mine');
 });
 
+// W9, when an edit is put on a new branch, a change deployed since the edit was read shows up as a conflict.
+test('W9: an edit put on a new branch does not undo a pipeline deployed since', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const put = (branch: string, id: string, name: string) =>
+    api.put(`/api/areas/shared/pipelines/${id}?branch=${branch}`, { id, name, steps: [] });
+  await put('first', 'mine', 'read');
+  await api.openChange('first', 'Add mine');
+  await api.deploy('first');
+  await put('work', 'beside', 'beside');
+  await put('second', 'mine', 'theirs');
+  await api.openChange('second', 'Rename mine');
+  await api.deploy('second');
+
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('read');
+  await settled(admin);
+  await put('work', 'beside', 'moved');
+  await name.fill('edited');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await admin.getByRole('button', { name: 'Put my edit on a new branch' }).click();
+  await admin.getByPlaceholder('a name for the branch').fill('fork');
+  await admin.keyboard.press('Enter');
+  const forked = () => api.get('/api/areas/shared/pipelines/mine?branch=fork');
+  await expect.poll(async () => (await forked().catch(() => null))?.pipeline.name).toBe('edited');
+
+  await api.openChange('fork', 'Edit mine');
+  await goto(admin, leader, '#/changes/review/fork');
+  await expect(admin.getByRole('button', { name: 'Approve & deploy' })).toBeDisabled();
+  await admin.getByRole('button', { name: 'Bring current' }).click();
+  await expect(admin.getByRole('heading', { name: 'Conflicts' })).toBeVisible();
+  const version = (side: string) => admin.getByRole('group', { name: side, exact: true });
+  await expect(version('Main')).toContainText('theirs');
+  await expect(version('This branch')).toContainText('edited');
+});
+
+// W9, when a branch is deployed while an author edits a pipeline on it, their edit goes to a new branch, and they choose
+// between it and the deployed pipeline.
+test('W9: an edit on a branch deployed meanwhile is put on a new branch and deploys', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const put = (branch: string, name: string) =>
+    api.put(`/api/areas/shared/pipelines/mine?branch=${branch}`, { id: 'mine', name, steps: [] });
+  await put('work', 'read');
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('read');
+  await settled(admin);
+  await api.openChange('work', 'Add mine');
+  await api.deploy('work');
+  await name.fill('edited');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await admin.getByRole('button', { name: 'Put my edit on a new branch' }).click();
+  await admin.getByPlaceholder('a name for the branch').fill('fork');
+  await admin.keyboard.press('Enter');
+  const on = async (branch: string) =>
+    (await api.get(`/api/areas/shared/pipelines/mine?branch=${branch}`)).pipeline?.name;
+  await expect.poll(() => on('fork').catch(() => '')).toBe('edited');
+
+  await api.openChange('fork', 'Edit mine');
+  await goto(admin, leader, '#/changes/review/fork');
+  await admin.getByRole('button', { name: 'Bring current' }).click();
+  await expect(admin.getByRole('heading', { name: 'Conflicts' })).toBeVisible();
+  await admin.getByLabel('Keep').selectOption('work');
+  await admin.getByRole('button', { name: 'Apply' }).click();
+  await expect(admin.getByText('Current with main', { exact: true })).toBeVisible();
+  await api.deploy('fork');
+  expect(await on('main')).toBe('edited');
+});
+
 // A1, an author saves a sample beside the pipeline they are editing, which moves the branch: their next save lands.
 test('A1: a pipeline saves after a sample is saved beside it', async ({ admin, api, leader }) => {
   await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'read', steps: [] });
@@ -3902,10 +3977,6 @@ test('A11: a lock the branch moved under is put on a new branch', async ({
 }) => {
   const sample = { id: 'orders-sample', name: 'orders', records: ORDERS };
   await jsonPipeline(api, 'orders', [{ name: 'id', type: 'i64' }], sample);
-  // The new branch starts at main, so the pipeline and its sample are deployed first.
-  await api.openChange('work', 'Read orders');
-  await api.deploy('work');
-  await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
   await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
   const lock = admin.getByRole('button', { name: 'Lock this as a test' });
   await expect(lock).toBeEnabled({ timeout: 15_000 });

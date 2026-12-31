@@ -38411,7 +38411,7 @@
         "x-smeltr-query": null
       },
       "post": {
-        "description": "Send the returned `head` as the base commit of your first save.",
+        "description": "The branch starts at `main` unless you give the full id of another commit. Send the returned `head` as the base commit of your first save.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -38419,6 +38419,12 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "from": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "name": {
                     "type": "string"
                   }
@@ -38529,7 +38535,7 @@
         ],
         "summary": "Create a work branch from main",
         "x-smeltr-access": "Editor in at least one area",
-        "x-smeltr-body": "{\n  \"name\": string\n}",
+        "x-smeltr-body": "{\n  \"from\"?: string,\n  \"name\": string\n}",
         "x-smeltr-query": null
       }
     },

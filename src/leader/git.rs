@@ -442,11 +442,12 @@ pub fn branch_exists(repo_path: &Path, branch: &str) -> Result<bool, GitError> {
     Ok(open(repo_path)?.find_reference(&ref_name).is_ok())
 }
 
-/// Start a branch at `main` and answer where it starts. A ref is the whole of a branch.
+/// Start a branch at the commit whose id is `from`, or at `main`, and answer where it starts. A ref is the whole of a
+/// branch.
 ///
 /// An empty old value means "only if it does not exist", so the check and the creation are one operation rather than
 /// a look followed by a write that something else could get between.
-pub fn create_branch(data_dir: &Path, branch: &str) -> Result<String, GitError> {
+pub fn create_branch(data_dir: &Path, branch: &str, from: Option<&str>) -> Result<String, GitError> {
     check_branch_name(branch)?;
     if branch == MAIN_BRANCH {
         return Err(GitError::invalid(format!(
@@ -456,10 +457,19 @@ pub fn create_branch(data_dir: &Path, branch: &str) -> Result<String, GitError> 
     let repo = repo_path(data_dir);
     init_bare_repo(&repo)?;
     ensure_main_commit(&repo)?;
-    let Some(head) = main_head(&repo) else {
-        return Err(GitError::failed(format!(
-            "{MAIN_BRANCH} has no commit to start a branch from"
-        )));
+    let head = match from {
+        // Only an id is taken. Taking a name would tell a caller which branches exist, including those hidden from
+        // the caller.
+        Some(from) => {
+            let repo = open(&repo)?;
+            gix::ObjectId::from_hex(from.as_bytes())
+                .ok()
+                .and_then(|id| commit_at(&repo, &id.to_string()).ok())
+                .ok_or_else(|| GitError::not_found(format!("there is no commit {from}")))?
+                .to_string()
+        }
+        None => main_head(&repo)
+            .ok_or_else(|| GitError::failed(format!("{MAIN_BRANCH} has no commit to start a branch from")))?,
     };
 
     if let Some(other) = name_collision(&repo, branch)? {
@@ -1636,13 +1646,13 @@ mod tests {
     #[test]
     fn a_branch_and_a_namespace_of_its_name_cannot_both_exist() {
         let data = temp_dir("branch-namespace-clash");
-        create_branch(&data, "al/vendor-discount").unwrap();
-        let err = create_branch(&data, "al").expect_err("a file where a directory is");
+        create_branch(&data, "al/vendor-discount", None).unwrap();
+        let err = create_branch(&data, "al", None).expect_err("a file where a directory is");
         assert!(err.to_string().contains("al/vendor-discount"), "{err}");
 
         let other = temp_dir("branch-namespace-clash-other");
-        create_branch(&other, "al").unwrap();
-        let err = create_branch(&other, "al/vendor-discount").expect_err("a directory where a file is");
+        create_branch(&other, "al", None).unwrap();
+        let err = create_branch(&other, "al/vendor-discount", None).expect_err("a directory where a file is");
         assert!(err.to_string().contains("\"al\""), "{err}");
     }
 
@@ -1670,7 +1680,7 @@ mod tests {
         let data = temp_dir("two-branches");
         let repo = repo_path(&data);
         let mine = save(&data, "mine", &[("sources.json", "[]")], "edit sources");
-        let yours = create_branch(&data, "yours").unwrap();
+        let yours = create_branch(&data, "yours", None).unwrap();
 
         assert_ne!(mine, yours);
         assert_eq!(Some(yours), main_head(&repo), "the other branch starts where main is");
@@ -1733,7 +1743,7 @@ mod tests {
     #[test]
     fn a_branch_is_started_at_main_and_refused_the_second_time() {
         let data = temp_dir("create-branch");
-        let head = create_branch(&data, "al-vendor").unwrap();
+        let head = create_branch(&data, "al-vendor", None).unwrap();
         let repo = repo_path(&data);
 
         assert_eq!(
@@ -1742,7 +1752,26 @@ mod tests {
             "a new branch starts where main is"
         );
         assert!(branch_exists(&repo, "al-vendor").unwrap());
-        assert!(create_branch(&data, "al-vendor").is_err(), "the name is taken");
+        assert!(create_branch(&data, "al-vendor", None).is_err(), "the name is taken");
+    }
+
+    #[test]
+    fn a_branch_is_started_at_the_commit_named_by_its_id_alone() {
+        let data = temp_dir("create-branch-from");
+        let first = create_branch(&data, "work", None).unwrap();
+        let repo = repo_path(&data);
+        let second = save(&data, "work", &[("sources.json", "[]")], "one");
+        save(&data, "work", &[("sources.json", "[{}]")], "two");
+        assert_ne!(first, second);
+
+        assert_eq!(create_branch(&data, "fork", Some(&second)).unwrap(), second);
+        assert_eq!(branch_tip(&repo, "fork"), Some(second));
+        // A name, an id nothing has, and the id of a tree.
+        for none in ["work", &"0".repeat(40), &tree_of(&repo, &first).unwrap()] {
+            let err = create_branch(&data, "other", Some(none)).expect_err(none);
+            assert_eq!(err.to_string(), format!("there is no commit {none}"));
+        }
+        assert!(!branch_exists(&repo, "other").unwrap());
     }
 
     /// Both sides are valid on their own and the merge is clean, yet the result does not run: the branch deleted a
@@ -1866,7 +1895,7 @@ mod tests {
         );
 
         // The author drops a pipeline nothing routes to.
-        create_branch(&data, "work").unwrap();
+        create_branch(&data, "work", None).unwrap();
         let main = main_head(&repo).unwrap();
         commit_edits(
             &repo,
@@ -1950,7 +1979,7 @@ mod tests {
     fn main_is_neither_started_nor_deleted() {
         let data = temp_dir("main-branch-guard");
         init_bare_repo(&repo_path(&data)).unwrap();
-        assert!(create_branch(&data, MAIN_BRANCH).is_err());
+        assert!(create_branch(&data, MAIN_BRANCH, None).is_err());
         assert!(delete_branch(&data, MAIN_BRANCH, None).is_err());
     }
 
@@ -1960,7 +1989,7 @@ mod tests {
         delete_branch(&data, "parked", None).unwrap();
 
         assert!(!branch_exists(&repo_path(&data), "parked").unwrap());
-        create_branch(&data, "parked").expect("and the name is free again");
+        create_branch(&data, "parked", None).expect("and the name is free again");
     }
 
     /// A name that starts with a dash reads as an option wherever it reaches a command line.

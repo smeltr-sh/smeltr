@@ -86,14 +86,7 @@
         {/if}
       {/each}
       {#if editor.conflict}
-        <SaveConflictPanel
-          conflict={editor.conflict}
-          onRetry={() => {
-            // The commit this page read is on the branch being left.
-            editor.readAtCommit = null;
-            return save();
-          }}
-        />
+        <SaveConflictPanel conflict={editor.conflict} onRetry={() => save()} />
       {/if}
       {@render children()}
       <MoveDialog

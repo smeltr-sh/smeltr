@@ -999,7 +999,7 @@
   function goLockTest(choice: ShownCut) {
     locking = choice;
   }
-  async function lockShown(name: string, base = editor.readAtCommit): Promise<MutationResult> {
+  async function lockShown(name: string): Promise<MutationResult> {
     const cut = locking;
     if (!cut) return { ok: false, errors: [] };
     const id = relocking ? opened!.test : name;
@@ -1010,7 +1010,7 @@
       fields: cut.fields,
       rows: cut.rows,
     };
-    const res = await putTest(id, lock, base);
+    const res = await putTest(id, lock, editor.readAtCommit);
     if (!res.ok) return res;
     await loadTests();
     judged = undefined;
@@ -1545,14 +1545,7 @@
       {/if}
 
       {#if editor.conflict}
-        <SaveConflictPanel
-          conflict={editor.conflict}
-          onRetry={() => {
-            // The commit this page read is on the branch being left.
-            editor.readAtCommit = null;
-            return save();
-          }}
-        />
+        <SaveConflictPanel conflict={editor.conflict} onRetry={() => save()} />
       {/if}
 
       <div

@@ -5279,8 +5279,9 @@ function post<T>(url: string, body?: unknown, weight?: Weight): Promise<T> {
   return apiJson(url, json('POST', body ?? {}), weight);
 }
 
-export function createBranch(name: string): Promise<BranchMutationResult> {
-  return post('/api/branches', { name });
+/** Starts branch `name` at the commit `from`, or at `main`. */
+export function createBranch(name: string, from?: string): Promise<BranchMutationResult> {
+  return post('/api/branches', { name, from });
 }
 
 export function deleteBranch(name: string): Promise<BranchMutationResult> {

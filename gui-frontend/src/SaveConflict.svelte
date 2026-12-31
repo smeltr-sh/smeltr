@@ -55,11 +55,11 @@
     if (!name || busy.on) return;
     forkError = '';
     await busy.run(async () => {
-      const started = await createBranch(name);
+      const started = await createBranch(name, conflict.base);
       // A refusal is the error bar's to say.
       if (!started.ok) return;
-      // From here the editor is on the new branch, so the retry is a first
-      // save onto it rather than another attempt at the one that moved.
+      // The new branch is at the commit the edit was read at, so the retry is
+      // made against the same commit and lands.
       setBranch(name);
       if (await onRetry(name)) location.reload();
       else forkError = 'the change did not save onto the new branch';
