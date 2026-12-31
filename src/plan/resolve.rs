@@ -1060,9 +1060,9 @@ pub(crate) fn coercible(from: &DataType, to: &DataType) -> bool {
             one => coercible(one, t),
         },
         // The unclaimed fields coerce value by value, each as a variant's would, so they never refuse the pair.
-        Struct(fields, open) => match from {
+        Struct(fields, _) => match from {
             // Text is the object's `#text`.
-            Str if typed::takes_text(*open, fields.iter().map(|(n, _)| n.as_str())) => {
+            Str if typed::takes_text(fields.iter().map(|(n, _)| n.as_str())) => {
                 fields.iter().all(|(name, t)| name != typed::TEXT || coercible(from, t))
             }
             Struct(have, _) => fields.iter().all(|(name, t)| {

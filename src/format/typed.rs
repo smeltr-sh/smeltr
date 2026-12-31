@@ -23,11 +23,11 @@ use crate::plan::config::TimeSource;
 /// The key an object type keeps text under, when text arrives in the object's place.
 pub(crate) const TEXT: &str = "#text";
 
-/// Whether an object type takes text in its place, as its `#text`: an `open` one, or one whose field `names` hold
-/// `#text`. A closed object without it refuses the text instead of dropping it. The one rule for the table and for a
-/// parse, which lays a declared object as its leaves (`spread::Spread::enter`).
-pub(crate) fn takes_text<'n>(open: bool, mut names: impl Iterator<Item = &'n str>) -> bool {
-    open || names.any(|name| name == TEXT)
+/// Whether an object type takes text in its place, as its `#text`: one whose field `names` hold `#text`. Any other
+/// refuses the text. The one rule for the table and for a parse, which lays a declared object as its leaves
+/// (`spread::Spread::enter`).
+pub(crate) fn takes_text<'n>(mut names: impl Iterator<Item = &'n str>) -> bool {
+    names.any(|name| name == TEXT)
 }
 
 /// One value on its way into a column: a text parser's field, a tag another parser typed already, or a value's
@@ -206,8 +206,8 @@ impl TypedBuilder {
             Cell::Tag(Tag::Str(s)) => Some(Cow::Borrowed(s.as_ref())),
             _ => None,
         };
-        if let (Store::Struct { fields, open, .. }, Some(t)) = (&self.store, text)
-            && takes_text(*open, fields.iter().map(|(name, _)| name.as_str()))
+        if let (Store::Struct { fields, .. }, Some(t)) = (&self.store, text)
+            && takes_text(fields.iter().map(|(name, _)| name.as_str()))
         {
             let object = Tag::Object(vec![(Cow::Borrowed(TEXT), Tag::Str(t))]);
             return self.set(row, Cell::Tag(&object), pool);
@@ -1281,10 +1281,10 @@ mod tests {
 
     /// An object takes text when it is open or names `#text`, whatever else it names.
     #[test]
-    fn an_open_object_or_one_naming_text_takes_text() {
-        assert!(takes_text(true, std::iter::empty()));
-        assert!(takes_text(false, ["@a", TEXT].into_iter()));
-        assert!(!takes_text(false, ["@a", "text"].into_iter()));
+    fn an_object_naming_text_takes_text() {
+        assert!(!takes_text(std::iter::empty()));
+        assert!(takes_text(["@a", TEXT].into_iter()));
+        assert!(!takes_text(["@a", "text"].into_iter()));
     }
 
     /// Text under an object type is the object's `#text`: a declared `#text` converts it, an open object without one

@@ -410,9 +410,7 @@ impl<'d> Spread<'d> {
         let Some(n) = self.frames.last().and_then(|f| f.node) else {
             return false;
         };
-        let node = &self.nodes[n];
-        let open = node.object.is_some_and(|o| !self.objects[o].closed);
-        typed::takes_text(open, node.children.iter().map(|(k, _)| k.as_str()))
+        typed::takes_text(self.nodes[n].children.iter().map(|(k, _)| k.as_str()))
     }
 
     /// Leave the key `enter` entered last.
