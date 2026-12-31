@@ -4,52 +4,39 @@
 -->
 <script lang="ts">
   import Advanced from './Advanced.svelte';
-  import Toggle from './Toggle.svelte';
+  import ApiAdvanced, { pollModified } from './ApiAdvanced.svelte';
+  import EncodingField from './EncodingField.svelte';
+  import FramingField from './FramingField.svelte';
+  import HttpApiFields from './HttpApiFields.svelte';
+  import ReceiverFields from './ReceiverFields.svelte';
   import TableSourceFields from './TableSourceFields.svelte';
   import TlsFields from './TlsFields.svelte';
+  import TokenListInput from './TokenListInput.svelte';
   import Field from './Field.svelte';
   import { docsOfType, provideDocs } from './docs.svelte';
   import Nested from './Nested.svelte';
   import StartAt from './StartAt.svelte';
   import UrlField from './UrlField.svelte';
-  import JsonField from './JsonField.svelte';
   import KafkaPropsEditor from './KafkaPropsEditor.svelte';
   import KafkaSecurity from './KafkaSecurity.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
   import ConnectorAccess, { accessModified } from './ConnectorAccess.svelte';
   import ListingFields, { listingModified } from './ListingFields.svelte';
-  import TokenListInput from './TokenListInput.svelte';
-  import PropsEditor from './PropsEditor.svelte';
-  import ReceiverTokens from './ReceiverTokens.svelte';
-  import ReceiverSourcetypes from './ReceiverSourcetypes.svelte';
-  import LineBreakerField from './LineBreakerField.svelte';
   import SqlSourceFields from './SqlSourceFields.svelte';
   import AvroRead from './AvroRead.svelte';
   import LimitedInput from './LimitedInput.svelte';
-  import {
-    headerRefusal,
-    headerValueRefusal,
-    httpSignIn,
-    tlsSet,
-    type HttpApiSource,
-    type HttpSignIn,
-  } from './http';
-  import { validationContext } from './validation.svelte';
   import {
     currentScope,
     SHARED_SCOPE,
     LIMITS,
     type SourceDto,
     type KafkaFacts,
-    type OtlpSignal,
-    type ListStart,
-    type Framing,
     type FramingSettings,
     type ReadAt,
   } from './api';
+  import { tlsSet } from './http';
   import { brokersWarning, setByHand } from './kafka';
   import TimePicker from './TimePicker.svelte';
-  import { exactBytes } from './bytes';
   import {
     DEFAULT_LEVEL,
     LEVELS,
@@ -63,11 +50,8 @@
     isSql,
     isTable,
     isStream,
-    setFraming,
-    type ApiSource,
     type ListingSource,
     type ObjectSource,
-    type ReceiverSource,
     type StreamSource,
     typeOf,
   } from './sources';
@@ -110,70 +94,6 @@
     );
   }
 
-  /** As `streamModified`, for an API source. */
-  function apiModified(s: ApiSource): boolean {
-    return (
-      tlsSet(s) ||
-      s.start !== undefined ||
-      (s.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default) !== LIMITS.pollIntervalSecs.default ||
-      (s.type === 'httpApi' && (s.sinceOverlapSecs ?? 0) !== 0) ||
-      ((s.type === 'oktaLogs' || s.type === 'httpApi') && s.keyId !== undefined) ||
-      (s.type === 'httpApi' && s.scope !== undefined) ||
-      (s.type === 'httpApi' && (s.encoding ?? 'auto') !== 'auto')
-    );
-  }
-
-  /** As `streamModified`, for a receiver's TLS. */
-  const receiverTlsModified = (s: ReceiverSource): boolean => overTcp(s) && tlsSet(s);
-
-  /** As `streamModified`, for a receiver's limits. */
-  function receiverLimitsModified(s: ReceiverSource): boolean {
-    return (
-      (s.maxRequestBytes ?? LIMITS.receiverRequestBytes.default) !==
-        LIMITS.receiverRequestBytes.default ||
-      (overTcp(s) &&
-        (s.maxConnections !== undefined ||
-          s.maxConnectionsPerSender !== undefined ||
-          s.idleTimeoutSecs !== undefined))
-    );
-  }
-
-  /** As `streamModified`, for the rest of a receiver's settings. */
-  function receiverModified(s: ReceiverSource): boolean {
-    return (
-      s.answerAfterDelivery === true ||
-      ((s.type === 'socketReceiver' || s.type === 'httpReceiver') &&
-        (s.encoding ?? 'auto') !== 'auto') ||
-      (s.type === 'hecReceiver' && s.sourcetypes !== undefined)
-    );
-  }
-
-  /** The fields each of a receiver's folds holds, by the names the leader's save errors use. */
-  const RECEIVER_FOLDS = {
-    tls: ['certificate', 'trustedAuthorities', 'senderFingerprints', 'senderNames', 'trustPublic'],
-    limits: ['maxRequestBytes'],
-    /** These settings are in Limits; their errors are counted there only over TCP. Over UDP they are not shown, so
-     * their errors stay in the error bar. */
-    connections: ['maxConnections', 'maxConnectionsPerSender', 'idleTimeoutSecs'],
-    advanced: ['sourcetypes', 'answerAfterDelivery', 'encoding'],
-  };
-
-  const validation = validationContext();
-  /** How many of `fields` the last save refused, so a fold folded again still says it holds an error. */
-  function refused(fields: string[]): number {
-    if (!validation) return 0;
-    const id = validation.id();
-    return fields.filter((f) => validation.validation.message(id, f) !== null).length;
-  }
-
-  /** Whether `s`'s senders connect over TCP, so it holds their connections to its connection limits. */
-  function overTcp(s: ReceiverSource): boolean {
-    return !(s.type === 'socketReceiver' && s.transport === 'udp');
-  }
-
-  type SocketReceiver = Extract<SourceDto, { type: 'socketReceiver' }>;
-  type HttpReceiver = Extract<SourceDto, { type: 'httpReceiver' }>;
-
   /** How an Okta source signs in: as a service app or with an API token. */
   type OktaSignIn = 'serviceApp' | 'token';
   const oktaSignIn = (s: Extract<SourceDto, { type: 'oktaLogs' }>): OktaSignIn =>
@@ -190,47 +110,6 @@
       delete s.token;
       s.clientId = '';
       s.privateKey = '';
-    }
-  }
-
-  /** Switching keeps only what both ways take, so the load never sees a secret beside a key. */
-  function setHttpSignIn(s: SourceDto, how: HttpSignIn) {
-    if (s.type !== 'httpApi') return;
-    if (how === 'none') {
-      for (const k of [
-        'clientId',
-        'clientSecret',
-        'privateKey',
-        'keyId',
-        'tokenUrl',
-        'issuer',
-        'scope',
-      ] as const)
-        delete s[k];
-      return;
-    }
-    s.clientId ??= '';
-    if (s.tokenUrl === undefined && s.issuer === undefined) s.tokenUrl = '';
-    if (how === 'secret') {
-      delete s.privateKey;
-      delete s.keyId;
-      s.clientSecret ??= '';
-    } else {
-      delete s.clientSecret;
-      s.privateKey ??= '';
-    }
-  }
-  /** Where an HTTP API source's token comes from: a token URL given, or the issuer's discovery. */
-  type TokenFrom = 'url' | 'issuer';
-  const tokenFrom = (s: HttpApiSource): TokenFrom => (s.issuer !== undefined ? 'issuer' : 'url');
-  function setTokenFrom(s: SourceDto, from: TokenFrom) {
-    if (s.type !== 'httpApi') return;
-    if (from === 'issuer') {
-      delete s.tokenUrl;
-      s.issuer ??= '';
-    } else {
-      delete s.issuer;
-      s.tokenUrl ??= '';
     }
   }
 
@@ -268,147 +147,11 @@
   }
 </script>
 
-<!-- The text encoding of a source whose bytes may be any text: each names a label the same way. -->
-{#snippet encodingField(
-  source:
-    StreamSource | ObjectSource | ListingSource | SocketReceiver | HttpReceiver | HttpApiSource,
-)}
-  <!-- Avro's strings are UTF-8: the load refuses an encoding beside it. -->
-  {#if !('format' in source && source.format === 'avro')}
-    <Field optional field="encoding" label="encoding">
-      {#snippet help()}
-        <code>auto</code> is recommended: it detects each payload's text encoding. Otherwise, name
-        the one the data is in, such as <code>utf-8</code> or <code>shift_jis</code>. With
-        <code>auto</code>, only a payload it does not recognize, read as Windows-1252, is marked
-        <code>GuessedEncoding</code>. <code>none</code> is for data that is not text: the record is
-        kept as bytes, with no <code>_raw</code>.
-      {/snippet}
-      <input
-        type="text"
-        placeholder="auto"
-        value={source.encoding ?? ''}
-        oninput={(e) => (source.encoding = e.currentTarget.value.trim() || undefined)}
-      />
-    </Field>
-  {/if}
-{/snippet}
-
 <!-- How an object or listing source reads what it reads, and cuts text into records: each names it the same way. -->
 {#snippet objectFramingField(source: ObjectSource | ListingSource)}
   <!-- An Avro file is its own records: the load refuses a framing beside it. -->
   {#if source.format !== 'avro'}
-    {@render framingField(source)}
-  {/if}
-{/snippet}
-
-<!-- Where one record ends and the next starts in an object, in what a socket receiver's sender sends, in an HTTP
-     receiver's request body or in an HTTP API's answer. The two HTTP kinds' own framing is object. -->
-{#snippet framingField(source: FramingSettings, kindDefault: Framing = 'lines')}
-  {@const framing = source.framing ?? kindDefault}
-  <Field field="framing" label="framing">
-    {#snippet help()}
-      <code>lines</code>: one record per line, or per event where a line breaker cuts them.<br />
-      <code>object</code>: all of a stream is one record, such as a JSON document a pipeline
-      unrolls. A stream is an object source's object, a request's body, an answer, or all a sender
-      sends before it hangs up.<br />
-      <code>escapedLines</code>: one record per line, with <code>\n</code>, <code>\r</code> and
-      <code>\\</code> read back as a newline, a carriage return and a backslash. It reads back text
-      or bytes a smeltr destination wrote.<br />
-      <code>lengthPrefix</code>: one record per message, each carrying its own length.<br />
-      <code>fixed</code>: one record per so many bytes.<br />
-      <code>syslog</code>: one record per syslog message, counted by the length before it or ended
-      by a line end, as syslog senders send it.
-    {/snippet}
-    <select
-      value={framing}
-      onchange={(e) => setFraming(source, e.currentTarget.value as Framing, kindDefault)}
-    >
-      <option value="lines">lines</option>
-      <option value="object">object</option>
-      <option value="escapedLines">escapedLines</option>
-      <option value="lengthPrefix">lengthPrefix</option>
-      <option value="fixed">fixed</option>
-      <option value="syslog">syslog</option>
-    </select>
-  </Field>
-  {#if framing === 'lines' || framing === 'syslog'}
-    <Nested>
-      <LineBreakerField value={source.lineBreaker} onchange={(v) => (source.lineBreaker = v)} />
-    </Nested>
-  {:else if framing === 'lengthPrefix' && source.lengthPrefix}
-    {@const prefix = source.lengthPrefix}
-    <Nested>
-      <Field field="lengthPrefix" label="length size">
-        {#snippet help()}
-          How many bytes the length takes.
-        {/snippet}
-        <select
-          value={prefix.bytes}
-          onchange={(e) => (prefix.bytes = Number(e.currentTarget.value))}
-        >
-          {#each [1, 2, 3, 4, 5, 6, 7, 8] as n (n)}
-            <option value={n}>{n} {n === 1 ? 'byte' : 'bytes'}</option>
-          {/each}
-        </select>
-      </Field>
-      <Field optional field="lengthPrefix" label="length offset">
-        {#snippet help()}
-          How many bytes of each message come before its length.
-        {/snippet}
-        <LimitedInput
-          value={prefix.offset}
-          limit={{ min: 0, default: 0 }}
-          onchange={(n) => (prefix.offset = n)}
-        />
-      </Field>
-      <Field field="lengthPrefix" label="byte order">
-        {#snippet help()}
-          <code>big</code>: the most significant byte first, as most network protocols send it.<br
-          />
-          <code>little</code>: the least significant byte first.
-        {/snippet}
-        <select
-          value={prefix.order ?? 'big'}
-          onchange={(e) => {
-            const v = e.currentTarget.value as 'big' | 'little';
-            prefix.order = v === 'big' ? undefined : v;
-          }}
-        >
-          <option value="big">big</option>
-          <option value="little">little</option>
-        </select>
-      </Field>
-      <Field field="lengthPrefix" label="length counts">
-        {#snippet help()}
-          <code>rest</code>: the bytes after the length.<br />
-          <code>message</code>: the whole message, the length and what comes before it included.
-        {/snippet}
-        <select
-          value={prefix.counts ?? 'rest'}
-          onchange={(e) => {
-            const v = e.currentTarget.value as 'rest' | 'message';
-            prefix.counts = v === 'rest' ? undefined : v;
-          }}
-        >
-          <option value="rest">rest</option>
-          <option value="message">message</option>
-        </select>
-      </Field>
-    </Nested>
-  {:else if framing === 'fixed'}
-    <Nested>
-      <Field field="fixedBytes" label="record size">
-        {#snippet help()}
-          How many bytes every record is.
-        {/snippet}
-        <LimitedInput
-          required
-          value={source.fixedBytes}
-          limit={{ min: 1 }}
-          onchange={(n) => (source.fixedBytes = n)}
-        />
-      </Field>
-    </Nested>
+    <FramingField {source} />
   {/if}
 {/snippet}
 
@@ -479,305 +222,8 @@
       show="advanced"
     />
     {@render objectFramingField(source)}
-    {@render encodingField(source)}
+    <EncodingField {source} />
   </Advanced>
-{/snippet}
-
-<!-- What every API source takes under Advanced: who it connects as, what its first poll asks for, and how often. -->
-{#snippet apiAdvanced(source: ApiSource)}
-  <TlsFields value={source} farEnd="source" />
-  <!-- Without a since parameter every poll reads everything, so there is no first poll to start from. -->
-  {#if source.type === 'oktaLogs' || source.sinceParam !== undefined}
-    <Field field="start" label="start at">
-      {#snippet help()}
-        What its first poll asks for: <code>everything</code> the API lists, or only what happens
-        from the first poll on, <code>new</code>. Later polls resume where the last one every
-        destination took left off.
-      {/snippet}
-      <select
-        value={source.start ?? 'everything'}
-        onchange={(e) => {
-          const v = e.currentTarget.value as ListStart;
-          source.start = v === 'everything' ? undefined : v;
-        }}
-      >
-        <option value="everything">everything</option>
-        <option value="new">new</option>
-      </select>
-    </Field>
-  {/if}
-  <Field optional field="pollIntervalSecs" label="poll interval seconds">
-    {#snippet help()}
-      Seconds from the start of one poll to the start of the next.
-    {/snippet}
-    <LimitedInput
-      value={source.pollIntervalSecs}
-      limit={LIMITS.pollIntervalSecs}
-      onchange={(n) => (source.pollIntervalSecs = n)}
-    />
-  </Field>
-{/snippet}
-
-<!-- An HTTP API source's own fields: what it asks, how it signs in, and where the answer holds its records. -->
-{#snippet httpApiFields(source: Extract<SourceDto, { type: 'httpApi' }>)}
-  <UrlField
-    required
-    field="url"
-    label="url"
-    bind:value={source.url}
-    sends={Object.keys(source.credentials ?? {}).length > 0 || httpSignIn(source) !== 'none'}
-    placeholder="https://api.example.com/v1/events"
-  >
-    {#snippet help()}
-      The whole address it asks, with any fixed query parameters.
-    {/snippet}
-  </UrlField>
-  <Field field="method" label="method">
-    {#snippet help()}
-      How it asks: a GET, or a POST of a fixed JSON body, for an API that is asked by what it is
-      sent.
-    {/snippet}
-    <select
-      value={source.method ?? 'GET'}
-      onchange={(e) => {
-        const post = e.currentTarget.value === 'POST';
-        source.method = post ? 'POST' : undefined;
-        if (!post) source.body = undefined;
-      }}
-    >
-      <option value="GET">GET</option>
-      <option value="POST">POST</option>
-    </select>
-  </Field>
-  {#if source.method === 'POST'}
-    <Nested>
-      <JsonField
-        optional
-        field="body"
-        label="body"
-        value={source.body}
-        set={(v) => {
-          source.body = v;
-        }}
-        placeholder={'{"batchSize": 1000}'}
-      >
-        {#snippet help()}
-          The JSON every request sends. Empty sends nothing.
-        {/snippet}
-      </JsonField>
-    </Nested>
-  {/if}
-  <PropsEditor
-    value={source}
-    literalKey="headers"
-    accepts={['text']}
-    labels={{
-      literal: 'headers',
-      credentials: 'credentials',
-      noun: 'header',
-      literalName: 'Accept',
-      literalValue: 'application/json',
-      credentialName: 'Authorization',
-    }}
-    refusal={(key, _credential, val) =>
-      headerRefusal(key, source) ?? (val === undefined ? undefined : headerValueRefusal(val))}
-  >
-    {#snippet literalHelp()}
-      Sent with every request, by name and value, committed to the config repo.
-    {/snippet}
-    {#snippet credentialsHelp()}
-      A header whose value is secret, such as <code>Authorization</code>: the secret holds its whole
-      value, <code>Bearer &lt;token&gt;</code> included. The value never reaches git.
-    {/snippet}
-  </PropsEditor>
-  {@render httpSignInFields(source)}
-  {@render framingField(source, 'object')}
-  <Field field="followLinks" label="pages">
-    {#snippet help()}
-      Whether a poll follows each answer's <code>Link: rel="next"</code> to the next page, on the same
-      host only.
-    {/snippet}
-    <select
-      value={source.followLinks ? 'follow' : 'one'}
-      onchange={(e) => (source.followLinks = e.currentTarget.value === 'follow' || undefined)}
-    >
-      <option value="one">one page per poll</option>
-      <option value="follow">follow next links</option>
-    </select>
-  </Field>
-  <Field optional field="sinceParam" label="since parameter">
-    {#snippet help()}
-      The query parameter that asks for what happened since a time. Each poll sends it the start of
-      the last poll every destination took. Empty reads everything every poll.
-    {/snippet}
-    <input
-      type="text"
-      value={source.sinceParam ?? ''}
-      oninput={(e) => {
-        source.sinceParam = e.currentTarget.value.trim() || undefined;
-        if (source.sinceParam === undefined) {
-          source.sinceOverlapSecs = undefined;
-          source.start = undefined;
-        }
-      }}
-      placeholder="since"
-    />
-  </Field>
-  <Advanced label="Advanced" modified={apiModified(source)}>
-    {#if httpSignIn(source) !== 'none'}
-      {#if httpSignIn(source) === 'key'}
-        <Field optional field="keyId" label="key id">
-          {#snippet help()}
-            The <code>kid</code> naming the private key, for a client with several keys.
-          {/snippet}
-          <input
-            type="text"
-            value={source.keyId ?? ''}
-            oninput={(e) => {
-              source.keyId = e.currentTarget.value.trim() || undefined;
-            }}
-          />
-        </Field>
-      {/if}
-      <Field optional field="scope" label="scope">
-        {#snippet help()}
-          The scope the client's token is asked for.
-        {/snippet}
-        <input
-          type="text"
-          value={source.scope ?? ''}
-          oninput={(e) => {
-            source.scope = e.currentTarget.value.trim() || undefined;
-          }}
-          placeholder="read:events"
-        />
-      </Field>
-    {/if}
-    {#if source.sinceParam !== undefined}
-      <Field optional field="sinceOverlapSecs" label="overlap seconds">
-        {#snippet help()}
-          How far before the last poll's start the since parameter asks from, for an API that
-          records events late. What falls in the overlap is read twice.
-        {/snippet}
-        <LimitedInput
-          value={source.sinceOverlapSecs}
-          limit={{ min: 0, default: 0 }}
-          onchange={(n) => (source.sinceOverlapSecs = n)}
-        />
-      </Field>
-    {/if}
-    {@render apiAdvanced(source)}
-    {@render encodingField(source)}
-  </Advanced>
-{/snippet}
-
-<!-- How an HTTP API source signs in as an OAuth app: which client, its proof, and where its token comes from. -->
-{#snippet httpSignInFields(source: HttpApiSource)}
-  {@const how = httpSignIn(source)}
-  <Field label="sign in">
-    {#snippet help()}
-      Signs in as an OAuth app for a token sent on every request. A private key never leaves smeltr;
-      a secret is sent to the provider.
-    {/snippet}
-    <select
-      value={how}
-      onchange={(e) => setHttpSignIn(source, e.currentTarget.value as HttpSignIn)}
-    >
-      <option value="none">none</option>
-      <option value="secret">client secret</option>
-      <option value="key">private key</option>
-    </select>
-  </Field>
-  {#if how !== 'none'}
-    {@const from = tokenFrom(source)}
-    <Nested>
-      <Field required field="clientId" label="client id">
-        {#snippet help()}
-          The OAuth client it signs in as.
-        {/snippet}
-        <input
-          type="text"
-          value={source.clientId ?? ''}
-          oninput={(e) => {
-            source.clientId = e.currentTarget.value.trim();
-          }}
-          placeholder="0oa1b2c3d4"
-        />
-      </Field>
-      {#if how === 'secret'}
-        <Field required field="clientSecret" label="client secret">
-          {#snippet help()}
-            Where the OAuth client's secret lives. The value never reaches git.
-          {/snippet}
-          <SecretRefInput
-            accepts={['text']}
-            value={source.clientSecret}
-            label="client secret"
-            onchange={(v) => {
-              source.clientSecret = v ?? '';
-            }}
-          />
-        </Field>
-      {:else}
-        <Field required field="privateKey" label="private key">
-          {#snippet help()}
-            Where the client's RSA private key lives, as PEM PKCS#8, which begins
-            <code>BEGIN PRIVATE KEY</code>.
-          {/snippet}
-          <SecretRefInput
-            value={source.privateKey}
-            label="private key"
-            accepts={['private-key']}
-            onchange={(v) => {
-              source.privateKey = v ?? '';
-            }}
-          />
-        </Field>
-      {/if}
-      <Field label="token from">
-        {#snippet help()}
-          A token URL is used as given. An issuer is asked where its token endpoint is, and how it
-          takes a secret.
-        {/snippet}
-        <select
-          value={from}
-          onchange={(e) => setTokenFrom(source, e.currentTarget.value as TokenFrom)}
-        >
-          <option value="url">token URL</option>
-          <option value="issuer">issuer's discovery</option>
-        </select>
-      </Field>
-      <Nested>
-        {#if from === 'url'}
-          <UrlField
-            required
-            field="tokenUrl"
-            label="token URL"
-            bind:value={source.tokenUrl}
-            sends={true}
-            placeholder="https://auth.example.com/oauth2/token"
-          >
-            {#snippet help()}
-              Where the client's token is obtained.
-            {/snippet}
-          </UrlField>
-        {:else}
-          <UrlField
-            required
-            field="issuer"
-            label="issuer"
-            bind:value={source.issuer}
-            sends={false}
-            placeholder="https://login.example.com/realms/acme"
-          >
-            {#snippet help()}
-              The OpenID issuer, exactly as the provider writes it.
-            {/snippet}
-          </UrlField>
-        {/if}
-      </Nested>
-    </Nested>
-  {/if}
 {/snippet}
 
 <!-- An Okta source's own fields: which org, and how it signs in. -->
@@ -854,7 +300,7 @@
       </Field>
     {/if}
   </Nested>
-  <Advanced label="Advanced" modified={apiModified(source)}>
+  <Advanced label="Advanced" modified={source.keyId !== undefined || pollModified(source)}>
     {#if how === 'serviceApp'}
       <Field optional field="keyId" label="key id">
         {#snippet help()}
@@ -869,7 +315,7 @@
         />
       </Field>
     {/if}
-    {@render apiAdvanced(source)}
+    <ApiAdvanced {source} />
   </Advanced>
 {/snippet}
 
@@ -973,286 +419,6 @@
   </div>
 {/snippet}
 
-<!-- A receiver's own fields: where it listens, who it admits, and what each kind reads from a request. -->
-{#snippet receiverFields(source: ReceiverSource)}
-  <Field required field="port" label="port">
-    {#snippet help()}
-      The port it listens on. Every worker of the group binds it, so no two receivers share one, but
-      OTLP receivers of different signals may, and a UDP port is not the TCP port of that number.
-    {/snippet}
-    <LimitedInput
-      value={source.port}
-      limit={{ min: 1, max: 65535 }}
-      required
-      onchange={(n) => (source.port = n)}
-    />
-  </Field>
-  {#if source.type === 'otlpReceiver'}
-    <Field field="signal" label="signal">
-      {#snippet help()}
-        What it takes: log records, metric data points or spans, each a record. To take more than
-        one, add a receiver for each on the same port.
-      {/snippet}
-      <select
-        value={source.signal ?? 'logs'}
-        onchange={(e) => {
-          if (source.type !== 'otlpReceiver') return;
-          const v = e.currentTarget.value as OtlpSignal;
-          source.signal = v === 'logs' ? undefined : v;
-        }}
-      >
-        <option value="logs">logs</option>
-        <option value="metrics">metrics</option>
-        <option value="traces">traces</option>
-      </select>
-    </Field>
-  {/if}
-  {#if source.type === 'socketReceiver'}
-    <Field field="transport" label="transport">
-      {#snippet help()}
-        What senders send over. Over UDP each datagram is one {typeOf(source) === 'syslogReceiver'
-          ? 'message'
-          : 'record'}, without TLS. A UDP sender can't be slowed, so datagrams that arrive while the
-        receiver can't take them are dropped.
-      {/snippet}
-      <select
-        value={source.transport ?? 'tcp'}
-        onchange={(e) => {
-          if (source.type !== 'socketReceiver') return;
-          const v = e.currentTarget.value as 'tcp' | 'udp';
-          source.transport = v === 'tcp' ? undefined : v;
-          // The load refuses TLS settings under UDP, which serves no TLS, and any framing but syslog's, which reads a
-          // datagram as one message.
-          if (v === 'udp') {
-            source.certificate = undefined;
-            source.trustedAuthorities = undefined;
-            delete source.senderFingerprints;
-            delete source.senderNames;
-            source.maxConnections = undefined;
-            source.maxConnectionsPerSender = undefined;
-            source.idleTimeoutSecs = undefined;
-            if (source.framing !== 'syslog') setFraming(source, 'lines');
-            delete source.lineBreaker;
-          }
-        }}
-      >
-        <option value="tcp">tcp</option>
-        <option value="udp">udp</option>
-      </select>
-    </Field>
-    {#if source.type === 'socketReceiver' && source.transport !== 'udp'}
-      {@render framingField(source)}
-    {/if}
-  {/if}
-  {#if source.type === 'httpReceiver'}
-    <Field optional field="path" label="path">
-      {#snippet help()}
-        The path senders POST to. Empty is <code>/</code>.
-      {/snippet}
-      <input
-        type="text"
-        value={source.path ?? ''}
-        oninput={(e) => {
-          if (source.type !== 'httpReceiver') return;
-          const v = e.currentTarget.value.trim();
-          source.path = v === '' ? undefined : v;
-        }}
-        placeholder="/"
-      />
-    </Field>
-  {/if}
-  {#if source.type === 'socketReceiver'}
-    <Field optional field="allowFrom" label="allow from">
-      {#snippet help()}
-        {#if source.transport === 'udp'}
-          The networks a sender may send from, each a CIDR block. Over UDP only these networks admit
-          a sender, and a UDP sender's address can be spoofed.
-        {:else}
-          The networks a sender may connect from, each a CIDR block. {typeOf(source) ===
-          'syslogReceiver'
-            ? 'Syslog carries'
-            : 'What it receives carries'} no token, so the receiver needs these networks, trusted authorities,
-          sender fingerprints, or a combination. With networks and trusted authorities or sender fingerprints,
-          a sender must connect from a listed network and present a certificate.
-        {/if}
-      {/snippet}
-      <TokenListInput
-        bind:values={
-          () => (source.type === 'socketReceiver' && source.allowFrom) || [],
-          (cidrs) => {
-            if (source.type !== 'socketReceiver') return;
-            if (cidrs.length > 0) source.allowFrom = cidrs;
-            else delete source.allowFrom;
-          }
-        }
-        placeholder="10.0.0.0/8"
-      />
-    </Field>
-  {:else}
-    <ReceiverTokens value={source} acknowledges={source.type === 'hecReceiver'}>
-      {#snippet help()}
-        {#if source.type === 'hecReceiver'}
-          Each token a sender may present as <code>Authorization: Splunk &lt;token&gt;</code>, by
-          name. Tick acknowledgement for a sender that asks after its requests by ackId.
-        {:else if source.type === 's2sReceiver'}
-          Each token a forwarder may present as its outputs.conf <code>token</code>, by name.
-        {:else if source.type === 'elasticReceiver'}
-          Each token a sender may present as <code>Authorization: Bearer &lt;token&gt;</code> or
-          <code>ApiKey &lt;token&gt;</code>, or as a Basic password, by name.
-        {:else}
-          Each token a sender may present as <code>Authorization: Bearer &lt;token&gt;</code>, by
-          name.
-        {/if}
-        With no token, the receiver needs trusted authorities a sender's certificate must chain to, or
-        sender fingerprints.
-      {/snippet}
-    </ReceiverTokens>
-  {/if}
-  {#if source.type === 's2sReceiver'}
-    <ReceiverSourcetypes value={source}>
-      {#snippet help()}
-        Where each sourcetype's records end. The first capture group is required and will be
-        dropped. A sourcetype not named here is a record per line.
-      {/snippet}
-    </ReceiverSourcetypes>
-  {/if}
-  {#if source.type === 'httpReceiver'}
-    {@render framingField(source, 'object')}
-  {/if}
-  {#if overTcp(source)}
-    <Advanced
-      label="TLS"
-      modified={receiverTlsModified(source)}
-      errors={refused(RECEIVER_FOLDS.tls)}
-    >
-      <TlsFields value={source} farEnd="sender" />
-    </Advanced>
-  {/if}
-  <Advanced
-    label="Limits"
-    modified={receiverLimitsModified(source)}
-    errors={refused(RECEIVER_FOLDS.limits) +
-      (overTcp(source) ? refused(RECEIVER_FOLDS.connections) : 0)}
-  >
-    <Field
-      optional
-      field="maxRequestBytes"
-      label={source.type === 'socketReceiver' ? 'message size' : 'request size'}
-    >
-      {#snippet help()}
-        {#if source.type === 's2sReceiver'}
-          The largest frame it reads, and the most one record holds.
-        {:else if source.type === 'socketReceiver'}
-          The largest message it keeps. A larger one is cut to this size.
-        {:else}
-          The largest request body it reads. A larger one is refused, and a body sent as gzip is
-          held to it as it inflates.
-        {/if}
-      {/snippet}
-      <LimitedInput
-        bytes
-        value={source.maxRequestBytes}
-        limit={LIMITS.receiverRequestBytes}
-        onchange={(n) => (source.maxRequestBytes = n)}
-      />
-    </Field>
-    {#if overTcp(source)}
-      {@render connectionLimits(source)}
-    {/if}
-  </Advanced>
-  <!-- An S2S receiver's other settings are on the form above, so its Advanced fold would be empty. -->
-  {#if source.type !== 's2sReceiver'}
-    <Advanced
-      label="Advanced"
-      modified={receiverModified(source)}
-      errors={refused(RECEIVER_FOLDS.advanced)}
-    >
-      {#if source.type === 'hecReceiver'}
-        <ReceiverSourcetypes value={source}>
-          {#snippet help()}
-            Where each raw request's records end, by its <code>sourcetype</code>. The first capture
-            group is required and will be dropped. A sourcetype not named here is a record per line.
-          {/snippet}
-        </ReceiverSourcetypes>
-      {/if}
-      {#if source.type !== 'socketReceiver'}
-        <Field field="answerAfterDelivery" label="answer after delivery">
-          {#snippet help()}
-            <p>
-              Off, the default: a request is answered as soon as it is received, so the sender never
-              waits on a destination. The records are lost if the worker crashes, or frees their
-              memory in a long outage, before it delivers them.
-            </p>
-            <p>
-              On: a request is answered only once every destination has its records, so a crash
-              loses nothing. But a destination can hold records for minutes before it delivers them,
-              and many senders give up sooner: they send the request again, the records arrive more
-              than once, and the sender can fall behind.
-            </p>
-          {/snippet}
-          <Toggle
-            bind:checked={
-              () => source.answerAfterDelivery === true,
-              (on) => (source.answerAfterDelivery = on ? true : undefined)
-            }
-            ariaLabel="answer after delivery"
-          />
-        </Field>
-      {/if}
-      {#if source.type === 'socketReceiver' || source.type === 'httpReceiver'}
-        {@render encodingField(source)}
-      {/if}
-    </Advanced>
-  {/if}
-{/snippet}
-
-<!-- How many connections a receiver holds open over TCP, and how long it keeps an idle one. -->
-{#snippet connectionLimits(source: ReceiverSource)}
-  <Field optional field="maxConnections" label="max connections">
-    {#snippet help()}
-      The most connections it holds open on each worker, at most
-      {LIMITS.maxConnections.max.toLocaleString('en-US')}. When it holds that many, a new connection
-      takes the place of the one idle longest, if that one has been idle a minute. Otherwise the new
-      one is closed. Empty, it may hold as many as the worker's open-file limit leaves room for,
-      shared with the worker's other receivers.
-    {/snippet}
-    <LimitedInput
-      value={source.maxConnections}
-      limit={LIMITS.maxConnections}
-      placeholder="as the worker allows"
-      onchange={(n) => (source.maxConnections = n)}
-    />
-  </Field>
-  <Field optional field="maxConnectionsPerSender" label="max connections per sender">
-    {#snippet help()}
-      The most connections it holds from one address. Past it, a new connection takes the place of
-      that address's connection idle longest, if that one has been idle a minute; otherwise the new
-      one is closed. Empty, one sender may take them all. Behind a balancer or NAT every sender
-      comes from one address, so this limits them all together: set it only against a sender that
-      takes the room others need.
-    {/snippet}
-    <LimitedInput
-      value={source.maxConnectionsPerSender}
-      limit={{ min: 1, max: source.maxConnections ?? LIMITS.maxConnections.max }}
-      placeholder="no limit"
-      onchange={(n) => (source.maxConnectionsPerSender = n)}
-    />
-  </Field>
-  <Field optional field="idleTimeoutSecs" label="idle timeout seconds">
-    {#snippet help()}
-      Closes a connection that sends nothing this long while the receiver waits on it. Empty, an
-      idle connection stays open as long as there is room. Some senders lose the first message they
-      write to a connection the receiver closed.
-    {/snippet}
-    <LimitedInput
-      value={source.idleTimeoutSecs}
-      limit={{ min: 1 }}
-      placeholder="none"
-      onchange={(n) => (source.idleTimeoutSecs = n)}
-    />
-  </Field>
-{/snippet}
-
 <!-- A source's own fields, below its id: the same in its row and in the add dialog. -->
 {#snippet fields(source: SourceDto)}
   {#if isStream(source)}
@@ -1280,7 +446,7 @@
           <input type="text" bind:value={source.groupId} placeholder={defaultGroupId()} />
         </Field>
       {/if}
-      {@render encodingField(source)}
+      <EncodingField {source} />
       {#if source.type === 'kafka'}
         <KafkaPropsEditor value={source} {kafka} hasTls={tlsSet(source)} />
       {/if}
@@ -1353,7 +519,7 @@
       {/if}
       <ConnectorAccess {store} value={source} show="advanced" />
       {@render objectFramingField(source)}
-      {@render encodingField(source)}
+      <EncodingField {source} />
       <Field optional field="visibilitySecs" label="visibility seconds">
         {#snippet help()}
           How long a received message stays hidden from every other worker. A worker that dies
@@ -1382,7 +548,7 @@
   {:else if isListing(source)}
     {@render listingFields(source)}
   {:else if source.type === 'httpApi'}
-    {@render httpApiFields(source)}
+    <HttpApiFields {source} />
   {:else if source.type === 'oktaLogs'}
     {@render oktaFields(source)}
   {:else if isTable(source)}
@@ -1390,7 +556,7 @@
   {:else if isSql(source)}
     <SqlSourceFields {source} {readAt} />
   {:else if isReceiver(source)}
-    {@render receiverFields(source)}
+    <ReceiverFields {source} />
   {:else if source.type === 'metrics'}
     <Field required field="bucketSeconds" label="bucket seconds">
       {#snippet help()}

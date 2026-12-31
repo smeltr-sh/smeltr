@@ -61,3 +61,23 @@ it('keeps what is typed in an Okta source', () => {
   form(source)('0oa1b2c3d4e5f6g7h8i9', ' app ');
   expect(source).toMatchObject({ clientId: 'app' });
 });
+
+it('marks Advanced where an API source sets anything under it, and only there', () => {
+  const api = { id: 'a', type: 'httpApi', url: 'https://api.example.com' };
+  const okta = { id: 'o', type: 'oktaLogs', org: 'https://acme.okta.com', token: 'OKTA' };
+  const poll = [{ start: 'new' }, { pollIntervalSecs: 7 }, { trustPublic: true }];
+  const own = [{ sinceOverlapSecs: 60 }, { scope: 'read' }, { encoding: 'utf-8' }];
+  const marked = (source: object) => {
+    const held = $state(source as SourceDto);
+    form(held);
+    const found = document.querySelector('.modified') !== null;
+    unmount(shown!);
+    shown = undefined;
+    return found;
+  };
+  for (const source of [api, okta]) {
+    expect(marked(source)).toBe(false);
+    for (const set of [...poll, { keyId: 'k1' }]) expect(marked({ ...source, ...set })).toBe(true);
+  }
+  for (const set of own) expect(marked({ ...api, ...set })).toBe(true);
+});
