@@ -1507,6 +1507,29 @@ cases! {
         r#"o: {a: str, b: {c: str}, ...} = json(_raw); o.b = null; p = o; c: str = o.b.c ?? "none";"#,
         [r#"{"a": "x", "b": {"c": "y"}}"#],
         Rows(&[(r#"{"o": {"a": "x"}, "p": {"a": "x"}, "c": "none"}"#, None)]);
+    // A format belongs to a conversion: `datetime("format")` after `as` reads text in that format, and the result is a
+    // plain `datetime`.
+    a_conversion_reads_a_datetime_in_its_format: r#"t = _raw as datetime("%d/%m/%Y %H:%M");"#,
+        ["15/03/2024 07:30", "nope"],
+        Rows(&[(r#"{"t": "2024-03-15T07:30:00.000000Z"}"#, None), ("{}", Some("nope"))]);
+    a_conversion_in_a_format_is_parse_time: r#"a = _raw as datetime("%d/%m/%Y %H:%M"); b = parseTime(_raw, "%d/%m/%Y %H:%M");"#,
+        ["15/03/2024 07:30", "nope"],
+        Rows(&[(r#"{"a": "2024-03-15T07:30:00.000000Z", "b": "2024-03-15T07:30:00.000000Z"}"#, None), ("{}", Some("nope"))]);
+    a_format_converts_its_key_of_an_object: r#"x = json(_raw) as {ts: datetime("%d/%m/%Y %H:%M"), n: i64};"#,
+        [r#"{"ts": "15/03/2024 07:30", "n": "5", "a": 1}"#],
+        Rows(&[(r#"{"x": {"ts": "2024-03-15T07:30:00.000000Z", "n": 5, "a": 1}}"#, None)]);
+    a_format_reaches_inside_an_object_and_an_array:
+        r#"x = json(_raw) as {r: array<{at: datetime("%d/%m/%Y %H:%M"), on: datetime}>, o: {at: datetime("%d/%m/%Y %H:%M")}};"#,
+        [r#"{"r": [{"at": "15/03/2024 07:30", "on": 1710487800}], "o": {"at": "15/03/2024 07:30"}}"#],
+        Rows(&[(r#"{"x": {"r": [{"at": "2024-03-15T07:30:00.000000Z", "on": "2024-03-15T07:30:00.000000Z"}], "o": {"at": "2024-03-15T07:30:00.000000Z"}}}"#, None)]);
+    a_format_in_a_declaration_is_refused: r#"ts: datetime("%Y") = _raw;"#,
+        ["2024"], Error(&["after `as`"]);
+    a_format_is_text: r#"t = _raw as datetime(3);"#,
+        ["2024"], Error(&["the format as text"]);
+    a_format_closes_its_bracket: r#"t = _raw as datetime("%Y";"#,
+        ["2024"], Error(&["`)` after the format"]);
+    a_parse_takes_no_formats: r#"x = json(_raw, {formats: {ts: "%Y"}}) as {ts: datetime};"#,
+        [r#"{"ts": "2024"}"#], Error(&["formats"]);
     formats_reads_a_datetime_in_its_format:
         r#"Object.assign($, grok(_raw, ["%{GREEDYDATA:ts}"], {formats: {ts: "%d/%m/%Y %H:%M"}}) as {ts: datetime, ...})"#,
         ["15/03/2024 07:30"], Rows(&[(r#"{"ts": "2024-03-15T07:30:00.000000Z"}"#, None)]);

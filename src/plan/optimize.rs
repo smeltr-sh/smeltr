@@ -211,7 +211,7 @@ fn added_to(is_held: &impl Fn(&Ir) -> bool, ir: &Ir) -> Option<(FoldOp, Ir)> {
             args,
         } if is_held(&args[0]) => {
             let DataType::Array(element) = &ir.ty else { return None };
-            (FoldOp::Push, coerce_ir(args[1].clone(), element, ir.span).ok()?)
+            (FoldOp::Push, coerce_ir(args[1].clone(), element, None, ir.span).ok()?)
         }
         _ if matches!(ir.ty, DataType::Struct(..)) => return None,
         _ => (FoldOp::Last, ir.clone()),

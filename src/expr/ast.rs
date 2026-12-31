@@ -4,6 +4,7 @@
 use crate::core::column::DataType;
 
 use crate::ops::{BinOp, UnOp};
+use crate::plan::config::TimeSource;
 
 /// Byte offsets into the source text.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default, serde::Serialize, schemars::JsonSchema, Hash)]
@@ -199,6 +200,8 @@ pub(crate) enum ExprKind {
     /// to. Built by the parser and the inliner, never spelled.
     Coerce {
         ty: DataType,
+        /// The format each `datetime("format")` in the target reads its text in, as a tree of the type's shape.
+        time: Option<TimeSource>,
         value: Box<Expr>,
     },
     /// `value`, which must already have type `ty`: an argument meeting its parameter, a `return` meeting its
