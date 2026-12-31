@@ -1014,15 +1014,14 @@ pub(crate) fn wrong_type(site: &Site, value: &Expr, from: &DataType, to: &DataTy
     format!("{site} is {to_s}, and `{shown}` {verb} {from_s}{converted}{retyped}")
 }
 
-/// Whether a value of type `from` may be assigned where the type is `to` without an `as`, because nothing in the value
-/// is lost. Any value widens to a variant, and a variant becomes another type only by `as`. An object type gives the
-/// types of the keys it names. It does not say which keys an object has, so an extra key or a missing one is allowed. A
-/// missing key that is one of the value's unclaimed fields is converted on each row, as `as` converts it, because only
-/// a row can tell whether it is there.
+/// Whether a value of type `from` may be assigned where the type is `to` without an `as`. The compiler checks the types
+/// it knows, and nothing in such a value may be lost. Only a row knows the type of a variant, so a variant fits any
+/// type and is converted on each row, as `as` converts it. An object type gives the types of the keys it names. It
+/// does not say which keys an object has, so an extra key or a missing one is allowed.
 fn fits(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     match (from, to) {
-        (Null, _) | (_, Variant) | (I64, F64) => true,
+        (Null, _) | (Variant, _) | (_, Variant) | (I64, F64) => true,
         (Array(from), Array(to)) => fits(from, to),
         (Struct(from_fields, _), Struct(to_fields, _)) => to_fields.iter().all(|(key, to_type)| {
             let named = from_fields.iter().find(|(name, _)| name == key);
