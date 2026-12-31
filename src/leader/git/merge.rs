@@ -109,8 +109,10 @@ pub fn bring_current(
         .tree_merge_options()
         .map_err(|e| failed(e.to_string()))?
         .with_rewrites(None);
+    // A sync can replace `main` with one that shares no commit with this branch. The two then merge from an empty tree.
+    let options = gix::merge::commit::Options::from(options).with_allow_missing_merge_base(true);
     let mut merged = repo
-        .merge_commits(work, main, Default::default(), options.into())
+        .merge_commits(work, main, Default::default(), options)
         .map_err(|e| failed(e.to_string()))?;
 
     let picks: BTreeMap<(&str, Option<&str>), config_file::Side> = choices
@@ -130,7 +132,12 @@ pub fn bring_current(
             .into_iter()
             .filter(|p| config_file::is_section_file(p) || config_file::is_object_file(p)),
     );
-    let trees = Trees::of(&repo, work, main)?;
+    let one_base = merged.merge_bases.as_ref().is_none_or(|bases| bases.len() == 1);
+    let trees = Trees {
+        base: one_base.then_some(merged.merge_base_tree_id),
+        main: tree_at(&repo, &main.to_string())?,
+        work: tree_at(&repo, &work.to_string())?,
+    };
 
     // A section file both sides changed is merged by object, so two edits to different objects of it both stand.
     // Only against one base: criss-crossed history has several, and an object both sides match against the wrong one
@@ -334,29 +341,13 @@ impl Found {
 }
 
 struct Trees {
-    /// The merge base's tree, when there is exactly one.
+    /// The tree the two sides merge from, or `None` where they have several merge bases.
     base: Option<gix::ObjectId>,
     main: gix::ObjectId,
     work: gix::ObjectId,
 }
 
 impl Trees {
-    /// The two tips' trees, and their merge base's when there is exactly one.
-    fn of(repo: &gix::Repository, work: gix::ObjectId, main: gix::ObjectId) -> Result<Self, GitError> {
-        let bases = repo
-            .merge_bases_many(work, &[main])
-            .map_err(|e| GitError::failed(format!("this branch and {MAIN_BRANCH} share no commit: {e}")))?;
-        let base = match bases.as_slice() {
-            [one] => Some(tree_at(repo, &one.to_string())?),
-            _ => None,
-        };
-        Ok(Self {
-            base,
-            main: tree_at(repo, &main.to_string())?,
-            work: tree_at(repo, &work.to_string())?,
-        })
-    }
-
     /// `file`'s bytes at the base, `main` and the branch. A side without it is `None`.
     fn bytes(&self, repo: &gix::Repository, file: &str) -> Result<[Option<Vec<u8>>; 3], GitError> {
         let read = |tree: Option<gix::ObjectId>| -> Result<Option<Vec<u8>>, GitError> {

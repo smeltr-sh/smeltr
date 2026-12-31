@@ -2340,6 +2340,75 @@ mod tests {
         assert!(git::branch_exists(&repo, "al/more").unwrap());
     }
 
+    /// A branch started before the leader followed a host with its own history is one more branch behind `main`.
+    /// It is listed, its change is how it differs from `main` now, and once brought current it deploys.
+    #[test]
+    fn a_branch_that_shares_no_commit_with_the_host_s_main_is_brought_current_and_deployed() {
+        const ORDERS: &str = "groups/standalone/pipelines/orders.json";
+        const SOURCES: &str = "groups/standalone/sources.json";
+        let mine: &[u8] = br#"{"id":"orders","name":"mine","steps":[]}"#;
+        let host = Host::start("unrelated-host");
+        host.commit(&LOADS, "orders");
+        let repo = git::repo_path(&temp_dir("unrelated"));
+        // Its own message: the same message in the same second would make the host's own first commit.
+        assert!(git::seed_first_commit(&repo, &[], "a first commit of the leader's own").unwrap());
+        save(
+            &repo,
+            "work",
+            &[
+                (SOURCES, br#"[{"id":"n","type":"metrics","bucketSeconds":10}]"#),
+                (ORDERS, mine),
+            ],
+        );
+        git::open_change(&repo, "work", "Mine", "", &Actor::system()).unwrap();
+        let remote = Remote {
+            approve_pushes: true,
+            ..host.remote()
+        };
+        let main = sync(&repo, roots(), &remote).unwrap().unwrap();
+
+        let listed = git::list_branches(&repo).unwrap();
+        let work = listed.iter().find(|b| b.name == "work").unwrap();
+        assert!(work.behind > 0);
+        let (base, changed) = git::branch_changes(&repo, "work").unwrap();
+        assert_eq!(base, main);
+        let changed: Vec<&str> = changed.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(changed.len(), 3, "{changed:?}");
+        for path in [SOURCES, ORDERS, "groups/standalone/system.json"] {
+            assert!(changed.contains(&path), "{changed:?} has no {path}");
+        }
+        assert!(git::diff_unified(&repo, "work", Some(ORDERS)).unwrap().contains("mine"));
+
+        // Each side's own source stands, so the pipeline that both have is the one conflict.
+        let bring = |choices: Option<&git::Choices>| {
+            git::bring_current(data_dir(&repo), "work", &Actor::system(), choices).unwrap()
+        };
+        let git::BringCurrent::Conflicts(found) = bring(None) else {
+            panic!("both sides have {ORDERS}")
+        };
+        let paths: Vec<&str> = found.conflicts.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, [ORDERS]);
+        let choices = git::Choices {
+            main: found.main,
+            work: found.work,
+            picks: vec![git::Pick {
+                path: ORDERS.to_string(),
+                id: None,
+                side: crate::config_file::Side::Work,
+            }],
+        };
+        assert!(matches!(bring(Some(&choices)), git::BringCurrent::Done(_)));
+
+        let deployed = approve(data_dir(&repo), &remote, "work", &Actor::system()).unwrap();
+        assert_eq!(git::main_head(&host.repo).as_ref(), Some(&deployed));
+        let held = git::read_blobs(&repo, &deployed, &[SOURCES.to_string(), ORDERS.to_string()]).unwrap();
+        let sources: Vec<serde_json::Value> = serde_json::from_slice(held[0].as_ref().unwrap()).unwrap();
+        let mut ids: Vec<&str> = sources.iter().map(|s| s["id"].as_str().unwrap()).collect();
+        ids.sort();
+        assert_eq!(ids, ["m", "n"]);
+        assert_eq!(held[1].as_deref(), Some(mine));
+    }
+
     #[test]
     fn approve_is_refused_unless_the_remote_s_settings_allow_it() {
         let host = Host::start("approve-off-host");

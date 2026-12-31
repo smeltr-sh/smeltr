@@ -228,8 +228,8 @@ count against the two commits they were chosen at. Keeping a side of a lookup
 table brings the file that side's table names. A section's order is one
 side's order of the objects all three versions share. A section merges by
 object only when every version is an array of objects with unique ids, both
-sides kept the shared objects in one order, and there is one merge base;
-otherwise the file is the author's choice.
+sides kept the shared objects in the same order, and there are not several
+merge bases; otherwise the file is the author's choice.
 
 A save writes only the file its section owns, so an edit to one section never
 touches another.
@@ -385,6 +385,12 @@ The fleet moves to the `main` followed even where a group has an error there,
 as it does once a person confirms a deploy. The fix is approved on top of it. A
 rollback is a person's choice and holds the fleet through approvals and follows
 alike, until `main`'s head is released from History.
+
+The remote's `main` can have a history of its own, so a branch started before
+the leader followed the remote can share no commit with it. Such a branch is
+behind `main` like any other. Its change is how it differs from `main`'s tip.
+Bringing it current merges the two from an empty tree, so where both have a file
+or an object in different versions, the author chooses one.
 
 A lookup file the store lacks is downloaded from the host's Git LFS server, or
 the one the commit's `.lfsconfig` names, and checked against its pointer before

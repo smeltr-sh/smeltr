@@ -472,8 +472,6 @@ pub fn create_branch(data_dir: &Path, branch: &str, from: Option<&str>) -> Resul
             .ok_or_else(|| GitError::failed(format!("{MAIN_BRANCH} has no commit to start a branch from")))?,
     };
 
-    // One branch with no history in common with `main` makes the list of branches fail for everyone.
-    branch_base(&repo, &head)?;
     if let Some(other) = name_collision(&repo, branch)? {
         return Err(GitError::conflict(format!(
             "branch {branch:?} cannot be started while {other:?} exists: a name and a namespace are the same \
@@ -1773,6 +1771,7 @@ mod tests {
             let err = create_branch(&data, "other", Some(none)).expect_err(none);
             assert_eq!(err.to_string(), format!("there is no commit {none}"));
         }
+        assert!(!branch_exists(&repo, "other").unwrap());
         let apart = commit_tree(
             &repo,
             &tree_of(&repo, &first).unwrap(),
@@ -1782,9 +1781,8 @@ mod tests {
             Ordered::Clock,
         )
         .unwrap();
-        let err = create_branch(&data, "other", Some(&apart)).expect_err("main does not share its history");
-        assert!(err.to_string().contains(MAIN_BRANCH), "{err}");
-        assert!(!branch_exists(&repo, "other").unwrap());
+        assert_eq!(create_branch(&data, "apart", Some(&apart)).unwrap(), apart);
+        assert_eq!(branch_base(&repo, "apart").unwrap(), first);
     }
 
     /// Both sides are valid on their own and the merge is clean, yet the result does not run: the branch deleted a
@@ -2435,6 +2433,47 @@ mod tests {
             .map(|c| (c.path.as_str(), c.id.as_deref()))
             .collect();
         assert_eq!(asked, [(path, Some("a"))]);
+    }
+
+    /// When `main` and the branch each merge the other as it was before either merge, they have two merge bases. A
+    /// section file that both then change is the author's choice, even where they changed different objects.
+    #[test]
+    fn a_section_with_two_merge_bases_is_a_choice_of_the_file() {
+        let data = temp_dir("two-merge-bases");
+        let sources = "shared/sources.json";
+        save(&data, MAIN_BRANCH, &[(sources, r#"[{"id":"a","x":0}]"#)], "base");
+        let work = save(&data, "work", &[("notes.txt", "work")], "work");
+        let main = save(&data, MAIN_BRANCH, &[("other.txt", "main")], "main");
+        let repo = repo_path(&data);
+        let tree = tree_of(&repo, &main).unwrap();
+        for (branch, tip, other) in [("work", &work, &main), (MAIN_BRANCH, &main, &work)] {
+            let merge = commit_tree(
+                &repo,
+                &tree,
+                &[tip, other],
+                &["merge"],
+                &Actor::system(),
+                Ordered::Clock,
+            )
+            .unwrap();
+            swap_ref(&repo, &format!("refs/heads/{branch}"), &merge, Some(tip)).unwrap();
+        }
+        save(
+            &data,
+            MAIN_BRANCH,
+            &[(sources, r#"[{"id":"a","x":1}]"#)],
+            "main edits a",
+        );
+        save(
+            &data,
+            "work",
+            &[(sources, r#"[{"id":"a","x":0},{"id":"b"}]"#)],
+            "work adds b",
+        );
+
+        let conflicts = conflicts_of(&data).conflicts;
+        let asked: Vec<(&str, Option<&str>)> = conflicts.iter().map(|c| (c.path.as_str(), c.id.as_deref())).collect();
+        assert_eq!(asked, [(sources, None)]);
     }
 
     /// A section of a group the branch deleted is the author's choice, never rebuilt from the other side's objects.

@@ -155,7 +155,8 @@ pub fn changed_files_at(repo_path: &Path, tip: &str) -> Result<Vec<FileChange>, 
     diff_files(repo_path, tip).map(|(_, files)| files)
 }
 
-/// The commit `branch` left `main` at: what its changes are measured against ([`changed_files`]).
+/// The commit `branch` left `main` at, or `main`'s tip where the two share no commit. Its changes are measured against
+/// it ([`changed_files`]).
 pub fn branch_base(repo_path: &Path, branch: &str) -> Result<String, GitError> {
     check_branch_name(branch)?;
     let (base, _) = since_main(&*open(repo_path)?, branch)?;
@@ -171,14 +172,16 @@ pub fn reachable_from(repo_path: &Path, commit: &str, tip: &str) -> Result<bool,
 
 /// Where `branch` left `main`, and where it is now. A branch is read against the commit it started from rather
 /// than against `main`'s tip: what somebody else deployed afterward is not this change's doing.
+///
+/// A branch can share no commit with `main`, because a sync can replace `main` with a remote's that has a history of
+/// its own. Such a branch is read against `main`'s tip.
 fn since_main(repo: &gix::Repository, branch: &str) -> Result<(gix::ObjectId, gix::ObjectId), GitError> {
     let tip = resolve(repo, branch)?;
     let head = resolve(repo, MAIN_BRANCH)?;
     let base = repo
         .merge_base(tip, head)
         .map_err(|e| GitError::failed(format!("couldn't find where {branch:?} left {MAIN_BRANCH}: {e}")))?
-        .ok_or_else(|| GitError::failed(format!("{branch:?} and {MAIN_BRANCH} share no commit")))?
-        .detach();
+        .map_or(head, gix::Id::detach);
     Ok((base, tip))
 }
 
