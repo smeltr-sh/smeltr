@@ -36,6 +36,7 @@
     type FileConfigDto,
     type RoutePreviewResult,
     type SampleRecordDto,
+    type ReadAt,
   } from './api';
   import { nameOf } from './exceptions';
   import { addressTest, type OpenTest } from './nav';
@@ -56,7 +57,7 @@
     config: FileConfigDto | null;
     dirty: boolean;
     sources: string[];
-    readAt: string | null;
+    readAt: ReadAt;
     test?: OpenTest;
   } = $props();
 

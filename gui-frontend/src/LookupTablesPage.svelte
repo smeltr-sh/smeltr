@@ -277,11 +277,7 @@
     uploading = true;
     uploadError = '';
     try {
-      const data = await uploadLookupFile(
-        file,
-        t.type === 'csv' ? t.delimiter : undefined,
-        editor.readAtCommit,
-      );
+      const data = await uploadLookupFile(file, t.type === 'csv' ? t.delimiter : undefined, editor);
       if (!data.ok || !data.path) {
         uploadError = errorText(data.errors) || 'the upload was refused';
         return;
