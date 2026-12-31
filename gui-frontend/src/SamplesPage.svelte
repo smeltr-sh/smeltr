@@ -141,7 +141,7 @@
         },
       ]}
       anchor={(s) => `sample-${encodeURIComponent(s.id)}`}
-      empty="No samples yet. Paste some records or upload a file; a pipeline is previewed against one."
+      empty="No samples yet. Paste records or upload a file to use in pipeline previews."
     >
       {#snippet toolbar()}
         <Button class="primary" onclick={() => (adding = true)} disabled={saving.on ? BUSY : ''}

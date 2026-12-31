@@ -2206,7 +2206,7 @@ test('A1: a saved sample is edited on its page, and keeps where each record was 
     'i64',
   );
   await expect(records.getByRole('row', { name: /coupon.*SPRING.*orders 0 100/ })).toBeVisible();
-  await expect(admin.getByText('Lock again after saving: orders parse')).toBeVisible();
+  await expect(admin.getByText('Re-lock after saving: orders parse')).toBeVisible();
 
   // An expression filters the records as saved.
   const find = records.getByRole('combobox', { name: 'Search records' });
