@@ -2,7 +2,8 @@
  * shape a stored field list renders as. Kept out of the component so they
  * can be tested without one (`logs.test.ts`). */
 
-import type { LogRowDto, MapNodeKind } from './api/stats';
+import type { LogRowDto } from './api/fleet';
+import type { MapNodeKind } from './api/stats';
 import { quoted, queryWords } from './map';
 import { MAX_SUGGESTIONS, WORD_GAP } from './mapTerms';
 

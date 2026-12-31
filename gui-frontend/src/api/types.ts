@@ -371,32 +371,6 @@ export const FIELD_TYPES = [
   'variant',
 ];
 
-/** What Run found out about an SQL source's query (`heartbeat::SqlRun`). */
-export interface SqlRun {
-  columns: SqlColumn[];
-  /** What the database plans for a poll, for a mode that reads past the last row. */
-  verdict?: SqlVerdict;
-}
-
-/** One column of the query's result. */
-export interface SqlColumn {
-  name: string;
-  /** As the database names it, such as `int8`. */
-  databaseType: string;
-  /** The smeltr type it reads as unless declared otherwise. */
-  suggested: string;
-  /** The table it is read from, schema-qualified, when it is a plain column of one. */
-  table?: string;
-  /** Whether the column is unique on that table by itself. */
-  unique: boolean;
-}
-
-/** What the database plans for a poll: through `indexes`, or a scan of all of `relation`. `indexes` is empty when the
- * database reads small tables without an index. `rows` is what it expects to read. */
-export type SqlVerdict =
-  | { type: 'indexed'; indexes: string[]; rows: number }
-  | { type: 'fullScan'; relation: string; rows: number };
-
 /** Which of OpenTelemetry's signals an OTLP receiver takes or an OTLP destination sends, mirroring
  * `plan::fields::Signal`. */
 export type OtlpSignal = 'logs' | 'metrics' | 'traces';

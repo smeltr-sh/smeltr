@@ -33,8 +33,6 @@
     checkForRelease,
     putUpdateSettings,
     type UpdateSettingsDto,
-  } from './api/fleet';
-  import {
     getSessionSettings,
     putSessionSettings,
     getSystemInfo,

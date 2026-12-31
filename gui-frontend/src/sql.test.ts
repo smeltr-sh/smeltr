@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { SqlColumn, SqlMode } from './api/types';
+import type { SqlMode } from './api/types';
+import type { SqlColumn } from './api/capture';
 import {
   afterRun,
   bindNotes,

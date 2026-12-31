@@ -20,12 +20,16 @@
   import { clockTime } from './time';
   import { names } from './names.svelte';
   import { MAIN_BRANCH } from './api/branch';
-  import { conditionLabel, listWarnings, type WarningCondition } from './api/fleet';
   import {
+    conditionLabel,
+    listWarnings,
+    type WarningCondition,
     getLogs,
+    type LogRowDto,
+  } from './api/fleet';
+  import {
     getSeries,
     getSeriesMetrics,
-    type LogRowDto,
     type SeriesAnswerDto,
     type StoredMetricDto,
   } from './api/stats';

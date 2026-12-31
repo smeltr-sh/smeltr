@@ -12,7 +12,7 @@ import type { ApiError } from '../api/client';
 import type { SampleDto, SampleRecordDto } from '../api/samples';
 import type { Lock, LockedResult } from '../api/tests';
 import type { CaptureBatchDto, CaptureEndDto, CaptureStatusDto } from '../api/capture';
-import type { LogRowDto } from '../api/stats';
+import type { LogRowDto } from '../api/fleet';
 import { heldTable } from '../capture';
 import { parseCsv } from '../lookups';
 import { fields } from '../logs';

@@ -1,4 +1,4 @@
-// Files that do not load, and the export and import of pipelines.
+// Files that do not load, the export and import of pipelines, and moves of objects between areas.
 
 import { branched, configRead, configWrite, currentScope, inArea, type Base } from './branch';
 import { apiJson, json, type ApiError, type MutationResult } from './client';

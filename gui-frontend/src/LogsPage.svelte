@@ -29,8 +29,15 @@
   import { applySuggestion } from './mapTerms';
   import { untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
-  import { listWorkers, liveGroups, type WorkerDto, type WorkerGroupDto } from './api/fleet';
-  import { getLogs, type LogRowDto, type MapNodeKind } from './api/stats';
+  import {
+    listWorkers,
+    liveGroups,
+    type WorkerDto,
+    type WorkerGroupDto,
+    getLogs,
+    type LogRowDto,
+  } from './api/fleet';
+  import type { MapNodeKind } from './api/stats';
   import { clockTime } from './time';
   import {
     LEVELS,

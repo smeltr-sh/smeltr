@@ -6,18 +6,24 @@
 -->
 <script lang="ts" module>
   import type { CatalogType } from './TypeCatalog.svelte';
-  import type { FileConfigDto, OtlpSignal, Requirement, SchemaDto } from './api/types';
-  import type {
-    CsvColumns,
-    CsvPreview,
-    EcsRequirements,
-    OcsfClass,
-    OcsfProfile,
-    SchemaReadFormat,
-    SchemaStandards,
+  import {
+    type FileConfigDto,
+    type OtlpSignal,
+    type Requirement,
+    type SchemaDto,
+    FIELD_TYPES,
+  } from './api/types';
+  import {
+    type CsvColumns,
+    type CsvPreview,
+    type EcsRequirements,
+    type OcsfClass,
+    type OcsfProfile,
+    type SchemaReadFormat,
+    type SchemaStandards,
+    importSchema,
+    readSchema,
   } from './api/schemas';
-  import { FIELD_TYPES } from './api/types';
-  import { importSchema, readSchema } from './api/schemas';
   import { REQUIREMENTS } from './schemas';
 
   /** The leader's answer to which releases of ECS and OCSF it carries, asked once: a page may hold a New schema per

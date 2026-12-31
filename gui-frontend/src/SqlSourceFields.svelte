@@ -20,9 +20,9 @@
   import { highlight } from '../../website/src/lib/highlight/highlight';
   import { mintSampleId } from './ids';
   import { errorText } from './api/client';
+  import { LIMITS, type SourceDto } from './api/types';
   import { sqlStatement, type SqlStatementsResult } from './api/preview';
-  import { LIMITS, type SourceDto, type SqlColumn } from './api/types';
-  import { saveCapture } from './api/capture';
+  import { type SqlColumn, saveCapture } from './api/capture';
   import {
     bindNotes,
     canOrder,

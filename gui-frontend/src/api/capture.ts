@@ -11,7 +11,7 @@ import type { StartPosition } from '../kafka';
 import { configWrite, currentScope, inArea, type Base } from './branch';
 import { apiJson, errorText, json, post, type ApiError } from './client';
 import type { SampleRecordDto } from './samples';
-import type { SourceDto, SqlRun } from './types';
+import type { SourceDto } from './types';
 
 /** Which bound ended one worker's capture. A bound reached is its own name; a failure
  * carries what went wrong, so "Failed" is never all a reader gets. */
@@ -367,3 +367,29 @@ export function pastedElements(text: string): unknown[] | null {
     return null;
   }
 }
+
+/** What Run found out about an SQL source's query (`heartbeat::SqlRun`). */
+export interface SqlRun {
+  columns: SqlColumn[];
+  /** What the database plans for a poll, for a mode that reads past the last row. */
+  verdict?: SqlVerdict;
+}
+
+/** One column of the query's result. */
+export interface SqlColumn {
+  name: string;
+  /** As the database names it, such as `int8`. */
+  databaseType: string;
+  /** The smeltr type it reads as unless declared otherwise. */
+  suggested: string;
+  /** The table it is read from, schema-qualified, when it is a plain column of one. */
+  table?: string;
+  /** Whether the column is unique on that table by itself. */
+  unique: boolean;
+}
+
+/** What the database plans for a poll: through `indexes`, or a scan of all of `relation`. `indexes` is empty when the
+ * database reads small tables without an index. `rows` is what it expects to read. */
+export type SqlVerdict =
+  | { type: 'indexed'; indexes: string[]; rows: number }
+  | { type: 'fullScan'; relation: string; rows: number };
