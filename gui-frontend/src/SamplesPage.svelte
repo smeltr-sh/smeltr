@@ -49,6 +49,7 @@
 
   // The sample open for editing, by id.
   let editing: string | null = $state(null);
+  let listLocked = $derived(saving.on ? BUSY : editing !== null ? SAVE_FIRST : '');
   /** The sample being moved into another area (`MoveDialog`). */
   let moving: MoveTarget | null = $state(null);
   let areas: Area[] = $state([]);
@@ -120,7 +121,7 @@
 
   {#if !readOnly}
     <div class="toolbar">
-      <Button class="primary" onclick={() => (adding = true)} disabled={saving.on ? BUSY : ''}
+      <Button class="primary" onclick={() => (adding = true)} disabled={listLocked}
         >+ Add sample</Button
       >
     </div>
@@ -207,10 +208,7 @@
                         disabled={saving.on ? BUSY : ''}>Move to&hellip;</Button
                       >
                     {/if}
-                    <Button
-                      class="pick remove"
-                      onclick={() => remove(s)}
-                      disabled={saving.on ? BUSY : editing !== null ? SAVE_FIRST : ''}
+                    <Button class="pick remove" onclick={() => remove(s)} disabled={listLocked}
                       >Delete</Button
                     >
                   {/if}

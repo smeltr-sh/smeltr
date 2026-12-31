@@ -1951,6 +1951,10 @@ test('A1: a saved sample is edited where its row is, and keeps where each record
   );
   await expect(records.getByRole('row', { name: /coupon.*SPRING.*orders 0 100/ })).toBeVisible();
   await expect(admin.getByText('Lock again after saving: orders parse')).toBeVisible();
+  // Saving a new sample reloads the list, which reopens the editor on the saved sample and loses the edit.
+  const add = admin.getByRole('button', { name: 'Add sample' });
+  await expect(add).toBeDisabled();
+  await expect(add).toHaveAccessibleDescription('Save or discard your changes first.');
 
   // An expression filters the records as saved.
   const find = records.getByRole('combobox', { name: 'Search records' });
@@ -1987,6 +1991,7 @@ test('A1: a saved sample is edited where its row is, and keeps where each record
   await admin.screenshot({ path: 'results/sample-edit-kafka.png', fullPage: true });
   await admin.getByRole('button', { name: 'Save sample' }).click();
   await expect(records).toBeHidden();
+  await expect(add).toBeEnabled();
   await expect(admin.getByRole('row', { name: /^orders, a busy hour orders-west/ })).toContainText(
     '3',
   );
