@@ -64,6 +64,7 @@
     type CaptureFilterCheck,
     completions,
     checkCaptureFilter,
+    type ReadAt,
   } from './api';
 
   let {
@@ -94,7 +95,7 @@
     /** A step back to what came before, in the form's header. */
     onback?: () => void;
     /** The commit the page read, from a page with a save of its own (`saveCapture`). */
-    base?: string | null;
+    base?: ReadAt;
     /** A capture, saved: the new sample's id. Without it, saving closes the flow. */
     onsaved?: (id: string) => void;
   } = $props();

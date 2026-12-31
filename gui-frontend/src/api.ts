@@ -1624,7 +1624,10 @@ function inArea(rest: string, area: string = scope): string {
 
 /** The commit a write's content was read at. The leader refuses the write if the branch has moved past it. A write with
  * none is not checked, because its content was read from no commit, such as a new sample's. */
-type Base = string | null | undefined;
+type Base = ReadAt | string | null | undefined;
+/** The commit a page read its content at. A write that takes a page's `ReadAt` as its base moves it on to the commit the
+ * write made, because nothing else moved the branch in between. */
+export type ReadAt = { readAtCommit: string | null };
 
 /** A read of the current branch. */
 function configRead<T>(url: string, weight?: Weight): Promise<T> {
@@ -1654,16 +1657,17 @@ async function configWrite<T extends { commit?: string | null }>(
     // read on `main`, lets the leader refuse if `main` moved.
     startBranch(chosen);
   }
+  const page = typeof base === 'string' ? null : base;
+  const sent = typeof base === 'string' ? base : base?.readAtCommit;
   const headers = new Headers(init.headers);
-  if (base) headers.set('x-smeltr-base-commit', base);
+  if (sent) headers.set('x-smeltr-base-commit', sent);
   const result = await apiJson<T>(branched(url), { ...init, headers }, weight);
   // A refused save carries no commit, so this fires only where the branch
   // really moved. The shell's review bar counts what is waiting on it, and
   // nothing else would tell it that number just changed.
-  if (result.commit && typeof window !== 'undefined') {
-    const detail: SavedDetail = { base, commit: result.commit };
-    window.dispatchEvent(new CustomEvent(SAVED_EVENT, { detail }));
-  }
+  if (result.commit && typeof window !== 'undefined')
+    window.dispatchEvent(new CustomEvent(SAVED_EVENT));
+  if (result.commit && sent && page?.readAtCommit === sent) page.readAtCommit = result.commit;
   return result;
 }
 
@@ -1676,11 +1680,8 @@ export function getConfig(): Promise<GetConfigResult> {
   return configRead(inArea(''));
 }
 
-/** A save landed on the branch it was aimed at. The detail of one made through `configWrite` is a
- * `SavedDetail`. */
+/** A save landed on the branch it was aimed at. */
 export const SAVED_EVENT = 'smeltr:saved';
-/** The commit a save was made against, and the one it made: nothing else moved the branch between them. */
-export type SavedDetail = { base: Base; commit: string };
 
 /** One branch's configuration in one scope, read without moving the branch
  * or the scope the rest of the app is pointed at. Naming a change means

@@ -32,6 +32,7 @@
     type SourceDto,
     type KafkaFacts,
     type FramingSettings,
+    type ReadAt,
   } from './api';
   import { tlsSet } from './http';
   import { brokersWarning, setByHand } from './kafka';
@@ -60,7 +61,6 @@
     kafka,
     startMoves = () => false,
     readAt,
-    onsaved,
   }: {
     source: SourceDto;
     /** What this leader's build can do with a Kafka client. */
@@ -68,9 +68,7 @@
     /** Whether a stream source's start differs from the saved one, so deploying it moves the source. */
     startMoves?: (s: StreamSource) => boolean;
     /** The commit the sources were read at, for a database source's sample. */
-    readAt?: string | null;
-    /** Told the commit a database source's sample was saved at. */
-    onsaved?: (commit: string) => void;
+    readAt?: ReadAt;
   } = $props();
 
   provideDocs(() => docsOfType('source', typeOf(source)));
@@ -556,7 +554,7 @@
   {:else if isTable(source)}
     <TableSourceFields {source} />
   {:else if isSql(source)}
-    <SqlSourceFields {source} {readAt} {onsaved} />
+    <SqlSourceFields {source} {readAt} />
   {:else if isReceiver(source)}
     <ReceiverFields {source} />
   {:else if source.type === 'metrics'}
