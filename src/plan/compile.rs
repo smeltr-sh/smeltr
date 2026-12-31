@@ -852,13 +852,7 @@ fn unread_writes(
     every_read(&plan.instrs, &mut |s| {
         read.insert(s);
     });
-    let held: HashSet<SlotId> = plan
-        .tree
-        .leaves()
-        .into_iter()
-        .chain(plan.tree.unclaimed_slots())
-        .map(|(_, s)| s)
-        .collect();
+    let held: HashSet<SlotId> = plan.tree.slots().into_iter().collect();
     let spelled = |place: &Place| {
         let Place::Leaf(name) = place else { return false };
         let name = crate::expr::inline::user_names(name);
@@ -1045,7 +1039,7 @@ fn node_type(syms: &SymbolTable, node: &Node) -> DataType {
     match node {
         Node::Leaf(slot) => syms.type_of(*slot).clone(),
         Node::Object(o) => DataType::Struct(
-            o.fields.iter().map(|(k, n)| (k.clone(), node_type(syms, n))).collect(),
+            o.named().map(|(k, n)| (k.clone(), node_type(syms, n))).collect(),
             !syms.no_keys(o),
         ),
     }
@@ -1160,7 +1154,9 @@ impl Compiler<'_> {
 
     /// Makes `name` an object with nothing bound under it, which a write can add keys to.
     fn open_new(&mut self, name: &str) {
-        self.syms.root.unclaimed_mut(name);
+        if self.syms.object(name).is_none() {
+            self.syms.root.put(name, Node::Object(Object::default()));
+        }
     }
 
     /// Readies what `body` assigns before a loop runs `body`: an object that a trip writes by a key only the row knows
@@ -1172,7 +1168,7 @@ impl Compiler<'_> {
             if var.is_some_and(|v| tree::head(&name) == v) {
                 continue;
             }
-            let unclaimed = self.syms.object(&name).map(|o| o.unclaimed);
+            let unclaimed = self.syms.object(&name).map(|o| o.unclaimed());
             if keyed && unclaimed.is_some_and(|slot| slot.is_none()) {
                 self.start_as(&Place::Unclaimed(name.clone()), &DataType::Variant, false, id)?;
             }
@@ -1782,6 +1778,14 @@ impl<'p> Compiler<'p> {
         }
         self.open_path(target, here);
         let writes = self.split(target, ir, here);
+        let unclaimed = |place: &Place| matches!(place, Place::Leaf(name) if tree::parent(name).1 == tree::UNCLAIMED);
+        if writes.iter().any(|(place, _)| unclaimed(place)) {
+            let message = format!(
+                "`{}` is the name of an object's undeclared keys, so no field has it",
+                tree::UNCLAIMED
+            );
+            return fail(Some(here.id), message);
+        }
         for (place, value) in &writes {
             // A merge writes each field it leaves alone with the slot that field already has, so there is nothing of the
             // author's to check.

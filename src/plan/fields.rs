@@ -838,8 +838,8 @@ mod tests {
                 "destination.ip: str",
                 "destination.port: i64",
                 "destination.geo.city: str",
-                "destination.geo.*: variant",
-                "labels.*: variant",
+                "destination.geo[\"...\"]: variant",
+                "labels[\"...\"]: variant",
                 "tags: array<{}>",
             ]
         );

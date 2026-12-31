@@ -295,7 +295,7 @@ impl SymbolTable {
 
     /// Whether the compiler knows every key of `o`, so that a read of any other is a compile error.
     pub(crate) fn no_keys(&self, o: &Object) -> bool {
-        o.unclaimed.is_none()
+        o.unclaimed().is_none()
     }
 
     /// How many locals are open.
@@ -313,7 +313,6 @@ impl SymbolTable {
         for key in self.record().fields.keys() {
             self.root.fields.remove_mut(key);
         }
-        self.root.unclaimed = None;
     }
 
     /// Gives `place` a new version: binds it to a fresh slot of type `ty`. An object's unclaimed fields are always a
@@ -1248,7 +1247,7 @@ fn make_object(fields: BTreeMap<String, Ir>, unclaimed: Option<Ir>, span: Span) 
 
 /// The object `o` of the name tree: a read of each slot it has, at every depth.
 pub(crate) fn object_ir(o: &Object, span: Span, syms: &SymbolTable) -> Ir {
-    let fields = (o.fields.iter())
+    let fields = (o.named())
         .map(|(key, node)| {
             let ir = match node {
                 Node::Leaf(slot) => field_ir(*slot, span, syms),
@@ -1257,7 +1256,7 @@ pub(crate) fn object_ir(o: &Object, span: Span, syms: &SymbolTable) -> Ir {
             (key.clone(), ir)
         })
         .collect();
-    make_object(fields, o.unclaimed.map(|slot| field_ir(slot, span, syms)), span)
+    make_object(fields, o.unclaimed().map(|slot| field_ir(slot, span, syms)), span)
 }
 
 /// `object`, which is at `above` in the literal, with `value` at the path `keys` in place of what was there. An object
@@ -1512,7 +1511,7 @@ pub(crate) fn value_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Opt
     let (object, at, rest) = syms.root().deepest(name);
     let mut keys = tree::segments(rest);
     let key = keys.next().expect("a name has a segment");
-    let value = match (object.fields.get(key.as_ref()), object.unclaimed) {
+    let value = match (object.fields.get(key.as_ref()), object.unclaimed()) {
         (Some(Node::Leaf(slot)), _) => field_ir(*slot, span, syms),
         // The record's data never has a field of the engine's or a local, nor a `__destination` setting.
         (None, Some(unclaimed)) if !(at.is_empty() && tree::is_internal(&key)) && !tree::is_destination(name) => {
@@ -1775,7 +1774,7 @@ fn resolve_element_access(
 pub(crate) fn undeclared_use(name: &str, hint: &str, syms: &SymbolTable) -> Option<String> {
     let (object, at, _) = syms.root.deepest(name);
     let ingested = object
-        .unclaimed
+        .unclaimed()
         .is_some_and(|slot| syms.origins[slot].origin == Origin::Ingest);
     (ingested && at.is_empty() && !syms.reads_only && syms.lookup(name).is_none()).then(|| {
         format!(

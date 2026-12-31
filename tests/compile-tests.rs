@@ -630,7 +630,7 @@ fn a_realistic_pipeline_compiles() {
 
     // The rename writes `source.ip = srcip`. `source` is a key of the record's unclaimed fields, so the write splits it,
     // which keeps the key's other keys (rule 3).
-    let source = p.tree.object("source").and_then(|o| o.unclaimed);
+    let source = p.tree.object("source").and_then(|o| o.unclaimed());
     let mut renamed = p.instrs.iter().filter(|i| i.function == FunctionId::new(1));
     assert!(renamed.any(|i| Some(i.out) == source), "the rename splits `source`");
     assert!(!p.instrs.is_empty());

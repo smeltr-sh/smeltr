@@ -32,14 +32,14 @@ pub fn source_record_type(meta: &SourceMeta) -> DataType {
 }
 
 fn object_type(o: &Object, layout: &Slots<DataType>) -> DataType {
-    let fields = o.fields.iter().map(|(key, node)| {
+    let fields = o.named().map(|(key, node)| {
         let ty = match node {
             Node::Leaf(slot) => layout[*slot].clone(),
             Node::Object(o) => object_type(o, layout),
         };
         (key.clone(), ty)
     });
-    DataType::Struct(fields.collect(), o.unclaimed.is_some())
+    DataType::Struct(fields.collect(), o.unclaimed().is_some())
 }
 
 /// The step that wrote the field at `keys` of what `plan` writes: the one that bound its leaf, or the unclaimed
@@ -55,7 +55,7 @@ pub(crate) fn writer(plan: &Plan, keys: &[String]) -> Option<FunctionId> {
                 break;
             }
             None => {
-                slot = at.unclaimed;
+                slot = at.unclaimed();
                 break;
             }
         }

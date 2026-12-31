@@ -261,8 +261,10 @@ fn parse_into_columns(plan: &mut Plan) {
     every_eval(&plan.instrs, &mut |ir, out| {
         gives_whole(ir, &mut |slot| whole.entry(slot).or_default().into.push(out))
     });
-    for (object, slot) in plan.tree.unclaimed_slots() {
-        whole.entry(slot).or_default().objects.push(object);
+    for (place, slot) in plan.tree.places() {
+        if let Place::Unclaimed(object) = place {
+            whole.entry(slot).or_default().objects.push(object);
+        }
     }
     let reads = read_counts(plan);
     // Whether no reader of `slot` finds `key` there, but those that read it by its name.

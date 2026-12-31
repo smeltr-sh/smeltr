@@ -1211,10 +1211,7 @@ mod tests {
             tree.put(name, Node::Leaf(cols.push(col)));
         }
         if let Some((at, col)) = unclaimed {
-            if tree.object(at).is_none() {
-                tree.put(at, Node::Object(tree::Object::default()));
-            }
-            tree.object_mut(at).unwrap().unclaimed = Some(cols.push(col));
+            tree.put_place(&tree::Place::Unclaimed(at.to_string()), cols.push(col));
         }
         if show_internal {
             RecordView::new_with_internal(&tree, move |s| cols[s])

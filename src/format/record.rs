@@ -233,13 +233,13 @@ impl<'a> RecordView<'a> {
             leaves: &mut Vec<Leaf<'a>>,
             hide_internal: bool,
         ) -> Object<'a> {
-            let unclaimed = match o.unclaimed.map(|s| column(s).variant()) {
+            let unclaimed = match o.unclaimed().map(|s| column(s).variant()) {
                 Some(Ok(v)) => Unclaimed::Slot(v),
                 _ => Unclaimed::None,
             };
             let mut out = Object::new(unclaimed);
             out.hide_internal = hide_internal;
-            for (key, node) in &o.fields {
+            for (key, node) in o.named() {
                 if hide_internal && tree::is_internal(key) {
                     continue;
                 }
