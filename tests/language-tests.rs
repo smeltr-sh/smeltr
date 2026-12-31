@@ -847,6 +847,10 @@ cases! {
     a_row_that_raised_leaves_before_a_nested_try_begins: r#"s: str; Object.assign($, json(_raw)) n: i64 = 0; m: str = null as str; try { a: i64 = json(_raw).s; try { n = 1; } catch { m = "inner"; } } catch { m = "outer"; }"#,
         [r#"{"s": "x"}"#, r#"{"s": 7}"#],
         Rows(&[(r#"{"s": "x", "n": 0, "m": "outer"}"#, None), (r#"{"s": "7", "a": 7, "n": 1}"#, None)]);
+    // The row never enters the inner `try`, so its `finally` does not run on it.
+    a_row_that_raised_does_not_enter_a_nested_try: r#"s: str; Object.assign($, json(_raw)) n: i64 = 0; f: i64 = 0; m: str = null as str; try { a: i64 = json(_raw).s; try { n = 1; } finally { f = 1; } } catch { m = "outer"; }"#,
+        [r#"{"s": "x"}"#, r#"{"s": 7}"#],
+        Rows(&[(r#"{"s": "x", "n": 0, "f": 0, "m": "outer"}"#, None), (r#"{"s": "7", "a": 7, "n": 1, "f": 1}"#, None)]);
     // The first `try` has no `catch`, so the row keeps its exception. The second `try` is not left for it.
     a_try_does_not_take_an_exception_raised_before_it: r#"s: str; Object.assign($, json(_raw)) n: i64 = 0; m: str = null as str; try { a = parseInt(s); } finally { n = 1; } try { n = n + 1; } catch { m = "second"; }"#,
         [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "n": 2}"#, Some("could not convert to i64"))]);
