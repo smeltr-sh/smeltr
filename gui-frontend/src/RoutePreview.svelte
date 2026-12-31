@@ -129,11 +129,15 @@
     const numbers = rows.map((r) => records.get(r.key) ?? -1).filter((r) => r >= 0);
     locking = { fields, rows: [...new Set(numbers)] };
   }
-  async function lockShown(name: string, base = readAt): Promise<MutationResult> {
+  async function lockShown(name: string): Promise<MutationResult> {
     const cut = locking;
     if (!cut) return { ok: false, errors: [] };
     const id = relocking ? opened!.test : name;
-    const res = await putTest(id, { name, sample: ran, fields: cut.fields, rows: cut.rows }, base);
+    const res = await putTest(
+      id,
+      { name, sample: ran, fields: cut.fields, rows: cut.rows },
+      readAt,
+    );
     if (!res.ok) return res;
     await loadTests();
     judged = undefined;

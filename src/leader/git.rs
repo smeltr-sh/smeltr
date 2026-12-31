@@ -472,6 +472,8 @@ pub fn create_branch(data_dir: &Path, branch: &str, from: Option<&str>) -> Resul
             .ok_or_else(|| GitError::failed(format!("{MAIN_BRANCH} has no commit to start a branch from")))?,
     };
 
+    // One branch with no history in common with `main` makes the list of branches fail for everyone.
+    branch_base(&repo, &head)?;
     if let Some(other) = name_collision(&repo, branch)? {
         return Err(GitError::conflict(format!(
             "branch {branch:?} cannot be started while {other:?} exists: a name and a namespace are the same \
@@ -1771,6 +1773,17 @@ mod tests {
             let err = create_branch(&data, "other", Some(none)).expect_err(none);
             assert_eq!(err.to_string(), format!("there is no commit {none}"));
         }
+        let apart = commit_tree(
+            &repo,
+            &tree_of(&repo, &first).unwrap(),
+            &[],
+            &["apart"],
+            &Actor::system(),
+            Ordered::Clock,
+        )
+        .unwrap();
+        let err = create_branch(&data, "other", Some(&apart)).expect_err("main does not share its history");
+        assert!(err.to_string().contains(MAIN_BRANCH), "{err}");
         assert!(!branch_exists(&repo, "other").unwrap());
     }
 
