@@ -19,11 +19,14 @@
   let {
     problems,
     scope = currentScope(),
+    locked = '',
     rest,
     onchanged,
   }: {
     problems: string[];
     scope?: string;
+    /** Why no file can be deleted now, or `''` when one can. */
+    locked?: string;
     rest?: Snippet<[string[]]>;
     /** A file was deleted: what the page read is stale. */
     onchanged?: () => void;
@@ -95,7 +98,7 @@
               <Button
                 type="button"
                 class="compact danger"
-                disabled={deleting !== null ? BUSY : ''}
+                disabled={deleting !== null ? BUSY : locked}
                 onclick={() => remove(f)}>{deleting === f.path ? 'Deleting…' : 'Delete'}</Button
               >
             {/if}

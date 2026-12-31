@@ -72,6 +72,11 @@ test('A1: a sample that does not load is listed on the Samples page and can be d
     name: 'old',
     ...pasted([{ a: 1 }]),
   });
+  await api.put(`/api/areas/shared/samples/loads${ON}`, {
+    id: 'loads',
+    name: 'loads',
+    ...pasted([{ a: 1 }]),
+  });
   // Rewritten straight into the leader's repository, since no route saves a sample it cannot read.
   const clone = fs.mkdtempSync(path.join(os.tmpdir(), 'old-sample-'));
   const git = (...args: string[]) =>
@@ -102,10 +107,16 @@ test('A1: a sample that does not load is listed on the Samples page and can be d
   await expect(admin.getByRole('textbox')).toHaveValue(/"records": \["x"\]/);
   await admin.screenshot({ path: 'results/unreadable-sample-edit.png' });
   await admin.getByRole('link', { name: 'Back' }).click();
-  await unreadable.getByRole('button', { name: 'Delete' }).click();
+  const remove = unreadable.getByRole('button', { name: 'Delete' });
+  await openRowMenu(admin, 'More actions for loads');
+  await admin.getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(remove).toBeDisabled();
+  await expect(remove).toHaveAccessibleDescription('Save or discard your changes first.');
+  await admin.getByRole('button', { name: 'Cancel' }).click();
+  await remove.click();
   await admin.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
   await expect(unreadable).toBeHidden();
-  await expect(admin.getByText('No samples yet')).toBeVisible();
+  await expect(admin.getByText('loads', { exact: true })).toBeVisible();
   await admin.screenshot({ path: 'results/unreadable-sample-deleted.png' });
 });
 
@@ -1941,6 +1952,12 @@ test('A1: a saved sample is edited where its row is, and keeps where each record
     rows: [0, 1, 2],
   });
 
+  await api.put(`/api/areas/shared/samples/quiet-hour${ON}`, {
+    id: 'quiet-hour',
+    name: 'a quiet hour',
+    ...pasted([{ _raw: ORDERS[0] }]),
+  });
+
   await goto(admin, leader, '#/build');
   await openRowMenu(admin, 'More actions for orders, a busy hour');
   await admin.getByRole('button', { name: 'Edit', exact: true }).click();
@@ -1955,6 +1972,11 @@ test('A1: a saved sample is edited where its row is, and keeps where each record
   const add = admin.getByRole('button', { name: 'Add sample' });
   await expect(add).toBeDisabled();
   await expect(add).toHaveAccessibleDescription('Save or discard your changes first.');
+  await openRowMenu(admin, 'More actions for a quiet hour');
+  const other = admin.getByRole('button', { name: 'Edit', exact: true });
+  await expect(other).toBeDisabled();
+  await expect(other).toHaveAccessibleDescription('Save or discard your changes first.');
+  await admin.keyboard.press('Escape');
 
   // An expression filters the records as saved.
   const find = records.getByRole('combobox', { name: 'Search records' });

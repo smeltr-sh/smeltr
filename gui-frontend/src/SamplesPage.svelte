@@ -146,7 +146,7 @@
     }}
   />
 
-  <UnreadableFiles problems={loadWarnings} onchanged={load}>
+  <UnreadableFiles problems={loadWarnings} locked={listLocked} onchanged={load}>
     {#snippet rest(left)}
       <p class="warn"><Ticked text={left.join('; ')} /></p>
     {/snippet}
@@ -199,7 +199,7 @@
                     <Button
                       class="pick"
                       onclick={() => (editing = editing === s.id ? null : s.id)}
-                      disabled={saving.on ? BUSY : ''}>Edit</Button
+                      disabled={editing === s.id ? '' : listLocked}>Edit</Button
                     >
                     {#if areas.length > 1}
                       <Button
