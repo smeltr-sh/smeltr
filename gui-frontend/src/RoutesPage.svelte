@@ -85,6 +85,7 @@
     type AskAt,
     completions,
     TAG_FIELD,
+    type ReadAt,
   } from './api';
   import { mintRouteId } from './ids';
   import { newPipelineHash, routeBackHash, ROUTES_TABS, type Making, type OpenTest } from './nav';
@@ -448,10 +449,10 @@
   async function saveAlone<O>(
     list: O[],
     made: O,
-    put: (all: O[], base: string | null) => Promise<MutationResult>,
+    put: (all: O[], base: ReadAt) => Promise<MutationResult>,
   ): Promise<O[] | null> {
     const own = [...($state.snapshot(list) as O[]), made];
-    const res = await put(own, routesEditor.readAtCommit);
+    const res = await put(own, editors);
     if (!res.ok) return null;
     return own;
   }
@@ -566,7 +567,7 @@
       config={previewConfig}
       dirty={editors.isDirty}
       sources={sourceIds}
-      readAt={editors.readAtCommit}
+      readAt={editors}
       {test}
     />
   {:else}
@@ -671,7 +672,7 @@
                     ></Field
                   >
                 </div>
-                <SourceFields source={mine} {kafka} {startMoves} readAt={editors.readAtCommit} />
+                <SourceFields source={mine} {kafka} {startMoves} readAt={editors} />
               {:else}
                 <EditInShared hash="#/build/routes" />
               {/if}
@@ -777,7 +778,7 @@
     from={adding?.from}
     unavailable={sourceIds}
     {kafka}
-    readAt={editors.readAtCommit}
+    readAt={editors}
     onadd={addSource}
     oncancel={() => (adding = null)}
   />

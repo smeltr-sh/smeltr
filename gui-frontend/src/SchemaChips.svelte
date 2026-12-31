@@ -4,7 +4,7 @@
   once, and names it in the list.
 -->
 <script lang="ts">
-  import { getConfig, putSchemas, type FileConfigDto, type SchemaDto } from './api';
+  import { getConfig, putSchemas, type FileConfigDto, type SchemaDto, type ReadAt } from './api';
   import RemovableChip from './RemovableChip.svelte';
   import PickOrNew from './PickOrNew.svelte';
   import NewSchema, { schemaOf, type SchemaDraft } from './NewSchema.svelte';
@@ -14,6 +14,7 @@
     shared,
     own,
     config,
+    readAt,
     importers,
     adding,
     onmade,
@@ -26,6 +27,8 @@
     own: SchemaDto[];
     /** The scope's bundle as the leader reads it, which a schema import's pipeline runs in. */
     config: FileConfigDto | null;
+    /** The page under the chips, whose commit moves when a new schema is saved. */
+    readAt: ReadAt;
     /** The pipelines an import may run. */
     importers: { id: string; name: string }[];
     /** The add choice's name, read out: "Add a schema it produces". */
@@ -45,7 +48,8 @@
     // read.
     const read = await getConfig();
     if (!read.config) throw new Error(read.errors.map((e) => e.message).join(' '));
-    const saved = await putSchemas([...(read.config.schemas ?? []), schema], read.commit);
+    const base = read.commit === readAt.readAtCommit ? readAt : read.commit;
+    const saved = await putSchemas([...(read.config.schemas ?? []), schema], base);
     if (!saved.ok) throw new Error(saved.errors.map((e) => e.message).join(' '));
     onmade(schema);
     ids = [...ids, schema.id];
