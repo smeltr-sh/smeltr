@@ -202,8 +202,8 @@ export async function configWrite<T extends { commit?: string | null }>(
     answered(errors.call(init.method!, url, weight ?? 'bar'), refused);
     return refused;
   }
-  const page = typeof base === 'string' ? null : base;
-  const sent = typeof base === 'string' ? base : base?.readAtCommit;
+  const page = typeof base === 'string' ? { readAtCommit: base } : base;
+  const sent = page?.readAtCommit;
   const headers = new Headers(init.headers);
   if (sent) headers.set('x-smeltr-base-commit', sent);
   const result = await apiJson<T>(branched(url), { ...init, headers }, weight);
