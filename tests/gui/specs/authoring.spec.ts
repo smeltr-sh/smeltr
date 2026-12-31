@@ -784,7 +784,7 @@ test('W9: an edit put on a new branch does not undo a pipeline deployed since', 
 });
 
 // W9, when a branch is deployed while an author edits a pipeline on it, their edit goes to a new branch, and they choose
-// between it and the deployed pipeline.
+// between their edit and the deployed pipeline.
 test('W9: an edit on a branch deployed meanwhile is put on a new branch and deploys', async ({
   admin,
   api,
