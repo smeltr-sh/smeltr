@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   recordsFromText,
   recordLine,
+  currentBranch,
+  onBranchNeeded,
+  pointSecretNow,
   needsBranch,
   listTests,
   runTests,
@@ -356,6 +359,40 @@ describe('the commit a write is judged against', () => {
       { base: 'c1', commit: 'c2' },
       { base: null, commit: 'c2' },
     ]);
+  });
+});
+
+describe('pointing the references to a secret at its new value, asked on main', () => {
+  let asked: string[];
+  beforeEach(() => {
+    asked = [];
+    setBranch('main');
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (!url.endsWith('/references'))
+        return new Response('{"ok":true,"errors":[],"branches":[]}');
+      const { branch } = JSON.parse(init!.body as string) as { branch: string };
+      asked.push(branch);
+      // Something names the secret, so `main` refuses.
+      return new Response(JSON.stringify({ ok: branch !== 'main', errors: [], references: 1 }));
+    });
+  });
+  afterEach(() => {
+    onBranchNeeded(async () => null);
+    vi.unstubAllGlobals();
+  });
+
+  it('goes to the branch chosen, and stays on it', async () => {
+    onBranchNeeded(async () => 'rotation');
+    expect(await pointSecretNow('token', 2)).toMatchObject({ ok: true, references: 1 });
+    expect(asked).toEqual(['main', 'rotation']);
+    expect(currentBranch()).toBe('rotation');
+  });
+
+  it('writes nothing when no branch is chosen', async () => {
+    onBranchNeeded(async () => null);
+    expect(await pointSecretNow('token', 2)).toMatchObject({ ok: false, references: 0 });
+    expect(asked).toEqual(['main']);
+    expect(currentBranch()).toBe('main');
   });
 });
 

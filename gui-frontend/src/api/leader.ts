@@ -1,9 +1,88 @@
-// The leader itself: its agents, settings, certificates, license and documentation.
+// The leader itself: its agents, settings, Git remote, releases, certificates and documentation.
 
 import type { AccessLevel } from '../session';
 import { apiJson, json, readJson, type ApiError } from './client';
 import { accountCall, type AccountRefusal } from './people';
 import type { DescribedCertificate, KeyType } from './secrets';
+
+/** Whether this leader looks for a newer release. */
+export interface UpdateSettingsDto {
+  check: boolean;
+}
+
+export type UpdateSettingsResult = {
+  ok: boolean;
+  errors: ApiError[];
+  settings: UpdateSettingsDto | null;
+};
+
+export function getUpdateSettings(): Promise<UpdateSettingsResult> {
+  return apiJson('/api/settings/updates');
+}
+
+export function putUpdateSettings(check: boolean): Promise<UpdateSettingsResult> {
+  return apiJson('/api/settings/updates', json('PUT', { check }));
+}
+
+/** Looks for a newer release now, answering once the look is recorded. */
+export function checkForRelease(): Promise<UpdateSettingsResult> {
+  return apiJson('/api/settings/updates/check', { method: 'POST' });
+}
+
+/** Why the last sync did not leave `main` at the remote's head. */
+export interface RemoteFailureDto {
+  commit: string | null;
+  message: string;
+  /** Unix millis. */
+  since: number;
+}
+
+/** The git remote this leader follows (`src/leader/remote.rs`). The token is
+ * never sent back, only whether one is stored. */
+export interface RemoteSettingsDto {
+  /** Empty when no remote is set. */
+  url: string;
+  user: string;
+  tokenSet: boolean;
+  /** 0 is off: Sync now only. */
+  pollSeconds: number;
+  /** Approve pushes to the remote's main. Off, changes are merged on the host. */
+  approvePushes: boolean;
+  minPollSeconds: number;
+  maxPollSeconds: number;
+  sync: {
+    /** Unix millis. */
+    syncedAt: number | null;
+    remoteHead: string | null;
+    failure: RemoteFailureDto | null;
+  };
+}
+
+export type RemoteSettingsResult = {
+  ok: boolean;
+  errors: ApiError[];
+  settings: RemoteSettingsDto | null;
+};
+
+export function getRemoteSettings(): Promise<RemoteSettingsResult> {
+  return apiJson('/api/settings/git-remote');
+}
+
+/** `token` undefined keeps the stored one; empty removes it. An empty `url`
+ * disconnects the remote and forgets its token. */
+export function putRemoteSettings(req: {
+  url: string;
+  user: string;
+  token?: string;
+  pollSeconds: number;
+  approvePushes: boolean;
+}): Promise<RemoteSettingsResult> {
+  return apiJson('/api/settings/git-remote', json('PUT', req));
+}
+
+export function syncRemote(): Promise<RemoteSettingsResult> {
+  return apiJson('/api/settings/git-remote/sync', { method: 'POST' });
+}
 
 // -- agents -------------------------------------------------------------------
 //

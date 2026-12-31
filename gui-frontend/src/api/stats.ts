@@ -31,48 +31,6 @@ export type FlowNormalDto = {
   high: number;
 };
 
-/** Clamped leader-side to at least one minute and at most thirty days. */
-/** One log the fleet delivered. `fields` is the list of
- * `[name, {kind, value}]` pairs the call site passed, carried through
- * rather than reshaped -- see `logs.ts`'s `fields` for reading it. */
-export type LogRowDto = {
-  id: number;
-  atMillis: number;
-  workerId: string;
-  group?: string | null;
-  thread?: string | null;
-  level: string;
-  /** Absent on a library's line said outside any span. */
-  class?: string | null;
-  type: string;
-  service?: string | null;
-  message: string;
-  fields: unknown[];
-};
-
-export type LogsResponseDto = {
-  rows: LogRowDto[];
-  /** The page size actually used, after clamping. */
-  limit: number;
-  /** How long a message may be before the heartbeat cuts it, so the screen
-   * can say that search stops there. */
-  messageLimit: number;
-  /** The cursor for "older", present only while a row exists below the page.
-   * Absent means these are the last rows the filter has. */
-  nextBefore: number | null;
-  /** The cursor for "newer", present only while a row exists above the page.
-   * Absent from the head, which a page reached with no cursor already is. */
-  nextAfter: number | null;
-  /** Every class a line can be in, and every service one can name. */
-  classes: string[];
-  services: string[];
-};
-
-/** `query` is `logs.ts`'s `toQuery` output: the filters plus a limit. */
-export function getLogs(query: string): Promise<LogsResponseDto> {
-  return readJson(`/api/logs?${query}`);
-}
-
 export function getFlow(): Promise<FlowResponseDto> {
   return readJson('/api/flow');
 }

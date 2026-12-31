@@ -1,4 +1,4 @@
-// The workers, the worker groups, what the leader warns of, and the settings of all of them.
+// The workers, the worker groups, the logs, the warnings and the alerts, with the settings of each.
 
 import type { Weight } from '../errors.svelte';
 import { configRead, configWrite, type Base } from './branch';
@@ -189,6 +189,48 @@ export function conditionLabel(condition: WarningCondition): string {
 export async function listWarnings(opts: { info?: boolean } = {}): Promise<WarningDto[]> {
   const url = opts.info ? '/api/warnings?info=true' : '/api/warnings';
   return (await readJson<{ warnings: WarningDto[] }>(url)).warnings;
+}
+
+/** Clamped leader-side to at least one minute and at most thirty days. */
+/** One log the fleet delivered. `fields` is the list of
+ * `[name, {kind, value}]` pairs the call site passed, carried through
+ * rather than reshaped -- see `logs.ts`'s `fields` for reading it. */
+export type LogRowDto = {
+  id: number;
+  atMillis: number;
+  workerId: string;
+  group?: string | null;
+  thread?: string | null;
+  level: string;
+  /** Absent on a library's line said outside any span. */
+  class?: string | null;
+  type: string;
+  service?: string | null;
+  message: string;
+  fields: unknown[];
+};
+
+export type LogsResponseDto = {
+  rows: LogRowDto[];
+  /** The page size actually used, after clamping. */
+  limit: number;
+  /** How long a message may be before the heartbeat cuts it, so the screen
+   * can say that search stops there. */
+  messageLimit: number;
+  /** The cursor for "older", present only while a row exists below the page.
+   * Absent means these are the last rows the filter has. */
+  nextBefore: number | null;
+  /** The cursor for "newer", present only while a row exists above the page.
+   * Absent from the head, which a page reached with no cursor already is. */
+  nextAfter: number | null;
+  /** Every class a line can be in, and every service one can name. */
+  classes: string[];
+  services: string[];
+};
+
+/** `query` is `logs.ts`'s `toQuery` output: the filters plus a limit. */
+export function getLogs(query: string): Promise<LogsResponseDto> {
+  return readJson(`/api/logs?${query}`);
 }
 
 // -- the fleet's workers (`src/leader/mod.rs`, served by the leader) --------
@@ -569,85 +611,6 @@ export function getLogLevels(): Promise<LogLevelsResult> {
 
 export function putLogLevels(levels: LogLevelsDto): Promise<LogLevelsResult> {
   return apiJson('/api/settings/log-levels', json('PUT', levels));
-}
-
-/** Whether this leader looks for a newer release. */
-export interface UpdateSettingsDto {
-  check: boolean;
-}
-
-export type UpdateSettingsResult = {
-  ok: boolean;
-  errors: ApiError[];
-  settings: UpdateSettingsDto | null;
-};
-
-export function getUpdateSettings(): Promise<UpdateSettingsResult> {
-  return apiJson('/api/settings/updates');
-}
-
-export function putUpdateSettings(check: boolean): Promise<UpdateSettingsResult> {
-  return apiJson('/api/settings/updates', json('PUT', { check }));
-}
-
-/** Looks for a newer release now, answering once the look is recorded. */
-export function checkForRelease(): Promise<UpdateSettingsResult> {
-  return apiJson('/api/settings/updates/check', { method: 'POST' });
-}
-
-/** Why the last sync did not leave `main` at the remote's head. */
-export interface RemoteFailureDto {
-  commit: string | null;
-  message: string;
-  /** Unix millis. */
-  since: number;
-}
-
-/** The git remote this leader follows (`src/leader/remote.rs`). The token is
- * never sent back, only whether one is stored. */
-export interface RemoteSettingsDto {
-  /** Empty when no remote is set. */
-  url: string;
-  user: string;
-  tokenSet: boolean;
-  /** 0 is off: Sync now only. */
-  pollSeconds: number;
-  /** Approve pushes to the remote's main. Off, changes are merged on the host. */
-  approvePushes: boolean;
-  minPollSeconds: number;
-  maxPollSeconds: number;
-  sync: {
-    /** Unix millis. */
-    syncedAt: number | null;
-    remoteHead: string | null;
-    failure: RemoteFailureDto | null;
-  };
-}
-
-export type RemoteSettingsResult = {
-  ok: boolean;
-  errors: ApiError[];
-  settings: RemoteSettingsDto | null;
-};
-
-export function getRemoteSettings(): Promise<RemoteSettingsResult> {
-  return apiJson('/api/settings/git-remote');
-}
-
-/** `token` undefined keeps the stored one; empty removes it. An empty `url`
- * disconnects the remote and forgets its token. */
-export function putRemoteSettings(req: {
-  url: string;
-  user: string;
-  token?: string;
-  pollSeconds: number;
-  approvePushes: boolean;
-}): Promise<RemoteSettingsResult> {
-  return apiJson('/api/settings/git-remote', json('PUT', req));
-}
-
-export function syncRemote(): Promise<RemoteSettingsResult> {
-  return apiJson('/api/settings/git-remote/sync', { method: 'POST' });
 }
 
 /** How a webhook's body is shaped. */
