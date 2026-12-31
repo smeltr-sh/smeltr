@@ -1,15 +1,14 @@
 //! Passes over a compiled plan. Each makes it cost less, and none changes what it gives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::core::column::DataType;
 use crate::core::id::{SlotId, Slots};
-use crate::expr::ast::Region;
 use crate::expr::ir::{Ir, IrKind, Layer, key_read, rewrite};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::StdFunc;
 use crate::plan::compile::{
-    Accumulator, ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval, every_instr_mut, every_read,
+    Accumulator, ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval, every_instr, every_instr_mut, every_read,
 };
 use crate::plan::resolve::{Origin, SlotOrigin, coerce_ir, new_slot, null_ir};
 use crate::plan::tree::{self, at_or_under};
@@ -17,7 +16,7 @@ use crate::plan::verify::verify;
 
 /// Rewrites `plan` to run faster with the same results. The verifier checks the plan after each pass.
 pub(crate) fn optimize(plan: &mut Plan) {
-    fold_loops(&mut plan.instrs, false, &mut plan.slot_layout, &mut plan.provenance);
+    fold_loops(plan);
     verify(plan, "fold_loops");
     parse_into_columns(plan);
     verify(plan, "parse_into_columns");
@@ -64,33 +63,35 @@ fn every_body(instrs: &mut Vec<Instr>, f: &mut impl FnMut(&mut Vec<Instr>)) {
     every_instr_mut(instrs, &mut |instr| instr.body_mut().into_iter().for_each(&mut *f));
 }
 
-/// Runs each `for` whose trips do not depend on one another as one pass over every element (`Op::ArrayFold`). `in_try`
-/// says that `instrs` run in a `try`.
-fn fold_loops(instrs: &mut [Instr], in_try: bool, layout: &mut Slots<DataType>, provenance: &mut Slots<SlotOrigin>) {
-    // For each region open, whether it is a `try`. The first is what is around `instrs`.
-    let mut open = vec![in_try];
-    for instr in instrs {
-        match &mut instr.op {
-            Op::Begin { region, .. } => open.push(matches!(region, Region::Try { .. })),
-            Op::End { .. } => _ = open.pop(),
-            Op::Loop(l) => {
-                let in_try = open.contains(&true);
-                fold_loops(&mut l.body, in_try, layout, provenance);
-                if let Some(fold) = fold_loop(l, in_try, layout, provenance) {
-                    instr.op = Op::ArrayFold(fold);
-                }
-            }
-            _ => {}
+/// What a `Check` covers: each slot an instruction writes in a `try`, where an exception it raises takes the row out.
+fn checked(instrs: &[Instr]) -> HashSet<SlotId> {
+    let mut checked = HashSet::new();
+    every_instr(instrs, &mut |instr| {
+        if let Op::Check { covers } = &instr.op {
+            checked.extend(covers);
         }
-    }
+    });
+    checked
+}
+
+/// Runs each `for` whose trips do not depend on one another as one pass over every element (`Op::ArrayFold`).
+fn fold_loops(plan: &mut Plan) {
+    let checked = checked(&plan.instrs);
+    every_instr_mut(&mut plan.instrs, &mut |instr| {
+        if let Op::Loop(l) = &instr.op
+            && let Some(fold) = fold_loop(l, &checked, &mut plan.slot_layout, &mut plan.provenance)
+        {
+            instr.op = Op::ArrayFold(fold);
+        }
+    });
 }
 
 /// `l` as one pass: each write to an accumulator, with its mask, in order. `None` where a trip uses what the trips before
 /// it left other than to add to it, or where adding may raise an exception in a `try`, which ends the trips after it.
-/// `in_try` says that `l` is in one.
+/// `checked` is every slot a `Check` covers.
 fn fold_loop(
     l: &Loop,
-    in_try: bool,
+    checked: &HashSet<SlotId>,
     layout: &mut Slots<DataType>,
     provenance: &mut Slots<SlotOrigin>,
 ) -> Option<ArrayFold> {
@@ -104,13 +105,7 @@ fn fold_loop(
     }
     let mut writes = vec![Vec::new(); l.accumulators.len()];
     let mut body = Vec::new();
-    let mut open = vec![in_try];
     for instr in &l.body {
-        match &instr.op {
-            Op::Begin { region, .. } => open.push(matches!(region, Region::Try { .. })),
-            Op::End { .. } => _ = open.pop(),
-            _ => {}
-        }
         let SlotOrigin { place, origin, .. } = provenance[instr.out].clone();
         let at = place.as_ref().and_then(|place| named.get(place).copied());
         let version = |ir: &Ir| match ir.kind {
@@ -128,7 +123,7 @@ fn fold_loop(
             (Op::Eval { ir }, Some(at)) if matches!(origin, Origin::Function(_)) => {
                 let (op, value) = added_to(&is_held, ir)?;
                 let may_raise = value.ty.is_numeric() && matches!(op, FoldOp::Add | FoldOp::Mul);
-                if may_raise && open.contains(&true) {
+                if may_raise && checked.contains(&instr.out) {
                     return None;
                 }
                 let (mask, ty) = (instr.guard?, value.ty.clone());
@@ -320,7 +315,7 @@ fn parse_into_columns(plan: &mut Plan) {
     let taken_whole = |slot| whole.contains_key(&slot);
 
     let mut columns: HashMap<(SlotId, String), SlotId> = HashMap::new();
-    every_parse(&mut plan.instrs, &mut Vec::new(), &mut |instrs, at, _| {
+    every_parse(&mut plan.instrs, &mut |instrs, at| {
         let function = instrs[at].function;
         let Op::Call {
             outputs,
@@ -372,16 +367,16 @@ fn parse_into_columns(plan: &mut Plan) {
 /// Gives each output of `parse_into_columns` the type code converts it to, where one conversion is all that reads it
 /// and runs on every row the parse read. The parse then raises the exception the conversion would have.
 fn parse_into_types(plan: &mut Plan) {
-    let reads = read_counts(plan);
+    let (reads, checked) = (read_counts(plan), checked(&plan.instrs));
     let Plan {
         instrs,
         slot_layout,
         provenance,
         ..
     } = plan;
-    every_parse(instrs, &mut Vec::new(), &mut |instrs, at, in_try| {
+    every_parse(instrs, &mut |instrs, at| {
         // An exception the parse raises there stops the row before its keys are converted.
-        if in_try {
+        if checked.contains(&instrs[at].out) {
             return;
         }
         let (parse, after) = instrs[at..].split_first_mut().expect("it is at `at`");
@@ -421,26 +416,16 @@ fn parse_into_types(plan: &mut Plan) {
     });
 }
 
-/// Calls `f` for each parse in `instrs`, inside loops too, with the instructions it is among, its position there, and
-/// whether it is in a `try`. `tries` are the masks of the `try`s around `instrs`.
-fn every_parse(instrs: &mut [Instr], tries: &mut Vec<SlotId>, f: &mut impl FnMut(&mut [Instr], usize, bool)) {
-    for at in 0..instrs.len() {
-        let out = instrs[at].out;
-        match &mut instrs[at].op {
-            Op::Begin {
-                region: Region::Try { .. },
-                ..
-            } => tries.push(out),
-            Op::End { mask } => tries.retain(|open| open != mask),
-            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_parse(body, tries, f),
+/// Calls `f` for each parse in `instrs`, inside loops too, with the instructions it is among and its position there.
+fn every_parse(instrs: &mut Vec<Instr>, f: &mut impl FnMut(&mut [Instr], usize)) {
+    every_body(instrs, &mut |instrs| {
+        for at in 0..instrs.len() {
             // Where keys split at their dots, two keys may give one output's name, and the unclaimed fields join them.
-            Op::Call {
-                call: Call::Parse { kind, .. },
-                ..
-            } if !kind.split_dots() => f(instrs, at, !tries.is_empty()),
-            _ => {}
+            if matches!(&instrs[at].op, Op::Call { call: Call::Parse { kind, .. }, .. } if !kind.split_dots()) {
+                f(instrs, at);
+            }
         }
-    }
+    });
 }
 
 /// The part of `ir` that converts `column` to a type a parse reads, where `ir` runs it on every row it runs on.

@@ -155,21 +155,21 @@ macro_rules! slot_uses {
 /// A loop's body, and a walk over instructions that goes into each loop's body after the loop. The walk that reads and
 /// the walk that changes come from this one definition.
 macro_rules! instr_walk {
-    ($every:ident, $body:ident $(, $mut:tt)?) => {
+    ($every:ident, $body:ident, [$($life:tt)*], $($to:tt)+) => {
         impl Instr {
             /// The instructions this runs on its wave, where it is a loop.
-            pub(crate) fn $body(&$($mut)? self) -> Option<&$($mut)? Vec<Instr>> {
-                match &$($mut)? self.op {
-                    Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => Some(body),
+            pub(crate) fn $body<$($life)*>(self: $($to)+ Self) -> Option<$($to)+ Vec<Instr>> {
+                match self {
+                    Instr { op: Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }), .. } => Some(body),
                     _ => None,
                 }
             }
         }
 
         /// `f` on each of `instrs`, and after a loop on each instruction of its body.
-        pub(crate) fn $every(instrs: &$($mut)? [Instr], f: &mut impl FnMut(&$($mut)? Instr)) {
+        pub(crate) fn $every<$($life)*>(instrs: $($to)+ [Instr], f: &mut impl FnMut($($to)+ Instr)) {
             for instr in instrs {
-                f(&$($mut)? *instr);
+                f(instr);
                 if let Some(body) = instr.$body() {
                     $every(body, f);
                 }
@@ -177,8 +177,8 @@ macro_rules! instr_walk {
         }
     };
 }
-instr_walk!(every_instr, body);
-instr_walk!(every_instr_mut, body_mut, mut);
+instr_walk!(every_instr, body, ['i], &'i);
+instr_walk!(every_instr_mut, body_mut, [], &mut);
 
 /// Each slot `ir` reads.
 fn ir_slots(ir: &Ir, f: &mut impl FnMut(Use, &SlotId)) {
@@ -1090,16 +1090,11 @@ pub(super) fn every_eval(instrs: &[Instr], f: &mut impl FnMut(&Ir, SlotId)) {
 
 /// The table of each lookup in `instrs`, inside loops too.
 pub(crate) fn every_lookup<'i>(instrs: &'i [Instr], f: &mut impl FnMut(&'i crate::lookup::Table)) {
-    for instr in instrs {
-        if let Op::Call {
-            call: Call::Lookup(lookup),
-            ..
-        } = &instr.op
-        {
+    every_instr(instrs, &mut |instr| {
+        if let Op::Call { call: Call::Lookup(lookup), .. } = &instr.op {
             f(&lookup.table);
         }
-        instr.body().into_iter().for_each(|body| every_lookup(body, f));
-    }
+    });
 }
 
 /// How a field of type `ty` reads time text where its author gives no format: a `datetime` takes any format the
@@ -2193,6 +2188,11 @@ impl<'p> Compiler<'p> {
         self.check(id);
         let region = self.regions.len() - 1;
         let left: Vec<_> = self.exits.extract_if(.., |(to, _)| *to == region).collect();
+        self.regions.pop();
+        self.masks.pop();
+        let (ended, out) = (self.now(mask), self.syms.temp(DataType::Bool, Origin::Temp));
+        self.emit(Op::End { mask: ended }, out, DataType::Bool, id);
+        // The rows that left early meet the rest after the region, where the paths meet.
         if !left.is_empty() {
             let ended = self.reached.then(|| self.path(Some(mask)));
             self.join(
@@ -2200,11 +2200,6 @@ impl<'p> Compiler<'p> {
                 Here { guard: None, id },
             )?;
         }
-        // The region is open until its `End`, so an exception where the rows meet again still leaves it.
-        self.regions.pop();
-        self.masks.pop();
-        let (mask, out) = (self.now(mask), self.syms.temp(DataType::Bool, Origin::Temp));
-        self.emit(Op::End { mask }, out, DataType::Bool, id);
         Ok(())
     }
 

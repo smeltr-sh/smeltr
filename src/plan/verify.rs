@@ -242,8 +242,13 @@ mod tests {
 
     /// The plan of a pipeline with one code step, `body`.
     fn plan(body: &str) -> Plan {
+        compile(&pipeline(body), &SourceMeta::KAFKA).unwrap()
+    }
+
+    /// A pipeline with one code step, `body`.
+    fn pipeline(body: &str) -> PipelineConfig {
         let step = FunctionConfig::new(FunctionId::new(0), FunctionKind::Code { body: body.into() });
-        let pipeline = PipelineConfig {
+        PipelineConfig {
             id: 0,
             name: "p".into(),
             body: vec![Step::Function(step)],
@@ -251,8 +256,7 @@ mod tests {
             lookup_tables: Default::default(),
             grok_patterns: Default::default(),
             produces: Vec::new(),
-        };
-        compile(&pipeline, &SourceMeta::KAFKA).unwrap()
+        }
     }
 
     /// Each rule catches a plan that breaks it, and takes the plan before it was broken.
@@ -346,6 +350,49 @@ mod tests {
             (slot < slots).then_some(slot)
         });
         assert_eq!(old, None, "{text}");
+    }
+
+    /// A `Check` covers exactly what the instructions in a `try` write, in a loop's body too, so a pass that asks
+    /// whether an exception takes the row out asks the checks. A loop's body ends, after its last check, with the
+    /// merges of the ways a row ended the trip, which no check covers.
+    #[test]
+    fn a_check_covers_what_is_written_in_a_try() {
+        fn tried(instrs: &[Instr], around: Option<bool>, found: &mut Vec<(SlotId, bool)>) {
+            let mut open = vec![around == Some(true)];
+            let merges = instrs.iter().rposition(|instr| matches!(instr.op, Op::End { .. }));
+            let checked = merges.filter(|_| around.is_some()).map_or(instrs.len(), |end| end + 1);
+            for (at, instr) in instrs.iter().enumerate() {
+                match &instr.op {
+                    Op::Begin { region, .. } => open.push(matches!(region, crate::expr::ast::Region::Try { .. })),
+                    Op::End { .. } => _ = open.pop(),
+                    _ => {}
+                }
+                if matches!(instr.op, Op::Eval { .. } | Op::Call { .. } | Op::Loop(_)) {
+                    found.push((instr.out, at < checked && open.contains(&true)));
+                }
+                if let Some(body) = instr.body() {
+                    tried(body, Some(open.contains(&true)), found);
+                }
+            }
+        }
+        let code = "a = _raw + 'x'; if (a == 'q') { a = 'r'; }
+            try { n = 0; for (let x of [1, 2]) { n = n + x; if (x == 1) { m = parseInt(a); } } o = json(a); }
+            catch (e) { p = parseInt(a); }
+            try { q = parseInt(a); } finally { r = 1; }
+            s = a + 'y';";
+        let plan = crate::plan::compile::compile_simple(&pipeline(code), &SourceMeta::KAFKA).unwrap();
+        let mut covered = HashSet::new();
+        crate::plan::compile::every_instr(&plan.instrs, &mut |instr| {
+            if let Op::Check { covers } = &instr.op {
+                covered.extend(covers.iter().copied());
+            }
+        });
+        let mut found = Vec::new();
+        tried(&plan.instrs, None, &mut found);
+        assert!(found.iter().any(|&(_, tried)| tried) && found.iter().any(|&(_, tried)| !tried));
+        for (slot, tried) in found {
+            assert_eq!(covered.contains(&slot), tried, "{slot:?}");
+        }
     }
 
     /// A value a loop carries has a slot for each role, and the body reads the one a trip starts with: no slot is the
