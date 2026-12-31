@@ -11,6 +11,7 @@ const LOAD = {
   graph: () => import('./MapPage.svelte'),
   destinations: () => import('./DestinationsPage.svelte'),
   samples: () => import('./SamplesPage.svelte'),
+  sample: () => import('./SampleEditor.svelte'),
   tests: () => import('./TestsPage.svelte'),
   pipelines: () => import('./PipelinesListPage.svelte'),
   lookups: () => import('./LookupTablesPage.svelte'),

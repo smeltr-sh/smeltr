@@ -377,6 +377,8 @@ however many types:
   folds open in place to edit it, and its other actions sit in its ⋯ menu.
   A row also opens when the map lands on it, when it was just added, and
   when a save error names it.
+  An object edited on a page of its own, as a pipeline or a sample is, has a
+  row that links to that page and does not fold.
 - **What `shared/` declares** sits among the group's own, marked with the
   shared hue's dot, and does not fold: its menu leads to `shared/`.
 

@@ -8,22 +8,20 @@
   import Ticked from './Ticked.svelte';
   import { Load } from './load.svelte';
   import { Busy } from './busy.svelte';
-  import Button, { BUSY, SAVE_FIRST } from './Button.svelte';
-  import RowMenu from './RowMenu.svelte';
+  import Button, { BUSY } from './Button.svelte';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
   import SectionShell from './SectionShell.svelte';
+  import ObjectList from './ObjectList.svelte';
   import PageHeader from './PageHeader.svelte';
   import SecondaryTabs from './SecondaryTabs.svelte';
   import { ask } from './Confirm.svelte';
   import AddSampleDialog from './AddSampleDialog.svelte';
-  import SampleEditor from './SampleEditor.svelte';
   import UnreadableFiles from './UnreadableFiles.svelte';
-  import SortButton from './SortButton.svelte';
-  import { TableSort } from './sort.svelte';
   import { RESOURCES_TABS } from './nav';
   import { dateTime } from './time';
   import { editable } from './access';
+  import { drop, heldFor } from './edits';
   import { downloadRecords } from './download';
   import {
     listSamples,
@@ -32,7 +30,6 @@
     getSample,
     type SampleSummary,
   } from './api/samples';
-  import { listTests, type TestSummary } from './api/tests';
   import { tableRecords } from './capture';
 
   const readOnly = !editable();
@@ -48,29 +45,12 @@
 
   let adding = $state(false);
 
-  // The sample open for editing, by id.
-  let editing: string | null = $state(null);
   /** The sample being moved into another area (`MoveDialog`). */
   let moving: MoveTarget | null = $state(null);
   let areas: Area[] = $state([]);
 
-  /** The tests that run over each sample, so an edit to the sample can name the ones it changes the input of. */
-  let tests: TestSummary[] = $state([]);
-
-  const sampleSort = new TableSort<'name' | 'source' | 'records' | 'captured'>();
-  let sortedSamples = $derived(
-    sampleSort.apply(samples, {
-      name: (s) => s.name,
-      source: (s) => s.source ?? 'pasted',
-      records: (s) => s.records,
-      captured: (s) => capturedAt(s) ?? 0,
-    }),
-  );
-
-  async function loadTests() {
-    tests = (await listTests()).tests;
-  }
-  loadTests();
+  /** The name an unsaved edit of `sample` is kept under. */
+  const fileOf = (sample: { id: string }) => `samples/${sample.id}`;
 
   async function load() {
     loadWarnings = [];
@@ -92,11 +72,6 @@
       );
   }
 
-  /** The names of the tests run over sample `id`, which an edit to it changes the input of. */
-  function testsOn(id: string): string[] {
-    return tests.filter((t) => t.sample === id).map((t) => t.name);
-  }
-
   async function remove(s: SampleSummary) {
     const ok = await ask({
       title: 'delete sample',
@@ -107,7 +82,9 @@
     if (!ok) return;
     await saving.run(async () => {
       const res = await deleteSample(s.id, readAt);
-      if (res.ok) await load();
+      if (!res.ok) return;
+      drop(fileOf(s));
+      await load();
     });
   }
 </script>
@@ -119,14 +96,6 @@
     {/snippet}
   </PageHeader>
   <SecondaryTabs tabs={RESOURCES_TABS} active="#/build" ariaLabel="Resources" />
-
-  {#if !readOnly}
-    <div class="toolbar">
-      <Button class="primary" onclick={() => (adding = true)} disabled={saving.on ? BUSY : ''}
-        >+ Add sample</Button
-      >
-    </div>
-  {/if}
 
   <AddSampleDialog
     open={adding}
@@ -140,12 +109,9 @@
   <MoveDialog
     bind:moving
     bind:areas
-    dirty={editing !== null}
+    dirty={moving !== null && heldFor(fileOf(moving)) !== undefined}
     {readAt}
-    onmoved={() => {
-      void load();
-      void loadTests();
-    }}
+    onmoved={() => void load()}
   />
 
   <UnreadableFiles problems={loadWarnings} onchanged={load}>
@@ -156,105 +122,58 @@
 
   {#if pageLoad.loading}
     <p class="dim">Loading…</p>
-  {:else if pageLoad.loadFailed}
-    <!-- The error bar says why. -->
-  {:else if samples.length === 0}
-    <p class="dim">
-      No samples yet. Paste some records or upload a file; a pipeline is previewed against one.
-    </p>
-  {:else}
-    <div class="table-wrap">
-      <table class="readings">
-        <thead>
-          <tr>
-            <th aria-sort={sampleSort.aria('name')}
-              ><SortButton sort={sampleSort} key="name">Name</SortButton></th
+  {:else if !pageLoad.loadFailed}
+    <ObjectList
+      items={samples}
+      noun="sample"
+      idLabel="name"
+      idOf={(s) => s.id}
+      nameOf={(s) => s.name}
+      href={(s) => `#/build/samples/${encodeURIComponent(s.id)}`}
+      columns={[
+        { key: 'source', label: 'from', value: (s) => s.source ?? 'pasted' },
+        { key: 'records', label: 'records', value: (s) => s.records },
+        {
+          key: 'captured',
+          label: 'captured',
+          value: (s) => capturedAt(s) ?? 0,
+          text: (s) => (capturedAt(s) === undefined ? '' : dateTime(capturedAt(s)! / 1000)),
+        },
+      ]}
+      anchor={(s) => `sample-${encodeURIComponent(s.id)}`}
+      empty="No samples yet. Paste records or upload a file to use in pipeline previews."
+    >
+      {#snippet toolbar()}
+        <Button class="primary" onclick={() => (adding = true)} disabled={saving.on ? BUSY : ''}
+          >+ Add sample</Button
+        >
+      {/snippet}
+      {#snippet rowActions(s)}
+        <a class="pick" href={`#/build/pipelines/for/${encodeURIComponent(s.id)}`}
+          >Run in a pipeline</a
+        >
+        <Button class="pick" onclick={() => download(s)}>Download</Button>
+        {#if !readOnly}
+          {#if areas.length > 1}
+            <Button
+              class="pick"
+              onclick={() => (moving = { part: 'sample', id: s.id, name: s.name })}
+              disabled={saving.on ? BUSY : ''}>Move to&hellip;</Button
             >
-            <th aria-sort={sampleSort.aria('source')}
-              ><SortButton sort={sampleSort} key="source">From</SortButton></th
-            >
-            <th aria-sort={sampleSort.aria('records')}
-              ><SortButton sort={sampleSort} key="records">Records</SortButton></th
-            >
-            <th aria-sort={sampleSort.aria('captured')}
-              ><SortButton sort={sampleSort} key="captured">Captured</SortButton></th
-            >
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each sortedSamples as s (s.id)}
-            <tr>
-              <td><strong>{s.name}</strong></td>
-              <td class="mono dim" data-label="From">{s.source ?? 'pasted'}</td>
-              <td class="mono" data-label="Records">{s.records}</td>
-              <td class="dim" data-label={capturedAt(s) === undefined ? undefined : 'Captured'}
-                >{#if capturedAt(s) !== undefined}{dateTime(capturedAt(s)! / 1000)}{/if}</td
-              >
-              <td class="row-actions">
-                <a class="btn" href={`#/build/pipelines/for/${encodeURIComponent(s.id)}`}
-                  >Run in a pipeline</a
-                >
-                <RowMenu label="More actions for {s.name}">
-                  <Button class="pick" onclick={() => download(s)}>Download</Button>
-                  {#if !readOnly}
-                    <Button
-                      class="pick"
-                      onclick={() => (editing = editing === s.id ? null : s.id)}
-                      disabled={saving.on ? BUSY : ''}>Edit</Button
-                    >
-                    {#if areas.length > 1}
-                      <Button
-                        class="pick"
-                        onclick={() => (moving = { part: 'sample', id: s.id, name: s.name })}
-                        disabled={saving.on ? BUSY : ''}>Move to&hellip;</Button
-                      >
-                    {/if}
-                    <Button
-                      class="pick remove"
-                      onclick={() => remove(s)}
-                      disabled={saving.on ? BUSY : editing !== null ? SAVE_FIRST : ''}
-                      >Delete</Button
-                    >
-                  {/if}
-                </RowMenu>
-              </td>
-            </tr>
-            {#if editing === s.id}
-              <tr class="open">
-                <td class="whole" colspan="5">
-                  <SampleEditor
-                    id={s.id}
-                    tests={testsOn(s.id)}
-                    oncancel={() => (editing = null)}
-                    onsaved={() => {
-                      editing = null;
-                      void load();
-                      void loadTests();
-                    }}
-                  />
-                </td>
-              </tr>
-            {/if}
-          {/each}
-        </tbody>
-      </table>
-    </div>
+          {/if}
+          <Button class="pick remove" onclick={() => remove(s)} disabled={saving.on ? BUSY : ''}
+            >Delete</Button
+          >
+        {/if}
+      {/snippet}
+      <!-- The list has only this scope's own samples. -->
+      {#snippet sharedActions()}{/snippet}
+    </ObjectList>
   {/if}
 </SectionShell>
 
 <style>
-  .toolbar {
-    display: flex;
-    gap: 0.5rem;
-    margin: 1.2rem 0;
-  }
   .warn {
     color: var(--warn);
-  }
-  /* The sample open for editing, folded open under its row (STYLE_GUIDE.md, "Lists"). */
-  tr.open {
-    background: var(--panel);
-    box-shadow: inset 3px 0 0 var(--accent);
   }
 </style>

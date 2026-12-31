@@ -258,6 +258,7 @@
     font: inherit;
     font-size: var(--text-note);
     text-align: left;
+    text-decoration: none;
     cursor: pointer;
   }
 

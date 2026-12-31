@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, it } from 'vitest';
 import { flushSync } from 'svelte';
-import { announcePipelineNames, PIPELINE_NAMES_EVENT, type PipelineNames } from './nav';
+import { announceNames, TRAIL_NAMES_EVENT, type TrailNames } from './nav';
 
 let cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -11,16 +11,16 @@ afterEach(() => {
 
 it('announcing names from an effect does not loop through a listener that merges them', () => {
   // The shell's listener, as `App.svelte` keeps it: it reads its own names to merge in the new.
-  const shell = $state<{ names: PipelineNames }>({ names: {} });
+  const shell = $state<{ names: TrailNames }>({ names: {} });
   const listener = (e: Event) => {
-    shell.names = { ...shell.names, ...(e as CustomEvent<PipelineNames>).detail };
+    shell.names = { ...shell.names, ...(e as CustomEvent<TrailNames>).detail };
   };
-  window.addEventListener(PIPELINE_NAMES_EVENT, listener);
-  cleanup.push(() => window.removeEventListener(PIPELINE_NAMES_EVENT, listener));
+  window.addEventListener(TRAIL_NAMES_EVENT, listener);
+  cleanup.push(() => window.removeEventListener(TRAIL_NAMES_EVENT, listener));
 
   cleanup.push(
     $effect.root(() => {
-      $effect(() => announcePipelineNames({ p1: 'panos-traffic' }));
+      $effect(() => announceNames({ p1: 'panos-traffic' }));
     }),
   );
   flushSync();

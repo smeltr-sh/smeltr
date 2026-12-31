@@ -130,12 +130,14 @@ test('A1: a pasted sample is saved under its name and is there to come back to',
   await dialog.getByRole('button', { name: 'Save sample' }).click();
   await expect(dialog).toBeHidden();
 
-  const row = admin.getByRole('row', { name: /orders, an ordinary hour/ });
+  const row = admin.locator('[id^="sample-"]', { hasText: 'orders, an ordinary hour' });
   await expect(row).toContainText('orders-west');
-  await expect(row.getByRole('cell', { name: '2', exact: true })).toBeVisible();
+  await expect(row.getByText('2', { exact: true })).toBeVisible();
 
   await admin.reload();
-  await expect(admin.getByRole('row', { name: /orders, an ordinary hour/ })).toBeVisible();
+  await expect(
+    admin.locator('[id^="sample-"]', { hasText: 'orders, an ordinary hour' }),
+  ).toBeVisible();
 });
 
 // A1, a sample stands for a source made there and then, and the sample's own form keeps what was typed.
@@ -162,9 +164,9 @@ test('A1: a sample stands for a source made from its picker', async ({ admin, le
   );
   await dialog.getByRole('button', { name: 'Save sample' }).click();
   await expect(dialog).toBeHidden();
-  await expect(admin.getByRole('row', { name: /metrics, an ordinary minute/ })).toContainText(
-    'metrics-1',
-  );
+  await expect(
+    admin.locator('[id^="sample-"]', { hasText: 'metrics, an ordinary minute' }),
+  ).toContainText('metrics-1');
 });
 
 // A1, a new source is saved with the scope's others, which the dialog must have read first: saved without them, the
@@ -286,9 +288,9 @@ test('A1: an uploaded file becomes a sample, one record per line', async ({
   await dialog.getByRole('button', { name: 'Save sample' }).click();
   await expect(dialog).toBeHidden();
 
-  const row = admin.getByRole('row', { name: /checkout/ });
+  const row = admin.locator('[id^="sample-"]', { hasText: 'checkout' });
   await expect(row).toContainText('pasted');
-  await expect(row.getByRole('cell', { name: '3', exact: true })).toBeVisible();
+  await expect(row.getByText('3', { exact: true })).toBeVisible();
 });
 
 // A1, real records to work from.
@@ -313,9 +315,9 @@ test("A1: a capture from smeltr's own metrics source, read by a worker, is saved
   await expect(dialog.getByRole('combobox', { name: /^Worker group/ })).toHaveValue('default');
   await captureThree(admin, 'worker counters', true);
 
-  const row = admin.getByRole('row', { name: /worker counters/ });
+  const row = admin.locator('[id^="sample-"]', { hasText: 'worker counters' });
   await expect(row).toContainText('own-metrics');
-  await expect(row.getByRole('cell', { name: '3', exact: true })).toBeVisible();
+  await expect(row.getByText('3', { exact: true })).toBeVisible();
 });
 
 // A1, a viewer captures what a group runs, to look at and download. Saving it as a sample is an editor's, and the
@@ -948,14 +950,13 @@ test('W9: a sample that changed since it was opened is not saved over', async ({
     api.put(`/api/areas/shared/samples/s1${ON}`, { id: 's1', name, ...pasted([{ a: 1 }]) });
   await put('read');
   await goto(admin, leader, '#/build');
-  await openRowMenu(admin, 'More actions for read');
-  await admin.getByRole('button', { name: 'Edit', exact: true }).click();
+  await admin.getByRole('link', { name: 'read', exact: true }).click();
   await expect(admin.getByRole('group', { name: 'Records' })).toBeVisible();
   await settled(admin);
   await put('theirs');
   await admin.getByLabel('Name', { exact: true }).fill('mine');
-  await admin.getByRole('button', { name: /^Save/ }).click();
-  await expect(admin.locator('.error-bar')).toContainText('moved');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('This branch moved while you were editing.')).toBeVisible();
   expect((await api.get(`/api/areas/shared/samples/s1${ON}`)).sample.name).toBe('theirs');
 });
 
@@ -2154,7 +2155,7 @@ const ORDERS = [
 ];
 
 // A1, a saved sample cut down to the records that matter, and a record fixed or added.
-test('A1: a saved sample is edited where its row is, and keeps where each record was read from', async ({
+test('A1: a saved sample is edited on its page, and keeps where each record was read from', async ({
   admin,
   leader,
   api,
@@ -2198,15 +2199,14 @@ test('A1: a saved sample is edited where its row is, and keeps where each record
   });
 
   await goto(admin, leader, '#/build');
-  await openRowMenu(admin, 'More actions for orders, a busy hour');
-  await admin.getByRole('button', { name: 'Edit', exact: true }).click();
+  await admin.getByRole('link', { name: 'orders, a busy hour', exact: true }).click();
   const records = admin.getByRole('group', { name: 'Records' });
   // Where each record was read from is a column per field, typed as the capture recorded it.
   await expect(records.getByRole('columnheader', { name: /^__source\.offset/ })).toContainText(
     'i64',
   );
   await expect(records.getByRole('row', { name: /coupon.*SPRING.*orders 0 100/ })).toBeVisible();
-  await expect(admin.getByText('Lock again after saving: orders parse')).toBeVisible();
+  await expect(admin.getByText('Re-lock after saving: orders parse')).toBeVisible();
 
   // An expression filters the records as saved.
   const find = records.getByRole('combobox', { name: 'Search records' });
@@ -2241,9 +2241,13 @@ test('A1: a saved sample is edited where its row is, and keeps where each record
   await expect(records).toBeVisible();
   await admin.getByLabel('Add records').fill('{"id":4,"total":1}');
   await admin.screenshot({ path: 'results/sample-edit-kafka.png', fullPage: true });
-  await admin.getByRole('button', { name: 'Save sample' }).click();
-  await expect(records).toBeHidden();
-  await expect(admin.getByRole('row', { name: /^orders, a busy hour orders-west/ })).toContainText(
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  // The page stays open on what was saved, with what was pasted as a record of its own.
+  await expect(admin.getByRole('button', { name: 'Discard' })).toBeHidden();
+  await expect(admin.getByLabel('Add records')).toHaveValue('');
+  await expect(records.getByRole('row', { name: /"id":4/ })).toBeVisible();
+  await admin.getByRole('link', { name: 'Close' }).click();
+  await expect(admin.locator('[id^="sample-"]', { hasText: 'orders, a busy hour' })).toContainText(
     '3',
   );
 
@@ -2258,6 +2262,68 @@ test('A1: a saved sample is edited where its row is, and keeps where each record
   ]);
 });
 
+// A1, an unsaved edit of a sample is the tab's: it is there again after another page, and is never lost unsaid.
+test('A1: an unsaved sample edit is kept from page to page, and asked about before it is lost', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const put = (id: string, name: string) =>
+    api.put(`/api/areas/shared/samples/${id}${ON}`, { id, name, ...pasted([{ _raw: 'one' }]) });
+  await put('s1', 'first');
+  await put('s2', 'second');
+  const added = admin.getByLabel('Add records');
+  const open = (name: string) => admin.getByRole('link', { name, exact: true }).click();
+  const close = () => admin.getByRole('link', { name: 'Close' }).click();
+
+  await goto(admin, leader, '#/build');
+  await open('first');
+  await expect(admin.getByRole('navigation', { name: 'Where you are' })).toContainText('first');
+  await added.fill('two');
+  await close();
+  await open('second');
+  await expect(added).toHaveValue('');
+  await close();
+
+  // The shell lists the edit, and its row leads back to it.
+  await admin.getByRole('button', { name: /Unsaved/ }).click();
+  await admin.getByRole('button', { name: /^first/ }).click();
+  await expect(added).toHaveValue('two');
+  await close();
+
+  // A sample moved to another area would leave its edit behind.
+  await openRowMenu(admin, 'More actions for first');
+  await admin.getByRole('button', { name: /^Move to/ }).click();
+  const move = admin.getByRole('dialog').getByRole('button', { name: 'Move', exact: true });
+  await expect(move).toHaveAccessibleDescription('Save or discard your changes first.');
+  await admin.keyboard.press('Escape');
+
+  // Someone else saves the sample, so the page asks which to keep.
+  await put('s1', 'theirs');
+  await goto(admin, leader, '#/build/samples/s1');
+  await expect(admin.getByText('this sample changed while your edits were waiting')).toBeVisible();
+  await expect(admin.getByText('renamed from "theirs" to "first"')).toBeVisible();
+  await expect(added).toHaveValue('');
+  await admin.getByRole('button', { name: 'Bring my edits back' }).click();
+  await expect(added).toHaveValue('two');
+
+  // Another branch would lose the edit, so the switch asks first.
+  await admin.getByRole('button', { name: /^Branch: / }).click();
+  await admin.getByRole('button', { name: /^main / }).click();
+  const leave = admin.getByRole('dialog', { name: 'Unsaved edits' });
+  await expect(leave).toContainText('not been saved yet: first.');
+  await leave.getByRole('button', { name: 'Cancel' }).click();
+  await expect(added).toHaveValue('two');
+
+  // Deleting the sample takes its edit along.
+  await close();
+  await openRowMenu(admin, 'More actions for theirs');
+  await admin.getByRole('button', { name: 'Delete', exact: true }).click();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
+  await expect(admin.getByRole('link', { name: 'theirs', exact: true })).toBeHidden();
+  await expect(admin.getByRole('button', { name: /Unsaved/ })).toBeHidden();
+});
+
 test('a sample of more than 100 records shows the first 100 until Show all', async ({
   admin,
   leader,
@@ -2269,8 +2335,7 @@ test('a sample of more than 100 records shows the first 100 until Show all', asy
     ...pasted(Array.from({ length: 150 }, (_, i) => ({ _raw: `record ${i}` }))),
   });
   await goto(admin, leader, '#/build');
-  await openRowMenu(admin, 'More actions for many records');
-  await admin.getByRole('button', { name: 'Edit', exact: true }).click();
+  await admin.getByRole('link', { name: 'many records', exact: true }).click();
   const records = admin.getByRole('group', { name: 'Records' });
   const ticks = records.getByRole('checkbox', { name: /^Select record \d/ });
   await expect(ticks).toHaveCount(100);
@@ -2299,8 +2364,7 @@ test('A1: a SQL sample is edited a column at a time, and a value fixed to its ty
   });
 
   await goto(admin, leader, '#/build');
-  await openRowMenu(admin, 'More actions for invoices');
-  await admin.getByRole('button', { name: 'Edit', exact: true }).click();
+  await admin.getByRole('link', { name: 'invoices', exact: true }).click();
   const records = admin.getByRole('group', { name: 'Records' });
   await expect(records.getByRole('columnheader', { name: /^amount/ })).toContainText('f64');
   await expect(records.getByRole('columnheader', { name: /^__source\.database/ })).toContainText(
@@ -2313,8 +2377,8 @@ test('A1: a SQL sample is edited a column at a time, and a value fixed to its ty
   await amount.fill('20');
   await amount.press('Tab');
   await expect(amount).toHaveAttribute('aria-invalid', 'false');
-  await admin.getByRole('button', { name: 'Save sample' }).click();
-  await expect(records).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByRole('button', { name: 'Discard' })).toBeHidden();
 
   const saved = (await api.get(`/api/areas/shared/samples/invoices${ON}`)).sample;
   expect(saved.rows[0]).toEqual({ values: [1, 20] });

@@ -2555,7 +2555,7 @@ const pasteSample: Move = {
       expect(dialog).toBeHidden(),
     );
     world.editing.samples.push(name);
-    await expect(page.getByRole('row', { name: new RegExp(name) })).toBeVisible();
+    await expect(page.getByRole('link', { name, exact: true })).toBeVisible();
     await editingIsSaved(j);
     return `paste ${name} of ${records} record(s)`;
   },
@@ -2596,7 +2596,8 @@ const sampleForNewSource: Move = {
       expect(dialog).toBeHidden(),
     );
     world.editing.samples.push(name);
-    await expect(page.getByRole('row', { name: new RegExp(name) })).toContainText(id);
+    const link = page.getByRole('link', { name, exact: true });
+    await expect(page.locator('[id^="sample-"]').filter({ has: link })).toContainText(id);
     await editingIsSaved(j);
     return `paste ${name}, standing for a new source ${id}`;
   },
@@ -2611,7 +2612,7 @@ function ownFields(record: Record<string, unknown>): string[] {
   return Object.keys(record).filter((k) => !k.startsWith('__'));
 }
 
-/** Edits a sample on its row, a pasted one or a capture: cuts it down to the ticked records or drops them, removes
+/** Edits a sample on its page, a pasted one or a capture: cuts it down to the ticked records or drops them, removes
  * one, sets a text field and pastes another record, each as the draw falls, and checks the leader holds the records
  * the draft did, each still read from where it was. */
 const editSample: Move = {
@@ -2644,9 +2645,8 @@ const editSample: Move = {
     const raw = draft.some((r) => '_raw' in r.record);
     await goto(page, leader, '#/build');
     if (scope !== 'shared') await switchScope(page, 'shared', scope);
-    await openRowMenu(page, `More actions for ${name}`);
-    await page.getByRole('button', { name: 'Edit', exact: true }).click();
-    const editor = page.locator('form').filter({ has: page.getByLabel('Search records') });
+    await page.getByRole('link', { name, exact: true }).click();
+    const editor = page.locator('.form').filter({ has: page.getByLabel('Search records') });
     await expect(editor.getByLabel(`Select record ${draft[0].n}`)).toBeVisible();
     const done: string[] = [];
 
@@ -2707,8 +2707,8 @@ const editSample: Move = {
       done.push('paste one');
     }
 
-    await saveBy(j, editor.getByRole('button', { name: 'Save sample' }), () =>
-      expect(editor).toBeHidden(),
+    await saveBy(j, page.getByRole('button', { name: 'Save', exact: true }), () =>
+      expect(page.getByRole('button', { name: 'Discard' })).toBeHidden(),
     );
     expect(await read(), `${name} holds the edited records`).toEqual(draft.map((r) => r.record));
     await editingIsSaved(j);
@@ -2827,7 +2827,7 @@ const deleteSample: Move = {
     const { page, leader, rng, world } = j;
     const name = rng.pick(pasted(world));
     await goto(page, leader, '#/build');
-    const row = page.getByRole('row', { name: new RegExp(`^${name}\\b`) });
+    const row = page.getByRole('link', { name, exact: true });
     await openRowMenu(page, `More actions for ${name}`);
     await page.getByRole('button', { name: 'Delete', exact: true }).click();
     await saveBy(
