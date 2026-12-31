@@ -81,6 +81,15 @@ pub(crate) fn is_internal(key: &str) -> bool {
     key.starts_with("__")
 }
 
+/// The compile error for a field named `key`, which is reserved: `UNCLAIMED`, or a name that starts with `__`
+/// (`is_internal`), which the pipeline's code sets by a write to the name itself.
+pub(crate) fn reserved(key: &str) -> String {
+    match key {
+        UNCLAIMED => format!("`{key}` is reserved and not a valid field name; give the field another name"),
+        _ => format!("`{key}` is reserved and must be set as `{key} = …`"),
+    }
+}
+
 /// The object whose fields say where a record goes and how its table is set up.
 pub(crate) const DESTINATION: &str = "__destination";
 

@@ -1677,10 +1677,7 @@ impl<'p> Compiler<'p> {
             );
         };
         if let Some((own, _)) = fields.iter().find(|(key, _)| tree::is_internal(key)) {
-            return fail(
-                Some(here.id),
-                format!("`{own}` is set by its own name: write `{own} = …`"),
-            );
+            return fail(Some(here.id), tree::reserved(own));
         }
         let taken = |name: &str| self.syms.names_a_local(name) && self.syms.node(name).is_none();
         match fields.iter().map(|(key, _)| tree::spell(key)).find(|name| taken(name)) {
@@ -1780,11 +1777,7 @@ impl<'p> Compiler<'p> {
         let writes = self.split(target, ir, here);
         let unclaimed = |place: &Place| matches!(place, Place::Leaf(name) if tree::parent(name).1 == tree::UNCLAIMED);
         if writes.iter().any(|(place, _)| unclaimed(place)) {
-            let message = format!(
-                "`{}` is the name of an object's undeclared keys, so no field has it",
-                tree::UNCLAIMED
-            );
-            return fail(Some(here.id), message);
+            return fail(Some(here.id), tree::reserved(tree::UNCLAIMED));
         }
         for (place, value) in &writes {
             // A merge writes each field it leaves alone with the slot that field already has, so there is nothing of the

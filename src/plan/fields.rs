@@ -609,8 +609,12 @@ impl SourceMeta {
         // Each field's place, by its keys, and the name it was declared under.
         let mut places: Vec<(Vec<String>, bool, &str)> = Vec::with_capacity(record.len());
         for (name, ty) in &record {
-            let unfit = |key: &std::borrow::Cow<str>| key.is_empty() || tree::is_internal(key) && !internal;
-            if tree::unclaimed_object(name).is_some() || tree::segments(name).next().is_none_or(|key| unfit(&key)) {
+            let first = tree::segments(name).next().unwrap_or_default();
+            if tree::unclaimed_object(name).is_some() {
+                return Err(tree::reserved(tree::UNCLAIMED));
+            } else if tree::is_internal(&first) && !internal {
+                return Err(tree::reserved(&first));
+            } else if first.is_empty() {
                 return Err(format!("`{name}` is not a name a record field can take"));
             }
             let from = fields.len();

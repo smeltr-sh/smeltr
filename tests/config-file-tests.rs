@@ -6747,7 +6747,10 @@ fn a_postgres_source_with_bad_settings_is_refused() {
     }
     let bad_fields = [
         (r#"[{"name":"a","type":"number"}]"#, "not a type"),
-        (r#"[{"name":"__source.x","type":"str"}]"#, "not a name"),
+        (
+            r#"[{"name":"__source.x","type":"str"}]"#,
+            "`__source` is reserved and must be set as `__source = …`",
+        ),
         (
             r#"[{"name":"a","type":"str"},{"name":"a.b","type":"str"}]"#,
             "one holds the other",

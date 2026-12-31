@@ -507,6 +507,12 @@ cases! {
     a_closed_object_passes_as_open:
         r#"function n(p: {name: str, ...}): str { return p.name; } o = {name: "a"}; x = n(o);"#,
         ["{}"], Rows(&[(r#"{"o": {"name": "a"}, "x": "a"}"#, None)]);
+    a_field_is_not_named_as_the_unclaimed_fields_are: r#"o = {a: 1}; o["..."] = 2;"#,
+        ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
+    a_literal_has_no_key_named_as_the_unclaimed_fields_are: r#"o = {"...": 1};"#,
+        ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
+    a_key_in_the_data_may_be_named_as_the_unclaimed_fields_are: "Object.assign($, json(_raw)); p.q = 1;",
+        [r#"{"...": 5, "p": {"...": 2}}"#], Rows(&[(r#"{"...": 5, "p": {"...": 2, "q": 1}}"#, None)]);
     a_closed_object_has_only_its_fields: "o = {a: 1}; y = o.b;",
         ["{}"], Error(&["`o.b`"]);
     an_open_root_reads_an_undeclared_key: "Object.assign($, json(_raw)) y: str = $.k as str;",
@@ -1842,7 +1848,7 @@ fn a_value_written_to_the_record_may_not_name_its_destination() {
         assert!(
             error
                 .message
-                .contains("`__destination` is set by its own name: write `__destination = …`"),
+                .contains("`__destination` is reserved and must be set as `__destination = …`"),
             "{code}: {error}"
         );
     }

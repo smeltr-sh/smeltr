@@ -830,11 +830,15 @@ fn a_parse_writes_no_field_that_is_set_by_its_own_name() {
     for name in ["__version", "__source.topic", "__live"] {
         let e = err(vec![csv_step(&["id", name])]);
         let field = name.split('.').next().expect("a name has a key");
-        let refusal = format!("`{field}` is set by its own name: write `{field} = …`");
+        let refusal = format!("`{field}` is reserved and must be set as `{field} = …`");
         assert!(e.message.contains(&refusal), "{name}: {e:?}");
     }
     let e = err(vec![code(0, r#"Object.assign($, grok(_raw, ["%{WORD:__live}"]))"#)]);
-    assert!(e.message.contains("`__live` is set by its own name"), "{e:?}");
+    assert!(
+        e.message
+            .contains("`__live` is reserved and must be set as `__live = …`"),
+        "{e:?}"
+    );
 }
 
 /// A parser inside a function writes a local, which the compiler renames with a temporary's prefix; the reserved-name
