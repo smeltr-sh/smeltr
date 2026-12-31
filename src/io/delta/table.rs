@@ -2730,6 +2730,27 @@ mod tests {
         assert_eq!(table.names(), [commit_name(0), commit_name(1)]);
     }
 
+    /// The new table has a checkpoint after the last version read from the old one, so it is read in its place. Only
+    /// the table's id shows that it is another table.
+    #[test]
+    fn a_table_replaced_by_one_with_a_later_checkpoint_takes_no_commit() {
+        let (table, record) = (Table::new(), st(&[("a", DataType::Str)]));
+        let mut committer = table.open(&record, &[]).unwrap();
+        table.log().delete(&commit_name(0)).unwrap();
+        let mut other = table.open(&record, &[]).unwrap();
+        for _ in 0..2 {
+            other.commit(&[file(&other, &[], &[], None)]).unwrap();
+        }
+        checkpoint::write(&other.log, &other.snapshot, Compression::Snappy).unwrap();
+        table.log().delete(&commit_name(1)).unwrap();
+
+        let refused = committer.commit(&[file(&committer, &[], &[], None)]);
+
+        let why = "another table replaced the one at its location";
+        assert_eq!(refused, Err(CommitError::Unfit(why.to_string())));
+        assert_eq!(table.commit(3), None);
+    }
+
     /// The destination opens the new table without a restart, or creates it, and writes each row once.
     #[test]
     fn a_table_deleted_while_a_destination_writes_to_it_is_opened_again() {
