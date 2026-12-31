@@ -418,11 +418,11 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
         }
 
         // A parse reads each key at the type its object is converted to.
-        ExprKind::Coerce { ty, value } | ExprKind::Check { ty, value, .. }
-            if matches!(ty, DataType::Struct(_, open) if *open || matches!(e.kind, ExprKind::Coerce { .. }))
+        ExprKind::Coerce { ty, value }
+            if matches!(ty, DataType::Struct(..))
                 && let Some(call) = ParseCall::of(value) =>
         {
-            call.resolve(ty, syms, res)?
+            call.resolve(&with_other_keys(&DataType::Variant, ty), syms, res)?
         }
 
         ExprKind::Call { .. } if let Some(call) = ParseCall::of(e) => {
@@ -936,9 +936,10 @@ pub(crate) fn describe_expr(e: &Expr) -> String {
 }
 
 /// Converts `ir` to the type `to`, as `as` does: every row of the result has the type, and a row whose value does not
-/// convert is null, with an exception. Two types with no conversion between them are a compile error. `time` says how a
-/// variant's datetimes are read.
+/// convert is null, with an exception. Two types with no conversion between them are a compile error. The keys that
+/// `to` does not name are kept.
 pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
+    let to = &with_other_keys(&ir.ty, to);
     if ir.ty == *to {
         return Ok(ir);
     }
@@ -957,14 +958,12 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, Compile
 }
 
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
-/// refuses a value that does not fit (`fits`). The keys that `to` does not name are kept. `value` is what the
-/// code assigns.
+/// refuses a value that does not fit (`fits`). `value` is what the code assigns.
 pub(crate) fn assign_ir(ir: Ir, to: &DataType, site: &Site, value: &Expr) -> Result<Ir, CompileError> {
     if !fits(&ir.ty, to) {
         return Err(CompileError::new(None, wrong_type(site, value, &ir.ty, to)));
     }
-    let to = with_other_keys(&ir.ty, to);
-    coerce_ir(ir, &to, value.span)
+    coerce_ir(ir, to, value.span)
 }
 
 /// The type of a value of type `from` once it is assigned where the type is `to`: each key that `to` names has the type
@@ -976,15 +975,12 @@ fn with_other_keys(from: &DataType, to: &DataType) -> DataType {
         (Variant, Array(to)) => Array(Box::new(with_other_keys(from, to))),
         (Variant, Struct(..)) => with_other_keys(&Struct(Vec::new(), true), to),
         (Struct(from, from_open), Struct(to, to_open)) => {
-            let mut fields = from.clone();
-            for (key, to) in to {
-                match fields.iter_mut().find(|(name, _)| name == key) {
-                    Some((_, held)) => *held = with_other_keys(held, to),
-                    None if *from_open => fields.push((key.clone(), with_other_keys(&Variant, to))),
-                    None => fields.push((key.clone(), to.clone())),
-                }
-            }
-            Struct(fields, *from_open || *to_open)
+            // A key the value does not name is one of its unclaimed fields, a variant, or is not there at all.
+            let absent = if *from_open { Variant } else { Null };
+            let held = |key: &String| from.iter().find(|(name, _)| name == key).map_or(&absent, |(_, ty)| ty);
+            let named = to.iter().map(|(key, to)| (key.clone(), with_other_keys(held(key), to)));
+            let others = from.iter().filter(|(key, _)| to.iter().all(|(name, _)| name != key));
+            Struct(named.chain(others.cloned()).collect(), *from_open || *to_open)
         }
         _ => to.clone(),
     }
