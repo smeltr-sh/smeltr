@@ -386,6 +386,12 @@ as it does once a person confirms a deploy. The fix is approved on top of it. A
 rollback is a person's choice and holds the fleet through approvals and follows
 alike, until `main`'s head is released from History.
 
+The remote's `main` can have a history of its own, so a branch started before
+the leader followed the remote can share no commit with it. Such a branch is
+behind `main` like any other. Its change is how it differs from `main`'s tip.
+Bringing it current merges the two from an empty tree, so where both have a file
+or an object in different versions, the author chooses one.
+
 A lookup file the store lacks is downloaded from the host's Git LFS server, or
 the one the commit's `.lfsconfig` names, and checked against its pointer before
 the commit is loaded. Workers never talk to the host, and the remote's

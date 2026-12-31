@@ -429,7 +429,8 @@ pub(crate) fn refused_to_change(access: &Access, data_dir: &Path, branch: &str, 
 pub struct BranchOut {
     name: String,
     head: String,
-    /// The commit the branch left `main` at, which `touches` is measured against.
+    /// The commit the branch left `main` at, or `main`'s tip where the two share no commit. `touches` is measured
+    /// against it.
     base: String,
     /// Committer date of the tip, unix seconds.
     last_save: i64,

@@ -171,14 +171,16 @@ pub fn reachable_from(repo_path: &Path, commit: &str, tip: &str) -> Result<bool,
 
 /// Where `branch` left `main`, and where it is now. A branch is read against the commit it started from rather
 /// than against `main`'s tip: what somebody else deployed afterward is not this change's doing.
+///
+/// A branch can share no commit with `main`, because a sync can replace `main` with a remote's that has a history of
+/// its own. Such a branch is read against `main`'s tip.
 fn since_main(repo: &gix::Repository, branch: &str) -> Result<(gix::ObjectId, gix::ObjectId), GitError> {
     let tip = resolve(repo, branch)?;
     let head = resolve(repo, MAIN_BRANCH)?;
     let base = repo
         .merge_base(tip, head)
         .map_err(|e| GitError::failed(format!("couldn't find where {branch:?} left {MAIN_BRANCH}: {e}")))?
-        .ok_or_else(|| GitError::failed(format!("{branch:?} and {MAIN_BRANCH} share no commit")))?
-        .detach();
+        .map_or(head, gix::Id::detach);
     Ok((base, tip))
 }
 
