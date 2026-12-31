@@ -9,7 +9,8 @@ import { Window } from 'happy-dom';
 import TurndownService from 'turndown';
 
 const BUILD = new URL('../build/', import.meta.url);
-const LEADER = new URL('../leader-docs/', import.meta.url);
+// The folder the leader's docs go to, relative to `website/`.
+const LEADER = new URL(process.argv[2] ?? 'leader-docs/', new URL('../', import.meta.url));
 const GUI = new URL('../../gui-frontend/src/', import.meta.url);
 
 const turndown = new TurndownService({
