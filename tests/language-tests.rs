@@ -295,8 +295,7 @@ fn a_local_object_takes_a_write_as_a_field_does() {
         "o.k: i64;",
     ] {
         let given = |binds: &str| {
-            let before =
-                "Object.assign($, json(_raw)); let f: bool = $.f as bool; let xs: array<i64> = $.xs as array<i64>; let s: str = $.s as str;";
+            let before = "Object.assign($, json(_raw)); let f: bool = $.f as bool; let xs: array<i64> = $.xs as array<i64>; let s: str = $.s as str;";
             run(
                 &format!("{before} {binds} = json(_raw); {writes} r: variant = o; $ = {{r: r}};"),
                 &rows,
