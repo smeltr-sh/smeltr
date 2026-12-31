@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn a_broken_plan_is_caught() {
         type Break = fn(&mut Plan);
-        let cases: [(&str, Break, &str); 6] = [
+        let cases: [(&str, Break, &str); 7] = [
             (
                 "a = 1; b = a + 1;",
                 |p| p.instrs.swap(0, 1),
@@ -277,6 +277,16 @@ mod tests {
                 |p| p.instrs[1].reuse = Some(p.instrs[0].out),
                 "is read where it has no value",
             ),
+            // An instruction that may raise comes before the `Check` that takes its rows out of the `try`.
+            (
+                "try { a = length(_raw) + 1; } catch { a = 0; }",
+                |p| {
+                    let check = p.instrs.iter().position(|i| matches!(i.op, Op::Check { .. }));
+                    let check = check.expect("the `try` has a check");
+                    p.instrs.swap(check - 1, check);
+                },
+                "is read where it has no value",
+            ),
         ];
         for (body, broken, message) in cases {
             let mut plan = plan(body);
@@ -285,6 +295,21 @@ mod tests {
             let found = check(&plan).expect_err(body);
             assert!(found.contains(message), "{body}: {found}");
         }
+    }
+
+    /// A mask is written once, so what keeps the rows a region had keeps the mask: no plan copies one.
+    #[test]
+    fn no_plan_copies_a_mask() {
+        let body = "n = 0; for (let x of [1, 2, 3]) { try { if (x == 2) { break; } n = n + x; } finally { n = n + 10; } } \
+                    try { m = length(_raw) + n; } catch (e: NaN) { m = 0; }";
+        let plan = plan(body);
+        let mut copies = Vec::new();
+        crate::plan::compile::every_eval(&plan.instrs, &mut |_, out| {
+            if plan.provenance[out].origin == crate::plan::resolve::Origin::Guard {
+                copies.push(out);
+            }
+        });
+        assert_eq!(copies, Vec::new(), "{body}");
     }
 
     /// An expression whose type is not what its parts make is caught, wherever it is in the instruction.

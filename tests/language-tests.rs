@@ -822,6 +822,27 @@ cases! {
         [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "out": 102}"#, None)]);
     a_try_without_a_failure_runs_its_body: r#"s: str; Object.assign($, json(_raw)) n: i64 = null as i64; m: str = null as str; k: i64 = null as i64; try { n = parseInt(s); m = `${s}!`; } catch { m = "bad"; } k = parseInt(s);"#,
         [r#"{"s": "7"}"#], Rows(&[(r#"{"s": "7", "n": 7, "m": "7!", "k": 7}"#, None)]);
+    // The row runs to the end of the condition, then leaves the `try` before either branch.
+    a_condition_that_raises_takes_neither_branch: r#"s: str; Object.assign($, json(_raw)) a: i64 = 0; b: i64 = 0; m: str = null as str; try { if (parseInt(s) > 5) { a = 1; } else { b = 1; } } catch { m = "bad"; }"#,
+        [r#"{"s": "x"}"#, r#"{"s": "9"}"#, r#"{"s": "1"}"#],
+        Rows(&[
+            (r#"{"s": "x", "a": 0, "b": 0, "m": "bad"}"#, None),
+            (r#"{"s": "9", "a": 1, "b": 0}"#, None),
+            (r#"{"s": "1", "a": 0, "b": 1}"#, None),
+        ]);
+    // A `drop()` takes the rows still in the `try`, and a row that raised has left it.
+    a_row_that_raised_is_not_dropped_after_it: r#"s: str; Object.assign($, json(_raw)) n: i64 = null as i64; m: str = null as str; try { n = parseInt(s); drop(); } catch { m = "kept"; }"#,
+        [r#"{"s": "x"}"#, r#"{"s": "7"}"#], Rows(&[(r#"{"s": "x", "m": "kept"}"#, None)]);
+    // Every row runs to the end of a statement, so the parse and the conversion of `a` both raise on this one.
+    a_statement_records_each_exception_it_raises: r#"a: i64; k: str = null as str; both: bool = false as bool; try { Object.assign($, json(_raw)) } catch (e) { k = e.kind; both = test(e.message, /f64 holds; .*could not convert to i64/); }"#,
+        [r#"{"a": "x", "v": NaN}"#], Rows(&[(r#"{"k": "NaN", "both": true}"#, None)]);
+    // The `return` is in the inner loop's body. The row leaves both loops, and no other row does.
+    a_return_leaves_every_loop_it_is_in: r#"function first(m: array<array<i64>>): i64 { for (let r of m) { for (let x of r) { seen = seen + 1; if (x > 10) { return x; } } } return -1; } Object.assign($, json(_raw) as {m: array<array<i64>>}); seen: i64 = 0; out = first(m);"#,
+        [r#"{"m": [[1, 20, 3], [4]]}"#, r#"{"m": [[1], [2, 3]]}"#],
+        Rows(&[
+            (r#"{"m": [[1, 20, 3], [4]], "seen": 2, "out": 20}"#, None),
+            (r#"{"m": [[1], [2, 3]], "seen": 3, "out": -1}"#, None),
+        ]);
     a_try_stops_inside_a_nested_if: r#"s: str; t: bool; Object.assign($, json(_raw)) n: i64 = null as i64; m: str = null as str; try { if (t) { n = parseInt(s); m = "after"; } } catch { m = "bad"; }"#,
         [r#"{"s": "x", "t": true}"#, r#"{"s": "7", "t": true}"#],
         Rows(&[(r#"{"s": "x", "t": true, "m": "bad"}"#, None), (r#"{"s": "7", "t": true, "n": 7, "m": "after"}"#, None)]);
