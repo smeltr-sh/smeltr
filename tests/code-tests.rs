@@ -2775,8 +2775,8 @@ fn a_refused_conversion_names_its_field() {
     assert_eq!(
         refused,
         [
-            r#""a", which could not convert to i64 in x"#,
-            r#""a", which could not convert to i64 in o.n"#
+            r#"v is "a", which could not convert to i64 in x"#,
+            r#"v is "a", which could not convert to i64 in o.n"#
         ],
         "{:?}",
         errors.entries()
