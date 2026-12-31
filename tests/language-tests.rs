@@ -513,6 +513,9 @@ cases! {
         ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
     a_key_in_the_data_may_be_named_as_the_unclaimed_fields_are: "Object.assign($, json(_raw)); p.q = 1;",
         [r#"{"...": 5, "p": {"...": 2}}"#], Rows(&[(r#"{"...": 5, "p": {"...": 2, "q": 1}}"#, None)]);
+    the_unclaimed_fields_read_by_their_name_as_undeclared_reads_them:
+        r#"Object.assign($, json(_raw) as {a: i64}); x = $["..."]; y = undeclared($); delete(b);"#,
+        [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"a": 1, "x": {"b": 2}, "y": {"b": 2}}"#, None)]);
     a_closed_object_has_only_its_fields: "o = {a: 1}; y = o.b;",
         ["{}"], Error(&["`o.b`"]);
     an_open_root_reads_an_undeclared_key: "Object.assign($, json(_raw)) y: str = $.k as str;",
