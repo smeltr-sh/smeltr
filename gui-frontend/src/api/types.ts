@@ -3,7 +3,7 @@
 import type { ByteCount } from '../bytes';
 import type { ExceptionsDto } from '../exceptions';
 import type { StartPosition, StopPosition } from '../kafka';
-import { post, type ApiError } from './client';
+import type { ApiError } from './client';
 
 /** A credential a bundle names, never carries. A bare string names an
  * environment variable on the worker's own host; an object names a value
@@ -396,33 +396,6 @@ export interface SqlColumn {
 export type SqlVerdict =
   | { type: 'indexed'; indexes: string[]; rows: number }
   | { type: 'fullScan'; relation: string; rows: number };
-
-/** What fills one placeholder of an SQL statement: a column's value in the last row sent, or the value the source
- * starts from, or the value a poll noted before it waited for late commits. */
-export type SqlBind = { last: string } | 'start' | 'noted';
-
-export interface SqlStatement {
-  sql: string;
-  binds: SqlBind[];
-}
-
-export interface SqlStatementsResult {
-  ok: boolean;
-  errors: ApiError[];
-  /** What a poll runs before any row is sent. */
-  first?: SqlStatement;
-  /** What a poll runs once a row is sent, for a mode that reads past the last row. */
-  later?: SqlStatement;
-  /** What Run runs: the result from the beginning, a few rows. */
-  run?: SqlStatement;
-  /** What Run reads but a save refuses. */
-  warning?: string;
-}
-
-/** The statements an SQL source runs, built by the leader as a poll builds them. Nothing connects. */
-export function sqlStatement(source: SourceDto): Promise<SqlStatementsResult> {
-  return post('/api/preview/sql', { source }, 'quiet');
-}
 
 /** Which of OpenTelemetry's signals an OTLP receiver takes or an OTLP destination sends, mirroring
  * `plan::fields::Signal`. */

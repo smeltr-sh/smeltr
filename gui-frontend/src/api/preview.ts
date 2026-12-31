@@ -1,4 +1,4 @@
-// Runs of a pipeline, a route or an expression that save nothing.
+// Calls that try or check an edit of a pipeline, a route, an expression or an SQL source, and save nothing.
 
 import type { Answer, AnswerName } from '../exceptions';
 import { branched, inArea } from './branch';
@@ -6,6 +6,7 @@ import type { CaptureBatchDto } from './capture';
 import { post, taken, type ApiError, type RefusedAnswer } from './client';
 import type { SampleRecordDto } from './samples';
 import type { Verdict } from './tests';
+import type { SourceDto } from './types';
 
 // -- pipeline preview ---------------------------------------------------
 //
@@ -266,6 +267,33 @@ export interface Formatted {
 
 export function formatCode(code: string, kind: 'expr' | 'block'): Promise<Formatted> {
   return post('/api/preview/format', { code, kind }, 'quiet');
+}
+
+/** What fills one placeholder of an SQL statement: a column's value in the last row sent, or the value the source
+ * starts from, or the value a poll noted before it waited for late commits. */
+export type SqlBind = { last: string } | 'start' | 'noted';
+
+export interface SqlStatement {
+  sql: string;
+  binds: SqlBind[];
+}
+
+export interface SqlStatementsResult {
+  ok: boolean;
+  errors: ApiError[];
+  /** What a poll runs before any row is sent. */
+  first?: SqlStatement;
+  /** What a poll runs once a row is sent, for a mode that reads past the last row. */
+  later?: SqlStatement;
+  /** What Run runs: the result from the beginning, a few rows. */
+  run?: SqlStatement;
+  /** What Run reads but a save refuses. */
+  warning?: string;
+}
+
+/** The statements an SQL source runs, built by the leader as a poll builds them. Nothing connects. */
+export function sqlStatement(source: SourceDto): Promise<SqlStatementsResult> {
+  return post('/api/preview/sql', { source }, 'quiet');
 }
 
 // -- onboarding -----------------------------------------------------------
