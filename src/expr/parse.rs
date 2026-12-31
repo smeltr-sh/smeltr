@@ -1186,7 +1186,8 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// A type exception: one of the engine's types by name, `array<T>`, or `{name: T}`, open where it ends in `...`.
+    /// A type exception: one of the engine's types by name, `array<T>`, or `{name: T}`. A `...` in an object type is read and means nothing: every object may
+    /// hold other keys.
     fn type_expr(&mut self) -> Result<DataType, ParseError> {
         let start = self.peek_span().start;
         self.in_type += 1;
@@ -1232,13 +1233,8 @@ impl<'s> Parser<'s> {
     fn type_expr_inner(&mut self) -> Result<DataType, ParseError> {
         if self.eat_punct(Punct::LBrace) {
             let mut entries: Vec<(Span, Vec<String>, DataType)> = Vec::new();
-            let mut open = false;
             self.list(Punct::RBrace, "`}` to close the object type", |p| {
-                if open {
-                    return Err(p.error("`...` is an object type's last entry"));
-                }
                 if p.eat_punct(Punct::Ellipsis) {
-                    open = true;
                     return Ok(());
                 }
                 // A field's name is a path such as `a.b`, or a string, which is one key whatever its characters.
@@ -1267,7 +1263,7 @@ impl<'s> Parser<'s> {
                 entries.push((span, path, ty));
                 Ok(())
             })?;
-            return object_type(entries, open);
+            return object_type(entries);
         }
         let Token::Ident(name) = self.peek().clone() else {
             return Err(self.error(format!("expected a type, found {}", self.describe())));
@@ -1756,20 +1752,18 @@ impl<'s> Parser<'s> {
 }
 
 /// The object type whose fields are `entries`, each a path and its type. A path such as `a.b` gives the object type at
-/// its first key, `a`, with the rest of the path inside it, open when this type is open: the `...` that ends a type keeps
-/// the other keys of every object its paths name. Object types under one key merge field by field, open where either
-/// is open.
-fn object_type(entries: Vec<(Span, Vec<String>, DataType)>, open: bool) -> Result<DataType, ParseError> {
+/// its first key, `a`, with the rest of the path inside it. Object types under one key merge field by field.
+fn object_type(entries: Vec<(Span, Vec<String>, DataType)>) -> Result<DataType, ParseError> {
     let mut fields: Vec<(String, DataType)> = Vec::new();
     for (span, path, ty) in entries {
         let (first, rest) = path.split_first().expect("a field has a key");
         let ty = rest
             .iter()
             .rev()
-            .fold(ty, |t, k| DataType::Struct(vec![(k.clone(), t)], open));
+            .fold(ty, |t, k| DataType::Struct(vec![(k.clone(), t)], false));
         put_field(&mut fields, first, ty, &tree::spell(first)).map_err(|message| ParseError { span, message })?;
     }
-    Ok(DataType::Struct(fields, open))
+    Ok(DataType::Struct(fields, false))
 }
 
 /// Puts `ty` in `fields` under `key`; `name` is the path to the field, from the type's top, for the error. An object
@@ -1780,10 +1774,9 @@ fn put_field(fields: &mut Vec<(String, DataType)>, key: &str, ty: DataType, name
         fields.push((key.to_string(), ty));
         return Ok(());
     };
-    let (DataType::Struct(inner, open), DataType::Struct(more, more_open)) = (have, ty) else {
+    let (DataType::Struct(inner, _), DataType::Struct(more, _)) = (have, ty) else {
         return Err(format!("object type names `{name}` twice"));
     };
-    *open |= more_open;
     more.into_iter()
         .try_for_each(|(k, t)| put_field(inner, &k, t, &tree::child(name, &k)))
 }
