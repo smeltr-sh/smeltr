@@ -36,7 +36,6 @@
   import { tlsSet } from './http';
   import { brokersWarning, setByHand } from './kafka';
   import TimePicker from './TimePicker.svelte';
-  import { exactBytes } from './bytes';
   import {
     DEFAULT_LEVEL,
     LEVELS,
@@ -52,7 +51,6 @@
     isStream,
     type ListingSource,
     type ObjectSource,
-    type ReceiverSource,
     type StreamSource,
     typeOf,
   } from './sources';

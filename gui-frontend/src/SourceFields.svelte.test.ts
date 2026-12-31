@@ -71,6 +71,7 @@ it('marks Advanced where an API source sets anything under it, and only there', 
     form(source as SourceDto);
     const found = document.querySelector('.modified') !== null;
     unmount(shown!);
+    shown = undefined;
     return found;
   };
   for (const source of [api, okta]) {
