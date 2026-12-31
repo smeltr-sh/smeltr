@@ -102,7 +102,8 @@
     what: 'lookup tables',
     validation,
     // Holding the edit builds every edited file, so it is held a moment after the last edit.
-    held: { value: () => JSON.stringify(payload()), afterMs: 300, reads: () => void cellEdits },
+    held: () => ({ value: JSON.stringify(payload()) }),
+    heldAfter: { ms: 300, reads: () => void cellEdits },
     onLoaded: async (config) => {
       pipelines = config.pipelines;
       sharedTables = (await sharedConfig())?.lookupTables ?? [];
