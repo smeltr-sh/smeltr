@@ -182,6 +182,10 @@
           {
             "text": "Parser steps that use Grok now run up to twice as fast in our tests.",
             "prs": [2184]
+          },
+          {
+            "text": "Saving a pipeline no longer replaces a change that someone else saved to it while you were editing.",
+            "prs": [2243]
           }
         ]
       },
