@@ -8,11 +8,15 @@ const api = vi.hoisted(() => ({
   startCapture: vi.fn(),
   stopCapture: vi.fn(),
   discardCapture: vi.fn(),
-  sqlStatement: vi.fn(),
 }));
+const sqlStatement = vi.hoisted(() => vi.fn());
 vi.mock('./api/capture', async (actual) => ({
   ...(await actual<typeof import('./api/capture')>()),
   ...api,
+}));
+vi.mock('./api/preview', async (actual) => ({
+  ...(await actual<typeof import('./api/preview')>()),
+  sqlStatement,
 }));
 vi.mock('./api/branch', async (actual) => ({
   ...(await actual<typeof import('./api/branch')>()),
@@ -49,7 +53,7 @@ beforeEach(() => {
     return Promise.resolve({ ok: true, capture });
   });
   api.discardCapture.mockReset().mockResolvedValue({ ok: true });
-  api.sqlStatement.mockReset().mockResolvedValue({ ok: true });
+  sqlStatement.mockReset().mockResolvedValue({ ok: true });
 });
 afterEach(() => {
   if (shown) unmount(shown);

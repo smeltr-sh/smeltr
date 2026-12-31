@@ -1,7 +1,8 @@
 // An SQL source's form: what Run's columns suggest, and what each mode reads. The query is the
 // author's; smeltr only chooses how new rows are found and which columns become fields.
 
-import type { SqlColumn, SqlField, SqlMode, SqlStatement } from './api/types';
+import type { SqlStatement } from './api/preview';
+import type { SqlColumn, SqlField, SqlMode } from './api/types';
 
 export type ModeType = SqlMode['type'];
 
