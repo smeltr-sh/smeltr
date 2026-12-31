@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn renaming_reaches_every_slot_an_instruction_holds() {
         use crate::core::id::Id;
-        use crate::plan::compile::{ArrayFold, Loop, TryStep};
+        use crate::plan::compile::TryStep;
         let step = |id, body: &str| {
             Step::Function(FunctionConfig::new(FunctionId::new(id), FunctionKind::Code { body: body.into() }))
         };
@@ -323,16 +323,11 @@ mod tests {
         let slots = plan.slot_layout.len();
         plan.rename(&mut |_, slot| SlotId::at(slot.index() + slots));
         // The names a `catch` cites are filled from the finished plan, by slot.
-        fn forget_names(instrs: &mut [Instr]) {
-            for instr in instrs {
-                match &mut instr.op {
-                    Op::Try(TryStep::Caught { names, .. }) => *names = Default::default(),
-                    Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => forget_names(body),
-                    _ => {}
-                }
+        crate::plan::compile::every_instr_mut(&mut plan.instrs, &mut |instr| {
+            if let Op::Try(TryStep::Caught { names, .. }) = &mut instr.op {
+                *names = Default::default();
             }
-        }
-        forget_names(&mut plan.instrs);
+        });
         let text = format!("{:?}", plan.instrs);
         for op in ["Eval", "Call", "Loop", "ArrayFold", "Unroll", "Begin", "End", "Leave", "Check", "Try"] {
             assert!(text.contains(&format!("op: {op}")), "the plan has no {op}");

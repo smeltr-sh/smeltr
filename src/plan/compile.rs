@@ -162,6 +162,34 @@ macro_rules! slot_uses {
     };
 }
 
+/// A loop's body, and a walk over instructions that goes into each loop's body after the loop. The walk that reads and
+/// the walk that changes come from this one definition.
+macro_rules! instr_walk {
+    ($every:ident, $body:ident $(, $mut:tt)?) => {
+        impl Instr {
+            /// The instructions this runs on its wave, where it is a loop.
+            pub(crate) fn $body(&$($mut)? self) -> Option<&$($mut)? Vec<Instr>> {
+                match &$($mut)? self.op {
+                    Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => Some(body),
+                    _ => None,
+                }
+            }
+        }
+
+        /// `f` on each of `instrs`, and after a loop on each instruction of its body.
+        pub(crate) fn $every(instrs: &$($mut)? [Instr], f: &mut impl FnMut(&$($mut)? Instr)) {
+            for instr in instrs {
+                f(&$($mut)? *instr);
+                if let Some(body) = instr.$body() {
+                    $every(body, f);
+                }
+            }
+        }
+    };
+}
+instr_walk!(every_instr, body);
+instr_walk!(every_instr_mut, body_mut, mut);
+
 /// Each slot `ir` reads.
 fn ir_slots(ir: &Ir, f: &mut impl FnMut(Use, &SlotId)) {
     walk_slots(ir, &mut |slot| f(Use::Read, &slot));
@@ -517,15 +545,7 @@ impl Plan {
     /// Gives `f` each slot the plan holds, an instruction's by how it uses it and a name's as a read, and holds what
     /// `f` gives back in its place.
     pub(crate) fn rename(&mut self, f: &mut impl FnMut(Use, SlotId) -> SlotId) {
-        fn instrs(list: &mut [Instr], f: &mut impl FnMut(Use, SlotId) -> SlotId) {
-            for instr in list {
-                instr.uses_mut(&mut |used, slot| *slot = f(used, *slot));
-                if let Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) = &mut instr.op {
-                    instrs(body, f);
-                }
-            }
-        }
-        instrs(&mut self.instrs, f);
+        every_instr_mut(&mut self.instrs, &mut |instr| instr.uses_mut(&mut |used, slot| *slot = f(used, *slot)));
         let mut trees = vec![&mut self.tree];
         for (_, before, after) in &mut self.steps {
             if let Some(rows) = &mut before.rows {
@@ -1051,41 +1071,36 @@ fn unread_writes(
 
 /// Every slot `instrs` read, those inside a loop's body and those a loop reads back between its trips included.
 pub(super) fn every_read(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
-    for instr in instrs {
+    every_instr(instrs, &mut |instr| {
         instr.reads(f);
         instr.uses(&mut |used, &slot| {
             if matches!(used, Use::Take | Use::Carry) {
                 f(slot);
             }
         });
-        if let Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) = &instr.op {
-            every_read(body, f);
-        }
-    }
+    });
 }
 
 /// Each expression in `instrs`, with the slot it writes, inside loops too.
 pub(super) fn every_eval(instrs: &[Instr], f: &mut impl FnMut(&Ir, SlotId)) {
-    for instr in instrs {
-        match &instr.op {
-            Op::Eval { ir } => f(ir, instr.out),
-            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_eval(body, f),
-            _ => {}
+    every_instr(instrs, &mut |instr| {
+        if let Op::Eval { ir } = &instr.op {
+            f(ir, instr.out);
         }
-    }
+    });
 }
 
 /// The table of each lookup in `instrs`, inside loops too.
 pub(crate) fn every_lookup<'i>(instrs: &'i [Instr], f: &mut impl FnMut(&'i crate::lookup::Table)) {
     for instr in instrs {
-        match &instr.op {
-            Op::Call {
-                call: Call::Lookup(lookup),
-                ..
-            } => f(&lookup.table),
-            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_lookup(body, f),
-            _ => {}
+        if let Op::Call {
+            call: Call::Lookup(lookup),
+            ..
+        } = &instr.op
+        {
+            f(&lookup.table);
         }
+        instr.body().into_iter().for_each(|body| every_lookup(body, f));
     }
 }
 
@@ -1143,13 +1158,11 @@ fn reads_time(ty: &DataType, time: &TimeSource) -> bool {
 
 /// Give each `try`'s end the names the text of its exceptions cites, which `names` builds the first time it is asked.
 fn name_tries(instrs: &mut [Instr], names: &mut impl FnMut() -> std::sync::Arc<HashMap<SlotId, String>>) {
-    for instr in instrs {
-        match &mut instr.op {
-            Op::Try(TryStep::Caught { names: n, .. }) => *n = names(),
-            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => name_tries(body, names),
-            _ => {}
+    every_instr_mut(instrs, &mut |instr| {
+        if let Op::Try(TryStep::Caught { names: n, .. }) = &mut instr.op {
+            *n = names();
         }
-    }
+    });
 }
 
 /// Compiles every regex of the pipeline once, for all batches to share. `i`, `m` and `s` map onto the `regex` crate,

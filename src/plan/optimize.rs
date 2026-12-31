@@ -9,7 +9,7 @@ use crate::expr::ir::{Ir, IrKind, Layer, key_read, rewrite};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::StdFunc;
 use crate::plan::compile::{
-    ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval, every_read,
+    ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval, every_instr_mut, every_read,
 };
 use crate::plan::resolve::{Origin, SlotOrigin, coerce_ir, new_slot, null_ir};
 use crate::plan::tree::{self, at_or_under};
@@ -68,11 +68,7 @@ fn forward_copies(plan: &mut Plan) {
 /// `f` on `instrs` and on the body of each loop in them.
 fn every_body(instrs: &mut Vec<Instr>, f: &mut impl FnMut(&mut Vec<Instr>)) {
     f(instrs);
-    for instr in instrs {
-        if let Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) = &mut instr.op {
-            every_body(body, f);
-        }
-    }
+    every_instr_mut(instrs, &mut |instr| instr.body_mut().into_iter().for_each(&mut *f));
 }
 
 /// Runs each `for` whose trips do not depend on one another as one pass over every element (`Op::ArrayFold`). `in_try`
@@ -246,16 +242,12 @@ fn read_counts(plan: &Plan) -> HashMap<SlotId, usize> {
 
 /// `f` applied to every expression in `instrs`, inside loops too.
 fn every_ir(instrs: &mut [Instr], f: &mut impl FnMut(Ir) -> Ir) {
-    for instr in instrs {
-        match &mut instr.op {
-            Op::Eval { ir } | Op::Begin { mask: Some(ir), .. } => {
-                let null = null_ir(DataType::Null, ir.span);
-                *ir = rewrite(std::mem::replace(ir, null), f);
-            }
-            Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => every_ir(body, f),
-            _ => {}
+    every_instr_mut(instrs, &mut |instr| {
+        if let Op::Eval { ir } | Op::Begin { mask: Some(ir), .. } = &mut instr.op {
+            let null = null_ir(DataType::Null, ir.span);
+            *ir = rewrite(std::mem::replace(ir, null), f);
         }
-    }
+    });
 }
 
 /// What reads the unclaimed fields in a slot, other than by one key.
