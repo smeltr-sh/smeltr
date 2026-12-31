@@ -39,14 +39,14 @@ pub(crate) fn unclaimed(name: &str) -> String {
 
 /// Whether `name` is the name of an object's unclaimed fields (`unclaimed`).
 pub(crate) fn is_unclaimed(name: &str) -> bool {
-    parent(name).1 == UNCLAIMED
+    matches!(parent(name), (_, key) if key == UNCLAIMED)
 }
 
 /// The name whose value the slot at `place` holds: the place itself, or the object whose unclaimed fields it is.
 pub(crate) fn held_at(place: &str) -> &str {
-    match is_unclaimed(place) {
-        true => parent(place).0,
-        false => place,
+    match parent(place) {
+        (object, key) if key == UNCLAIMED => object,
+        _ => place,
     }
 }
 
