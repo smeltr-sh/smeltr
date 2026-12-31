@@ -1481,7 +1481,11 @@ pub(crate) fn null_test(value: Ir, span: Span) -> Ir {
     let kind = match value.kind {
         IrKind::Object { fields, unclaimed } => {
             let parts = fields.into_iter().map(|(_, ir)| ir).chain(unclaimed.map(|ir| *ir));
-            IrKind::AndN(parts.map(|ir| null_test(ir, span)).collect())
+            match parts.map(|ir| null_test(ir, span)).collect::<Vec<_>>() {
+                // All of nothing is null, and the kernel takes the row count from an operand.
+                tests if tests.is_empty() => IrKind::Literal(Value::Bool(true)),
+                tests => IrKind::AndN(tests),
+            }
         }
         _ => IrKind::Call {
             func: StdFunc::IsNull,
