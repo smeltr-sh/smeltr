@@ -836,6 +836,11 @@ cases! {
     // Every row runs to the end of a statement, so the parse and the conversion of `a` both raise on this one.
     a_statement_records_each_exception_it_raises: r#"a: i64; k: str = null as str; both: bool = false as bool; try { Object.assign($, json(_raw)) } catch (e) { k = e.kind; both = test(e.message, /f64 holds; .*could not convert to i64/); }"#,
         [r#"{"a": "x", "v": NaN}"#], Rows(&[(r#"{"k": "NaN", "both": true}"#, None)]);
+    // An object converts key by key: the key that does not convert is null, with its exception, and the others are
+    // written.
+    an_object_assigned_over_an_object_converts_each_key: r#"d: {a: i64, b: str}; v = json(_raw) as {a: variant, b: variant}; d = v; delete(v);"#,
+        [r#"{"a": "x", "b": "ok"}"#, r#"{"a": 3, "b": "ok"}"#],
+        Rows(&[(r#"{"d": {"b": "ok"}}"#, Some("d.a")), (r#"{"d": {"a": 3, "b": "ok"}}"#, None)]);
     // The `return` is in the inner loop's body. The row leaves both loops, and no other row does.
     a_return_leaves_every_loop_it_is_in: r#"function first(m: array<array<i64>>): i64 { for (let r of m) { for (let x of r) { seen = seen + 1; if (x > 10) { return x; } } } return -1; } Object.assign($, json(_raw) as {m: array<array<i64>>}); seen: i64 = 0; out = first(m);"#,
         [r#"{"m": [[1, 20, 3], [4]]}"#, r#"{"m": [[1], [2, 3]]}"#],

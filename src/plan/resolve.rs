@@ -939,14 +939,40 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, Compile
         let message = format!("cannot coerce {} to {}", ir.ty.spell(), to.spell());
         return Err(CompileError::new(None, message));
     }
-    let kind = match ir.ty {
-        DataType::Null => IrKind::Literal(Value::Null),
+    let kind = match (&ir.ty, to) {
+        (DataType::Null, _) => IrKind::Literal(Value::Null),
+        // An object converts key by key, each key as a value of its own. A key that only the unclaimed fields may hold
+        // is read from them, and is theirs no longer.
+        (DataType::Struct(..), DataType::Struct(types, open)) if reads_parts(&ir) => {
+            let (mut held, mut unclaimed) = parts_by_key(ir);
+            let mut fields = Vec::with_capacity(types.len());
+            for (key, ty) in types {
+                let value = match (held.remove(key), &unclaimed) {
+                    (Some(value), _) => value,
+                    (None, Some(others)) => {
+                        let value = read_at(DataType::Variant, others.clone(), str_ir(key, span), span);
+                        unclaimed = unclaimed.map(|others| without_key(others, key));
+                        value
+                    }
+                    (None, None) => null_ir(DataType::Null, span),
+                };
+                fields.push((key.clone(), coerce_ir(value, ty, span)?));
+            }
+            // The type may have unclaimed fields where the value has none: they are null.
+            let unclaimed = open.then(|| Box::new(unclaimed.unwrap_or_else(|| null_ir(DataType::Variant, span))));
+            IrKind::Object { fields, unclaimed }
+        }
         _ => IrKind::Coerce {
             to: to.clone(),
             value: Box::new(ir),
         },
     };
     Ok(Ir::new(to.clone(), span, kind))
+}
+
+/// Whether the object `ir` can be read part by part and still be computed once.
+fn reads_parts(ir: &Ir) -> bool {
+    matches!(ir.kind, IrKind::Object { .. } | IrKind::Literal(_)) || reads_slot(ir)
 }
 
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
