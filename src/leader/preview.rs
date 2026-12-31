@@ -23,7 +23,7 @@ use crate::plan::compile::{Plan, column_misfit, column_type};
 use crate::plan::config::CompileError;
 use crate::plan::fields::{ColumnList, SourceMeta};
 use crate::plan::output::{RowFilter, run_to_json_marked};
-use crate::plan::tree::{self, Place};
+use crate::plan::tree;
 use crate::schema::Schema;
 use axum::http::StatusCode;
 
@@ -1302,7 +1302,7 @@ fn keep_bindings(plan: &mut Plan) {
 /// changes one field of an object changed the object. Which step dropped each row, the run noted (`Ctx::noting_drops`).
 struct Touched {
     /// Per row, each name a step changed, with the step, in the order they ran.
-    changed: Vec<Vec<(Place, FunctionId)>>,
+    changed: Vec<Vec<(String, FunctionId)>>,
     dropped_by: Vec<Option<FunctionId>>,
 }
 
@@ -1310,8 +1310,8 @@ fn touched(plan: &Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>>) -> T
     let rows = batch.rows();
     let mut changed = vec![Vec::new(); rows];
     let written = plan.steps.iter().flat_map(|(step, before, after)| {
-        let was: HashMap<Place, SlotId> = before.tree.places().into_iter().collect();
-        let now = after.places().into_iter();
+        let was: HashMap<String, SlotId> = before.tree.leaves().into_iter().collect();
+        let now = after.leaves().into_iter();
         now.filter_map(move |(place, slot)| {
             let was = was.get(&place).copied();
             (was != Some(slot)).then_some((*step, before.rows, place, was, slot))
@@ -1341,9 +1341,9 @@ fn touched(plan: &Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>>) -> T
             }
             Some(was) => {
                 // Unclaimed fields serialize as an object's own keys, under no name.
-                let at = match &place {
-                    Place::Unclaimed(_) => Place::Unclaimed(String::new()),
-                    Place::Leaf(_) => Place::Leaf("v".to_string()),
+                let at = match tree::is_unclaimed(&place) {
+                    true => tree::unclaimed(""),
+                    false => "v".to_string(),
                 };
                 let (was, now) = (
                     RecordView::from_places([(at.clone(), was)]),
@@ -1381,7 +1381,7 @@ fn attribute(calls: &HashMap<String, String>, plan: &Plan, touched: Touched, row
             let Some(id) = step(f) else {
                 continue;
             };
-            let (prefix, unclaimed) = (place.name(), matches!(place, Place::Unclaimed(_)));
+            let (prefix, unclaimed) = (tree::held_at(&place), tree::is_unclaimed(&place));
             let at = leaves
                 .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
                 .take_while(|leaf| leaf.starts_with(prefix))

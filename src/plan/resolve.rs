@@ -25,7 +25,7 @@ use crate::ops::{BinOp, UnOp, table};
 use crate::plan::compile::negate;
 use crate::plan::config::CompileError;
 use crate::plan::parse_call::{Calls, PARSE_FNS, ParseCall};
-use crate::plan::tree::{self, Node, Object, Place};
+use crate::plan::tree::{self, Node, Object};
 
 /// Where a slot came from.
 #[derive(Clone, PartialEq, Debug)]
@@ -33,7 +33,7 @@ pub struct SlotOrigin {
     pub slot: SlotId,
     /// Where the value is, or was, in the record. `None` for a value the author never named: a mask, or a step on the
     /// way to a value.
-    pub(crate) place: Option<Place>,
+    pub(crate) place: Option<String>,
     pub ty: DataType,
     pub origin: Origin,
 }
@@ -41,7 +41,7 @@ pub struct SlotOrigin {
 impl SlotOrigin {
     /// The place as text, empty for a value the author never named.
     pub fn name(&self) -> String {
-        self.place.as_ref().map(Place::to_string).unwrap_or_default()
+        self.place.clone().unwrap_or_default()
     }
 }
 
@@ -125,7 +125,7 @@ impl SymbolTable {
     pub(crate) fn over_plan_output(
         layout: &[DataType],
         tree: &Object,
-        ingest: &[(Place, DataType)],
+        ingest: &[(String, DataType)],
         // Names laid over the tree at slots past the plan's own -- the route's tag field, written over whatever the row
         // holds there. A read is the slot's value where it holds one, else the row's own (`SymbolTable::laid`).
         laid: &[(&str, SlotId)],
@@ -134,10 +134,8 @@ impl SymbolTable {
         // The ingest names sit at their fixed slots, the same ones the batch lays them in -- `_raw` is readable from a
         // `when` for the same reason a route condition can read it.
         for (i, (place, _)) in ingest.iter().enumerate() {
-            if let Place::Leaf(name) = place
-                && root.get(name).is_none()
-            {
-                root.put(name, Node::Leaf(SlotId::at(i)));
+            if !tree::is_unclaimed(place) && root.get(place).is_none() {
+                root.put(place, Node::Leaf(SlotId::at(i)));
             }
         }
         let under = root.clone();
@@ -168,14 +166,14 @@ impl SymbolTable {
 
     /// A table with only what the runtime fills: each of `ingest` at its slot, under its name. The batch's own prefix
     /// gets slots but no names.
-    pub(crate) fn new(ingest: &[(Place, DataType)]) -> SymbolTable {
+    pub(crate) fn new(ingest: &[(String, DataType)]) -> SymbolTable {
         let mut t = SymbolTable::default();
         for (i, (place, ty)) in ingest.iter().enumerate() {
             let slot = t.layout.push(ty.clone());
             // The prefix is the runtime's own, and is no part of the record.
             let place = (i >= crate::core::batch::PREFIX_SLOTS).then_some(place);
             if let Some(place) = place {
-                t.put_place(place, slot);
+                t.put_place(&place, slot);
             }
             t.origins.push(SlotOrigin {
                 slot,
@@ -233,8 +231,8 @@ impl SymbolTable {
     }
 
     /// The slot at `place`.
-    pub(crate) fn slot_of(&self, place: &Place) -> Option<SlotId> {
-        self.root.slot(place)
+    pub(crate) fn slot_of(&self, place: &str) -> Option<SlotId> {
+        self.root.leaf(place)
     }
 
     /// Makes `name` a local, until `close_scope`.
@@ -317,9 +315,9 @@ impl SymbolTable {
 
     /// Gives `place` a new version: binds it to a fresh slot of type `ty`. An object's unclaimed fields are always a
     /// variant.
-    pub(crate) fn bind_place(&mut self, place: &Place, ty: DataType, origin: Origin) -> SlotId {
-        let slot = self.alloc(place.clone(), ty, origin);
-        if self.is_local(place.name()) {
+    pub(crate) fn bind_place(&mut self, place: &str, ty: DataType, origin: Origin) -> SlotId {
+        let slot = self.alloc(place.to_string(), ty, origin);
+        if self.is_local(place) {
             self.local_slots.insert(slot);
         }
         self.put_place(place, slot);
@@ -327,8 +325,8 @@ impl SymbolTable {
     }
 
     /// Put the slot `slot` at `place`, in place of whatever was there: a copy, which moves no data.
-    pub(crate) fn put_place(&mut self, place: &Place, slot: SlotId) {
-        self.root.put_place(place, slot);
+    pub(crate) fn put_place(&mut self, place: &str, slot: SlotId) {
+        self.root.put(place, Node::Leaf(slot));
     }
 
     /// The type of `slot`.
@@ -343,7 +341,7 @@ impl SymbolTable {
 
     /// A fresh slot of type `ty` for a value of `place`, bound to nothing: what an instruction writes before a write binds
     /// it.
-    pub(crate) fn alloc(&mut self, place: Place, ty: DataType, origin: Origin) -> SlotId {
+    pub(crate) fn alloc(&mut self, place: String, ty: DataType, origin: Origin) -> SlotId {
         new_slot(&mut self.layout, &mut self.origins, Some(place), ty, origin)
     }
 
@@ -371,7 +369,7 @@ impl SymbolTable {
 pub(crate) fn new_slot(
     layout: &mut Slots<DataType>,
     provenance: &mut Slots<SlotOrigin>,
-    place: Option<Place>,
+    place: Option<String>,
     ty: DataType,
     origin: Origin,
 ) -> SlotId {
@@ -1264,6 +1262,9 @@ pub(crate) fn object_ir(o: &Object, span: Span, syms: &SymbolTable) -> Ir {
 /// because nothing can be written under it, but null gives way.
 fn put_key(object: Ir, above: &str, keys: &[Cow<str>], value: Ir, syms: &SymbolTable) -> Result<Ir, CompileError> {
     let (key, below) = keys.split_first().expect("a name has a key");
+    if key == tree::UNCLAIMED {
+        return Err(CompileError::new(None, tree::reserved(key)));
+    }
     let span = object.span;
     let (mut fields, unclaimed) = parts_by_key(object);
     let held = fields.remove(key.as_ref());
@@ -1912,11 +1913,7 @@ mod tests {
     /// and neither does whether either object is open.
     /// Binds the leaf `name` as step `step` does.
     fn bind(t: &mut SymbolTable, name: &str, ty: DataType, step: u32) -> SlotId {
-        t.bind_place(
-            &Place::Leaf(name.to_string()),
-            ty,
-            Origin::Function(FunctionId::new(step)),
-        )
+        t.bind_place(&name.to_string(), ty, Origin::Function(FunctionId::new(step)))
     }
 
     #[test]
@@ -1938,7 +1935,7 @@ mod tests {
     }
 
     fn table() -> SymbolTable {
-        let leaf = |name: &str, ty| (Place::Leaf(name.to_string()), ty);
+        let leaf = |name: &str, ty| (name.to_string(), ty);
         SymbolTable::new(&[
             leaf("live", DataType::Bool),
             leaf("__source.offset", DataType::I64),
@@ -2038,20 +2035,20 @@ mod tests {
     fn binding_a_scalar_over_an_object_replaces_it() {
         let mut t = with_fields(&[("source.ip", DataType::Str), ("source.port", DataType::I64)]);
         t.bind_place(
-            &Place::Unclaimed("source".into()),
+            &tree::unclaimed("source"),
             DataType::Variant,
             Origin::Function(FunctionId::new(0)),
         );
         let slot = bind(&mut t, "source", DataType::Str, 1);
         assert_eq!(t.node("source"), Some(&Node::Leaf(slot)));
-        let under: Vec<Place> = t
+        let under: Vec<String> = t
             .root()
-            .places()
+            .leaves()
             .into_iter()
             .map(|(p, _)| p)
-            .filter(|p| tree::at_or_under(p.name(), "source"))
+            .filter(|p| tree::at_or_under(p, "source"))
             .collect();
-        assert_eq!(under, vec![Place::Leaf("source".into())]);
+        assert_eq!(under, ["source"]);
     }
 
     #[test]

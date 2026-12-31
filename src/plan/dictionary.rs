@@ -26,7 +26,7 @@ pub fn source_record_type(meta: &SourceMeta) -> DataType {
     let mut layout = Slots::new();
     for (entry, ty) in meta.record().iter() {
         let slot = layout.push(ty.clone());
-        root.put_place(&entry.place(), slot);
+        root.put(&entry.place(), Node::Leaf(slot));
     }
     object_type(&root, &layout)
 }

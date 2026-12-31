@@ -34,7 +34,7 @@ use crate::plan::lower;
 use crate::plan::resolve::{
     Origin, ResourceBuilder, SymbolTable, describe_expr, object_ir, resolve, undeclared_use, variant_use,
 };
-use crate::plan::tree::{self, Node, Object, Place};
+use crate::plan::tree::{self, Node, Object};
 
 /// The parse functions, each a call `ParseCall::of` reads.
 pub(crate) const PARSE_FNS: [&str; 7] = ["json", "kv", "cef", "xml", "csv", "grok", "lookup"];
@@ -491,7 +491,7 @@ impl ParseCall<'_> {
             .map(|(name, closed)| {
                 let out = syms.temp(DataType::Variant, Origin::Function(id));
                 match closed {
-                    false => object.put_place(&Place::Unclaimed(name.clone()), out),
+                    false => object.put(&tree::unclaimed(&name), Node::Leaf(out)),
                     true if name.is_empty() => {}
                     true => object.put(&name, Node::Object(Object::default())),
                 }

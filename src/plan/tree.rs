@@ -14,39 +14,6 @@ pub enum Node {
     Object(Object),
 }
 
-/// A slot's place in the tree: the leaf at a name, or the unclaimed fields of the object at a name. `""` is the root.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum Place {
-    Leaf(String),
-    Unclaimed(String),
-}
-
-impl Place {
-    /// The name the place sits at: the leaf's, or the object's.
-    pub(crate) fn name(&self) -> &str {
-        match self {
-            Place::Leaf(n) | Place::Unclaimed(n) => n,
-        }
-    }
-
-    /// The same place under `prefix`.
-    pub(crate) fn under(&self, prefix: &str) -> Place {
-        match self {
-            Place::Leaf(n) => Place::Leaf(join(prefix, n)),
-            Place::Unclaimed(n) => Place::Unclaimed(join(prefix, n)),
-        }
-    }
-}
-
-impl std::fmt::Display for Place {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Place::Leaf(n) => f.write_str(n),
-            Place::Unclaimed(n) => f.write_str(&child(n, UNCLAIMED)),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Object {
     pub(crate) fields: rpds::RedBlackTreeMapSync<String, Node>,
@@ -63,6 +30,24 @@ pub const UNCLAIMED: &str = "...";
 /// for the root, whose name is `""`. No path spells it.
 pub(crate) fn unclaimed_entry(name: &str) -> String {
     join(name, UNCLAIMED)
+}
+
+/// The name of the unclaimed fields of the object `name`, a leaf like any other: `destination["..."]`.
+pub(crate) fn unclaimed(name: &str) -> String {
+    child(name, UNCLAIMED)
+}
+
+/// Whether `name` is the name of an object's unclaimed fields (`unclaimed`).
+pub(crate) fn is_unclaimed(name: &str) -> bool {
+    parent(name).1 == UNCLAIMED
+}
+
+/// The name whose value the slot at `place` holds: the place itself, or the object whose unclaimed fields it is.
+pub(crate) fn held_at(place: &str) -> &str {
+    match is_unclaimed(place) {
+        true => parent(place).0,
+        false => place,
+    }
 }
 
 /// The object whose unclaimed fields a capture's column `entry` holds (`unclaimed_entry`): `""` for the root; `None`
@@ -489,11 +474,6 @@ impl Object {
         at.fields.insert_mut(last.to_string(), node);
     }
 
-    /// Puts `slot` at `place`, making each object on the way.
-    pub(crate) fn put_place(&mut self, place: &Place, slot: SlotId) {
-        self.put(&place.to_string(), Node::Leaf(slot));
-    }
-
     /// The slot of this object's unclaimed fields, the leaf at `UNCLAIMED`: the keys a spread laid here that no field
     /// takes, a variant object per row. A read reaches them, each value a variant, and a write by key puts one there.
     pub fn unclaimed(&self) -> Option<SlotId> {
@@ -530,21 +510,9 @@ impl Object {
         out
     }
 
-    /// Every slot the tree names, by its place: its leaves and its unclaimed fields.
-    pub(crate) fn places(&self) -> Vec<(Place, SlotId)> {
-        let place = |name: String| match parent(&name) {
-            (object, key) if key == UNCLAIMED => Place::Unclaimed(object.to_string()),
-            _ => Place::Leaf(name),
-        };
-        self.leaves()
-            .into_iter()
-            .map(|(name, slot)| (place(name), slot))
-            .collect()
-    }
-
     /// Every slot the tree names.
     pub(crate) fn slots(&self) -> Vec<SlotId> {
-        self.places().into_iter().map(|(_, s)| s).collect()
+        self.leaves().into_iter().map(|(_, s)| s).collect()
     }
 
     /// Every key whose node here is not its node in `other`, of those on the way to `name`, a name under this object.
@@ -561,11 +529,6 @@ impl Object {
             keys.extend(one.fields.iter().filter(differs).map(|(key, _)| key.clone()));
         }
         keys
-    }
-
-    /// The slot at `place`.
-    pub(crate) fn slot(&self, place: &Place) -> Option<SlotId> {
-        self.leaf(&place.to_string())
     }
 
     /// Visit every node under this object, depth first, with its name.

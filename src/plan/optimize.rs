@@ -12,7 +12,7 @@ use crate::plan::compile::{
     ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, auto_time, every_eval, every_read,
 };
 use crate::plan::resolve::{Origin, SlotOrigin, coerce_ir, new_slot, null_ir};
-use crate::plan::tree::{self, Place, at_or_under};
+use crate::plan::tree::{self, at_or_under};
 use crate::plan::verify::verify;
 
 /// Rewrites `plan` to run faster with the same results. The verifier checks the plan after each pass.
@@ -261,9 +261,13 @@ fn parse_into_columns(plan: &mut Plan) {
     every_eval(&plan.instrs, &mut |ir, out| {
         gives_whole(ir, &mut |slot| whole.entry(slot).or_default().into.push(out))
     });
-    for (place, slot) in plan.tree.places() {
-        if let Place::Unclaimed(object) = place {
-            whole.entry(slot).or_default().objects.push(object);
+    for (place, slot) in plan.tree.leaves() {
+        if tree::is_unclaimed(&place) {
+            whole
+                .entry(slot)
+                .or_default()
+                .objects
+                .push(tree::held_at(&place).to_string());
         }
     }
     let reads = read_counts(plan);
@@ -319,8 +323,8 @@ fn parse_into_columns(plan: &mut Plan) {
             object.closed = !taken_whole(object.out);
             for (key, name) in read.into_iter().zip(named) {
                 let ty = DataType::Variant;
-                let above = plan.provenance[object.out].place.as_ref().map_or("", Place::name);
-                let place = Some(Place::Leaf(tree::child(above, &key)));
+                let above = plan.provenance[object.out].place.as_deref().map_or("", tree::held_at);
+                let place = Some(tree::child(above, &key));
                 let origin = Origin::Function(function);
                 let slot = new_slot(&mut plan.slot_layout, &mut plan.provenance, place, ty.clone(), origin);
                 outputs.push(Output {

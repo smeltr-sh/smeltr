@@ -28,7 +28,6 @@ use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
 use crate::io::parquet::{Chunk, OTHER_KEYS};
 use crate::ops::civil::MICROS_PER_DAY;
-use crate::plan::tree::Place;
 
 /// The seeds a run takes.
 const SEEDS: std::ops::Range<u64> = 1..2001;
@@ -555,7 +554,7 @@ fn run(seed: u64) -> Result<(), String> {
         records.push_grow(&mut pool, &out);
     }
     let records = records.finish();
-    let view = RecordView::from_places([(Place::Unclaimed(String::new()), &records)]);
+    let view = RecordView::from_places([(crate::plan::tree::unclaimed(""), &records)]);
     let at: Vec<u32> = (0..rows as u32).collect();
     let chunk = Arc::new(Chunk::cut(&shape.schema, &[(&view, &at)], 0, &mut pool));
     drop(view);

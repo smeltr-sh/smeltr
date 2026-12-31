@@ -2868,10 +2868,7 @@ pub(crate) mod tests {
             &[Some(Tag::Object(vec![("o".into(), Tag::Str("us".into()))]))],
             &mut pool,
         );
-        let view = RecordView::from_places([
-            (crate::plan::tree::Place::Leaf("o.k".into()), &k),
-            (crate::plan::tree::Place::Unclaimed(String::new()), &unclaimed),
-        ]);
+        let view = RecordView::from_places([("o.k".into(), &k), (crate::plan::tree::unclaimed(""), &unclaimed)]);
         let chunk = Arc::new(Chunk::cut(&schema, &[(&view, &[0])], 0, &mut pool));
         drop(view);
         k.reclaim(&mut pool);
@@ -4725,7 +4722,6 @@ pub(crate) mod tests {
     #[test]
     fn a_field_that_never_holds_a_value_is_no_column_and_none_of_the_other_keys() {
         use crate::format::tag::{self, Tag};
-        use crate::plan::tree::Place;
         use arrow_array::cast::AsArray;
         use std::borrow::Cow;
         let null = || DataType::Null;
@@ -4758,10 +4754,7 @@ pub(crate) mod tests {
             (Cow::Borrowed("q"), Tag::I64(1)),
         ]);
         let unclaimed = tag::encode_column(&[Some(own)], &mut pool);
-        let view = RecordView::from_places([
-            (Place::Leaf("a".into()), &a),
-            (Place::Unclaimed(String::new()), &unclaimed),
-        ]);
+        let view = RecordView::from_places([("a".into(), &a), (crate::plan::tree::unclaimed(""), &unclaimed)]);
         let chunk = Chunk::cut(&schema, &[(&view, &[0])], 0, &mut pool);
         drop(view);
         a.reclaim(&mut pool);
@@ -4775,7 +4768,6 @@ pub(crate) mod tests {
         use crate::format::tag::{self, Tag};
         use crate::io::iceberg::schema::{parquet_annotations, table_schema, with_field_ids};
         use crate::io::parquet_variant::tests::read;
-        use crate::plan::tree::Place;
         use arrow_array::cast::AsArray;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use std::borrow::Cow;
@@ -4847,11 +4839,11 @@ pub(crate) mod tests {
             &DataType::Array(Box::new(DataType::Variant)),
             &mut pool,
         );
-        let leaf = |name: &str| Place::Leaf(name.to_string());
+        let leaf = |name: &str| name.to_string();
         let view = RecordView::from_places([
             (leaf("v"), &v),
             (leaf("o.k"), &k),
-            (Place::Unclaimed(String::new()), &unclaimed),
+            (crate::plan::tree::unclaimed(""), &unclaimed),
             (leaf("s.w"), &w),
             (leaf("l"), &l),
         ]);

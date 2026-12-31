@@ -1211,7 +1211,7 @@ mod tests {
             tree.put(name, Node::Leaf(cols.push(col)));
         }
         if let Some((at, col)) = unclaimed {
-            tree.put_place(&tree::Place::Unclaimed(at.to_string()), cols.push(col));
+            tree.put(&tree::unclaimed(at), Node::Leaf(cols.push(col)));
         }
         if show_internal {
             RecordView::new_with_internal(&tree, move |s| cols[s])
@@ -1298,10 +1298,7 @@ mod tests {
         let b = i64_col(&mut pool, &[None, None]);
         let inner = Tag::Object(vec![("k".into(), Tag::I64(1))]);
         let rest = crate::format::tag::encode_column(&[Some(Tag::Object(vec![("o".into(), inner)])), None], &mut pool);
-        let s = RecordView::from_places([
-            (tree::Place::Unclaimed(String::new()), &rest),
-            (tree::Place::Leaf("o.b".into()), &b),
-        ]);
+        let s = RecordView::from_places([(tree::unclaimed(""), &rest), ("o.b".into(), &b)]);
         assert_eq!(s.row(0), br#"{"o":{"k":1}}"#);
         assert_eq!(s.row(1), b"{}");
         b.reclaim(&mut pool);
@@ -1325,11 +1322,7 @@ mod tests {
             ],
             &mut pool,
         );
-        let s = RecordView::from_places([
-            (tree::Place::Unclaimed(String::new()), &rest),
-            (tree::Place::Leaf("a".into()), &a),
-            (tree::Place::Leaf("o.b".into()), &b),
-        ]);
+        let s = RecordView::from_places([(tree::unclaimed(""), &rest), ("a".into(), &a), ("o.b".into(), &b)]);
         let mut writer = Writer::new(&s, 4);
         let mut out = Vec::new();
         for row in 0..4 {

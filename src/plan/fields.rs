@@ -80,10 +80,10 @@ impl Entry {
     }
 
     /// Its place in the compiler's name tree.
-    pub(crate) fn place(&self) -> crate::plan::tree::Place {
+    pub(crate) fn place(&self) -> String {
         match self {
-            Entry::Field(name) => crate::plan::tree::Place::Leaf(name.to_string()),
-            Entry::Unclaimed(object) => crate::plan::tree::Place::Unclaimed(object.to_string()),
+            Entry::Field(name) => name.to_string(),
+            Entry::Unclaimed(object) => crate::plan::tree::unclaimed(object),
         }
     }
 
