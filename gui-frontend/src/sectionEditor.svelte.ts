@@ -14,7 +14,6 @@
  * in one commit through `SectionEditors`.
  */
 
-import { onDestroy } from 'svelte';
 import {
   getConfig,
   type FileConfigDto,
@@ -22,17 +21,11 @@ import {
   type MutationResult,
   type SaveConflict,
 } from './api';
-import { summarizeChanges, type ChangeRow } from './diff';
-import { hold, verdictFor } from './edits';
+import { HeldEditor, type HeldOptions } from './heldEditor.svelte';
 import { saveArrayFromJson, type JsonSaveResult } from './page';
 import type { Validation } from './validation.svelte';
-import { errors, reported } from './errors.svelte';
-import { Baseline } from './baseline.svelte';
 
-export type SectionOptions<T> = {
-  /** The value on screen: the page's own `$state`, read and written through these. */
-  get: () => T;
-  set: (value: T) => void;
+export type SectionOptions<T> = HeldOptions<T> & {
   /** This file's part of the config. */
   pick: (config: FileConfigDto) => T;
   /** Writes the file, against the commit it was read at. */
@@ -41,84 +34,29 @@ export type SectionOptions<T> = {
   what?: string;
   /** Places the errors a save refuses on the fields they name. */
   validation?: Validation;
-  /** The value as the baseline and the held edit carry it. JSON unless the
-   * value has a shape JSON cannot carry as is. */
-  text?: (value: T) => string;
-  /** `text` read back, for a held edit and a discard. */
-  parse?: (text: string) => T;
-  /** What is held instead of `text`, when building it reads more than the
-   * dirty check should: held a moment after the last edit, and at once when
-   * the page is left. `reads` names what it depends on, since it is not read
-   * until then. */
-  held?: { value: () => string; afterMs: number; reads: () => void };
   /** The rest of what the page reads from the config, once this file is in. */
   onLoaded?: (config: FileConfigDto, res: GetConfigResult) => void | Promise<void>;
   /** What else a discard puts back. */
   onDiscard?: () => void;
 };
 
-export class SectionEditor<T> extends Baseline<T> {
+export class SectionEditor<T> extends HeldEditor<T> {
   readonly file: string;
   /** The name a person reads for the file. */
   readonly what: string;
   /** The files the page writes: only this one. */
   readonly all: Section[] = [this];
   readonly #opts: SectionOptions<T>;
-  readonly #text: (value: T) => string;
-  readonly #parse: (text: string) => T;
 
   /** Something else in the bundle does not validate. The file still loaded,
    * so this is a banner, not a reason to hide the page. */
   bundleProblems = $state<string[]>([]);
-  saving = $state(false);
-  conflict = $state<SaveConflict | null>(null);
-  /** The commit `saved` was read at. A save carries it rather than leaning on
-   * the shared base, which any other page's read can move. */
-  readAtCommit: string | null = $state(null);
-  /** Set when an edit held from an earlier visit was made against a different
-   * file than the one just read. What is on screen stays the file; the panel
-   * offers the edit. */
-  moved: { value: string; rows: ChangeRow[] } | null = $state(null);
 
-  /** Made where a component is made: it holds the edit through an effect of that component's. */
   constructor(file: string, opts: SectionOptions<T>) {
-    const text = opts.text ?? ((value: T) => JSON.stringify(value));
-    super(opts.set, () => text(opts.get()));
+    super(() => file, opts);
     this.file = file;
     this.what = opts.what ?? file;
     this.#opts = opts;
-    this.#text = text;
-    this.#parse = opts.parse ?? ((text) => JSON.parse(text) as T);
-
-    // The edit, held for the tab's life rather than this component's: leaving
-    // this page destroys the component, since `App.svelte` draws one page per arm
-    // of its `{#if}`, and the work should outlive that.
-    //
-    // This is the only thing that writes the record, so there is no list of paths
-    // that must remember to clear it. A page that is clean holds nothing, and
-    // every way of becoming clean -- a save landing, Discard, the reader undoing
-    // what they typed -- runs through here. It is left alone while the panel is
-    // up, because what is on screen then is the file and not the edit.
-    let pending: (() => void) | null = null;
-    $effect(() => {
-      pending = null;
-      if (!this.loaded || this.moved) return;
-      const held = opts.held;
-      if (!held) {
-        hold(file, { value: this.text, baseline: this.saved, readAtCommit: this.readAtCommit });
-        return;
-      }
-      void [this.text, this.saved, this.readAtCommit];
-      held.reads();
-      pending = () =>
-        hold(file, { value: held.value(), baseline: this.saved, readAtCommit: this.readAtCommit });
-      const later = setTimeout(() => {
-        pending?.();
-        pending = null;
-      }, held.afterMs);
-      return () => clearTimeout(later);
-    });
-    onDestroy(() => pending?.());
   }
 
   async load(): Promise<void> {
@@ -140,9 +78,7 @@ export class SectionEditor<T> extends Baseline<T> {
    * page reads from it. False when the read carried no config. */
   async adoptRead(res: GetConfigResult): Promise<boolean> {
     if (!res.config) return false;
-    this.put(this.#opts.pick(res.config));
-    this.readAtCommit = res.commit ?? null;
-    this.adoptHeld();
+    this.adoptAt(this.#opts.pick(res.config), res.commit);
     this.bundleProblems = res.ok ? [] : res.errors.map((e) => e.message);
     await this.#opts.onLoaded?.(res.config, res);
     // The page shows once what `onLoaded` reads is in. This also ends the load of an editor filled from another's
@@ -151,84 +87,26 @@ export class SectionEditor<T> extends Baseline<T> {
     return true;
   }
 
-  /** What `edits.ts` holds for this file, now that `saved` is what the file
-   * says. A restore goes straight on screen. A moved edit waits in `moved` for
-   * the reader to choose.
-   *
-   * `readAtCommit` stays the commit just read, not the one in the record. The
-   * record's is what `hold` is given, so the next save after a restore carries
-   * the commit its edit was typed at, but the comparison just made is the
-   * stronger check and it is per file: a restore proved the file has not moved,
-   * and a reader who brings a moved edit back has seen what it writes over.
-   * Sending the older commit would refuse both for a save somebody made to a
-   * different file on this branch. */
-  private adoptHeld(): void {
-    const verdict = verdictFor(this.file, this.saved);
-    this.moved = null;
-    if (verdict.kind === 'restore') {
-      this.#opts.set(this.#parse(verdict.held.value));
-    } else if (verdict.kind === 'moved') {
-      this.moved = {
-        value: verdict.held.value,
-        rows: summarizeChanges(verdict.fresh, verdict.held.value),
-      };
-    }
-  }
-
-  /** Brings the moved edit back over the file. */
-  restoreHeld(): void {
-    if (!this.moved) return;
-    this.#opts.set(this.#parse(this.moved.value));
-    this.moved = null;
-  }
-
-  /** Leaves the file as it is. Clean again, so the effect forgets the record. */
-  dropHeld(): void {
-    this.moved = null;
-  }
-
   discard(): void {
-    this.#opts.set(this.#parse(this.saved));
+    this.#opts.set(this.parse(this.saved));
     this.conflict = null;
     this.#opts.validation?.clear();
     this.#opts.onDiscard?.();
   }
 
-  /** True when it landed. A branch that moved is not an error message: it is
-   * the one refusal the writer can still act on, so it goes to `conflict`.
-   * `value` is what is sent, where it is not the value on screen as it stands. */
+  /** True when it landed. `value` is what is sent, where it is not the value on screen as it stands. */
   async save(value: T = this.#opts.get()): Promise<boolean> {
-    this.saving = true;
-    this.conflict = null;
-    // Captured before the await: an edit made while this request is in flight must still
-    // read as unsaved, not be folded into the baseline this request never sent.
-    const submitted = this.#text(value);
-    try {
-      const request = () => this.#opts.put(value, this.readAtCommit);
-      const res = await (this.#opts.validation ? this.#opts.validation.save(request) : request());
-      if (res.ok) {
-        this.settled(value, submitted);
-        this.readAtCommit = res.commit ?? null;
-        return true;
-      }
-      if (res.conflict) {
-        this.conflict = res.conflict;
-        errors.shown(res.errors);
-      }
-      return false;
-    } catch (e) {
-      reported(e);
-      return false;
-    } finally {
-      this.saving = false;
-    }
+    const { put, validation } = this.#opts;
+    const request = () => put(value, this.readAtCommit);
+    const res = await this.send(value, () => (validation ? validation.save(request) : request()));
+    return res?.ok ?? false;
   }
 
   /** What is on screen now. When a save that sent this file beside another succeeds at `commit`, this is what is saved
    * at `commit`. */
   sending(): (commit: string | null) => void {
     const value = this.#opts.get();
-    const sent = this.#text(value);
+    const sent = this.textOf(value);
     return (commit) => {
       this.settled(value, sent);
       this.readAtCommit = commit;

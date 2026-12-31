@@ -100,7 +100,6 @@
     type CaptureBatchDto,
     type SampleRecordDto,
     type TestSummary,
-    type SaveConflict,
     type PreviewResult,
     type ParserProposal,
     parsersIn,
@@ -115,12 +114,12 @@
   import { ask } from './Confirm.svelte';
   import { errors, reported, unreported } from './errors.svelte';
   import { Latest } from './latest.svelte';
-  import { Load } from './load.svelte';
+  import { HeldEditor } from './heldEditor.svelte';
   import { canonicalJson } from './objectChanges';
   import { Standings } from './standings.svelte';
   import SaveConflictPanel from './SaveConflict.svelte';
   import HeldEdit from './HeldEdit.svelte';
-  import { hold, verdictFor, drop, heldFor } from './edits';
+  import { hold, drop, heldFor } from './edits';
   import type { ChangeRow } from './diff';
   import AddSampleDialog from './AddSampleDialog.svelte';
   import LockTestDialog from './LockTestDialog.svelte';
@@ -179,100 +178,49 @@
   let steps: Step[] = $state([]);
   /** The schemas its rows are held to, by id (`PipelineDto.produces`). */
   let produces: string[] = $state([]);
-  const pageLoad = new Load();
 
   // -- unsaved-edit protection ------------------------------------------
   //
-  // `editSignature` is what's in the editor, name included; `savedSignature`
-  // is what the backend last confirmed, set once on load and again on every
-  // successful save. The gap between them (`isDirty`) drives the
-  // leave-warning and the draft this pipeline is backed up under while that
-  // gap is open. `signature` is the narrower half auto-run tracks: the steps
-  // the preview is sent, so neither a rename nor typing in a row still being
-  // written (`unfinished.svelte.ts`) re-runs it.
+  // `signature` is what auto-run tracks: the steps the preview is sent, so neither
+  // a rename nor typing in a row still being written (`unfinished.svelte.ts`)
+  // re-runs it. It is the narrower half of what `editor` compares, name included.
   function signatureOf(theSteps: Step[]): string {
     return JSON.stringify(theSteps.map(stepToDto));
   }
-  // Produces is added only when it names a schema, so a draft held by a build before Produces still compares.
-  function editSignatureOf(name: string, theSteps: Step[], theProduces: string[]): string {
-    const produced = theProduces.length > 0 ? '::' + JSON.stringify(theProduces) : '';
-    return name + '::' + signatureOf(theSteps) + produced;
+  /** A draft of the pipeline. One held by a build before Produces has none. */
+  type Draft = { pipelineName: string; steps: Step[]; produces?: string[] };
+  /** The steps are compared as the leader stores them, and held as the editor has them. Produces is added only when it
+   * names a schema, so a draft held by a build before Produces still compares. */
+  function editSignatureOf({ pipelineName, steps, produces = [] }: Draft): string {
+    const produced = produces.length > 0 ? '::' + JSON.stringify(produces) : '';
+    return pipelineName + '::' + signatureOf(steps) + produced;
   }
   const unfinished = provideUnfinishedRows();
   // What the pipeline produces is what its rows are checked against, so a change to it runs the preview again.
   let signature = $derived(signatureOf(unfinished.hold(steps).steps) + JSON.stringify(produces));
-  let editSignature = $derived(editSignatureOf(pipelineName, steps, produces));
-  let savedSignature = $state('');
-  // What `savedSignature` names, kept whole (not just its signature) so
-  // discarding an edit has something to revert to. Cloned in and out: `steps`
-  // is mutated in place as the editor is used, and a shared reference would
-  // let that mutate the very snapshot discarding is meant to fall back on.
-  let savedPipelineName = $state('');
-  let savedSteps: Step[] = $state([]);
-  let savedProduces: string[] = $state([]);
-  // Until the pipeline is read, the editor holds the "New pipeline" default and
-  // `savedSignature` is empty, so the default would look like unsaved changes.
-  let isDirty = $derived(pageLoad.loaded && editSignature !== savedSignature);
+  const editor: HeldEditor<Draft> = new HeldEditor<Draft>(() => `pipelines/${id}`, {
+    get: () => ({ pipelineName, steps, produces }),
+    set: (draft) => {
+      pipelineName = draft.pipelineName;
+      steps = draft.steps;
+      produces = draft.produces ?? [];
+    },
+    text: editSignatureOf,
+    held: () => ({
+      value: JSON.stringify({ pipelineName, steps, produces }),
+      signature: editor.text,
+      label: pipelineName,
+    }),
+    changes: (_, held) => changesIn(JSON.parse(held) as Draft),
+  });
   // A brand new pipeline that nothing has touched yet is not dirty (its
   // edit and saved signatures already match), but it has never been
   // written either -- an empty pipeline is a real, useful pass-through
   // one, so Save has to reach it without an otherwise unnecessary edit.
-  let neverSaved = $derived(!pageLoad.loading && id === 'new' && loadedId === '');
+  let neverSaved = $derived(!editor.loading && id === 'new' && loadedId === '');
 
-  /** The file this editor holds unsaved work for (`edits.ts`). Derived, because
-   * a new pipeline's first save moves `id` from `new` to the id it was saved
-   * under. */
-  let FILE = $derived(`pipelines/${id}`);
-  /** The commit that the saved pipeline was read or written at. Null for a
-   * pipeline that does not exist yet. */
-  let readAtCommit: string | null = $state(null);
-  /** Set when an edit held from an earlier visit was made against a different
-   * pipeline than the one just read. */
-  let moved: { value: string; rows: ChangeRow[] } | null = $state(null);
-
-  /** What is held, in the two forms a record needs: the steps to put back,
-   * and the signature to compare by, in the form `savedSignature` takes. */
-  function snapshotFor(name: string, theSteps: Step[], theProduces: string[]) {
-    return {
-      value: JSON.stringify({ pipelineName: name, steps: theSteps, produces: theProduces }),
-      signature: editSignatureOf(name, theSteps, theProduces),
-    };
-  }
-
-  /** A held draft. A draft held by a build before Produces has none. */
-  type Draft = { pipelineName: string; steps: Step[]; produces?: string[] };
-
-  /** Puts `draft` on screen. */
-  function show(draft: Draft) {
-    pipelineName = draft.pipelineName;
-    steps = draft.steps;
-    produces = draft.produces ?? [];
-  }
-
-  /** Marks `draft` as the saved pipeline, as read or written at `commit`. Edits are compared with it, and Discard goes
-   * back to it. "Undo changes" works from `commit`, and does nothing without one. */
-  function markSaved(draft: Draft, commit?: string) {
-    const draftProduces = draft.produces ?? [];
-    savedSignature = editSignatureOf(draft.pipelineName, draft.steps, draftProduces);
-    savedPipelineName = draft.pipelineName;
-    savedSteps = $state.snapshot(draft.steps);
-    savedProduces = [...draftProduces];
-    readAtCommit = commit ?? null;
-  }
-
-  /** What to do about an edit held from an earlier visit, now that this
-   * editor's own read has landed. Restore says nothing: the pipeline is what
-   * the edit was made against. Anything else leaves the pipeline on screen and
-   * puts the panel up, so the reader chooses against what they can see. */
-  function adoptHeld() {
-    const verdict = verdictFor(FILE, savedSignature);
-    moved = null;
-    if (verdict.kind === 'none') return;
-    const draft = JSON.parse(verdict.held.value) as Draft;
-    if (verdict.kind === 'restore') {
-      show(draft);
-      return;
-    }
+  /** What bringing `draft` back would change about the pipeline on screen. */
+  function changesIn(draft: Draft): ChangeRow[] {
     const rows = diffSteps(steps, draft.steps, pipelineNames);
     if (draft.pipelineName !== pipelineName) {
       rows.unshift({
@@ -287,7 +235,7 @@
         summary: `produces ${heldProduces.length > 0 ? heldProduces.join(', ') : 'no schema'}`,
       });
     }
-    moved = { value: verdict.held.value, rows };
+    return rows;
   }
 
   // Every other saved pipeline in this scope, and its lookup tables: what a
@@ -318,8 +266,8 @@
   // The trail names a pipeline by what was last saved, here and on a locked
   // test reached from here (`nav.ts`, `trail`).
   $effect(() => {
-    if (pageLoad.loading) return;
-    announcePipelineNames({ ...pipelineNames, [id]: savedPipelineName });
+    if (editor.loading) return;
+    announcePipelineNames({ ...pipelineNames, [id]: editor.value?.pipelineName ?? '' });
   });
   // Read on the same branch as the scope's own, so the two halves are one
   // branch's view.
@@ -372,17 +320,16 @@
   $effect(() => {
     if (id === 'new') {
       result = lastGoodResult = null;
-      show({ pipelineName: newPipelineName(), steps: [] });
-      pageLoad.loading = false;
-      pageLoad.loadFailed = false;
-      // Literals, not a read-back of `pipelineName`/`steps`: reading them
-      // here, right after this same effect just wrote them, would make the
-      // effect depend on its own output and re-run itself indefinitely.
-      markSaved({ pipelineName: 'New pipeline', steps: [] });
-      // Outside tracking too, for the same reason -- its own reads of
-      // `steps`/`pipelineName`/`editSignature` would otherwise attach to
-      // this effect as well.
-      untrack(() => adoptHeld());
+      pipelineName = newPipelineName();
+      steps = [];
+      produces = [];
+      editor.loading = false;
+      editor.loadFailed = false;
+      const fresh: Draft = { pipelineName: 'New pipeline', steps: [] };
+      editor.settled(fresh, editSignatureOf(fresh));
+      // Untracked: its reads of `steps` and `pipelineName`, just written here, would
+      // make this effect depend on its own output and run itself again indefinitely.
+      untrack(() => editor.adoptHeld());
       return;
     }
     // The URL just caught up with a save. The state in hand is newer
@@ -390,36 +337,15 @@
     // before its "Saved." shows.
     if (id === loadedId) return;
     result = lastGoodResult = null;
-    void pageLoad.run(async () => {
+    void editor.run(async () => {
       const res = await getPipeline(id);
       if (!res.ok || !res.pipeline) return false;
       const read = res.pipeline;
-      const draft = {
-        pipelineName: read.name,
-        steps: stepsFromDto(read.steps),
-        produces: read.produces,
-      };
       loadedId = read.id;
-      show(draft);
-      markSaved(draft, res.commit);
-      untrack(() => adoptHeld());
-    });
-  });
-
-  // The edit, held for the tab's life rather than this component's. This is the
-  // only thing that writes the record while the id stays put, so there is no
-  // list of paths that must remember to clear it: a clean editor holds nothing.
-  // A new pipeline's first save is the one exception: the key moves from `new`
-  // to the id that save wrote, so that save drops the record it saved under by
-  // hand. The label is the name box, since the key holds an id.
-  $effect(() => {
-    // A pipeline that did not load holds only the defaults, nothing of the person's.
-    if (!pageLoad.loaded || moved) return;
-    hold(FILE, {
-      ...snapshotFor(pipelineName, steps, produces),
-      baseline: savedSignature,
-      readAtCommit,
-      label: pipelineName,
+      editor.adoptAt(
+        { pipelineName: read.name, steps: stepsFromDto(read.steps), produces: read.produces },
+        res.commit,
+      );
     });
   });
 
@@ -451,9 +377,9 @@
 
   $effect(() => {
     const base = branchBase;
-    const at = readAtCommit;
+    const at = editor.readAtCommit;
     const pipelineId = loadedId;
-    const ready = !pageLoad.loading;
+    const ready = !editor.loading;
     const scope = currentScope();
     void comparing.ask(
       async () =>
@@ -472,10 +398,11 @@
   });
 
   async function undoPipeline() {
+    const { readAtCommit } = editor;
     if (!readAtCommit) return;
     const ok = await ask({
       title: 'undo changes',
-      body: `Undo the changes to ${savedPipelineName}, as a new save on ${editingBranch}.`,
+      body: `Undo the changes to ${editor.value?.pipelineName}, as a new save on ${editingBranch}.`,
       action: 'Undo changes',
       danger: true,
     });
@@ -506,11 +433,9 @@
     }
   }
 
-  let saving = $state(false);
   /** Save was pressed with no name: refused here, before the leader is asked. */
   let unnamed = $state(false);
   let saveMessage = $state('');
-  let conflict = $state<SaveConflict | null>(null);
 
   /** A refused save's errors, kept whole rather than flattened, so the ones
    * naming a step can be shown on it. */
@@ -556,10 +481,8 @@
   /** Reverts to what was last loaded or saved, dropping every edit since --
    * the save bar's own way out of "unsaved", short of a page refresh. */
   function discard() {
-    pipelineName = savedPipelineName;
-    steps = $state.snapshot(savedSteps);
-    produces = [...savedProduces];
-    moved = null;
+    editor.discard();
+    editor.dropHeld();
   }
 
   /** `draft` as the leader stores it under `id`. */
@@ -595,72 +518,51 @@
     }
     // A code field's layout is the server's answer: serializing before it lands would send the text as it was.
     await fieldsSettled();
-    saving = true;
     saveMessage = '';
     saveErrors = [];
-    conflict = null;
-    try {
-      // Snapshotted here, not re-read after the request resolves: an edit
-      // made while the request is in flight must stay unsaved (it was not
-      // in the body just sent), and re-reading the live `pipelineName`/
-      // `steps` on success would instead mark it saved and clear the draft
-      // protecting it.
-      const submitted = { pipelineName, steps: $state.snapshot(steps), produces: [...produces] };
-      const res = await putPipeline(targetId, dtoOf(targetId, submitted));
-      // What a save refused, or broke although it was saved, is placed on the steps it concerns.
-      if (!res.conflict && res.errors.length > 0) {
-        saveErrors = res.errors;
-        const broken = orderedStepErrors(steps, saveErrorsByStep);
-        if (broken.length > 0) jumpToStepId = broken[0].step.id;
-        // The bar lists what no step takes, and links to each step that holds the rest.
-        errors.claim(
-          res.errors,
-          () =>
-            orderedStepErrors(steps, saveErrorsByStep).flatMap(({ step, messages }) =>
-              messages.map((message) => ({
-                where: stepSummary(step, pipelineNames),
-                message,
-                go: () => (jumpToStepId = step.id),
-              })),
-            ),
-          res.errors.filter((e) => !onAStep(e)),
-        );
-      }
-      if (res.ok) {
-        // An editor was opened since at the same address. The edits held under
-        // that address are now its own, so this save must not drop them.
-        if (gone && id === savingId) return true;
-        // Clear the draft under the URL this save was submitted from,
-        // including `#/build/pipelines/new` on a new pipeline's first save.
-        const held = heldFor(`pipelines/${savingId}`);
-        drop(`pipelines/${savingId}`);
-        markSaved(submitted, res.commit);
-        // What was typed since stays unsaved, on top of what was saved. While
-        // `moved` is still asking about an older edit, `held` is that edit. The
-        // save has dropped it, so it must not be held again.
-        if (held && !moved)
-          hold(`pipelines/${targetId}`, { ...held, baseline: savedSignature, readAtCommit });
-        if (gone) return true;
-        loadedId = targetId;
-        saveMessage = 'Saved.';
-        void runOwnTests();
-        leaveSaved(targetId);
-        return true;
-      }
-      if (res.conflict) {
-        // A conflict has its own panel, which offers a retry that the error bar
-        // cannot. When this editor is no longer on screen, the error bar reports
-        // the refusal.
-        conflict = res.conflict;
-        if (!gone) errors.shown(res.errors);
-      }
-      return false;
-    } catch {
-      // apiJson reported it to the error bar.
-      return false;
-    } finally {
-      saving = false;
+    const submitted = { pipelineName, steps: $state.snapshot(steps), produces: [...produces] };
+    const res = await editor.send(submitted, () =>
+      putPipeline(targetId, dtoOf(targetId, submitted)),
+    );
+    if (!res) return false;
+    // What a save refused, or broke although it was saved, is placed on the steps it concerns.
+    if (!res.conflict && res.errors.length > 0) {
+      saveErrors = res.errors;
+      const broken = orderedStepErrors(steps, saveErrorsByStep);
+      if (broken.length > 0) jumpToStepId = broken[0].step.id;
+      // The bar lists what no step takes, and links to each step that holds the rest.
+      errors.claim(
+        res.errors,
+        () =>
+          orderedStepErrors(steps, saveErrorsByStep).flatMap(({ step, messages }) =>
+            messages.map((message) => ({
+              where: stepSummary(step, pipelineNames),
+              message,
+              go: () => (jumpToStepId = step.id),
+            })),
+          ),
+        res.errors.filter((e) => !onAStep(e)),
+      );
     }
+    if (!res.ok) return false;
+    // An editor was opened since at the same address. The edits held under
+    // that address are now its own, so this save must not drop them.
+    if (gone && id === savingId) return true;
+    // Clear the draft under the URL this save was submitted from,
+    // including `#/build/pipelines/new` on a new pipeline's first save.
+    const held = heldFor(`pipelines/${savingId}`);
+    drop(`pipelines/${savingId}`);
+    // What was typed since stays unsaved, on top of what was saved. While
+    // `moved` is still asking about an older edit, `held` is that edit. The
+    // save has dropped it, so it must not be held again.
+    const { saved: baseline, readAtCommit } = editor;
+    if (held && !editor.moved) hold(`pipelines/${targetId}`, { ...held, baseline, readAtCommit });
+    if (gone) return true;
+    loadedId = targetId;
+    saveMessage = 'Saved.';
+    void runOwnTests();
+    leaveSaved(targetId);
+    return true;
   }
 
   async function saveFromJson(text: string): Promise<{ ok: boolean; errors: string }> {
@@ -677,9 +579,9 @@
       if (gone && id === savingId) return { ok: true, errors: '' };
       drop(`pipelines/${savingId}`);
       if (gone) return { ok: true, errors: '' };
-      show(parsed);
       loadedId = targetId;
-      markSaved(parsed, res.commit);
+      editor.adopt(parsed);
+      editor.readAtCommit = res.commit ?? null;
       void runOwnTests();
       leaveSaved(targetId);
       return { ok: true, errors: '' };
@@ -762,7 +664,7 @@
   // change it while this pipeline is open.
   let openedFor: string | undefined;
   $effect(() => {
-    if (!choices.loaded || pageLoad.loading || sample === openedFor) return;
+    if (!choices.loaded || editor.loading || sample === openedFor) return;
     openedFor = sample;
     // `sample` came in from the URL (a sample row's "Run in a pipeline"
     // link, or a pipeline opened from the list while it held one). With
@@ -1075,7 +977,7 @@
   // page runs the saved pipeline, so an unsaved edit would lock what is not on
   // screen.
   let lockBlocked = $derived(
-    isDirty
+    editor.isDirty
       ? SAVE_FIRST
       : loadedId !== '' && selectedSample !== '' && !heldSession(selectedSample) && result?.ok
         ? ''
@@ -1563,7 +1465,7 @@
   {/if}
 {/snippet}
 
-{#if showJson && pageLoad.loaded}
+{#if showJson && editor.loaded}
   <JsonEditPage
     title={`Edit JSON — ${pipelineName}`}
     help={`The pipeline as the editor holds it, unsaved edits included, in the form of pipelines/${id}.json.`}
@@ -1575,9 +1477,9 @@
   />
 {:else}
   <SectionShell>
-    {#if pageLoad.loading}
+    {#if editor.loading}
       <p class="dim">Loading…</p>
-    {:else if !pageLoad.loadFailed}
+    {:else if !editor.loadFailed}
       <header class="head">
         <input
           id="pipeline-name"
@@ -1595,12 +1497,14 @@
         {#if changedOnBranch}<span class="changed-badge">changed on this branch</span>{/if}
         <span class="grow"></span>
         {#if changedOnBranch && !readOnly}
-          {#if isDirty || neverSaved}<span class="dim">Save or discard your edits first.</span>{/if}
+          {#if editor.isDirty || neverSaved}<span class="dim"
+              >Save or discard your edits first.</span
+            >{/if}
           <Button
             type="button"
             disabled={undoBusy
               ? BUSY
-              : isDirty
+              : editor.isDirty
                 ? SAVE_FIRST
                 : neverSaved
                   ? 'Save the pipeline first.'
@@ -1632,24 +1536,21 @@
         {readOnly}
       />
 
-      {#if moved}
-        {@const held = moved.value}
+      {#if editor.moved}
         <HeldEdit
           what="this pipeline"
-          rows={moved.rows}
-          onrestore={() => {
-            show(JSON.parse(held) as Draft);
-            moved = null;
-          }}
-          ondiscard={() => {
-            // Clean again, so the effect above forgets the record.
-            moved = null;
-          }}
+          rows={editor.moved.rows}
+          onrestore={() => editor.restoreHeld()}
+          ondiscard={() => editor.dropHeld()}
         />
       {/if}
 
-      {#if conflict}
-        <SaveConflictPanel {conflict} onDiscard={() => location.reload()} onRetry={() => save()} />
+      {#if editor.conflict}
+        <SaveConflictPanel
+          conflict={editor.conflict}
+          onDiscard={() => location.reload()}
+          onRetry={() => save()}
+        />
       {/if}
 
       <div
@@ -1841,12 +1742,12 @@
       />
     {/if}
   </SectionShell>
-  {#if pageLoad.loaded}
+  {#if editor.loaded}
     <SaveBar
-      dirty={isDirty || neverSaved}
-      {saving}
+      dirty={editor.isDirty || neverSaved}
+      saving={editor.saving}
       onsave={save}
-      ondiscard={isDirty ? discard : undefined}
+      ondiscard={editor.isDirty ? discard : undefined}
     />
   {/if}
 {/if}
