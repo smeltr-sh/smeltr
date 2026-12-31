@@ -516,6 +516,9 @@ cases! {
     the_unclaimed_fields_read_by_their_name_as_undeclared_reads_them:
         r#"Object.assign($, json(_raw) as {a: i64}); x = $["..."]; y = undeclared($); delete(b);"#,
         [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"a": 1, "x": {"b": 2}, "y": {"b": 2}}"#, None)]);
+    a_value_converted_to_a_variant_keeps_its_name_in_an_exception:
+        r#"v: str; Object.assign($, json(_raw)); x: i64 = (v as variant); delete(v);"#,
+        [r#"{"v": "big"}"#], Rows(&[("{}", Some(r#"v is "big", which could not convert to i64 in x"#))]);
     a_closed_object_has_only_its_fields: "o = {a: 1}; y = o.b;",
         ["{}"], Error(&["`o.b`"]);
     an_open_root_reads_an_undeclared_key: "Object.assign($, json(_raw)) y: str = $.k as str;",

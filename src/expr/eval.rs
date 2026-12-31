@@ -554,10 +554,17 @@ fn name_reads(
     args: &[impl std::borrow::Borrow<Ir>],
     cols: &[&Column],
 ) {
-    let source = |a: &Ir| match a.kind {
-        IrKind::Field(slot) => Some((slot, String::new())),
-        _ => key_read(a).map(|(slot, key)| (slot, key.to_string())),
-    };
+    fn source(a: &Ir) -> Option<(crate::core::id::SlotId, String)> {
+        match &a.kind {
+            IrKind::Field(slot) => Some((*slot, String::new())),
+            // A value converted to a variant is the same value, so it has the name of what was converted.
+            IrKind::Coerce {
+                to: DataType::Variant,
+                value,
+            } => source(value),
+            _ => key_read(a).map(|(slot, key)| (slot, key.to_string())),
+        }
+    }
     let read = |row| {
         (args.iter().zip(cols))
             .map(|(a, c)| Read::of(source(a.borrow()), c, row))
