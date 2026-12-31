@@ -49,7 +49,7 @@ test('a visitor captures a sample, saves it on a branch and previews a pipeline 
   await expect(page.locator('dialog[open]')).toHaveCount(0);
   // The branch the save forked, which the GUI is now on: a recorded branch may hold samples of its own.
   const forked = await page.evaluate(() => localStorage.getItem('smeltr-branch'));
-  expect(forked, "the GUI's branch, under the key api.ts keeps it in").toBeTruthy();
+  expect(forked, "the GUI's branch, under the key api/branch.ts keeps it in").toBeTruthy();
   const sample = await page.evaluate((forked) => {
     const state = JSON.parse(sessionStorage.getItem('smeltr-demo')!);
     const branch = (state.branches as Record<string, { touches: string[] }>)[forked];

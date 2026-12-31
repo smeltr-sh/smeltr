@@ -3389,7 +3389,7 @@ struct DeployedTls {
 
 #[cfg(test)]
 mod tests {
-    /// The catalog as it goes over the wire. `gui-frontend/src/api.ts` and `website/src/lib/fleet-demo.ts`
+    /// The catalog as it goes over the wire. `gui-frontend/src/api/fleet.ts` and `website/src/lib/fleet-demo.ts`
     /// declare these same names and switch on them, so a variant added or renamed here without them is a label
     /// they cannot produce. Nothing across that boundary is checked by a compiler; this is what stands in.
     #[test]
@@ -3445,7 +3445,7 @@ mod tests {
     /// label rather than a compile error. This is that compile error.
     #[test]
     fn the_page_labels_every_condition() {
-        let api = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("gui-frontend/src/api.ts"))
+        let api = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("gui-frontend/src/api/fleet.ts"))
             .expect("the typed client");
         for condition in Condition::ALL {
             let name = condition.name();
@@ -3471,7 +3471,7 @@ mod tests {
     /// them is exhaustive, so its type listing each is what keeps it whole.
     #[test]
     fn the_page_lists_every_section() {
-        let api = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("gui-frontend/src/api.ts"))
+        let api = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("gui-frontend/src/api/fleet.ts"))
             .expect("the typed client");
         let start = api.find("export type AlertSection =").expect("AlertSection");
         let listed = &api[start..start + api[start..].find(';').unwrap()];

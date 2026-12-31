@@ -1,5 +1,5 @@
 <!--
-  A Kafka client's extra librdkafka properties, in the two maps of `api.ts`'s
+  A Kafka client's extra librdkafka properties, in the two maps of `api/types.ts`'s
   `KafkaProps`, on the shared two-table editor.
 
   What the security section writes is not shown here and cannot be typed

@@ -214,7 +214,7 @@ export function listHeld(): Held[] {
 // answers for a branch switch, a scope switch and signing out.
 //
 // Guarded because this module is imported by tests that have no window, the
-// same way `api.ts` guards its own storage reads.
+// same way `stored.ts` guards its storage reads.
 if (typeof window !== 'undefined') {
   window.addEventListener('beforeunload', (e: BeforeUnloadEvent) => {
     if (!anyHeld()) return;

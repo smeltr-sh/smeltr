@@ -220,7 +220,7 @@
   });
 
   // -- the branch --------------------------------------------------------
-  // Every config call carries it (`api.ts`), so switching is a reload: the
+  // Every config call carries it (`api/branch.ts`), so switching is a reload: the
   // pages hold what they read, and what they read was branch-scoped.
 
   let branch = $state(currentBranch());
@@ -231,7 +231,7 @@
 
   // main is never edited directly (W1): a write aimed at it stops and asks
   // which branch to go on, so nobody lands somewhere they did not choose.
-  // `api.ts` waits on this answer, so the write is held until it comes.
+  // `api/branch.ts` waits on this answer, so the write is held until it comes.
   let branchAsk = $state<{ suggested: string; resolve: (b: string | null) => void } | null>(null);
 
   onBranchNeeded(
