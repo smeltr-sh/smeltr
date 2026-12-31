@@ -2707,10 +2707,7 @@ mod tests {
     #[test]
     fn a_table_deleted_while_it_is_written_takes_no_commit() {
         let record = st(&[("a", DataType::Str)]);
-        for (created_again, why) in [
-            (false, "the table is gone"),
-            (true, "another table replaced the one at its location"),
-        ] {
+        for created_again in [false, true] {
             let table = Table::new();
             let mut committer = table.open(&record, &[]).unwrap();
             committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
@@ -2724,7 +2721,7 @@ mod tests {
 
             let refused = committer.commit(&[file(&committer, &[], &[], None)]);
 
-            assert_eq!(refused, Err(CommitError::Unfit(why.to_string())));
+            assert_eq!(refused, Err(CommitError::Unfit("the table is gone".to_string())));
             assert_eq!(table.names(), left);
         }
     }
@@ -4735,6 +4732,32 @@ mod tests {
         let refused = fit.advance(&maintainer.log).unwrap_err();
 
         assert!(refused.contains("notYetMade"), "{refused}");
+    }
+
+    /// The new table has fewer versions than the old one. It has a checkpoint at the version that the run read its files
+    /// from in the old table.
+    #[test]
+    fn a_run_stops_when_another_table_replaces_the_one_it_read() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let checkpointed_at_1 = || {
+            let mut committer = table.open(&record, &[]).unwrap();
+            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
+            committer
+        };
+        let mut committer = checkpointed_at_1();
+        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+        let maintainer = maintainer(&committer);
+        let mut fit = maintainer.read().unwrap();
+        for name in table.names() {
+            table.log().delete(&name).unwrap();
+        }
+        checkpointed_at_1();
+
+        let refused = fit.advance(&maintainer.log).unwrap_err();
+
+        assert!(refused.contains("the table is gone"), "{refused}");
     }
 
     #[test]

@@ -833,7 +833,7 @@ impl Snapshot {
     }
 
     /// Reads the commits after this version until there are none. Err with `CommitError::Unfit` when the table was
-    /// deleted and none was created again at its location. If one was, it is read in its place.
+    /// deleted, even if another was created at its location.
     pub(crate) fn advance(&mut self, log: &Log) -> Result<(), CommitError> {
         while self.read_next(log).map_err(CommitError::Transient)? {}
         let (mut found, mut checkpointed) = (false, false);
@@ -846,10 +846,13 @@ impl Snapshot {
             !entry.name.starts_with('_')
         })
         .map_err(CommitError::Transient)?;
+        // Cleanup keeps this version or a later one, so a log with neither is not the one this version was read from.
+        if !found {
+            return Err(CommitError::Unfit("the table is gone".to_string()));
+        }
         // Cleanup deletes the next commit once a later checkpoint has it. No reader would read a commit written again
-        // at that version. Cleanup keeps this version or a later one, so a log with neither is not the one this version
-        // was read from.
-        if checkpointed || !found {
+        // at that version.
+        if checkpointed {
             let now = Snapshot::load(log, &self.app_id).map_err(CommitError::Transient)?;
             *self = now.ok_or_else(|| CommitError::Unfit("the table is gone".to_string()))?;
         }
