@@ -820,29 +820,56 @@ test('W9: an edit on a branch deployed meanwhile is put on a new branch and depl
 });
 
 // A1, an author saves a sample beside the pipeline they are editing, which moves the branch: their next save lands.
-test('A1: a pipeline saves after a sample is saved beside it', async ({ admin, api, leader }) => {
+test('A1: a pipeline saves after a schema, a source, a sample and a test are saved beside it', async ({
+  admin,
+  api,
+  leader,
+}) => {
   await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'read', steps: [] });
   await goto(admin, leader, '#/build/pipelines/mine');
   const name = admin.getByRole('textbox', { name: 'pipeline name' });
   await expect(name).toHaveValue('read');
   await settled(admin);
   await name.fill('mine');
+  await admin.getByRole('button', { name: 'Add a schema it produces' }).click();
+  const schema = admin.getByRole('dialog');
+  await schema.getByRole('button', { name: 'Empty schema', exact: true }).click();
+  await schema.getByLabel('id', { exact: true }).fill('made');
+  await schema.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(schema).toBeHidden();
   await admin
     .locator('.columns')
     .getByRole('button', { name: /sample/i })
     .first()
     .click();
   await admin.getByRole('button', { name: 'Add sample' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Paste' }).click();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Paste' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'paste a sample' });
   await dialog.getByLabel('Name').fill('beside');
   await dialog.getByLabel(/^Records/).fill('{"id":1}');
+  await pick(dialog.getByLabel(/^Source it stands for/), { label: '+ New source\u2026' });
+  const source = admin.getByRole('dialog', { name: 'add source' });
+  await source.getByRole('button', { name: /^Local, each worker/ }).click();
+  await source.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
+  const form = admin.getByRole('dialog', { name: /new smeltr metrics source/ });
+  await form.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(form).toBeHidden();
   await dialog.getByRole('button', { name: 'Save sample' }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect
     .poll(async () => (await api.get(`/api/areas/shared/pipelines/mine${ON}`)).pipeline.name)
     .toBe('mine');
+  await admin.getByRole('button', { name: 'Lock this as a test' }).click();
+  const lock = admin.getByRole('dialog', { name: 'Lock this as a test' });
+  await lock.getByRole('textbox', { name: 'Name' }).fill('beside too');
+  await lock.getByRole('button', { name: 'Lock' }).click();
+  await expect(lock).toBeHidden();
+  await name.fill('mine again');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect
+    .poll(async () => (await api.get(`/api/areas/shared/pipelines/mine${ON}`)).pipeline.name)
+    .toBe('mine again');
 });
 
 // W9, a schema somebody else added meanwhile stays when the author makes one from a pipeline's Produces.

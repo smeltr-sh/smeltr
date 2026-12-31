@@ -5,11 +5,16 @@ import type { CaptureBatchDto } from './api/capture';
 import { errors } from './errors.svelte';
 import type { SampleWay } from './AddSampleDialog.svelte';
 
-const api = vi.hoisted(() => ({ sourcesInScope: vi.fn() }));
+const api = vi.hoisted(() => ({ sourcesInScope: vi.fn(), putSourcesAndRoutes: vi.fn() }));
 vi.mock('./api/config', async (actual) => ({
   ...(await actual<typeof import('./api/config')>()),
   ...api,
 }));
+vi.mock('./api/leader', async (actual) => ({
+  ...(await actual<typeof import('./api/leader')>()),
+  kafkaFacts: async () => ({}),
+}));
+vi.mock('./access', async (actual) => ({ ...(await actual<object>()), canEdit: () => true }));
 
 const { default: AddSampleDialog } = await import('./AddSampleDialog.svelte');
 
@@ -111,4 +116,51 @@ it('reads the sources again for Paste, not taking ones asked before the dialog c
   [...document.querySelectorAll('button')].find((b) => b.textContent.includes('Paste'))!.click();
   flushSync();
   expect(api.sourcesInScope).toHaveBeenCalledOnce();
+});
+
+/** Presses the last button or option so named: the one in the dialog on top. */
+const press = async (name: RegExp) => {
+  [...document.querySelectorAll<HTMLElement>('button, [role="option"]')]
+    .filter((b) => name.test(b.textContent.trim()))
+    .at(-1)!
+    .click();
+  await landed();
+};
+
+/** Makes a source from the open paste form, as far as its Add. */
+async function addSource() {
+  document.querySelector('[role="combobox"]')!.dispatchEvent(new FocusEvent('focus'));
+  await landed();
+  await press(/New source…/);
+  await press(/^Local, each worker/);
+  await press(/^smeltr metrics/);
+  await press(/^Add$/);
+}
+
+it('keeps the sources read for this opening when one added in the last answers late', async () => {
+  const own = (...ids: string[]) => ids.map((id) => ({ id, type: 'metrics' }));
+  const read = (commit: string, ...ids: string[]) => ({ ids, own: own(...ids), readAt: commit });
+  const saves = [Promise.withResolvers(), Promise.withResolvers()];
+  for (const save of saves) api.putSourcesAndRoutes.mockReturnValueOnce(save.promise);
+  props.start = 'paste';
+  api.sourcesInScope.mockResolvedValueOnce(read('c1', 'mine'));
+  open(true);
+  await landed();
+  await addSource();
+  expect(api.putSourcesAndRoutes).toHaveBeenCalledOnce();
+  await press(/^Cancel$/);
+  open(false);
+  api.sourcesInScope.mockResolvedValueOnce(read('c3', 'mine', 'metrics-1', 'theirs'));
+  open(true);
+  await landed();
+  saves[0].resolve({ ok: true, errors: [], commit: 'c2' });
+  await landed();
+  await addSource();
+  const [{ sources }] = api.putSourcesAndRoutes.mock.lastCall!;
+  expect(sources.map((s: { id: string }) => s.id)).toEqual([
+    'mine',
+    'metrics-1',
+    'theirs',
+    'metrics-2',
+  ]);
 });
