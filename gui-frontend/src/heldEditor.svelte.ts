@@ -33,14 +33,16 @@ export class HeldEditor<T> extends Baseline<T> {
 
   saving = $state(false);
   conflict = $state<SaveConflict | null>(null);
-  /** The commit `saved` was read at. A save carries it rather than leaning on
-   * the shared base, which any other page's read can move. */
+  /** The commit `saved` was read at. A section's save is made against it,
+   * not against the shared base, which another page's read can move. */
   readAtCommit: string | null = $state(null);
   /** Set when an edit held from an earlier visit was made against a different
    * file than the one just read. What is on screen stays the file; the panel
    * offers the edit. */
   moved: { value: string; rows: ChangeRow[] } | null = $state(null);
-  #gone = false;
+  /** The page is off the screen. A slow answer can still arrive then, and must
+   * leave the address and the next editor alone. */
+  gone = false;
 
   /** Make it while a component is made: it keeps the edit through an effect of that component. `file` is the name the
    * edit is kept under. */
@@ -81,7 +83,7 @@ export class HeldEditor<T> extends Baseline<T> {
       return () => clearTimeout(later);
     });
     onDestroy(() => {
-      this.#gone = true;
+      this.gone = true;
       pending?.();
     });
   }
@@ -144,7 +146,7 @@ export class HeldEditor<T> extends Baseline<T> {
       } else if (res.conflict) {
         this.conflict = res.conflict;
         // The panel on the page shows this. Once the page is gone, the error bar does.
-        if (!this.#gone) errors.shown(res.errors);
+        if (!this.gone) errors.shown(res.errors);
       }
       return res;
     } catch (e) {

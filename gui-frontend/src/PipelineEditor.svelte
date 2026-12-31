@@ -14,7 +14,7 @@
   import Button, { BUSY, INCOMPLETE, SAVE_FIRST } from './Button.svelte';
   import StateMark from './StateMark.svelte';
   import InlineError from './InlineError.svelte';
-  import { onDestroy, tick, untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import PipelineFindings from './PipelineFindings.svelte';
   import Ticked from './Ticked.svelte';
   import { loadExpanded, opening, saveExpanded } from './StepEditor.svelte';
@@ -166,11 +166,6 @@
   } = $props();
 
   const readOnly = !editable();
-
-  // Set once this editor is off the screen. A slow answer can still arrive then,
-  // and must leave the address and the next editor alone.
-  let gone = false;
-  onDestroy(() => (gone = true));
 
   // `pipelineId` once the pipeline is read or saved, and empty before that.
   let loadedId = $state('');
@@ -420,7 +415,7 @@
         undoError =
           errorText(res.errors) ||
           (res.conflict ? 'The branch moved since this pipeline was read.' : 'Not undone.');
-      } else if (!existedAtBase && !gone) {
+      } else if (!existedAtBase && !editor.gone) {
         location.hash = '#/build/pipelines';
       } else {
         // Clearing what was loaded is what makes the loader read it again.
@@ -547,7 +542,7 @@
     if (!res.ok) return false;
     // An editor was opened since at the same address. The edits held under
     // that address are now its own, so this save must not drop them.
-    if (gone && id === savingId) return true;
+    if (editor.gone && id === savingId) return true;
     // Clear the draft under the URL this save was submitted from,
     // including `#/build/pipelines/new` on a new pipeline's first save.
     const held = heldFor(`pipelines/${savingId}`);
@@ -557,7 +552,7 @@
     // save has dropped it, so it must not be held again.
     const { saved: baseline, readAtCommit } = editor;
     if (held && !editor.moved) hold(`pipelines/${targetId}`, { ...held, baseline, readAtCommit });
-    if (gone) return true;
+    if (editor.gone) return true;
     loadedId = targetId;
     saveMessage = 'Saved.';
     void runOwnTests();
@@ -576,9 +571,9 @@
     const targetId = pipelineId;
     const res = await putPipeline(targetId, dtoOf(targetId, parsed));
     if (res.ok) {
-      if (gone && id === savingId) return { ok: true, errors: '' };
+      if (editor.gone && id === savingId) return { ok: true, errors: '' };
       drop(`pipelines/${savingId}`);
-      if (gone) return { ok: true, errors: '' };
+      if (editor.gone) return { ok: true, errors: '' };
       loadedId = targetId;
       editor.adopt(parsed);
       editor.readAtCommit = res.commit ?? null;
