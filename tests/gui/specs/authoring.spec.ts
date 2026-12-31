@@ -2324,6 +2324,10 @@ test('A2: a parser declares objects and arrays inside each other, to any depth',
   );
   await expect(admin.getByRole('combobox', { name: 'grid type' })).toHaveValue('array of arrays');
   await expect(admin.getByRole('combobox', { name: 'element type' })).toHaveValue('array of str');
+  // `resources` does not declare `type`, and the parse keeps it.
+  await expect(
+    admin.getByRole('table').getByRole('cell', { name: /^\[\{"eventName"/ }),
+  ).toContainText('"type":"AWS::S3::Bucket"');
   await admin.screenshot({ path: 'results/nested-types.png', fullPage: true });
 
   // One more level of array, and an object inside the object inside the array.

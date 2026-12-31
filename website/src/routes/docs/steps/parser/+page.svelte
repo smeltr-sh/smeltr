@@ -131,8 +131,8 @@
   <p>
     Fields you do not declare pass through to the output, including those inside a declared object.
     Nested fields use dots: <code>event.dataset</code> is the field <code>dataset</code> inside the
-    object <code>event</code>. To declare an object, choose the type <code>object</code> and list
-    its fields.
+    object <code>event</code>. To declare an object, choose the type <code>object</code> and list its
+    fields.
   </p>
 
   <h3 id="xml-elements">XML elements</h3>
