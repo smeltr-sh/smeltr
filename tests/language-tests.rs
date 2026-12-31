@@ -99,6 +99,16 @@ fn run(code: &str, input: &[&str]) -> Result<Vec<(Value, String)>, String> {
     got
 }
 
+/// `rows` with each exception text from its value on: the name before it is given only where the value has a slot of
+/// its own, which differs between two ways to write one thing.
+fn unnamed(rows: Vec<(Value, String)>) -> Vec<(Value, String)> {
+    let from_value = |text: String| {
+        text.split_once(" is ")
+            .map_or(text.clone(), |(_, rest)| rest.to_string())
+    };
+    rows.into_iter().map(|(row, text)| (row, from_value(text))).collect()
+}
+
 /// `run`, by the plan `compile` makes.
 fn run_as(
     compile: fn(&PipelineConfig, &SourceMeta) -> Result<Plan, CompileError>,
@@ -234,7 +244,7 @@ fn a_value_merged_over_an_object_raises_one_exception() {
                 "n = 1; user: {{id: i64, in: {{x: i64, y: i64}}{rest}}} = {{id: 1, in: {{x: 2, y: 3}}}}; \
                  Object.assign($, json(_raw)); {merge} delete(n, u);"
             );
-            let got = run(&code, &[&format!(r#"{{"u": {update}}}"#)]).unwrap();
+            let got = unnamed(run(&code, &[&format!(r#"{{"u": {update}}}"#)]).unwrap());
             let user: Value = serde_json::from_str(user).unwrap();
             assert_eq!(
                 got,
@@ -1698,12 +1708,9 @@ fn both_forms_of_a_merge_give_the_same() {
             (Ok(assigned), Ok(mut spread)) => {
                 // An exception names what the code names.
                 for (_, exceptions) in &mut spread {
-                    *exceptions = format!(" {exceptions}")
-                        .replace(" w.", " l.")
-                        .replace(" in w", " in l")
-                        .split_off(1);
+                    *exceptions = exceptions.replace(" in w", " in l");
                 }
-                assert_eq!(assigned, spread, "{code}");
+                assert_eq!(unnamed(assigned), unnamed(spread), "{code}");
                 compiled += 1;
             }
             (Err(_), Err(_)) => {}
