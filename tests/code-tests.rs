@@ -2664,7 +2664,7 @@ fn a_keyed_write_in_a_nested_loop_carries_its_keys_from_trip_to_trip() {
     let plan = ok(vec![
         pairs(),
         build(1, "o"),
-        code(2, &format!("t: {{...}} = o; {body}")),
+        code(2, &format!("t: {{...}} = o as {{...}}; {body}")),
     ]);
     let doc = pairs_doc(&[("z", json!("0"))], json!({}));
     assert_eq!(
@@ -2763,7 +2763,7 @@ fn an_object_keeps_its_type() {
 fn a_refused_conversion_names_its_field() {
     let plan = ok(vec![
         code(0, JSON),
-        code(1, "x: i64 = $.v; o = {n: 1}; o.n: i64 = $.v;"),
+        code(1, "x: i64 = $.v as i64; o = {n: 1}; o.n: i64 = $.v as i64;"),
     ]);
     let errors = run_scoped_on(&plan, &[r#"{"v": "a"}"#], None);
     let refused: Vec<String> = errors
@@ -2973,7 +2973,10 @@ fn a_computed_key_is_one_key() {
 /// a declaration fits it by the table: a value it refuses is null, and the row carries an error.
 #[test]
 fn an_open_object_keeps_each_value_and_a_declared_read_fits_it() {
-    let plan = ok(vec![code(0, &json("m: {...};")), code(1, "let a: i64 = m.a; out = a;")]);
+    let plan = ok(vec![
+        code(0, &json("m: {...};")),
+        code(1, "let a: i64 = m.a as i64; out = a;"),
+    ]);
     let docs = [r#"{"m": {"a": "1", "b": 2}}"#, r#"{"m": {"a": "x"}}"#];
     assert_eq!(
         cols(&run(&plan, &docs), &["m", "out"]),
@@ -5655,7 +5658,10 @@ fn a_time_reads_at_any_depth() {
     assert_eq!(rows[0]["xs"][0]["t"], want, "{}", rows[0]);
     assert!(!rows[0]["xs"][0]["d"].is_null(), "{}", rows[0]);
     assert!(rows[0].get("error").is_none(), "{}", rows[0]);
-    let assigned = ok(vec![code(0, &format!("{JSON} r: array<{{t: datetime, ...}}> = xs;"))]);
+    let assigned = ok(vec![code(
+        0,
+        &format!("{JSON} r: array<{{t: datetime, ...}}> = xs as array<{{t: datetime, ...}}>;"),
+    )]);
     let rows = run(&assigned, &[&doc]);
     assert_eq!(rows[0]["r"][0]["t"], want, "{}", rows[0]);
 }
@@ -6611,7 +6617,7 @@ fn a_typed_assignment_converts_a_bound_variant() {
     let plan = ok(vec![
         pairs(),
         build(1, "m"),
-        code(2, "q = m.o; q: i64 = q; out = q + 1;"),
+        code(2, "q = m.o; q: i64 = q as i64; out = q + 1;"),
     ]);
     let docs = [
         pairs_doc(&[("o", json!("7"))], json!({})),
@@ -7152,7 +7158,7 @@ fn a_duration_reads_its_own_text() {
         code(
             2,
             "d: duration = s as duration; back = toString(d); p = parseDuration(s); same = p == d;
-             w = m.w; w: duration = w; secs = countIn(w, \"s\");",
+             w = m.w; w: duration = w as duration; secs = countIn(w, \"s\");",
         ),
     ]);
     let docs = [
@@ -7187,7 +7193,7 @@ fn an_open_conversion_of_a_variant_keeps_the_keys_it_does_not_name() {
     let plan = ok(vec![
         code(0, &json("flag: bool; pairs: array<{key: str, value: str}>;")),
         build(1, "o"),
-        code(2, "q: {a: i64, ...} = o; p = flag ? q : {a: 0};"),
+        code(2, "q: {a: i64, ...} = o as {a: i64, ...}; p = flag ? q : {a: 0};"),
     ]);
     let docs = [
         pairs_doc(&[("a", json!("5")), ("b", json!("1"))], json!({"flag": true})),
@@ -7205,7 +7211,10 @@ fn an_open_conversion_of_a_variant_keeps_the_keys_it_does_not_name() {
 fn a_declaration_over_a_variant_keeps_the_keys_it_does_not_name() {
     let plan = ok(vec![
         code(0, JSON),
-        code(1, "q = $.user; q: {name: str} = q; c = q as {name: str};"),
+        code(
+            1,
+            "q = $.user; q: {name: str} = q as {name: str}; c = q as {name: str};",
+        ),
     ]);
     let docs = [r#"{"user": {"name": "ann", "age": 5}}"#, r#"{"user": {"name": "bo"}}"#];
     let rows = run(&plan, &docs);
@@ -7225,7 +7234,10 @@ fn a_declaration_over_a_variant_keeps_the_keys_it_does_not_name() {
 /// object's or the whole value's, is a refused conversion, an error, and that value is null.
 #[test]
 fn a_variant_that_does_not_fit_its_declaration_is_a_refused_conversion() {
-    let plan = ok(vec![code(0, JSON), code(1, "q = $.v; q: {a: i64, b: {c: i64}} = q;")]);
+    let plan = ok(vec![
+        code(0, JSON),
+        code(1, "q = $.v; q: {a: i64, b: {c: i64}} = q as {a: i64, b: {c: i64}};"),
+    ]);
     let docs = [
         r#"{"v": {"a": "x"}}"#,
         r#"{"v": {"b": 5}}"#,
@@ -7383,7 +7395,10 @@ fn replacing_the_record_drops_a_field_a_let_hides() {
         ("let y = 0; $ := json(_raw);", rows![[null, 1], [null, 1]]),
         ("if (c) { let y = 0; $ = {z: 1}; }", rows![[null, 1], [7, 1]]),
     ] {
-        let plan = ok(vec![code(0, &format!("{JSON} c: bool = $.c; y = 7;")), code(1, step)]);
+        let plan = ok(vec![
+            code(0, &format!("{JSON} c: bool = $.c as bool; y = 7;")),
+            code(1, step),
+        ]);
         let rows = run(&plan, &[r#"{"c": true, "z": 1}"#, r#"{"c": false, "z": 1}"#]);
         assert_eq!(cols(&rows, &["y", "z"]), want, "{step}");
     }
@@ -7809,13 +7824,13 @@ fn a_variant_holds_a_time_a_span_and_bytes_exactly() {
             let kd = "d"; let kt = "t";
             held[kd] = duration(1500, "us");
             held[kt] = parseTime("2024-01-02T03:04:05.123456Z");
-            d = held.d; d: duration = d;
-            t = held.t; t: datetime = t;
+            d = held.d; d: duration = d as duration;
+            t = held.t; t: datetime = t as datetime;
             late = t + d;
             whole = held;
             o: {...} = {};
             o.s = duration(2, "ms");
-            s = o[kd == "d" ? "s" : "x"]; s: duration = s;
+            s = o[kd == "d" ? "s" : "x"]; s: duration = s as duration;
             e = entries(o);
             spans: {...} = null;
             for (let p of pairs) { spans[p.key] = duration(1, "s"); }
@@ -7841,7 +7856,7 @@ fn a_variant_holds_a_time_a_span_and_bytes_exactly() {
     // Bytes that are no text are still bytes.
     let plan = ok(vec![code(
         0,
-        r#"let held: {...} = {}; let k = "b"; held[k] = _raw; b = held.b; b: bytes = b;"#,
+        r#"let held: {...} = {}; let k = "b"; held[k] = _raw; b = held.b; b: bytes = b as bytes;"#,
     )]);
     let mut env = Env::new();
     let mut batch = Batch::new(&plan.slot_layout, 1, 0);

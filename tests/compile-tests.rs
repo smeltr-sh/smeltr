@@ -541,7 +541,7 @@ fn a_path_under_a_declared_scalar_is_a_compile_error() {
         json(""),
         code(
             1,
-            r#"host: str = host; Object.assign($, grok(_raw, ["%{GREEDYDATA:host}"]));"#,
+            r#"host: str = host as str; Object.assign($, grok(_raw, ["%{GREEDYDATA:host}"]));"#,
         ),
         code(2, "out = host.name;"),
     ]);

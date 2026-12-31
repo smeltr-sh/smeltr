@@ -1622,7 +1622,7 @@ fn a_short_circuit_shields_the_operand_a_row_never_reached() {
 fn a_guarded_parser_shields_the_rows_it_masks() {
     let grok = code(
         1,
-        r#"code: i64 = code; Object.assign($, grok(text, ["%{WORD:code}"]) as {code: i64, ...});"#,
+        r#"code: i64 = code as i64; Object.assign($, grok(text, ["%{WORD:code}"]) as {code: i64, ...});"#,
     );
     let rows = run_rows(
         vec![

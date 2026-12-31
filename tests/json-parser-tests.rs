@@ -1115,7 +1115,7 @@ fn a_parse_lays_a_key_into_the_object_an_earlier_step_made() {
 fn a_declared_path_keeps_what_an_earlier_parse_laid_beside_it() {
     let plan = compile_ok(vec![
         code(0, &json("body: str;")),
-        code(1, "Object.assign($, json(body)); a.b: i64 = a.b;"),
+        code(1, "Object.assign($, json(body)); a.b: i64 = a.b as i64;"),
     ]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &[r#"{"a":{"z":1},"body":"{\"a\":{\"b\":\"2\",\"y\":3}}"}"#]);
@@ -1128,7 +1128,7 @@ fn a_declared_path_keeps_what_an_earlier_parse_laid_beside_it() {
 fn a_declared_path_under_a_null_keeps_the_keys_beside_it() {
     let plan = compile_ok(vec![
         code(0, "x: {...} = null;"),
-        code(1, "Object.assign($, json(_raw)); x.y: i64 = x.y;"),
+        code(1, "Object.assign($, json(_raw)); x.y: i64 = x.y as i64;"),
     ]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &[r#"{"x":{"y":1,"z":2}}"#]);
@@ -1340,7 +1340,7 @@ fn text_at_a_declared_object_is_its_text() {
 /// at the parser.
 #[test]
 fn text_declared_as_an_object_downstream_is_its_text() {
-    let source = r##"Object.assign($, json(_raw)); t: {"#text": i64} = t;"##;
+    let source = r##"Object.assign($, json(_raw)); t: {"#text": i64} = t as {"#text": i64};"##;
     let plan = compile_ok(vec![code(0, source)]);
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &[r#"{"t":"42"}"#]);
