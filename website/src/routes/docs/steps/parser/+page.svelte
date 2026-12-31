@@ -171,8 +171,7 @@
     <li>In an object, always list <code>#text</code>. It is the element's text.</li>
     <li>
       Declare <code>Event.EventData.Data</code> as an array if you need every entry, even when some events
-      have only one. If you declare a single value and the element repeats, the field is null, with an
-      exception.
+      have only one.
     </li>
   </ul>
   <StepExample example={examples.xmlDeclared} />
