@@ -843,6 +843,13 @@ cases! {
             (r#"{"m": [[1, 20, 3], [4]], "seen": 2, "out": 20}"#, None),
             (r#"{"m": [[1], [2, 3]], "seen": 3, "out": -1}"#, None),
         ]);
+    // The outer `try` takes the row before the inner one begins, so the inner `catch` never sees the exception.
+    a_row_that_raised_leaves_before_a_nested_try_begins: r#"s: str; Object.assign($, json(_raw)) n: i64 = 0; m: str = null as str; try { a: i64 = json(_raw).s; try { n = 1; } catch { m = "inner"; } } catch { m = "outer"; }"#,
+        [r#"{"s": "x"}"#, r#"{"s": 7}"#],
+        Rows(&[(r#"{"s": "x", "n": 0, "m": "outer"}"#, None), (r#"{"s": "7", "a": 7, "n": 1}"#, None)]);
+    // The first `try` has no `catch`, so the row keeps its exception. The second `try` is not left for it.
+    a_try_does_not_take_an_exception_raised_before_it: r#"s: str; Object.assign($, json(_raw)) n: i64 = 0; m: str = null as str; try { a = parseInt(s); } finally { n = 1; } try { n = n + 1; } catch { m = "second"; }"#,
+        [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "n": 2}"#, Some("could not convert to i64"))]);
     a_try_stops_inside_a_nested_if: r#"s: str; t: bool; Object.assign($, json(_raw)) n: i64 = null as i64; m: str = null as str; try { if (t) { n = parseInt(s); m = "after"; } } catch { m = "bad"; }"#,
         [r#"{"s": "x", "t": true}"#, r#"{"s": "7", "t": true}"#],
         Rows(&[(r#"{"s": "x", "t": true, "m": "bad"}"#, None), (r#"{"s": "7", "t": true, "n": 7, "m": "after"}"#, None)]);

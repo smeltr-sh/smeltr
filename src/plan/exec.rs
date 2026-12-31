@@ -165,6 +165,9 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
                 None => all_true(ctx.pool, batch.rows()),
             };
             batch.put(instr.out, col, ctx.pool);
+            if matches!(region, Region::Try { .. }) && !in_try(ctx) {
+                ctx.raised.clear();
+            }
             let mark = ctx.errors.len();
             let open = OpenRegion {
                 region: *region,
@@ -194,22 +197,28 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
         }
     }
     retract_masked(instr, err_start, batch, ctx);
+    if ctx.errors.len() > err_start && in_try(ctx) {
+        ctx.raised.resize(batch.rows(), false);
+        for a in ctx.errors.entries()[err_start..].iter().filter(|a| a.kind.caught()) {
+            ctx.raised[a.row as usize] = true;
+        }
+    }
     let to = match instr.op {
         Op::Leave { to } => Some(to),
         Op::Check { .. } => None,
         _ => return,
     };
-    let mut leaving: Vec<u32> = match (to, instr.exits.first()) {
+    let mut leaving: Vec<u32> = match (to, instr.exits.last()) {
         // A row a `drop()` took before has left already, so no `Leave` takes it again.
         (Some(_), _) => {
             let taken = taken(instr, batch, ctx);
             (0..batch.rows() as u32).filter(|&r| taken[r as usize]).collect()
         }
-        // The exceptions of this batch's rows since the `try` began. A row an earlier check took is out of the
-        // outermost mask this one names, though a `finally` runs it again.
-        (None, Some(_)) => (ctx.errors.entries()[raised_from(ctx)..].iter())
-            .filter(|a| a.kind.caught() && instr.exits.iter().all(|&(m, _)| is_set(batch.peek(m), a.row as usize)))
-            .map(|a| a.row)
+        // A row an earlier check took is out of the `try`, the outermost mask this one names, though a `finally`
+        // runs it again.
+        (None, Some(&(in_try, _))) => (0..ctx.raised.len())
+            .filter(|&row| ctx.raised[row] && is_set(batch.peek(in_try), row))
+            .map(|row| row as u32)
             .collect(),
         (None, None) => unreachable!("a `Check` is inside the `try` it leaves to"),
     };
@@ -246,16 +255,9 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
     }
 }
 
-/// Where in `ctx.errors` the exceptions begin that the `try` taking an exception has seen on this batch's rows: where
-/// the `try` began, or in a loop's wave under it, where the wave did.
-fn raised_from(ctx: &Ctx) -> usize {
-    let wave = ctx.regions.iter().rposition(Option::is_none).map_or(0, |at| at + 1);
-    let tries = |r: &&OpenRegion| matches!(r.region, Region::Try { .. });
-    let catches = |r: &&OpenRegion| r.region == Region::Try { catches: true };
-    let open = || ctx.regions.iter().flatten();
-    let target = open().rfind(catches).or_else(|| open().find(tries));
-    let began = ctx.regions[wave..].iter().flatten().next();
-    target.into_iter().chain(began).map(|r| r.mark).max().unwrap_or(0)
+/// Whether a `try` is open, around this batch or around the loop whose wave it is.
+fn in_try(ctx: &Ctx) -> bool {
+    ctx.regions.iter().flatten().any(|r| matches!(r.region, Region::Try { .. }))
 }
 
 /// Notes the `rows` that a `Leave` takes to a region of the kind `to` outside this batch, a loop's wave, for the loop
@@ -331,6 +333,9 @@ fn run_try(step: &TryStep, out: SlotId, live: &[bool], batch: &Batch, ctx: &mut 
                 }
             }
             ctx.errors.retract_from(mark, |row| !failed[row as usize]);
+            for (raised, caught) in ctx.raised.iter_mut().zip(&failed) {
+                *raised &= !caught;
+            }
             let mut b = StrBuilder::new(ctx.pool, VarType::Str, rows);
             for row in &texts {
                 match row.is_empty() {
@@ -724,6 +729,7 @@ fn run_wave(
     scope: MetricsScope,
 ) -> Vec<(u32, Region)> {
     let outer = std::mem::take(&mut ctx.leaving);
+    let raised = std::mem::take(&mut ctx.raised);
     ctx.regions.push(None);
     for instr in body {
         run_instr(layout, instr, wave, ctx, scope);
@@ -738,6 +744,7 @@ fn run_wave(
     }
     let begun = ctx.regions.pop();
     debug_assert!(matches!(begun, Some(None)), "a loop body closes every region it opens");
+    ctx.raised = raised;
     std::mem::replace(&mut ctx.leaving, outer)
 }
 
