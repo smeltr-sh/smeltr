@@ -1287,9 +1287,9 @@ mod tests {
         assert!(!takes_text(["@a", "text"].into_iter()));
     }
 
-    /// Text under an object type is the object's `#text`: a declared `#text` converts it, an open object without one
-    /// keeps it among its unclaimed fields, and a closed one without one refuses it. At the top and inside an object
-    /// alike. Any other scalar does not fit.
+    /// Text under an object type is the object's `#text` where the type names `#text`, which converts it. An object
+    /// type that does not name `#text` refuses text, at the top and inside an object alike. Any other scalar does not
+    /// fit.
     #[test]
     fn text_under_an_object_type_is_its_text() {
         let elem = DataType::Struct(vec![(TEXT.into(), DataType::I64), ("@a".into(), DataType::Str)], false);
@@ -1297,20 +1297,18 @@ mod tests {
             vec![("d".into(), elem), ("o".into(), DataType::Struct(vec![], true))],
             false,
         );
-        let row = object_tag(vec![("d", Tag::Str("42".into())), ("o", Tag::Str("x".into()))]);
+        let row = object_tag(vec![("d", Tag::Str("42".into()))]);
         let mut pool = BufferPool::new();
         let mut b = TypedBuilder::new(&ty, None, 0, 0, &mut pool);
         b.set(0, Cell::Tag(&row), &mut pool);
         b.set(1, text("bob"), &mut pool);
         b.set(2, Cell::Tag(&object_tag(vec![("d", Tag::I64(5))])), &mut pool);
-        let (c, failed) = b.finish(3, &mut pool);
-        assert_eq!(failed.iter().map(|f| f.0).collect::<Vec<_>>(), vec![1, 2]);
+        b.set(3, Cell::Tag(&object_tag(vec![("o", Tag::Str("x".into()))])), &mut pool);
+        let (c, failed) = b.finish(4, &mut pool);
+        assert_eq!(failed.iter().map(|f| f.0).collect::<Vec<_>>(), vec![1, 2, 3]);
         let v = tag::to_variant(&c, &mut pool);
         let rows = v.variant().unwrap();
-        let want = object_tag(vec![
-            ("d", object_tag(vec![(TEXT, Tag::I64(42))])),
-            ("o", object_tag(vec![(TEXT, Tag::Str("x".into()))])),
-        ]);
+        let want = object_tag(vec![("d", object_tag(vec![(TEXT, Tag::I64(42))]))]);
         assert_eq!(tag::decode(rows.get(0)), Some(want));
         assert!(!rows.validity.is_valid(1));
         v.reclaim(&mut pool);

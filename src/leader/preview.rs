@@ -1920,7 +1920,7 @@ mod tests {
         let missing = previewed(producing(r#"["login"]"#), &[]).missing;
         let time = missing.iter().find(|m| m.path == "time").unwrap();
         assert_eq!((time.written_as.as_str(), time.schema.as_str()), ("i64", "Login"));
-        assert_eq!(missing.iter().find(|m| m.path == "user").unwrap().written_as, "{...}");
+        assert_eq!(missing.iter().find(|m| m.path == "user").unwrap().written_as, "{}");
         assert_eq!(missing.len(), 2, "{missing:?}");
     }
 

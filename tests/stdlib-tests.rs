@@ -1293,7 +1293,7 @@ fn bracket_and_at_are_the_same_call_on_every_receiver() {
     };
     // A JSON parser's `geo` is open, and keeps its type. Converted to a closed type, it has no key but its own.
     let open = || vec![parser(0)];
-    let closed = || vec![parser(0), code(1, "geo: {name: str} = geo as {name: str};")];
+    let closed = || vec![parser(0), code(1, "geo := {name: \"x\"};")];
     let then = |mut steps: Vec<Step>, expr: &str| {
         steps.push(code(u32::try_from(steps.len()).unwrap(), &format!("out = {expr};")));
         steps

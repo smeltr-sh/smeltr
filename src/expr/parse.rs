@@ -1841,7 +1841,7 @@ mod tests {
                     ("ip".into(), DataType::Str),
                     ("a.b".into(), DataType::Array(Box::new(DataType::Bool))),
                 ],
-                true,
+                false,
             ),
         ];
         for ty in types {
@@ -2970,14 +2970,14 @@ mod tests {
             assert!(parse_block(src).is_err(), "{src} should be refused");
         }
 
-        // An object type is open where it ends in `...`.
+        // A `...` that ends an object type is read and changes nothing.
         let open = |src: &str| match &parse_block(src).unwrap()[0] {
             Stmt::Declare { ty, .. } => ty.clone(),
             other => panic!("{other:?}"),
         };
         assert_eq!(
             open("x: {a: i64, ...};"),
-            DataType::Struct(vec![("a".into(), DataType::I64)], true)
+            DataType::Struct(vec![("a".into(), DataType::I64)], false)
         );
         assert_eq!(open("x: {...};"), DataType::Struct(vec![], true));
         assert_eq!(open("x: {a: i64, ...,};").spell(), "{a: i64, ...}");

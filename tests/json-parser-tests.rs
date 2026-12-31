@@ -720,9 +720,9 @@ fn a_declared_struct_keeps_the_keys_it_does_not_name() {
     );
 }
 
-/// A closed declared object types the keys it names and drops the rest, silently: the declaration says so.
+/// A declared object types the keys it names and keeps the rest.
 #[test]
-fn a_closed_shape_drops_the_keys_it_does_not_name() {
+fn a_declared_object_keeps_the_keys_it_does_not_name() {
     let plan = compile_ok(vec![
         code(0, "Object.assign($, json(_raw) as {v: {a: i64}, ...});"),
         code(1, "n = v.a + 1;"),
@@ -730,14 +730,14 @@ fn a_closed_shape_drops_the_keys_it_does_not_name() {
     let mut env = Env::new();
     let rows = env.run_raw(&plan, &[r#"{"v":{"a":"1","zz":9},"items":[{"a":2,"k":[1]},{"a":3}]}"#]);
     let row = &rows[0];
-    assert_eq!(row["v"], serde_json::json!({"a": 1}), "`a` typed, `zz` dropped");
+    assert_eq!(row["v"], serde_json::json!({"a": 1, "zz": 9}), "`a` typed, `zz` kept");
     assert_eq!(row["n"], 2);
     assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
 }
 
-/// A closed object inside a declared array keeps the fields it names and drops every other key, silently.
+/// An object inside a declared array types the keys it names and keeps the rest.
 #[test]
-fn a_closed_object_in_a_declared_array_drops_the_keys_it_does_not_name() {
+fn an_object_in_a_declared_array_keeps_the_keys_it_does_not_name() {
     let plan = compile_ok(vec![code(0, &json("items: array<{a: i64}>;"))]);
     let mut env = Env::new();
     let rows = env.run_raw(
@@ -746,8 +746,8 @@ fn a_closed_object_in_a_declared_array_drops_the_keys_it_does_not_name() {
     );
     assert_eq!(
         rows[0]["items"],
-        serde_json::json!([{"a": 2}, {"a": 3}]),
-        "`a` typed, `k` dropped"
+        serde_json::json!([{"a": 2, "k": [1]}, {"a": 3}]),
+        "`a` typed, `k` kept"
     );
     assert_eq!(rows[1]["items"], serde_json::json!([{"a": 4}]));
     assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
@@ -1318,8 +1318,8 @@ fn undeclared_keys_are_written_as_the_parser_decodes_them() {
     }
 }
 
-/// Text at a declared object is its `#text`: a declared `#text` converts it, an open object keeps it, and a closed
-/// object that does not name `#text` refuses it. A number is no text, and does not fit an object.
+/// Text at a declared object is its `#text` where the object's type names `#text`, which converts it. An object whose
+/// type does not name `#text` refuses text. A number is no text, and does not fit an object.
 #[test]
 fn text_at_a_declared_object_is_its_text() {
     let shape = r##"{t: {"#text": i64, "@a": str}, o: {...}, c: {x: i64}, n: {"#text": i64}, d: {"#text": {"#text": i64}}, ...}"##;
@@ -1328,12 +1328,12 @@ fn text_at_a_declared_object_is_its_text() {
     let rows = env.run_raw(&plan, &[r#"{"t":"42","o":"x","c":"y","n":7,"d":"5"}"#]);
     let doc = &rows[0];
     assert_eq!(doc["t"], serde_json::json!({"#text": 42}));
-    assert_eq!(doc["o"], serde_json::json!({"#text": "x"}));
+    assert_eq!(doc["o"], serde_json::Value::Null);
     assert_eq!(doc["c"], serde_json::Value::Null);
     assert_eq!(doc["n"], serde_json::Value::Null);
     assert_eq!(doc["d"], serde_json::json!({"#text": {"#text": 5}}));
     let kinds: Vec<_> = env.errors.entries().iter().map(|a| a.kind.clone()).collect();
-    assert_eq!(kinds.len(), 2, "{kinds:?}");
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
 }
 
 /// Text declared as an object after the parse, where the record already holds it, is that object's `#text` as it is

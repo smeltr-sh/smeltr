@@ -4046,7 +4046,7 @@ fn refused_constructs_are_compile_errors() {
             code(0, &json("items: array<{k: str, n: i64}>;")),
             code(1, "let acc = 0; for (let t of items) { acc = t; } out = acc;"),
         ],
-        "is i64, and `t` is {k: str, n: i64}; to change the type of `acc`, write `acc := t`",
+        "is i64, and `t` is {k: str, n: i64, ...}; to change the type of `acc`, write `acc := t`",
     )];
     for (steps, kind) in steps {
         let label = format!("{steps:?}");
@@ -5355,13 +5355,13 @@ fn a_spread_of_a_struct_with_a_dotted_field_name_lays_it_down_as_one_key() {
     assert_eq!(rows[0]["t"], json!({"a.b": 1, "c": 2, "d": 4}));
 }
 
-/// A dotted field in an object type names a path: `{a.b: i64, ...}` is `{a: {b: i64, ...}, ...}`, so the object at
-/// `a` keeps its other keys where the type is open and drops them where it is closed.
+/// A dotted field in an object type names a path: `{a.b: i64}` is `{a: {b: i64}}`, and the object at `a` keeps its
+/// other keys.
 #[test]
 fn a_dotted_field_in_an_object_type_is_a_path() {
     let row = r#"{"records":[{"name":"get","extra":{"out":5,"in":2},"x":1}]}"#;
     let plan = ok(vec![
-        code(0, &json("records: array<{name: str, extra.out: i64, ...}>;")),
+        code(0, &json("records: array<{name: str, extra.out: i64}>;")),
         code(1, "n = records[0].extra.out + 1;"),
     ]);
     let rows = run(&plan, &[row]);
@@ -5370,10 +5370,6 @@ fn a_dotted_field_in_an_object_type_is_a_path() {
         rows[0]["records"],
         json!([{"name": "get", "extra": {"out": 5, "in": 2}, "x": 1}])
     );
-
-    let plan = ok(vec![code(0, &json("records: array<{name: str, extra.out: i64}>;"))]);
-    let rows = run(&plan, &[row]);
-    assert_eq!(rows[0]["records"], json!([{"name": "get", "extra": {"out": 5}}]));
 }
 
 /// `!` is Bool: written over the declared object `q`, guarded or not, it is a compile error that names the typed
@@ -5601,11 +5597,11 @@ fn contradicting_keys_keep_one_and_carry_an_error() {
     assert_eq!(count(&whole, r#"{"o":{"a":1,"a":2}}"#), 1);
     assert_eq!(count(&whole, r#"{"a":1,"a.b":2}"#), 0);
     assert_eq!(count(&whole, r#"{"o":{"a":{"c":1}},"o.a":5}"#), 0);
-    // Inside an array element, and inside a value a declared name takes whole, unless its closed type drops the key.
+    // Inside an array element, and inside a value a declared name takes whole, in a key its type names or another.
     assert_eq!(count(&whole, r#"{"a":[{"k":1,"k":2}]}"#), 1);
     let leaf = ok(vec![code(0, "Object.assign($, json(_raw) as {o: {x: i64}, ...});")]);
     assert_eq!(count(&leaf, r#"{"o":{"x":1,"x":2}}"#), 1);
-    assert_eq!(count(&leaf, r#"{"o":{"x":1,"y":1,"y":2}}"#), 0);
+    assert_eq!(count(&leaf, r#"{"o":{"x":1,"y":1,"y":2}}"#), 1);
     let plan = ok(vec![code(0, JSON_SPLIT)]);
     assert_eq!(count(&plan, r#"{"a":1,"a":2}"#), 1);
     assert_eq!(count(&plan, r#"{"a":1,"a.b":2}"#), 1);
@@ -5666,11 +5662,10 @@ fn a_time_reads_at_any_depth() {
     assert_eq!(rows[0]["r"][0]["t"], want, "{}", rows[0]);
 }
 
-/// Keys contradict only where they are kept: a closed object drops the keys it has no field for unfolded, so they
-/// contradict nothing. Under `splitDots`, a Kubernetes pod's labels, `app` beside `app.kubernetes.io/name`, contradict
-/// only where the labels are kept; read whole, they are two keys and contradict nothing.
+/// Under `splitDots`, a Kubernetes pod's labels, `app` beside `app.kubernetes.io/name`, contradict; read whole, they
+/// are two keys and contradict nothing.
 #[test]
-fn keys_a_closed_object_drops_contradict_nothing() {
+fn keys_contradict_only_where_their_dots_are_split() {
     let count = |plan: &Plan, doc: &str| {
         run_scoped_on(plan, &[doc], None)
             .entries()
@@ -5679,22 +5674,12 @@ fn keys_a_closed_object_drops_contradict_nothing() {
             .count()
     };
     let doc = r#"{"k":{"ns":"shop","labels":{"app":"cart","app.kubernetes.io/name":"cart"}}}"#;
-    let split = |shape: &str| {
-        let call = "json(_raw, {splitDots: true})";
-        ok(vec![code(
-            0,
-            &format!("Object.assign($, {call} as {{k: {shape}, ...}});"),
-        )])
-    };
-    let dropped = split("{ns: str}");
-    assert_eq!(count(&dropped, doc), 0);
     let kept_fields = "k: {ns: str, labels: {...}};";
     let kept = ok(vec![code(0, &json_split(kept_fields))]);
     assert_eq!(count(&kept, doc), 1);
     assert_eq!(count(&ok(vec![code(0, &json(kept_fields))]), doc), 0);
-    // The same keys flattened into the record's own names, under a closed object and an open one.
+    // The same keys flattened into the record's own names.
     let flat = r#"{"k.ns":"shop","k.labels.app":"cart","k.labels.app.kubernetes.io/name":"cart"}"#;
-    assert_eq!(count(&dropped, flat), 0);
     assert_eq!(count(&ok(vec![code(0, JSON_SPLIT)]), flat), 1);
 }
 
@@ -5914,20 +5899,18 @@ fn a_parser_writes_into_the_object_it_names() {
         rows[1]
     );
 
-    // A record whose own `app` is text: the text is its `#text`, beside the parsed keys.
+    // A record whose own `app` is no object, text or a number: the parsed object replaces it, and the row is marked.
     let plan = ok(vec![code(0, &json("inner: str;")), into(1, "inner", "app", vec![])]);
-    let text = [r#"{"app":"x","inner":"{\"a\":1}"}"#];
-    assert_eq!(run(&plan, &text)[0]["app"], json!({"#text": "x", "a": 1}));
-    assert!(run_scoped_on(&plan, &text, None).entries().is_empty());
-    // A record whose own `app` is no object and no text: the parsed object replaces it, and the row is marked.
-    let docs = [r#"{"app":7,"inner":"{\"a\":1}"}"#];
-    assert_eq!(run(&plan, &docs)[0]["app"], json!({"a": 1}));
-    let marks: Vec<_> = run_scoped_on(&plan, &docs, None)
-        .entries()
-        .iter()
-        .map(|e| e.kind.label())
-        .collect();
-    assert_eq!(marks, ["CoercionRefused"]);
+    for app in [r#""x""#, "7"] {
+        let docs = [&*format!(r#"{{"app":{app},"inner":"{{\"a\":1}}"}}"#)];
+        assert_eq!(run(&plan, &docs)[0]["app"], json!({"a": 1}), "{app}");
+        let marks: Vec<_> = run_scoped_on(&plan, &docs, None)
+            .entries()
+            .iter()
+            .map(|e| e.kind.label())
+            .collect();
+        assert_eq!(marks, ["CoercionRefused"], "{app}");
+    }
 
     for declared in [vec![], vec![field("ms", DataType::I64)]] {
         let e = err(vec![code(0, &json("app: str;")), into(1, "_raw", "app", declared)]);
@@ -6255,20 +6238,20 @@ fn an_array_of_variants_takes_any_value() {
     assert_eq!(run(&plan, &[doc])[0]["out"], json!(["text", "text"]));
 }
 
-/// A variant put in an array of another type is refused where the name keeps that type.
+/// An array of variants written to a name that is an array of another type converts on each row, element by element.
 #[test]
-fn a_variant_put_in_a_typed_array_is_refused() {
-    for body in [
-        "a = push(a, $.v);",
-        "a = [$.v];",
-        "a = [\"s\", 1];",
-        "for (let x of [1, 2]) { a = push(a, $.v); }",
+fn an_array_of_variants_converts_to_the_type_its_name_keeps() {
+    for (body, want) in [
+        ("a = push(a, $.v);", json!(["5"])),
+        ("a = [$.v];", json!(["5"])),
+        ("a = [\"s\", 1];", json!(["s", "1"])),
+        ("for (let x of [1, 2]) { a = push(a, $.v); }", json!(["5", "5"])),
     ] {
-        let e = err(vec![
+        let plan = ok(vec![
             code(0, JSON),
             code(1, &format!("let a: array<str> = []; {body} out = a;")),
         ]);
-        assert!(e.contains("variant") && e.contains("str"), "{body}: {e}");
+        assert_eq!(run(&plan, &[r#"{"v": 5}"#])[0]["out"], want, "{body}");
     }
 }
 
@@ -6328,17 +6311,6 @@ fn arrays_of_any_element_join() {
     ] {
         let plan = ok(vec![code(0, JSON), code(1, &format!("{body} out = a;"))]);
         assert_eq!(run(&plan, &[doc])[0]["out"], want, "{body}");
-    }
-    // A declared element type still holds.
-    for body in [
-        "a = [1] + [\"s\"];",
-        "a = a + [\"s\"];",
-        "a = concat(a, [\"s\"]);",
-        "a = push(a, \"s\");",
-        "a = insert(a, 0, \"s\");",
-    ] {
-        let e = err(vec![code(0, &format!("let a: array<i64> = [1]; {body} out = a;"))]);
-        assert!(e.contains("array<variant>"), "{body}: {e}");
     }
 }
 
@@ -6974,7 +6946,7 @@ fn a_spread_of_known_objects_has_a_known_shape() {
     for (body, want) in [
         (
             "function g(o: {x: i64, ...}): {x: str, ...} { return {...o}; } s = g(o);",
-            "the return of `g` is {x: str, ...}, and",
+            "the return of `g` is {x: str}, and",
         ),
         ("m = {...n};", "a spread takes an object, not i64"),
     ] {
@@ -7116,7 +7088,7 @@ fn an_object_keeps_its_type_and_as_converts_a_value() {
     let docs = [r#"{"user": {"a": 7}}"#, r#"{"user": 7}"#];
     assert_eq!(
         cols(&run(&plan, &docs), &["o", "p"]),
-        rows![[{"a": 7}, {"a": 5}], [null, {"a": 5}]]
+        rows![[{"a": 7}, {"a": 5, "z": "y"}], [null, {"a": 5, "z": "y"}]]
     );
     let errors = run_scoped_on(&plan, &docs, None);
     let refused: Vec<(u32, String)> = errors
@@ -7126,7 +7098,10 @@ fn an_object_keeps_its_type_and_as_converts_a_value() {
         .collect();
     assert_eq!(
         refused,
-        [(1, "7, which could not convert to {a: i64} in o".to_string())]
+        [(
+            1,
+            "user is 7, which could not convert to {a: i64, ...} in o".to_string()
+        )]
     );
 }
 
@@ -7205,21 +7180,18 @@ fn an_open_conversion_of_a_variant_keeps_the_keys_it_does_not_name() {
     assert_eq!(rows[1]["p"], json!({"a": 0}));
 }
 
-/// A declaration over a variant, `q: {name: str} = q`, gives the keys it names a type and keeps each other key. An `as`
-/// drops them, silently.
+/// A declaration over a variant, `q: {name: str} = q`, gives the keys it names a type and keeps each other key, and so
+/// does an `as`.
 #[test]
 fn a_declaration_over_a_variant_keeps_the_keys_it_does_not_name() {
     let plan = ok(vec![
         code(0, JSON),
-        code(
-            1,
-            "q = $.user; q: {name: str} = q as {name: str}; c = q as {name: str};",
-        ),
+        code(1, "q = $.user; q: {name: str} = q; c = $.user as {name: str};"),
     ]);
     let docs = [r#"{"user": {"name": "ann", "age": 5}}"#, r#"{"user": {"name": "bo"}}"#];
     let rows = run(&plan, &docs);
     assert_eq!(rows[0]["q"], json!({"name": "ann", "age": 5}), "{rows:?}");
-    assert_eq!(rows[0]["c"], json!({"name": "ann"}), "{rows:?}");
+    assert_eq!(rows[0]["c"], json!({"name": "ann", "age": 5}), "{rows:?}");
     assert_eq!(rows[1]["q"], json!({"name": "bo"}), "{rows:?}");
     let errors = run_scoped_on(&plan, &docs, None);
     assert!(errors.entries().is_empty(), "{:?}", errors.entries());
@@ -7261,9 +7233,9 @@ fn a_variant_that_does_not_fit_its_declaration_is_a_refused_conversion() {
     );
 }
 
-/// A conversion to an object type fills each declared field from a key of the value's unclaimed fields. An open type
-/// keeps the other keys as its unclaimed fields. A closed type drops each other key, silently. A closed value
-/// converted to a closed type with fewer fields drops the rest the same way.
+/// A conversion to an object type fills each field the type names from a key of the value's unclaimed fields, by a
+/// declaration or by `as`, and keeps the other keys as its unclaimed fields. A value whose keys the compiler knows
+/// keeps the keys the type does not name, with their types.
 #[test]
 fn a_conversion_to_an_object_type_takes_its_fields_from_the_unclaimed_keys() {
     let doc = r#"{"pairs":[{"key":"a","value":"x"},{"key":"z","value":"y"}]}"#;
@@ -7283,16 +7255,17 @@ fn a_conversion_to_an_object_type_takes_its_fields_from_the_unclaimed_keys() {
     assert_eq!(rows[0]["o"], json!({"a": "x", "z": "y"}), "{rows:?}");
     assert_eq!(rows[0]["out"], json!("x"), "{rows:?}");
 
-    let closed = plan("o: {a: str} = fromEntries(pairs) as {a: str}; out = o.a;");
-    let rows = run(&closed, &[doc]);
-    assert_eq!(rows[0]["o"], json!({"a": "x"}), "{rows:?}");
+    let converted = plan("o = fromEntries(pairs) as {a: str}; out = o.a;");
+    let rows = run(&converted, &[doc]);
+    assert_eq!(rows[0]["o"], json!({"a": "x", "z": "y"}), "{rows:?}");
     assert_eq!(rows[0]["out"], json!("x"), "{rows:?}");
-    silent(&closed);
+    silent(&converted);
 
-    let narrowed = plan("y = {b: 1, c: 2}; w: {b: i64} = y as {b: i64};");
-    let rows = run(&narrowed, &[doc]);
-    assert_eq!(rows[0]["w"], json!({"b": 1}), "{rows:?}");
-    silent(&narrowed);
+    let known = plan("y = {b: 1, c: 2}; w: {b: i64} = y as {b: i64}; n = w.c + 1;");
+    let rows = run(&known, &[doc]);
+    assert_eq!(rows[0]["w"], json!({"b": 1, "c": 2}), "{rows:?}");
+    assert_eq!(rows[0]["n"], json!(3), "{rows:?}");
+    silent(&known);
 }
 
 /// A declared path's head is written as the record holds it: an object keeps the keys the path does not name. The
