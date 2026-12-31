@@ -604,7 +604,7 @@
     <dt>
       <strong>another writer dropped a column the record writes</strong>,
       <strong>changed the table's partitioning</strong>, or
-      <strong>another table replaced the one at its location</strong>
+      <strong>another table replaced the table at this location</strong>
     </dt>
     <dd>
       The table changed under the destination, and its files no longer fit it. The destination reads

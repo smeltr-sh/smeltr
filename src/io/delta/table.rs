@@ -730,7 +730,7 @@ impl DeltaCommitter {
         // table hold, and their stats are read by the schema they were written by.
         let widened = files(&self.arrow, &now.schema, &defaulted) != self.written;
         let why = if self.snapshot.metadata.id != self.table_id {
-            "another table replaced the one at its location"
+            "another table replaced the table at this location"
         } else if now.identities != self.identities {
             "another writer changed the table's identity columns"
         } else if !evolution.changed.is_empty() {
@@ -2746,7 +2746,7 @@ mod tests {
 
         let refused = committer.commit(&[file(&committer, &[], &[], None)]);
 
-        let why = "another table replaced the one at its location";
+        let why = "another table replaced the table at this location";
         assert_eq!(refused, Err(CommitError::Unfit(why.to_string())));
         assert_eq!(table.commit(3), None);
     }
