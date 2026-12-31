@@ -1342,8 +1342,8 @@ cases! {
     a_destination_key_under_an_object_is_like_any_other:
         r#"let v = json(_raw); p = {__destination: {topic: "old"}}; Object.assign(p, v);"#,
         [r#"{"__destination": {"topic": "new"}}"#], Rows(&[(r#"{"p": {"__destination": {"topic": "new"}}}"#, None)]);
-    a_record_literal_keeps_its_destination_from_the_data:
-        r#"let v = json(_raw); $ := {__destination: {topic: "a"}, ...v}; t = __destination.topic;"#,
+    a_destination_key_in_the_data_stays_data:
+        r#"let v = json(_raw); __destination = {topic: "a"}; $ := {...v}; t = __destination.topic;"#,
         [r#"{"__destination": {"topic": "z"}}"#], Rows(&[(r#"{"t": "a"}"#, None)]);
     a_merge_writes_a_field_that_a_local_hides:
         r#"host = "a"; let host = "b"; Object.assign($, json(_raw)); seen = host;"#,
@@ -1820,39 +1820,32 @@ fn a_records_data_never_says_where_it_goes() {
     );
 }
 
-/// A merge into the record merges `__destination` as it merges any field, wherever it stands.
+/// The record is its data, so a value written to it may not name `__destination`, wherever the write stands.
 #[test]
-fn a_merge_into_the_record_reaches_its_destination() {
-    let row = |t| {
-        format!(
-            r#"{{"f": true, "t": {t}, "__destination": {{"topic": "data"}}, "v": {{"__destination": {{"topic": "data"}}}}}}"#
-        )
-    };
-    let merges = [
+fn a_value_written_to_the_record_may_not_name_its_destination() {
+    let writes = [
         "Object.assign($, {__destination: {topic: t}});",
         "Object.assign($, {__destination: {topic: t}, ...v});",
         "Object.assign($, {__destination: {topic: t}}, v);",
         "o: {__destination: {topic: str}} = {__destination: {topic: t}}; Object.assign($, o);",
+        "$ = {__destination: {topic: t}};",
+        "$ := {__destination: {topic: t}};",
     ];
-    for (place, merge) in ["#", "if (f) { # }", "try { # } catch { }"]
+    for (place, write) in ["#", "if (f) { # }", "try { # } catch { }"]
         .iter()
-        .flat_map(|p| merges.map(|m| (p, m)))
+        .flat_map(|p| writes.map(|w| (p, w)))
     {
-        for (made, kept) in [
-            ("", None),
-            (r#"__destination.table = "x";"#, None),
-            (r#"__destination = {topic: "z"};"#, Some("z")),
-        ] {
-            let code = format!(
-                "f: bool; t: str; v: {{...}}; Object.assign($, json(_raw)); {made} {}",
-                place.replace('#', merge)
-            );
-            assert_eq!(
-                topics(&code, &[&row(r#""a""#), &row("null")]),
-                [Some("a"), kept],
-                "{code}"
-            );
-        }
+        let code = format!(
+            "f: bool; t: str; v: {{...}}; Object.assign($, json(_raw)); {}",
+            place.replace('#', write)
+        );
+        let error = compile(&pipeline(vec![harness::code(0, &code)]), &SourceMeta::KAFKA).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("`__destination` is set by its own name: write `__destination = …`"),
+            "{code}: {error}"
+        );
     }
 }
 
@@ -1860,7 +1853,7 @@ fn a_merge_into_the_record_reaches_its_destination() {
 #[test]
 fn a_topic_takes_a_field_first_written_in_the_same_if() {
     let code = "f: bool; t: str; Object.assign($, json(_raw)); __destination = {topic: \"z\"}; \
-                if (f) { o = {__destination: {topic: t}}; Object.assign($, o); }";
+                if (f) { __destination = {topic: t}; }";
     let rows = [r#"{"f": true, "t": "a"}"#, r#"{"f": false, "t": "a"}"#];
     assert_eq!(topics(code, &rows), [Some("a"), Some("z")]);
 }

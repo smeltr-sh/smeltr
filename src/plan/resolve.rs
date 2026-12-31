@@ -507,7 +507,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
         ExprKind::Call { name, args } => resolve_call(name, args, e.span, syms, res)?,
         ExprKind::Index { base, index } => resolve_element_access(base, index, e.span, syms, res)?,
         ExprKind::Array(items) => resolve_array(items, e.span, syms, res)?,
-        ExprKind::Object(entries) => resolve_object(entries, false, e.span, syms, res)?,
+        ExprKind::Object(entries) => resolve_object(entries, e.span, syms, res)?,
         ExprKind::Arrow(_) => {
             return Err(CompileError::new(
                 None,
@@ -1195,11 +1195,9 @@ fn resolve_array(
 }
 
 /// Resolves an object literal: a new object that takes `entries` in order. A key replaces all of what is under it, and a
-/// spread lays its object's keys over what is there. `record` says that it is written as the record, whose
-/// `__destination` takes no key of the data.
-pub(crate) fn resolve_object(
+/// spread lays its object's keys over what is there.
+fn resolve_object(
     entries: &[(Option<String>, Expr)],
-    record: bool,
     span: Span,
     syms: &mut SymbolTable,
     res: &mut ResourceBuilder,
@@ -1215,11 +1213,11 @@ pub(crate) fn resolve_object(
             seen.push(key);
             let value = resolve(value, syms, res)?;
             let keys: Vec<Cow<str>> = tree::segments(key).collect();
-            object = put_key(object, "", &keys, value, record, syms)?;
+            object = put_key(object, "", &keys, value, syms)?;
             continue;
         }
-        let mut over = match &value.kind {
-            ExprKind::Object(entries) => resolve_object(entries, record, value.span, syms, res)?,
+        let over = match &value.kind {
+            ExprKind::Object(entries) => resolve_object(entries, value.span, syms, res)?,
             _ => resolve(value, syms, res)?,
         };
         // Each key is read from the value, which must be computed once.
@@ -1228,17 +1226,9 @@ pub(crate) fn resolve_object(
                 "a spread takes a name or an object literal; name the value first, `let v = …; {...v}`".to_string(),
             );
         }
-        // `$` leaves `__destination` out, and a merge into the record reaches it.
-        if record
-            && matches!(&value.kind, ExprKind::Field(name) if name == tree::ROOT)
-            && let Some(Node::Object(o)) = syms.node(tree::DESTINATION)
-        {
-            let destination = object_ir(o, value.span, syms);
-            over = put_key(over, "", &[tree::DESTINATION.into()], destination, record, syms)?;
-        }
         object = match over.ty {
             DataType::Null => object,
-            DataType::Variant | DataType::Struct(..) => lay("", object, over, record, syms)?,
+            DataType::Variant | DataType::Struct(..) => lay("", object, over, syms)?,
             t => return fail(format!("a spread takes an object, not {}", t.spell())),
         };
     }
@@ -1274,14 +1264,7 @@ pub(crate) fn object_ir(o: &Object, span: Span, syms: &SymbolTable) -> Ir {
 /// `object`, which is at `above` in the literal, with `value` at the path `keys` in place of what was there. An object
 /// made on the way has the keys that the unclaimed fields have under its key. A value on the way is a compile error,
 /// because nothing can be written under it, but null gives way.
-fn put_key(
-    object: Ir,
-    above: &str,
-    keys: &[Cow<str>],
-    value: Ir,
-    record: bool,
-    syms: &SymbolTable,
-) -> Result<Ir, CompileError> {
+fn put_key(object: Ir, above: &str, keys: &[Cow<str>], value: Ir, syms: &SymbolTable) -> Result<Ir, CompileError> {
     let (key, below) = keys.split_first().expect("a name has a key");
     let span = object.span;
     let (mut fields, unclaimed) = parts_by_key(object);
@@ -1291,7 +1274,7 @@ fn put_key(
     } else {
         let name = tree::child(above, key);
         let object = match held {
-            None => object_of(unclaimed_at(&unclaimed, key, record, syms)?, span),
+            None => object_of(unclaimed_at(&unclaimed, key, syms)?, span),
             Some(ir) if matches!(ir.kind, IrKind::Object { .. }) => ir,
             Some(ir) if matches!(ir.kind, IrKind::Literal(Value::Null)) => object_of(ir, span),
             Some(_) => {
@@ -1305,7 +1288,7 @@ fn put_key(
                 ));
             }
         };
-        put_key(object, &name, below, value, false, syms)?
+        put_key(object, &name, below, value, syms)?
     };
     fields.insert(key.to_string(), value);
     Ok(make_object(fields, unclaimed, span))
@@ -1315,7 +1298,7 @@ fn put_key(
 /// are objects their keys are merged the same way. A variant may be an object on some rows, so its keys reach the
 /// fields too. Any other value takes the place of one that is no object. Two known types that have no type in common do
 /// not merge, which is a compile error.
-fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Result<Ir, CompileError> {
+fn lay(key: &str, under: Ir, over: Ir, syms: &SymbolTable) -> Result<Ir, CompileError> {
     let built = |ir: &Ir| matches!(ir.kind, IrKind::Object { .. });
     if over.ty == DataType::Null {
         return Ok(under);
@@ -1359,7 +1342,7 @@ fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Resu
     // replaces the field, at the field's type.
     if let Some(keys) = keys.as_ref().filter(|keys| !syms.is_always_null(keys)) {
         for (key, field) in &mut fields {
-            if named.contains_key(key) || !takes(record, key) {
+            if named.contains_key(key) {
                 continue;
             }
             let under = std::mem::replace(field, null_ir(DataType::Null, span));
@@ -1367,18 +1350,18 @@ fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Resu
             if !built(&under) && under.ty != DataType::Null {
                 over = coerce_ir(over, &under.ty, Span::default())?;
             }
-            *field = lay(key, under, over, false, syms)?;
+            *field = lay(key, under, over, syms)?;
         }
     }
     for (key, over) in named {
         let under = match fields.remove(&key) {
             Some(under) => under,
             None => {
-                let under = unclaimed_at(&unclaimed, &key, record, syms)?;
+                let under = unclaimed_at(&unclaimed, &key, syms)?;
                 if built(&over) { object_of(under, span) } else { under }
             }
         };
-        let laid = lay(&key, under, over, false, syms)?;
+        let laid = lay(&key, under, over, syms)?;
         fields.insert(key, laid);
     }
     let unclaimed = match (unclaimed, keys) {
@@ -1430,9 +1413,9 @@ fn key_of(unclaimed: &Ir, key: &str) -> Result<Ir, CompileError> {
 
 /// What an object's unclaimed fields have at `key`: a variant, or null where the compiler knows that they have no such
 /// key.
-fn unclaimed_at(unclaimed: &Option<Ir>, key: &str, record: bool, syms: &SymbolTable) -> Result<Ir, CompileError> {
+fn unclaimed_at(unclaimed: &Option<Ir>, key: &str, syms: &SymbolTable) -> Result<Ir, CompileError> {
     match unclaimed {
-        Some(u) if takes(record, key) && !syms.is_always_null(u) => key_of(u, key),
+        Some(u) if !syms.is_always_null(u) => key_of(u, key),
         _ => Ok(null_ir(DataType::Null, Span::default())),
     }
 }
@@ -1441,11 +1424,6 @@ fn unclaimed_at(unclaimed: &Option<Ir>, key: &str, record: bool, syms: &SymbolTa
 fn object_of(value: Ir, span: Span) -> Ir {
     let unclaimed = (value.ty != DataType::Null).then(|| spread_ir(value));
     make_object(BTreeMap::new(), unclaimed, span)
-}
-
-/// Whether an object, the record or another, takes `key` from data. The record's `__destination` is only the code's.
-fn takes(record: bool, key: &str) -> bool {
-    !(record && tree::is_destination(key))
 }
 
 /// `object_parts`, with the fields by key.

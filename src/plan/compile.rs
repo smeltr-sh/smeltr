@@ -29,7 +29,7 @@ use crate::plan::parse_call::Calls;
 use crate::plan::resolve::{
     Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, coerce_ir, describe_expr, field_ir, holds_null,
     is_builtin, is_condition, lay_key, null_ir, null_test, object_key, object_parts, reads_slot, refuse_variant,
-    resolve, resolve_object, select, value_ir, variant_use, without_key,
+    resolve, select, value_ir, variant_use, without_key,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 use crate::plan::verify::verify;
@@ -1634,7 +1634,7 @@ impl<'p> Compiler<'p> {
         retypes: bool,
         here: Here,
     ) -> Result<(), CompileError> {
-        let ir = self.value_of(target, value, here)?;
+        let ir = self.expr_ast(value, here)?;
         let (name, _) = self.syms.named(target);
         if target == tree::ROOT {
             self.check_record(&ir, value, here)?;
@@ -1670,8 +1670,9 @@ impl<'p> Compiler<'p> {
         Ok(())
     }
 
-    /// Refuses `value`, computed by `ir`, as the record where it is no object, or where it has a new field with a local's
-    /// name. A field that the record has already may be hidden by the local.
+    /// Refuses `value`, computed by `ir`, as the record where it is no object, where it names a field that is not the
+    /// record's data (`tree::is_internal`), or where it has a new field with a local's name. A field that the record has
+    /// already may be hidden by the local.
     fn check_record(&self, ir: &Ir, value: &Expr, here: Here) -> Result<(), CompileError> {
         let DataType::Struct(fields, _) = &ir.ty else {
             let (e, ty) = (describe_expr(value), ir.ty.spell());
@@ -1680,6 +1681,12 @@ impl<'p> Compiler<'p> {
                 format!("`$` is the record, an object, and `{e}` is {ty}; write `r: {{...}} = {e}; $ = r;`"),
             );
         };
+        if let Some((own, _)) = fields.iter().find(|(key, _)| tree::is_internal(key)) {
+            return fail(
+                Some(here.id),
+                format!("`{own}` is set by its own name: write `{own} = …`"),
+            );
+        }
         let taken = |name: &str| self.syms.names_a_local(name) && self.syms.node(name).is_none();
         match fields.iter().map(|(key, _)| tree::spell(key)).find(|name| taken(name)) {
             Some(local) => fail(
@@ -1745,16 +1752,6 @@ impl<'p> Compiler<'p> {
                     .then_some((name, held))
             })
         })
-    }
-
-    /// The value `target = value` writes, resolved against the names as they stand.
-    fn value_of(&mut self, target: &str, value: &Expr, here: Here) -> Result<Ir, CompileError> {
-        match &value.kind {
-            ExprKind::Object(entries) if target == tree::ROOT => {
-                self.resolved(here, |syms, res| resolve_object(entries, true, value.span, syms, res))
-            }
-            _ => self.expr_ast(value, here),
-        }
     }
 
     /// Notes the names `value` lists where `name`, which it is written to, is a `ColumnList`, and refuses any value but a
