@@ -56,6 +56,7 @@
     changedOnly = false,
     fullPaths = false,
     showTypes = true,
+    nulls = false,
     touched,
     locked,
     onjump,
@@ -71,6 +72,8 @@
     /** Each field by its whole path, rather than nested. */
     fullPaths?: boolean;
     showTypes?: boolean;
+    /** Whether the fields that are null and held no value before are listed. */
+    nulls?: boolean;
     /** The steps that touched a field on this record, in the order they ran,
      * each with its number in the step list. Without it no step is shown. */
     touched?: (path: string) => NumberedStep[];
@@ -90,7 +93,7 @@
   let removedAll = $derived(removedOpen ? leafLines(split.removed) : []);
   let removed = $derived(removedAll.slice(0, PAGE_LINES * (1 + removedPages)));
 
-  let nullLines = $derived(leafLines(split.nulls));
+  let nullLines = $derived(nulls ? leafLines(split.nulls) : []);
   let nullsDrawn = $derived(nullsOpen ? nullLines : []);
 
   // The reader's choices, by a struct's or an array's path: open or folded,
@@ -469,7 +472,7 @@
         <span class="locks">the test locks: {formatDiffValue(f.locked)}</span>
       </div>
     {/each}
-    {#if split.nulls.length > 0}
+    {#if nullLines.length > 0}
       <button
         type="button"
         class="line group nulls-fold"

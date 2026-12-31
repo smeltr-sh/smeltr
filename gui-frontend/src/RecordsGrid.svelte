@@ -193,13 +193,11 @@
   let nullsChoice = $state(untrack(() => storedJson<boolean | null>(nullsKey(remember), null)));
   let nulls = $derived(nullsChoice ?? nullsByDefault);
   let rows = $derived(
-    nulls
-      ? (given?.map((row) => ({
-          ...row,
-          before: withNulls(row.before, declared.before),
-          after: withNulls(row.after, declared.after),
-        })) ?? null)
-      : given,
+    given?.map((row) => ({
+      ...row,
+      before: withNulls(row.before, declared.before),
+      after: withNulls(row.after, declared.after),
+    })) ?? null,
   );
 
   /** Each column's type, from the side the grid's cells show: after, or before where the field was
@@ -229,7 +227,11 @@
   let rowsMaps: RowMaps[] = $derived(
     (rows ?? []).map((row) => ({ before: leavesOf(row.before), after: leavesOf(row.after) })),
   );
-  let allColumns = $derived(pathsOf(rowsMaps.flatMap((m) => [m.before, m.after])));
+  let allColumns = $derived.by(() => {
+    const maps = rowsMaps.flatMap((m) => [m.before, m.after]);
+    const paths = pathsOf(maps);
+    return nulls ? paths : paths.filter((p) => maps.some((m) => (m.get(p) ?? null) !== null));
+  });
 
   /** What a cell shows: what the field became, or what it was if it was taken away. */
   function cellValue(m: RowMaps, path: string): unknown {
@@ -999,6 +1001,7 @@
                           changedOnly={view.changedOnly}
                           fullPaths={view.fullPaths}
                           showTypes={view.showTypes}
+                          {nulls}
                           touched={touched?.(row.key)}
                           locked={differs?.fields}
                           {onjump}
