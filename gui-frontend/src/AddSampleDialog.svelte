@@ -55,6 +55,7 @@
     input,
     oncancel,
     onsaved,
+    base,
   }: {
     open: boolean;
     /** Opens straight at this way's form, without the catalog. */
@@ -63,6 +64,8 @@
     target?: ComponentProps<typeof CaptureFlow>['target'];
     /** A source not saved yet that the capture reads in place of `target`'s source (`CaptureFlow`). */
     editing?: ComponentProps<typeof CaptureFlow>['editing'];
+    /** The commit the page read, from a page with a save of its own (`saveCapture`). */
+    base?: string | null;
     /** What to do with a capture or a paste the leader keeps for the person after Use these records. Without it, a
      * paste is only saved. */
     onuse?: ComponentProps<typeof CaptureFlow>['onuse'];
@@ -201,12 +204,8 @@
     if (way === 'input') return saveInput();
     await busy.run(async () => {
       const id = mintSampleId();
-      const res = await putSample({
-        id,
-        name: name.trim(),
-        source: source || undefined,
-        ...table!,
-      });
+      const sample = { id, name: name.trim(), source: source || undefined, ...table! };
+      const res = await putSample(sample, base);
       // A refusal is the dialog's error bar's to say.
       if (res.ok) onsaved?.(id);
     });
@@ -221,6 +220,7 @@
       const id = mintSampleId();
       const res = await saveCapture(input.session, id, name.trim(), {
         source: source || undefined,
+        base,
       });
       if (res.ok) onsaved?.(id);
       else error = errorText(res.errors) || 'could not save';
@@ -361,6 +361,7 @@
     {onuse}
     {oncancel}
     onback={start ? undefined : () => pick(null)}
+    {base}
     {onsaved}
   />
 {/if}

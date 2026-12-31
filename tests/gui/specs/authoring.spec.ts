@@ -770,6 +770,43 @@ test('A1: a pipeline saves after a sample is saved beside it', async ({ admin, a
     .toBe('mine');
 });
 
+// W9, a schema somebody else added meanwhile stays when the author makes one from a pipeline's Produces.
+test('W9: a schema made from a pipeline keeps one added since the page was read', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put(`/api/areas/shared/samples/s1${ON}`, {
+    id: 's1',
+    name: 's1',
+    ...pasted([{ _raw: 'x' }]),
+  });
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'read', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await expect(admin.getByRole('textbox', { name: 'pipeline name' })).toHaveValue('read');
+  await settled(admin);
+  await api.put(`/api/areas/shared/schemas${ON}`, [
+    { id: 'theirs', fields: [{ field: 'a', type: 'str' }] },
+  ]);
+  const read = admin.waitForResponse((r) => r.url().includes('/samples/s1'));
+  await admin
+    .locator('.columns')
+    .getByRole('button', { name: /sample/i })
+    .first()
+    .click();
+  await admin.getByText('s1', { exact: true }).last().click();
+  await read;
+  await settled(admin);
+  await admin.getByRole('button', { name: 'Add a schema it produces' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Empty schema', exact: true }).click();
+  await dialog.getByLabel('id', { exact: true }).fill('made');
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const { config } = await api.get(`/api/areas/shared${ON}`);
+  expect(config.schemas.map((s: { id: string }) => s.id).sort()).toEqual(['made', 'theirs']);
+});
+
 // A1, an author goes from a called pipeline to the pipeline that calls it. While the caller loads, the page already
 // shows its name.
 test('A1: a caller opened from the pipeline it calls shows its own name and runs', async ({

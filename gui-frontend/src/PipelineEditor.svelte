@@ -492,7 +492,7 @@
 
   /** Saves `draft` against the commit this page read. A new pipeline has none. */
   function put(id: string, draft: Draft) {
-    return putPipeline(id, dtoOf(id, draft), editor.readAtCommit ?? undefined);
+    return putPipeline(id, dtoOf(id, draft), editor.readAtCommit);
   }
 
   /** Moves on once `saved` is saved: back to the route being made, or to the pipeline's own address. */
@@ -999,17 +999,18 @@
   function goLockTest(choice: ShownCut) {
     locking = choice;
   }
-  async function lockShown(name: string): Promise<MutationResult> {
+  async function lockShown(name: string, base = editor.readAtCommit): Promise<MutationResult> {
     const cut = locking;
     if (!cut) return { ok: false, errors: [] };
     const id = relocking ? opened!.test : name;
-    const res = await putTest(id, {
+    const lock = {
       name,
       pipeline: loadedId,
       sample: selectedSample,
       fields: cut.fields,
       rows: cut.rows,
-    });
+    };
+    const res = await putTest(id, lock, base);
     if (!res.ok) return res;
     await loadTests();
     judged = undefined;
@@ -1724,6 +1725,7 @@
         target={captureAt ?? captureTarget}
         editing={captureAt || !editedSource ? undefined : { source: editedSource, maxMatches: 100 }}
         onuse={useCapture}
+        base={editor.readAtCommit}
         output={savingOutput ? () => outputOf(savingOutput!.rows, savingOutput!.fields) : undefined}
         input={savingInput && choices.held ? choices.held : undefined}
         oncancel={() => {

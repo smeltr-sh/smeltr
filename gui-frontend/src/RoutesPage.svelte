@@ -562,7 +562,13 @@
   {/snippet}
 
   {#if sampling}
-    <RoutePreview config={previewConfig} dirty={editors.isDirty} sources={sourceIds} {test} />
+    <RoutePreview
+      config={previewConfig}
+      dirty={editors.isDirty}
+      sources={sourceIds}
+      readAt={editors.readAtCommit}
+      {test}
+    />
   {:else}
     <ObjectList
       items={rows}

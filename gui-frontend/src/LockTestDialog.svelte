@@ -27,7 +27,7 @@
     fields: number;
     rows: number;
     /** Locks the test; the dialog shows why a lock was refused, and offers a refused save again on another branch. */
-    onlock: (name: string) => Promise<MutationResult>;
+    onlock: (name: string, base?: null) => Promise<MutationResult>;
     oncancel: () => void;
   } = $props();
 
@@ -65,7 +65,7 @@
     <span class="dim">{count(fields, 'field')} on {count(rows, 'row')}</span>
     <InlineError message={error} />
     {#if conflict}
-      <SaveConflictPanel {conflict} onRetry={async () => (await onlock(name.trim())).ok} />
+      <SaveConflictPanel {conflict} onRetry={async () => (await onlock(name.trim(), null)).ok} />
     {/if}
   </div>
   {#snippet actions()}

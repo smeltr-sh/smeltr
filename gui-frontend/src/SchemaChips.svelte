@@ -4,7 +4,7 @@
   once, and names it in the list.
 -->
 <script lang="ts">
-  import { putSchemas, type FileConfigDto, type SchemaDto } from './api';
+  import { getConfig, putSchemas, type FileConfigDto, type SchemaDto } from './api';
   import RemovableChip from './RemovableChip.svelte';
   import PickOrNew from './PickOrNew.svelte';
   import NewSchema, { schemaOf, type SchemaDraft } from './NewSchema.svelte';
@@ -22,7 +22,7 @@
     ids: string[];
     /** `shared/`'s schemas, offered to add. */
     shared: SchemaDto[];
-    /** The scope's schemas, offered to add; a new schema is saved with them. */
+    /** The scope's schemas, offered to add. */
     own: SchemaDto[];
     /** The scope's bundle as the leader reads it, which a schema import's pipeline runs in. */
     config: FileConfigDto | null;
@@ -41,7 +41,11 @@
 
   async function make(draft: SchemaDraft) {
     const schema = await schemaOf(draft, config);
-    const saved = await putSchemas([...$state.snapshot(own), schema]);
+    // The save replaces the whole list, so the list is read again: someone may have added a schema since the page was
+    // read.
+    const read = await getConfig();
+    if (!read.config) throw new Error(read.errors.map((e) => e.message).join(' '));
+    const saved = await putSchemas([...(read.config.schemas ?? []), schema], read.commit);
     if (!saved.ok) throw new Error(saved.errors.map((e) => e.message).join(' '));
     onmade(schema);
     ids = [...ids, schema.id];
