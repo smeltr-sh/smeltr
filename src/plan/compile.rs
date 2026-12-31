@@ -67,6 +67,117 @@ fn prefix_names() -> impl Iterator<Item = (&'static str, DataType)> {
     NAMES.into_iter().zip(crate::core::batch::prefix_layout())
 }
 
+/// How an instruction uses a slot it holds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Use {
+    /// Reads it from the batch the instruction runs on.
+    Read,
+    /// Writes it to the batch the instruction runs on.
+    Write,
+    /// Frees it in the batch the instruction runs on.
+    Release,
+    /// A loop writes it to a trip's wave before the body runs.
+    Fill,
+    /// A loop reads it from a trip's wave after the body ran.
+    Take,
+    /// `Take`, and a `Write` of what the last trip left there.
+    Carry,
+}
+
+/// Where an instruction holds a slot, and how it uses each. Reading the uses and changing them come from this one
+/// list, so neither misses a place the other knows. The instructions of a loop's body hold their own.
+macro_rules! slot_uses {
+    ($name:ident, $ir:ident $(, $mut:tt)?) => {
+        pub(crate) fn $name(&$($mut)? self, f: &mut impl FnMut(Use, &$($mut)? SlotId)) {
+            f(Use::Write, &$($mut)? self.out);
+            if let Some(guard) = &$($mut)? self.guard {
+                f(Use::Read, guard);
+            }
+            for (before, after) in &$($mut)? self.exits {
+                f(Use::Read, before);
+                f(Use::Write, after);
+            }
+            if let Some(dead) = &$($mut)? self.reuse {
+                f(Use::Release, dead);
+            }
+            match &$($mut)? self.op {
+                Op::Eval { ir } | Op::Begin { mask: Some(ir), .. } => $ir(ir, f),
+                Op::Call { input, outputs, call } => {
+                    f(Use::Read, input);
+                    for output in outputs {
+                        f(Use::Write, &$($mut)? output.slot);
+                    }
+                    if let Call::Parse { objects, .. } = call {
+                        for object in objects {
+                            f(Use::Write, &$($mut)? object.out);
+                        }
+                    }
+                }
+                Op::Loop(l) => {
+                    if let Some((array, element)) = &$($mut)? l.array {
+                        f(Use::Read, array);
+                        f(Use::Fill, element);
+                    }
+                    for (before, after) in &$($mut)? l.accumulators {
+                        f(Use::Read, before);
+                        f(Use::Carry, after);
+                    }
+                    f(Use::Take, &$($mut)? l.stay);
+                    for (_, left) in &$($mut)? l.left {
+                        f(Use::Write, left);
+                    }
+                }
+                Op::ArrayFold(l) => {
+                    f(Use::Read, &$($mut)? l.array);
+                    f(Use::Fill, &$($mut)? l.element_slot);
+                    f(Use::Take, &$($mut)? l.stay);
+                    for fold in &$($mut)? l.folds {
+                        f(Use::Read, &$($mut)? fold.seed);
+                        for (value, ran) in &$($mut)? fold.writes {
+                            f(Use::Take, value);
+                            f(Use::Take, ran);
+                        }
+                        f(Use::Write, &$($mut)? fold.out);
+                    }
+                    for (_, left) in &$($mut)? l.left {
+                        f(Use::Write, left);
+                    }
+                }
+                Op::Unroll { array, clear } => {
+                    f(Use::Read, array);
+                    for slot in clear {
+                        f(Use::Release, slot);
+                    }
+                }
+                Op::End { mask } => f(Use::Read, mask),
+                Op::Try(TryStep::Throw { caught, .. }) => f(Use::Read, caught),
+                Op::Check { covers } => {
+                    for slot in covers {
+                        f(Use::Read, slot);
+                    }
+                }
+                Op::Begin { mask: None, .. } | Op::Leave { .. } | Op::Try(_) => {}
+            }
+        }
+    };
+}
+
+/// Each slot `ir` reads.
+fn ir_slots(ir: &Ir, f: &mut impl FnMut(Use, &SlotId)) {
+    walk_slots(ir, &mut |slot| f(Use::Read, &slot));
+}
+
+/// Each slot `ir` reads, to change it.
+fn ir_slots_mut(ir: &mut Ir, f: &mut impl FnMut(Use, &mut SlotId)) {
+    let whole = std::mem::replace(ir, crate::plan::resolve::null_ir(DataType::Null, ir.span));
+    *ir = crate::expr::ir::rewrite(whole, &mut |mut part| {
+        if let IrKind::Field(slot) = &mut part.kind {
+            f(Use::Read, slot);
+        }
+        part
+    });
+}
+
 #[derive(Clone, Debug)]
 pub struct Instr {
     pub op: Op,
@@ -104,59 +215,34 @@ impl Instr {
         }
     }
 
+    slot_uses!(uses, ir_slots);
+    slot_uses!(uses_mut, ir_slots_mut, mut);
+
     /// Every slot this instruction reads from the batch it runs on, its guard included, a slot possibly more than
     /// once. A loop's body runs on the loop's wave, so what it reads counts here, less the slots the loop fills itself.
     pub(super) fn reads(&self, f: &mut impl FnMut(SlotId)) {
-        self.guard.iter().copied().for_each(&mut *f);
-        self.exits.iter().for_each(|&(before, _)| f(before));
+        self.uses(&mut |used, &slot| {
+            if used == Use::Read {
+                f(slot);
+            }
+        });
         match &self.op {
-            Op::Eval { ir } => walk_slots(ir, f),
-            Op::Call { input, .. } => f(*input),
-            Op::Loop(l) => {
-                l.array.iter().for_each(|&(array, _)| f(array));
-                l.accumulators.iter().for_each(|&(before, _)| f(before));
-                l.wave_reads().into_iter().for_each(f);
-            }
-            Op::Begin { mask, .. } => mask.iter().for_each(|m| walk_slots(m, f)),
-            // The region's mask lives until its end: a row may leave it until then.
-            Op::End { mask } => f(*mask),
-            Op::ArrayFold(l) => {
-                f(l.array);
-                l.folds.iter().for_each(|fold| f(fold.seed));
-                l.element_reads().into_iter().for_each(f);
-            }
-            // `clear` slots are released here, not read.
-            Op::Unroll { array, .. } => f(*array),
-            Op::Try(TryStep::Throw { caught, .. }) => f(*caught),
-            Op::Check { covers } => covers.iter().copied().for_each(f),
-            Op::Leave { .. } | Op::Try(_) => {}
+            Op::Loop(l) => l.wave_reads().into_iter().for_each(f),
+            Op::ArrayFold(l) => l.element_reads().into_iter().for_each(f),
+            _ => {}
         }
     }
 
-    /// Every slot this instruction writes in the batch it runs on. What else a loop's body writes stays in the loop.
+    /// Every slot this instruction writes in the batch it runs on, its own output first and once. What else a loop's
+    /// body writes stays in the loop.
     pub(super) fn writes(&self, f: &mut impl FnMut(SlotId)) {
-        let mut others: Vec<SlotId> = self.exits.iter().map(|&(_, after)| after).collect();
-        match &self.op {
-            Op::Call { outputs, call, .. } => {
-                others.extend(outputs.iter().map(|o| o.slot));
-                if let Call::Parse { objects, .. } = call {
-                    others.extend(objects.iter().map(|o| o.out));
-                }
+        let mut own = true;
+        self.uses(&mut |used, &slot| {
+            if matches!(used, Use::Write | Use::Carry) && (own || slot != self.out) {
+                f(slot);
             }
-            Op::Loop(l) => {
-                others.extend(l.accumulators.iter().map(|(_, after)| after));
-                others.extend(l.left.iter().map(|(_, left)| left));
-            }
-            Op::ArrayFold(l) => {
-                others.extend(l.folds.iter().map(|fold| fold.out));
-                others.extend(l.left.iter().map(|(_, left)| left));
-            }
-            _ => {}
-        }
-        // A loop's own output is the first of these, where it has any.
-        others.retain(|s| *s != self.out);
-        f(self.out);
-        others.into_iter().for_each(f);
+            own = false;
+        });
     }
 }
 
@@ -426,6 +512,36 @@ impl Plan {
         layout.push(DataType::Variant);
         layout.push(DataType::I64);
         layout
+    }
+
+    /// Gives `f` each slot the plan holds, an instruction's by how it uses it and a name's as a read, and holds what
+    /// `f` gives back in its place.
+    pub(crate) fn rename(&mut self, f: &mut impl FnMut(Use, SlotId) -> SlotId) {
+        fn instrs(list: &mut [Instr], f: &mut impl FnMut(Use, SlotId) -> SlotId) {
+            for instr in list {
+                instr.uses_mut(&mut |used, slot| *slot = f(used, *slot));
+                if let Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) = &mut instr.op {
+                    instrs(body, f);
+                }
+            }
+        }
+        instrs(&mut self.instrs, f);
+        let mut trees = vec![&mut self.tree];
+        for (_, before, after) in &mut self.steps {
+            if let Some(rows) = &mut before.rows {
+                *rows = f(Use::Read, *rows);
+            }
+            trees.extend([&mut before.tree, after]);
+        }
+        for tree in trees {
+            for (name, slot) in tree.leaves() {
+                tree.put(&name, Node::Leaf(f(Use::Read, slot)));
+            }
+        }
+        let named = (self.placement_slots.iter_mut())
+            .chain(&mut self.column_list_slots)
+            .chain([&mut self.id_out_slot, &mut self.table_description_slot]);
+        named.flatten().for_each(|slot| *slot = f(Use::Read, *slot));
     }
 
     /// The slot that says which record each row came from, by its index in the batch the run began with. It is written
@@ -937,21 +1053,13 @@ fn unread_writes(
 pub(super) fn every_read(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
     for instr in instrs {
         instr.reads(f);
-        match &instr.op {
-            Op::Loop(l) => {
-                every_read(&l.body, f);
-                l.accumulators.iter().for_each(|&(_, written)| f(written));
-                f(l.stay);
+        instr.uses(&mut |used, &slot| {
+            if matches!(used, Use::Take | Use::Carry) {
+                f(slot);
             }
-            Op::ArrayFold(l) => {
-                every_read(&l.body, f);
-                f(l.stay);
-                for &(value, ran) in l.folds.iter().flat_map(|fold| &fold.writes) {
-                    f(value);
-                    f(ran);
-                }
-            }
-            _ => {}
+        });
+        if let Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) = &instr.op {
+            every_read(body, f);
         }
     }
 }

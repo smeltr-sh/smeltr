@@ -140,6 +140,15 @@ impl Layer {
     }
 }
 
+/// `ir` with `f` applied to it and then to each part of what `f` gives.
+pub(crate) fn rewrite(ir: Ir, f: &mut impl FnMut(Ir) -> Ir) -> Ir {
+    let ir = f(ir);
+    Ir {
+        kind: map_children(ir.kind, &mut |part| rewrite(part, f)),
+        ..ir
+    }
+}
+
 /// `kind` with `f` applied to each direct child.
 pub(crate) fn map_children(kind: IrKind, f: &mut impl FnMut(Ir) -> Ir) -> IrKind {
     let mut b = |x: Box<Ir>| Box::new(f(*x));

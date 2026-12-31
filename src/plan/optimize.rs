@@ -5,14 +5,14 @@ use std::collections::HashMap;
 use crate::core::column::DataType;
 use crate::core::id::{SlotId, Slots};
 use crate::expr::ast::Region;
-use crate::expr::ir::{Ir, IrKind, Layer, key_read, map_children};
+use crate::expr::ir::{Ir, IrKind, Layer, key_read, rewrite};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::StdFunc;
 use crate::plan::compile::{
-    ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, auto_time, every_eval, every_read,
+    ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval, every_read,
 };
 use crate::plan::resolve::{Origin, SlotOrigin, coerce_ir, new_slot, null_ir};
-use crate::plan::tree::{self, Node, at_or_under};
+use crate::plan::tree::{self, at_or_under};
 use crate::plan::verify::verify;
 
 /// Rewrites `plan` to run faster with the same results. The verifier checks the plan after each pass.
@@ -55,42 +55,9 @@ fn forward_copies(plan: &mut Plan) {
         }
         slot
     };
-    every_ir(&mut plan.instrs, &mut |ir| match ir.kind {
-        IrKind::Field(slot) => Ir {
-            kind: IrKind::Field(copied(slot)),
-            ..ir
-        },
-        _ => ir,
-    });
-    let Plan {
-        tree,
-        steps,
-        placement_slots,
-        id_out_slot,
-        table_description_slot,
-        column_list_slots,
-        ..
-    } = plan;
-    let trees = steps
-        .iter_mut()
-        .flat_map(|(_, before, after)| [&mut before.tree, after]);
-    for tree in trees.chain([tree]) {
-        for (name, slot) in tree.leaves() {
-            tree.put(&name, Node::Leaf(copied(slot)));
-        }
-    }
-    let named = placement_slots
-        .iter_mut()
-        .chain(column_list_slots)
-        .chain([id_out_slot, table_description_slot]);
-    named.flatten().for_each(|slot| *slot = copied(*slot));
-    // A copy raises no exception, so no `Check` need come after it.
-    every_body(&mut plan.instrs, &mut |instrs| {
-        for instr in instrs {
-            if let Op::Check { covers } = &mut instr.op {
-                covers.retain(|slot| !copies.contains_key(slot));
-            }
-        }
+    plan.rename(&mut |used, slot| match used {
+        Use::Read => copied(slot),
+        _ => slot,
     });
     let reads = read_counts(plan);
     every_body(&mut plan.instrs, &mut |instrs| {
@@ -275,15 +242,6 @@ fn read_counts(plan: &Plan) -> HashMap<SlotId, usize> {
     every_read(&plan.instrs, &mut read);
     plan.tree.slots().into_iter().for_each(read);
     reads
-}
-
-/// `ir` with `f` applied to it and then to each part of what `f` gives.
-fn rewrite(ir: Ir, f: &mut impl FnMut(Ir) -> Ir) -> Ir {
-    let ir = f(ir);
-    Ir {
-        kind: map_children(ir.kind, &mut |part| rewrite(part, f)),
-        ..ir
-    }
 }
 
 /// `f` applied to every expression in `instrs`, inside loops too.

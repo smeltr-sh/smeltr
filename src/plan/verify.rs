@@ -297,6 +297,54 @@ mod tests {
         }
     }
 
+    /// Renaming every slot leaves none of the old ones in any instruction: `Instr::uses_mut` reaches each place an
+    /// instruction holds a slot.
+    #[test]
+    fn renaming_reaches_every_slot_an_instruction_holds() {
+        use crate::core::id::Id;
+        use crate::plan::compile::{ArrayFold, Loop, TryStep};
+        let step = |id, body: &str| {
+            Step::Function(FunctionConfig::new(FunctionId::new(id), FunctionKind::Code { body: body.into() }))
+        };
+        let body = "Object.assign($, json(_raw) as {xs: array<i64>, tags: array<str>}); n = 0; m = 0; \
+                    for (let x of xs) { n = n + x; } \
+                    for (let x of xs) { if (x > 10) { break; } m = m * 2 + x; } \
+                    try { if (n > 5) { drop(); } k = parseInt(toString(n)); } catch (e: NaN) { k = 0; throw e; }";
+        let pipeline = PipelineConfig {
+            id: 0,
+            name: "p".into(),
+            body: vec![step(0, body), step(1, "unroll(tags)")],
+            step_ids: vec!["code-1".into(), "code-2".into()].into(),
+            lookup_tables: Default::default(),
+            grok_patterns: Default::default(),
+            produces: Vec::new(),
+        };
+        let mut plan = compile(&pipeline, &SourceMeta::KAFKA).unwrap();
+        let slots = plan.slot_layout.len();
+        plan.rename(&mut |_, slot| SlotId::at(slot.index() + slots));
+        // The names a `catch` cites are filled from the finished plan, by slot.
+        fn forget_names(instrs: &mut [Instr]) {
+            for instr in instrs {
+                match &mut instr.op {
+                    Op::Try(TryStep::Caught { names, .. }) => *names = Default::default(),
+                    Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => forget_names(body),
+                    _ => {}
+                }
+            }
+        }
+        forget_names(&mut plan.instrs);
+        let text = format!("{:?}", plan.instrs);
+        for op in ["Eval", "Call", "Loop", "ArrayFold", "Unroll", "Begin", "End", "Leave", "Check", "Try"] {
+            assert!(text.contains(&format!("op: {op}")), "the plan has no {op}");
+        }
+        assert!(text.contains("SlotId("), "{text}");
+        let old = text.split("SlotId(").skip(1).find_map(|rest| {
+            let slot: usize = rest.split(')').next()?.parse().ok()?;
+            (slot < slots).then_some(slot)
+        });
+        assert_eq!(old, None, "{text}");
+    }
+
     /// A mask is written once, so what keeps the rows a region had keeps the mask: no plan copies one.
     #[test]
     fn no_plan_copies_a_mask() {
