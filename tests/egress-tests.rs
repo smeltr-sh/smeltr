@@ -118,9 +118,12 @@ fn hand(h: &mut Handle, batch: u64, rows: &[OutgoingRecord<'_>]) {
     assert!(offer(h, batch, rows), "the destination has room");
 }
 
+/// What a destination answers a batch it is handed.
+type Answers = dyn Fn(BatchId, &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> + Send + Sync;
+
 /// A destination that can prepare no batch.
 struct Away {
-    send: Box<dyn Fn(BatchId, &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> + Send + Sync>,
+    send: Box<Answers>,
     /// Runs before each `prepare` fails.
     preparing: Box<dyn Fn() + Send + Sync>,
     /// The batch that landed since the last poll.
