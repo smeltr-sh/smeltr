@@ -75,6 +75,10 @@ pub struct Instr {
     /// The rows this instruction is for, every row where there is none. What it gives on the others is nothing anything
     /// may use, and what it notes there is retracted after it (`plan::exec::retract_masked`).
     pub(crate) guard: Option<SlotId>,
+    /// The rows that leave by this instruction, a `Leave` or a `Check`, leave these regions: each one's mask before
+    /// and after, the innermost first, where the one after is the one before without the rows. A region further out
+    /// loses them in its own mask.
+    pub(crate) exits: Vec<(SlotId, SlotId)>,
     /// Filled by liveness: this slot is dead, so reuse its buffers.
     pub reuse: Option<SlotId>,
     /// Filled by liveness: no instruction reads this instruction's output, so a bare literal may stay a constant
@@ -93,6 +97,7 @@ impl Instr {
             out,
             out_ty,
             guard,
+            exits: Vec::new(),
             reuse: None,
             constant_ok: false,
             function,
@@ -103,6 +108,7 @@ impl Instr {
     /// once. A loop's body runs on the loop's wave, so what it reads counts here, less the slots the loop fills itself.
     pub(super) fn reads(&self, f: &mut impl FnMut(SlotId)) {
         self.guard.iter().copied().for_each(&mut *f);
+        self.exits.iter().for_each(|&(before, _)| f(before));
         match &self.op {
             Op::Eval { ir } => walk_slots(ir, f),
             Op::Call { input, .. } => f(*input),
@@ -122,14 +128,14 @@ impl Instr {
             // `clear` slots are released here, not read.
             Op::Unroll { array, .. } => f(*array),
             Op::Try(TryStep::Throw { caught, .. }) => f(*caught),
-            Op::Leave { masks, .. } => masks.iter().for_each(|&(before, _)| f(before)),
-            Op::Try(_) => {}
+            Op::Check { covers } => covers.iter().copied().for_each(f),
+            Op::Leave { .. } | Op::Try(_) => {}
         }
     }
 
     /// Every slot this instruction writes in the batch it runs on. What else a loop's body writes stays in the loop.
     pub(super) fn writes(&self, f: &mut impl FnMut(SlotId)) {
-        let mut others: Vec<SlotId> = Vec::new();
+        let mut others: Vec<SlotId> = self.exits.iter().map(|&(_, after)| after).collect();
         match &self.op {
             Op::Call { outputs, call, .. } => {
                 others.extend(outputs.iter().map(|o| o.slot));
@@ -139,7 +145,6 @@ impl Instr {
             }
             Op::Loop(l) => others.extend(l.accumulators.iter().map(|(_, after)| after)),
             Op::ArrayFold(l) => others.extend(l.folds.iter().map(|fold| fold.out)),
-            Op::Leave { masks, .. } => others.extend(masks.iter().map(|(_, after)| after)),
             _ => {}
         }
         // A loop's own output is the first of these, where it has any.
@@ -251,11 +256,15 @@ pub enum Op {
     End {
         mask: SlotId,
     },
-    /// The rows leave every region out to the nearest `to`. Each of `masks` is a region's mask before and after, the
-    /// innermost first: the one after is the one before without the rows. A region further out loses them in its own.
+    /// The rows leave every region out to the nearest `to` (`Instr::exits`).
     Leave {
         to: Region,
-        masks: Vec<(SlotId, SlotId)>,
+    },
+    /// The rows that have an exception since the `try` that takes it began leave out to that `try` (`Instr::exits`).
+    /// `covers` is what the instructions since the `Check` before this one wrote: any of them may have raised it, so
+    /// each comes before this.
+    Check {
+        covers: Vec<SlotId>,
     },
     /// One step of a `try`, before its region ends.
     Try(TryStep),
@@ -480,6 +489,8 @@ struct Compiler<'p> {
     masks: Vec<SlotId>,
     /// Each mask a `Leave` took rows from, to the mask it wrote.
     remasked: HashMap<SlotId, SlotId>,
+    /// What the instructions of the list being compiled wrote in a `try` since its last `check`.
+    unchecked: Vec<SlotId>,
     /// What `type_at` asks: the type of an expression where a step begins.
     probe: Option<std::rc::Rc<Probe>>,
     /// What the Parser step being compiled gives its parse. Empty where code calls one.
@@ -557,6 +568,7 @@ impl<'p> Compiler<'p> {
             regions: vec![Region::Pipeline],
             masks: vec![SLOT_LIVE],
             remasked: HashMap::new(),
+            unchecked: Vec::new(),
             syms: SymbolTable::new(ingest),
             res: ResourceBuilder::default(),
             instrs: Vec::new(),
@@ -1401,14 +1413,16 @@ impl<'p> Compiler<'p> {
     ) -> Result<Ir, CompileError> {
         self.res.calls = Some(self.calls(here));
         let ir = f(&mut self.syms, &mut self.res);
-        self.instrs
-            .extend(self.res.calls.take().into_iter().flat_map(|calls| calls.instrs));
+        for mut instr in self.res.calls.take().into_iter().flat_map(|calls| calls.instrs) {
+            instr.guard = instr.guard.map(|mask| self.now(mask));
+            self.push(instr);
+        }
         ir.map(flatten).map_err(|e| e.of(here.id))
     }
 
     /// Adds an instruction that runs on every row.
     fn emit(&mut self, op: Op, out: SlotId, out_ty: DataType, function: FunctionId) {
-        self.instrs.push(Instr::new(op, out, out_ty, None, function));
+        self.push(Instr::new(op, out, out_ty, None, function));
     }
 
     /// Parses and resolves the expression `src` of step `f`, a condition or a filter, which calls no parse or lookup.
@@ -1446,7 +1460,7 @@ impl<'p> Compiler<'p> {
     /// still run on every row, and an exception it raises outside `reach` is taken back (`plan::exec::retract_masked`).
     fn emit_under(&mut self, reach: Option<SlotId>, op: Op, out: SlotId, out_ty: DataType, f: FunctionId) {
         let reach = reach.map(|mask| self.now(mask));
-        self.instrs.push(Instr::new(op, out, out_ty, reach, f));
+        self.push(Instr::new(op, out, out_ty, reach, f));
     }
 
     /// The mask `mask` is now: itself, or what the last `Leave` to take rows from it wrote.
@@ -1750,6 +1764,7 @@ impl<'p> Compiler<'p> {
     /// Notes a write at or under `name` in a `try`: a row that an exception stops after it has the names as they are now.
     fn note_written(&mut self, name: &str, here: Here) {
         if self.in_try() {
+            self.check(here.id);
             let stops = |region: &Region| matches!(region, Region::Try { .. } | Region::Loop);
             let to = self.regions.iter().rposition(stops).expect("a `try` is open");
             self.exit(to, name, here);
@@ -2013,6 +2028,7 @@ impl<'p> Compiler<'p> {
     fn begin(&mut self, region: Region, outer: Option<SlotId>, cond: Option<Ir>, id: FunctionId) -> SlotId {
         let field = |s| Ir::new(DataType::Bool, Span::default(), IrKind::Field(s));
         let outer = outer.map(|mask| self.now(mask));
+        let tests = cond.is_some();
         let mask = match cond {
             Some(cond) => Some(guard_ir(outer, cond)),
             None => outer.map(field),
@@ -2021,6 +2037,10 @@ impl<'p> Compiler<'p> {
         self.emit(Op::Begin { region, mask }, slot, DataType::Bool, id);
         self.regions.push(region);
         self.masks.push(slot);
+        if tests {
+            // A row whose condition raised is in no branch.
+            self.check(id);
+        }
         if matches!(region, Region::Try { .. } | Region::Loop) {
             self.note_written("", Here { guard: Some(slot), id });
         }
@@ -2030,19 +2050,20 @@ impl<'p> Compiler<'p> {
     /// Closes the region that `begin` opened with `mask`. The rows that left it early go on from here with those that
     /// did not.
     fn end(&mut self, mask: SlotId, id: FunctionId) -> Result<(), CompileError> {
-        self.regions.pop();
-        self.masks.pop();
-        let mask = self.now(mask);
-        let region = self.regions.len();
+        self.check(id);
+        let region = self.regions.len() - 1;
         let left: Vec<_> = self.exits.extract_if(.., |(to, _)| *to == region).collect();
         if !left.is_empty() {
-            let ended = self.reached.then(|| self.path(Some(mask)));
+            let ended = self.reached.then(|| self.path(Some(self.now(mask))));
             self.join(
                 left.into_iter().map(|(_, path)| path).chain(ended),
                 Here { guard: None, id },
             )?;
         }
-        let out = self.syms.temp(DataType::Bool, Origin::Temp);
+        // The region is open until its `End`, so an exception where the rows meet again still leaves it.
+        self.regions.pop();
+        self.masks.pop();
+        let (mask, out) = (self.now(mask), self.syms.temp(DataType::Bool, Origin::Temp));
         self.emit(Op::End { mask }, out, DataType::Bool, id);
         Ok(())
     }
@@ -2061,31 +2082,59 @@ impl<'p> Compiler<'p> {
         self.end(mask, id)
     }
 
+    /// Gives each region from the one at `region` in a new mask, for the rows an instruction takes out of them.
+    fn exits(&mut self, region: usize) -> Vec<(SlotId, SlotId)> {
+        // The pipeline's own mask, and a mask outside the loop whose body this is, lose the rows in place.
+        let wave = self.regions.iter().rposition(|r| *r == Region::Loop).unwrap_or(0);
+        let masks: Vec<_> = (region.max(wave).max(1)..self.regions.len()).rev().collect();
+        let masks = masks.into_iter().map(|at| {
+            let (before, after) = (self.masks[at], self.syms.temp(DataType::Bool, Origin::Guard));
+            self.remasked.insert(before, after);
+            self.masks[at] = after;
+            (before, after)
+        });
+        masks.collect()
+    }
+
+    /// Adds `instr`. In a `try` it may raise an exception, which the next `check` finds.
+    fn push(&mut self, instr: Instr) {
+        if self.in_try() {
+            self.unchecked.push(instr.out);
+        }
+        self.instrs.push(instr);
+    }
+
+    /// In a `try`, the rows that an instruction since the last `check` raised an exception on leave, out to the `try`
+    /// that takes it. Every row runs between two checks, so one comes before anything a row that left must not do.
+    fn check(&mut self, id: FunctionId) {
+        let catches = |region: &Region| *region == Region::Try { catches: true };
+        let tries = |region: &Region| matches!(region, Region::Try { .. });
+        let to = (self.regions.iter().rposition(catches)).or_else(|| self.regions.iter().position(tries));
+        if let (Some(to), false) = (to, self.unchecked.is_empty()) {
+            let covers = std::mem::take(&mut self.unchecked);
+            let out = self.syms.temp(DataType::Bool, Origin::Temp);
+            let mut check = Instr::new(Op::Check { covers }, out, DataType::Bool, None, id);
+            check.exits = self.exits(to);
+            self.instrs.push(check);
+        }
+    }
+
     /// Carries out `drop()`, `break`, `continue` or an inlined `return`: the rows of `here`'s guard leave every region
     /// out to the nearest `to`.
     fn leave(&mut self, to: Region, here: Here) -> Result<(), CompileError> {
         let Here { guard, id } = here;
         match (guard, self.regions.iter().rposition(|region| *region == to)) {
             (Some(rows), Some(region)) => {
+                self.check(id);
                 // A row that a `drop()` takes comes back nowhere.
                 if self.reached && to != Region::Pipeline {
                     self.exit(region, "", here);
                     self.reached = false;
                 }
-                let rows = self.now(rows);
-                // The pipeline's own mask, and a mask outside the loop whose body this is, lose the rows in place.
-                let wave = self.regions.iter().rposition(|r| *r == Region::Loop).unwrap_or(0);
-                let masks: Vec<_> = (region.max(wave).max(1)..self.regions.len()).rev().collect();
-                let masks = masks.into_iter().map(|at| {
-                    let (before, after) = (self.masks[at], self.syms.temp(DataType::Bool, Origin::Guard));
-                    self.remasked.insert(before, after);
-                    self.masks[at] = after;
-                    (before, after)
-                });
-                let masks = masks.collect();
                 let out = self.syms.temp(DataType::Bool, Origin::Temp);
-                self.instrs
-                    .push(Instr::new(Op::Leave { to, masks }, out, DataType::Bool, Some(rows), id));
+                let mut leave = Instr::new(Op::Leave { to }, out, DataType::Bool, Some(self.now(rows)), id);
+                leave.exits = self.exits(region);
+                self.push(leave);
             }
             _ => {
                 let word = if to == Region::Trip { "continue" } else { "break" };
@@ -2507,8 +2556,10 @@ impl<'p> Compiler<'p> {
         f: impl FnOnce(&mut Self) -> Result<(), CompileError>,
     ) -> Result<Vec<Instr>, CompileError> {
         self.outer.push(std::mem::take(&mut self.instrs));
+        let unchecked = std::mem::take(&mut self.unchecked);
         self.loop_firsts.push(self.syms.next_slot());
         let compiled = f(self);
+        self.unchecked = unchecked;
         self.loop_firsts.pop();
         let saved = self.outer.pop().expect("pushed above");
         let instrs = std::mem::replace(&mut self.instrs, saved);

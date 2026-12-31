@@ -762,9 +762,10 @@ cases! {
         [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some("_raw.a contradicts"))]);
     a_typed_catch_binds_the_first_kind_it_names: r#"k: str = null as str; b: bool = false as bool; try { Object.assign($, json(_raw)) } catch (e: KeyContradiction) { k = e.kind; b = test(e.message, /^_raw\.a contradicts/); }"#,
         [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "KeyContradiction", "b": true}"#, Some("_raw held a number no f64 holds"))]);
-    // The parse raises `NaN`, so the merge does not happen and `a` is not converted.
+    // The parse raises `NaN`, so the merge does not happen. The statement runs to its end on the row, so `a` raises too,
+    // and the `catch` takes only the kind it names.
     a_parse_that_raises_in_a_try_is_not_merged: r#"a: i64; k: str = null as str; try { Object.assign($, json(_raw)) } catch (e: NaN) { k = e.kind; }"#,
-        [r#"{"a": "x", "b": 1, "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, None)]);
+        [r#"{"a": "x", "b": 1, "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some(r#""x", which could not convert to i64 in a"#))]);
     // With no prior value, `a` stays unwritten on the record the parse fails on.
     a_failed_parse_writes_no_declared_field: r#"a: i64; try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
         [r#"{"a": 5,"#], Rows(&[(r#"{"c": 1}"#, None)]);

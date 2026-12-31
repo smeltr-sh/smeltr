@@ -104,13 +104,6 @@ impl Check<'_> {
                     self.write(l.element_slot, &mut trip)?;
                     self.instrs(&l.body, &mut trip)?;
                 }
-                Op::Leave { masks, .. } => {
-                    for (before, after) in masks {
-                        open.iter_mut()
-                            .filter(|mask| *mask == before)
-                            .for_each(|mask| *mask = *after);
-                    }
-                }
                 Op::Unroll { clear, .. } => clear.iter().for_each(|s| _ = written.remove(s)),
                 _ => {}
             }
@@ -120,6 +113,11 @@ impl Check<'_> {
                     self.slot(instr.out),
                     instr.out_ty.spell()
                 ));
+            }
+            for (before, after) in &instr.exits {
+                open.iter_mut()
+                    .filter(|mask| *mask == before)
+                    .for_each(|mask| *mask = *after);
             }
             let mut outs = Vec::new();
             instr.writes(&mut |slot| outs.push(slot));

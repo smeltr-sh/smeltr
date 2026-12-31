@@ -110,14 +110,12 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
     }
     if let Some(written) = skipped(instr, batch) {
         // Every reader takes the prior on every row: a null of the slot's type is all it needs.
-        for slot in written {
+        for slot in written.into_iter().filter(|s| instr.exits.iter().all(|(_, after)| after != s)) {
             batch.put(slot, Column::empty(layout[slot].clone(), batch.rows()), ctx.pool);
         }
         return;
     }
     let err_start = ctx.errors.len();
-    // The region the instruction runs in, before a `Begin` opens its own.
-    let held = ctx.regions.last().copied().flatten().map(|r| r.mask);
     match &instr.op {
         Op::Eval { ir } => {
             let col = eval_for_slot(ir, batch, ctx, instr.constant_ok);
@@ -177,35 +175,8 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
         Op::End { .. } => {
             ctx.regions.pop().flatten().expect("a region is open");
         }
-        Op::Leave { to, masks } => {
-            // A row a `drop()` took before has left already, so no `Leave` takes it again.
-            let taken = taken(instr, batch, ctx);
-            // Each region it names goes on with a mask of its own, which `leave` takes the rows from.
-            for (open, &(before, after)) in ctx.regions.iter_mut().rev().zip(masks) {
-                let open = open.as_mut().expect("a `Leave` names the regions of its own batch");
-                debug_assert_eq!(open.mask, before);
-                let mut mask = all_true(ctx.pool, batch.rows());
-                for row in 0..batch.rows() {
-                    bits::set_row(mask.bool_mut().unwrap().values, row, is_set(batch.peek(before), row));
-                }
-                batch.put(after, mask, ctx.pool);
-                open.mask = after;
-            }
-            let leaving: Vec<u32> = (0..batch.rows() as u32).filter(|&r| taken[r as usize]).collect();
-            let drops = *to == Region::Pipeline;
-            if drops {
-                if let Some(m) = scope.metrics {
-                    let dropped = leaving.len() as u64;
-                    incr_per_function(m, scope.pipeline, instr.function, "smeltr_rows_dropped_total", dropped);
-                }
-                if let Some(dropped_by) = ctx.dropped_by.as_deref_mut() {
-                    for &row in &leaving {
-                        dropped_by[row as usize] = Some(instr.function);
-                    }
-                }
-            }
-            leave(batch, ctx, &leaving, Some(*to));
-        }
+        // Their rows leave below.
+        Op::Leave { .. } | Op::Check { .. } => {}
         Op::Try(TryStep::Throw { caught, handled }) => {
             let live = taken(instr, batch, ctx);
             if let Some((_, kept)) = ctx.caught.iter_mut().find(|(s, _)| s == caught) {
@@ -222,7 +193,62 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
         }
     }
     retract_masked(instr, err_start, batch, ctx);
-    leave_failures(batch, ctx, held, err_start);
+    let to = match instr.op {
+        Op::Leave { to } => Some(to),
+        Op::Check { .. } => None,
+        _ => return,
+    };
+    let mut leaving: Vec<u32> = match (to, instr.exits.first()) {
+        // A row a `drop()` took before has left already, so no `Leave` takes it again.
+        (Some(_), _) => {
+            let taken = taken(instr, batch, ctx);
+            (0..batch.rows() as u32).filter(|&r| taken[r as usize]).collect()
+        }
+        // The exceptions of this batch's rows since the `try` began. A row an earlier check took is out of the
+        // outermost mask this one names, though a `finally` runs it again.
+        (None, Some(_)) => (ctx.errors.entries()[raised_from(ctx)..].iter())
+            .filter(|a| a.kind.caught() && instr.exits.iter().all(|&(m, _)| is_set(batch.peek(m), a.row as usize)))
+            .map(|a| a.row)
+            .collect(),
+        (None, None) => unreachable!("a `Check` is inside the `try` it leaves to"),
+    };
+    leaving.sort_unstable();
+    leaving.dedup();
+    if to == Some(Region::Pipeline) {
+        if let Some(m) = scope.metrics {
+            let dropped = leaving.len() as u64;
+            incr_per_function(m, scope.pipeline, instr.function, "smeltr_rows_dropped_total", dropped);
+        }
+        if let Some(dropped_by) = ctx.dropped_by.as_deref_mut() {
+            for &row in &leaving {
+                dropped_by[row as usize] = Some(instr.function);
+            }
+        }
+    }
+    // Each region it names goes on with a mask of its own, which `leave` takes the rows from.
+    for (open, &(before, after)) in ctx.regions.iter_mut().rev().zip(&instr.exits) {
+        let open = open.as_mut().expect("an instruction names the regions of its own batch");
+        debug_assert_eq!(open.mask, before);
+        let mut mask = all_true(ctx.pool, batch.rows());
+        for row in 0..batch.rows() {
+            bits::set_row(mask.bool_mut().unwrap().values, row, is_set(batch.peek(before), row));
+        }
+        batch.put(after, mask, ctx.pool);
+        open.mask = after;
+    }
+    leave(batch, ctx, &leaving, to);
+}
+
+/// Where in `ctx.errors` the exceptions begin that the `try` taking an exception has seen on this batch's rows: where
+/// the `try` began, or in a loop's wave under it, where the wave did.
+fn raised_from(ctx: &Ctx) -> usize {
+    let wave = ctx.regions.iter().rposition(Option::is_none).map_or(0, |at| at + 1);
+    let tries = |r: &&OpenRegion| matches!(r.region, Region::Try { .. });
+    let catches = |r: &&OpenRegion| r.region == Region::Try { catches: true };
+    let open = || ctx.regions.iter().flatten();
+    let target = open().rfind(catches).or_else(|| open().find(tries));
+    let began = ctx.regions[wave..].iter().flatten().next();
+    target.into_iter().chain(began).map(|r| r.mark).max().unwrap_or(0)
 }
 
 /// `rows` leave every region from the innermost out to their target: for a `Leave`, the nearest region of its kind
@@ -262,22 +288,6 @@ fn leave(batch: &mut Batch, ctx: &mut Ctx, rows: &[u32], to: Option<Region>) {
             bits::set_row(b.values, row as usize, false);
         }
     }
-}
-
-/// Inside a `try`, the rows an instruction failed on since `start` leave (`leave`). Only a row `held`, the mask of the
-/// region it ran in, selects ran it.
-fn leave_failures(batch: &mut Batch, ctx: &mut Ctx, held: Option<SlotId>, start: usize) {
-    let in_try = |ctx: &Ctx| (ctx.regions.iter().flatten()).any(|r| matches!(r.region, Region::Try { .. }));
-    if ctx.errors.len() <= start || !in_try(ctx) {
-        return;
-    }
-    let mut failed: Vec<u32> = (ctx.errors.entries()[start..].iter())
-        .filter(|a| a.kind.caught() && row_is_live(batch, held, a.row as usize))
-        .map(|a| a.row)
-        .collect();
-    failed.sort_unstable();
-    failed.dedup();
-    leave(batch, ctx, &failed, None);
 }
 
 fn incr_per_function(metrics: &MetricsHandle, pipeline: &str, function: FunctionId, name: &'static str, delta: u64) {
