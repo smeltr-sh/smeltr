@@ -206,7 +206,7 @@
     if (!res?.ok) return false;
     // The leader stamps the records it was sent, so they are read again, unless that would lose an edit made since.
     const got = await getSample(id);
-    if (got.sample && !editor.isDirty && !editor.gone) adopt(got.sample, got.commit);
+    if (got.sample && !editor.gone && !editor.isDirty) adopt(got.sample, got.commit);
     return true;
   }
 
