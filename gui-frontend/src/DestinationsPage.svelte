@@ -230,7 +230,7 @@
     {#if capturing !== null && captureGroup}
       <CaptureFlow
         target={{ kind: 'destination', ...capturing, group: captureGroup }}
-        base={editor.readAtCommit}
+        base={editor}
         oncancel={() => (capturing = null)}
       />
     {/if}

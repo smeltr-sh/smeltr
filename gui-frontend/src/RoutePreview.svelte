@@ -26,6 +26,7 @@
   import { recordsOf, SampleChoices } from './sampleChoices.svelte';
   import { type MutationResult, errorText } from './api/client';
   import type { FileConfigDto } from './api/types';
+  import type { ReadAt } from './api/branch';
   import type { SampleRecordDto } from './api/samples';
   import { heldSession, routePreview, type RoutePreviewResult } from './api/preview';
   import { putTest, type ShownCut, listTests, type TestSummary } from './api/tests';
@@ -48,7 +49,7 @@
     config: FileConfigDto | null;
     dirty: boolean;
     sources: string[];
-    readAt: string | null;
+    readAt: ReadAt;
     test?: OpenTest;
   } = $props();
 

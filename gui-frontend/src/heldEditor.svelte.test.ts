@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { MutationResult } from './api/client';
-import { SAVED_EVENT, SHARED_SCOPE, setBranch, setScope } from './api/branch';
+import { SHARED_SCOPE, setBranch, setScope } from './api/branch';
+import { putSchemas } from './api/config';
 import EditorProbe from './EditorProbe.svelte';
 import { dropAll, heldFor } from './edits';
 import { errors } from './errors.svelte';
@@ -184,23 +185,52 @@ describe('a save', () => {
 });
 
 describe('a save made beside the page', () => {
-  const saved = (detail?: object) => dispatchEvent(new CustomEvent(SAVED_EVENT, { detail }));
+  /** What the leader answers the saves asked, in turn: the commit each made. */
+  let answers: ((commit: string) => void)[];
+  beforeEach(() => {
+    answers = [];
+    vi.stubGlobal(
+      'fetch',
+      () =>
+        new Promise<Response>((resolve) =>
+          answers.push((commit) =>
+            resolve(new Response(JSON.stringify({ ok: true, errors: [], commit }))),
+          ),
+        ),
+    );
+  });
+  afterEach(() => vi.unstubAllGlobals());
 
-  it('against the commit the file was read at moves that commit on', () => {
+  async function land(saving: Promise<unknown>, commit: string) {
+    await vi.waitFor(() => expect(answers.length).toBe(1));
+    answers.pop()!(commit);
+    await saving;
+  }
+
+  it('against the page moves the commit its file was read at', async () => {
     const editor = open({ name: 'saved', rows: [] });
-    saved({ base: 'c1', commit: 'c2' });
-    saved({ base: 'c2', commit: 'c3' });
+    await land(putSchemas([], editor), 'c2');
+    await land(putSchemas([], editor), 'c3');
     expect(editor.readAtCommit).toBe('c3');
   });
 
-  it('against any other commit, or none, leaves it', () => {
+  it('leaves that commit where the page read its file again meanwhile, or read it at none', async () => {
     const editor = open({ name: 'saved', rows: [] });
-    saved({ base: 'c5', commit: 'c6' });
-    saved({ base: null, commit: 'c6' });
-    saved();
-    expect(editor.readAtCommit).toBe('c1');
+    const saving = putSchemas([], editor);
+    editor.adoptAt({ name: 'read again', rows: [] }, 'c5');
+    await land(saving, 'c2');
+    expect(editor.readAtCommit).toBe('c5');
     editor.readAtCommit = null;
-    saved({ base: null, commit: 'c6' });
+    await land(putSchemas([], editor), 'c6');
     expect(editor.readAtCommit).toBeNull();
+  });
+
+  it('on a page since left leaves the commit of the page now open, which may hold what it replaced', async () => {
+    const left = open({ name: 'a pipeline', rows: [] });
+    const saving = putSchemas([], left);
+    await leave();
+    const editor = open({ name: 'the old schemas', rows: [] });
+    await land(saving, 'c2');
+    expect(editor.readAtCommit).toBe('c1');
   });
 });

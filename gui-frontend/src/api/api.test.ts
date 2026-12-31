@@ -6,7 +6,6 @@ import {
   MAIN_BRANCH,
   setBranch,
   SAVED_EVENT,
-  type SavedDetail,
 } from './branch';
 import { uploadLookupFile, getConfig, putSourcesAndRoutes, listPipelines } from './config';
 import { recordLine, listSamples } from './samples';
@@ -337,19 +336,11 @@ describe('the commit a write is judged against', () => {
     expect(baseSent()).toBe(null);
   });
 
-  it('is told with the commit the write made, to what follows the branch', async () => {
-    const told: SavedDetail[] = [];
-    const target = new EventTarget();
-    target.addEventListener(SAVED_EVENT, (e) => told.push((e as CustomEvent<SavedDetail>).detail));
-    vi.stubGlobal('window', target);
+  it('is the one its page read at, which the write moves to the commit it made', async () => {
+    const page = { readAtCommit: 'c1' };
     serve('c2');
-    await getConfig();
-    await putSourcesAndRoutes({ sources: [] }, 'c1');
-    await putSourcesAndRoutes({ sources: [] }, null);
-    expect(told).toEqual([
-      { base: 'c1', commit: 'c2' },
-      { base: null, commit: 'c2' },
-    ]);
+    await putSourcesAndRoutes({ sources: [] }, page);
+    expect([baseSent(), page.readAtCommit]).toEqual(['c1', 'c2']);
   });
 });
 

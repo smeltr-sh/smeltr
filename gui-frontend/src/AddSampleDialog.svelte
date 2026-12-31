@@ -30,6 +30,7 @@
   import { count } from './time';
   import { errorText } from './api/client';
   import type { SourceDto } from './api/types';
+  import type { ReadAt } from './api/branch';
   import { putSourcesAndRoutes, sourcesInScope } from './api/config';
   import { putSample } from './api/samples';
   import {
@@ -63,7 +64,7 @@
     /** A source not saved yet that the capture reads in place of `target`'s source (`CaptureFlow`). */
     editing?: ComponentProps<typeof CaptureFlow>['editing'];
     /** The commit the page read, from a page with a save of its own (`saveCapture`). */
-    base?: string | null;
+    base?: ReadAt;
     /** What to do with a capture or a paste the leader keeps for the person after Use these records. Without it, a
      * paste is only saved. */
     onuse?: ComponentProps<typeof CaptureFlow>['onuse'];
@@ -118,7 +119,7 @@
   /** This scope's own sources and the commit they were read at, which a source added here is saved with. Null until
    * read: a save replaces the whole list, so none is offered before it is known. */
   let own = $state.raw<SourceDto[] | null>(null);
-  let readAt = $state<string | null>(null);
+  let readAt = $state.raw<ReadAt>({ readAtCommit: null });
   /** A source is being added for the sample to stand for (`NewSource`). */
   let addingSource = $state(false);
   let kafka = $state(NO_KAFKA_FACTS);
@@ -165,7 +166,11 @@
       sources.length === 0
     ) {
       // If the list cannot be read, it offers no source, and the records are used or saved standing for none.
-      void readingSources.ask(sourcesInScope, (read) => ({ ids: sources, own, readAt } = read));
+      void readingSources.ask(sourcesInScope, (read) => {
+        ({ ids: sources, own } = read);
+        // If the page under this dialog read the same commit, a save here moves its commit too.
+        readAt = base?.readAtCommit === read.readAt ? base : { readAtCommit: read.readAt };
+      });
     }
   }
 
@@ -182,7 +187,6 @@
     const res = await putSourcesAndRoutes({ sources: all }, readAt);
     if (!res.ok) return;
     own = all;
-    readAt = res.commit ?? null;
     sources = [...sources, made.id];
     source = made.id;
     addingSource = false;
@@ -347,7 +351,6 @@
   unavailable={sources}
   {kafka}
   {readAt}
-  onsaved={(commit) => (readAt = commit)}
   onadd={addSource}
   oncancel={() => (addingSource = false)}
 />
