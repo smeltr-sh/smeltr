@@ -131,6 +131,7 @@ test('A1: a pasted sample is saved under its name and is there to come back to',
   });
   await goto(admin, leader, '#/build');
   await expect(admin.getByRole('heading', { name: 'Samples' })).toBeVisible();
+  await expect(admin.getByText('No samples yet')).toBeVisible();
   await admin.getByRole('button', { name: 'Add sample' }).click();
   const dialog = admin.getByRole('dialog');
   await dialog.getByRole('button', { name: 'Paste' }).click();
@@ -1973,9 +1974,12 @@ test('A1: a saved sample is edited where its row is, and keeps where each record
   await expect(add).toBeDisabled();
   await expect(add).toHaveAccessibleDescription('Save or discard your changes first.');
   await openRowMenu(admin, 'More actions for a quiet hour');
-  const other = admin.getByRole('button', { name: 'Edit', exact: true });
-  await expect(other).toBeDisabled();
-  await expect(other).toHaveAccessibleDescription('Save or discard your changes first.');
+  const edit = admin.getByRole('button', { name: 'Edit', exact: true });
+  await expect(edit).toBeDisabled();
+  await expect(edit).toHaveAccessibleDescription('Save or discard your changes first.');
+  await admin.keyboard.press('Escape');
+  await openRowMenu(admin, 'More actions for orders, a busy hour');
+  await expect(edit).toBeEnabled();
   await admin.keyboard.press('Escape');
 
   // An expression filters the records as saved.
