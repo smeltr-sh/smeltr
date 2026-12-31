@@ -1657,8 +1657,8 @@ async function configWrite<T extends { commit?: string | null }>(
     // read on `main`, lets the leader refuse if `main` moved.
     startBranch(chosen);
   }
-  const page = typeof base === 'string' ? null : base;
-  const sent = typeof base === 'string' ? base : base?.readAtCommit;
+  const page = typeof base === 'string' ? { readAtCommit: base } : base;
+  const sent = page?.readAtCommit;
   const headers = new Headers(init.headers);
   if (sent) headers.set('x-smeltr-base-commit', sent);
   const result = await apiJson<T>(branched(url), { ...init, headers }, weight);
