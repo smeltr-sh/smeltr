@@ -1521,6 +1521,13 @@ cases! {
         r#"x = json(_raw) as {r: array<{at: str}>}; ats = map(x.r, e => parseTime(e.at, "%d/%m/%Y %H:%M")); delete(x);"#,
         [r#"{"r": [{"at": "15/03/2024 07:30"}, {"at": "16/03/2024 07:30"}]}"#],
         Rows(&[(r#"{"ats": ["2024-03-15T07:30:00.000000Z", "2024-03-16T07:30:00.000000Z"]}"#, None)]);
+    // An array that is null has no elements to give, so what is made of it is null too.
+    a_map_over_no_array_is_null: "y = map((json(_raw) as {xs: array<i64>}).xs, x => x + 1);",
+        ["{}", r#"{"xs": null}"#, r#"{"xs": []}"#, r#"{"xs": [1, 2]}"#],
+        Rows(&[("{}", None), ("{}", None), (r#"{"y": []}"#, None), (r#"{"y": [2, 3]}"#, None)]);
+    a_filter_over_no_array_is_null: "y = filter((json(_raw) as {xs: array<i64>}).xs, x => x > 1);",
+        ["{}", r#"{"xs": null}"#, r#"{"xs": []}"#, r#"{"xs": [1]}"#, r#"{"xs": [1, 2]}"#],
+        Rows(&[("{}", None), ("{}", None), (r#"{"y": []}"#, None), (r#"{"y": []}"#, None), (r#"{"y": [2]}"#, None)]);
     a_parse_takes_no_formats: r#"x = json(_raw, {formats: {ts: "%Y"}}) as {ts: datetime};"#,
         [r#"{"ts": "2024"}"#], Error(&["formats"]);
     formats_reads_a_datetime_in_its_format:

@@ -1833,7 +1833,7 @@ fn a_function_names_an_arrow_at_any_depth() {
 }
 
 /// `map` and `filter` take any element and give any value: a nested array, an object, a chain of them. A row whose
-/// array is empty or null gives an empty array.
+/// array is empty gives an empty array, and one whose array is null gives null.
 #[test]
 fn map_and_filter_take_and_give_any_value() {
     let plan = ok(vec![
@@ -1862,7 +1862,7 @@ fn map_and_filter_take_and_give_any_value() {
                 ["n2", "n3"]
             ],
             [[], [], []],
-            [[], [], []]
+            [null, null, null]
         ]
     );
 }
