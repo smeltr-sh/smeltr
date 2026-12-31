@@ -177,9 +177,20 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
         Op::End { .. } => {
             ctx.regions.pop().flatten().expect("a region is open");
         }
-        Op::Leave { to } => {
+        Op::Leave { to, masks } => {
             // A row a `drop()` took before has left already, so no `Leave` takes it again.
             let taken = taken(instr, batch, ctx);
+            // Each region it names goes on with a mask of its own, which `leave` takes the rows from.
+            for (open, &(before, after)) in ctx.regions.iter_mut().rev().zip(masks) {
+                let open = open.as_mut().expect("a `Leave` names the regions of its own batch");
+                debug_assert_eq!(open.mask, before);
+                let mut mask = all_true(ctx.pool, batch.rows());
+                for row in 0..batch.rows() {
+                    bits::set_row(mask.bool_mut().unwrap().values, row, is_set(batch.peek(before), row));
+                }
+                batch.put(after, mask, ctx.pool);
+                open.mask = after;
+            }
             let leaving: Vec<u32> = (0..batch.rows() as u32).filter(|&r| taken[r as usize]).collect();
             let drops = *to == Region::Pipeline;
             if drops {

@@ -122,7 +122,8 @@ impl Instr {
             // `clear` slots are released here, not read.
             Op::Unroll { array, .. } => f(*array),
             Op::Try(TryStep::Throw { caught, .. }) => f(*caught),
-            Op::Leave { .. } | Op::Try(_) => {}
+            Op::Leave { masks, .. } => masks.iter().for_each(|&(before, _)| f(before)),
+            Op::Try(_) => {}
         }
     }
 
@@ -138,6 +139,7 @@ impl Instr {
             }
             Op::Loop(l) => others.extend(l.accumulators.iter().map(|(_, after)| after)),
             Op::ArrayFold(l) => others.extend(l.folds.iter().map(|fold| fold.out)),
+            Op::Leave { masks, .. } => others.extend(masks.iter().map(|(_, after)| after)),
             _ => {}
         }
         // A loop's own output is the first of these, where it has any.
@@ -249,9 +251,11 @@ pub enum Op {
     End {
         mask: SlotId,
     },
-    /// The rows leave every region out to the nearest `to`.
+    /// The rows leave every region out to the nearest `to`. Each of `masks` is a region's mask before and after, the
+    /// innermost first: the one after is the one before without the rows. A region further out loses them in its own.
     Leave {
         to: Region,
+        masks: Vec<(SlotId, SlotId)>,
     },
     /// One step of a `try`, before its region ends.
     Try(TryStep),
@@ -472,6 +476,10 @@ struct Compiler<'p> {
     /// The regions open where the compiler is, innermost last: what a `drop()`, a `break`, a `continue` or a `return`
     /// can leave.
     regions: Vec<Region>,
+    /// The mask of each of `regions` as it is now.
+    masks: Vec<SlotId>,
+    /// Each mask a `Leave` took rows from, to the mask it wrote.
+    remasked: HashMap<SlotId, SlotId>,
     /// What `type_at` asks: the type of an expression where a step begins.
     probe: Option<std::rc::Rc<Probe>>,
     /// What the Parser step being compiled gives its parse. Empty where code calls one.
@@ -547,6 +555,8 @@ impl<'p> Compiler<'p> {
             listed_columns: BTreeSet::new(),
             column_descriptions: BTreeMap::new(),
             regions: vec![Region::Pipeline],
+            masks: vec![SLOT_LIVE],
+            remasked: HashMap::new(),
             syms: SymbolTable::new(ingest),
             res: ResourceBuilder::default(),
             instrs: Vec::new(),
@@ -1435,7 +1445,16 @@ impl<'p> Compiler<'p> {
     /// Adds an instruction for only the rows of `reach`, computed ahead of the guarded expression that reads it. It may
     /// still run on every row, and an exception it raises outside `reach` is taken back (`plan::exec::retract_masked`).
     fn emit_under(&mut self, reach: Option<SlotId>, op: Op, out: SlotId, out_ty: DataType, f: FunctionId) {
+        let reach = reach.map(|mask| self.now(mask));
         self.instrs.push(Instr::new(op, out, out_ty, reach, f));
+    }
+
+    /// The mask `mask` is now: itself, or what the last `Leave` to take rows from it wrote.
+    fn now(&self, mut mask: SlotId) -> SlotId {
+        while let Some(&after) = self.remasked.get(&mask) {
+            mask = after;
+        }
+        mask
     }
 
     /// Carries out `name: type;`, which is `name: type = name;`: the value `name` has meets the type as any assigned value
@@ -1752,7 +1771,7 @@ impl<'p> Compiler<'p> {
     fn path(&self, rows: Option<SlotId>) -> Path {
         Path {
             tree: self.syms.root.clone(),
-            rows,
+            rows: rows.map(|mask| self.now(mask)),
             name: String::new(),
         }
     }
@@ -1954,7 +1973,7 @@ impl<'p> Compiler<'p> {
     /// A copy of the mask `guard` as it is now. The original loses a row when the row leaves the region.
     fn copy_guard(&mut self, guard: SlotId, id: FunctionId) -> SlotId {
         let copy = self.syms.temp(DataType::Bool, Origin::Guard);
-        let ir = Ir::new(DataType::Bool, Span::default(), IrKind::Field(guard));
+        let ir = Ir::new(DataType::Bool, Span::default(), IrKind::Field(self.now(guard)));
         self.emit(Op::Eval { ir }, copy, DataType::Bool, id);
         copy
     }
@@ -1993,6 +2012,7 @@ impl<'p> Compiler<'p> {
     /// guard for what is compiled inside it.
     fn begin(&mut self, region: Region, outer: Option<SlotId>, cond: Option<Ir>, id: FunctionId) -> SlotId {
         let field = |s| Ir::new(DataType::Bool, Span::default(), IrKind::Field(s));
+        let outer = outer.map(|mask| self.now(mask));
         let mask = match cond {
             Some(cond) => Some(guard_ir(outer, cond)),
             None => outer.map(field),
@@ -2000,6 +2020,7 @@ impl<'p> Compiler<'p> {
         let slot = self.syms.temp(DataType::Bool, Origin::Guard);
         self.emit(Op::Begin { region, mask }, slot, DataType::Bool, id);
         self.regions.push(region);
+        self.masks.push(slot);
         if matches!(region, Region::Try { .. } | Region::Loop) {
             self.note_written("", Here { guard: Some(slot), id });
         }
@@ -2010,6 +2031,8 @@ impl<'p> Compiler<'p> {
     /// did not.
     fn end(&mut self, mask: SlotId, id: FunctionId) -> Result<(), CompileError> {
         self.regions.pop();
+        self.masks.pop();
+        let mask = self.now(mask);
         let region = self.regions.len();
         let left: Vec<_> = self.exits.extract_if(.., |(to, _)| *to == region).collect();
         if !left.is_empty() {
@@ -2049,8 +2072,20 @@ impl<'p> Compiler<'p> {
                     self.exit(region, "", here);
                     self.reached = false;
                 }
+                let rows = self.now(rows);
+                // The pipeline's own mask, and a mask outside the loop whose body this is, lose the rows in place.
+                let wave = self.regions.iter().rposition(|r| *r == Region::Loop).unwrap_or(0);
+                let masks: Vec<_> = (region.max(wave).max(1)..self.regions.len()).rev().collect();
+                let masks = masks.into_iter().map(|at| {
+                    let (before, after) = (self.masks[at], self.syms.temp(DataType::Bool, Origin::Guard));
+                    self.remasked.insert(before, after);
+                    self.masks[at] = after;
+                    (before, after)
+                });
+                let masks = masks.collect();
                 let out = self.syms.temp(DataType::Bool, Origin::Temp);
-                self.emit_under(Some(rows), Op::Leave { to }, out, DataType::Bool, id);
+                self.instrs
+                    .push(Instr::new(Op::Leave { to, masks }, out, DataType::Bool, Some(rows), id));
             }
             _ => {
                 let word = if to == Region::Trip { "continue" } else { "break" };
@@ -2082,7 +2117,7 @@ impl<'p> Compiler<'p> {
         }
         let around = self.gather(left);
         self.end(stay, id)?;
-        Ok((stay, around))
+        Ok((self.now(stay), around))
     }
 
     /// Ends in the innermost region the exits that began since the first `left`. Gives the other regions they were to.

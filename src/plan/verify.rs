@@ -104,6 +104,13 @@ impl Check<'_> {
                     self.write(l.element_slot, &mut trip)?;
                     self.instrs(&l.body, &mut trip)?;
                 }
+                Op::Leave { masks, .. } => {
+                    for (before, after) in masks {
+                        open.iter_mut()
+                            .filter(|mask| *mask == before)
+                            .for_each(|mask| *mask = *after);
+                    }
+                }
                 Op::Unroll { clear, .. } => clear.iter().for_each(|s| _ = written.remove(s)),
                 _ => {}
             }
