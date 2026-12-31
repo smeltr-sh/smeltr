@@ -2452,8 +2452,8 @@ fn a_null_typed_result_holds_nothing() {
     );
 }
 
-/// A typed assignment gives a value's null parts the stated type. A declaration gives a bound name no type: it is a
-/// compile error that names the typed assignment.
+/// A typed assignment gives a value's null parts the stated type. A declaration of a bound name takes its value where
+/// it fits, an i64 widening to f64, and is a compile error where it does not.
 #[test]
 fn a_typed_assignment_gives_null_parts_their_type() {
     let plan = ok(vec![code(
@@ -2473,13 +2473,10 @@ fn a_typed_assignment_gives_null_parts_their_type() {
         rows![[[null], [{"a": "s", "b": "t"}]]],
         "an object type's fields meet by name, in any order"
     );
-    let e = err(vec![code(0, "w = [1]; w: array<f64>;")]);
-    assert!(e.contains("`w` is already array<i64>"), "{e}");
+    let plan = ok(vec![code(0, "w = [1]; w: array<f64>;")]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["w"]), rows![[[1.0]]]);
     let e = err(vec![code(0, "x: i64 = null; x: str;")]);
-    assert!(
-        e.contains("`x` is already i64; to change the type of `x` to str, write `x: str = x as str`"),
-        "{e}"
-    );
+    assert!(e.contains("`x` is str, and `x` is i64"), "{e}");
 }
 
 /// `x == null` / `x != null` are a nullness test, the exception to null propagation.
@@ -2904,15 +2901,17 @@ fn a_computed_key_reads_the_record_after_a_json_parse() {
     assert!(e.contains("`$` is the record"), "{e}");
 }
 
-/// A bound object has its value's type, open or closed: a declaration of another type is a compile error that states
-/// that type and names the typed assignment; one of that type restates it and does nothing.
+/// An object type names the keys an object must have, so a declaration of a type a bound object meets restates it and
+/// does nothing, whatever other keys the object has. One that a key does not fit is a compile error naming the key.
 #[test]
 fn a_declaration_of_a_bound_object_states_its_type() {
-    let e = err(vec![code(0, &json("m: {a: i64, ...};")), code(1, "m: {a: i64};")]);
-    let want =
-        "`m` is already {a: i64, ...}; to change the type of `m` to {a: i64}, write `m: {a: i64} = m as {a: i64}`";
-    assert!(e.contains(want), "{e}");
-    for body in ["m: {a: i64, ...};", "m: {a: i64} = m as {a: i64}; m: {a: i64};"] {
+    let e = err(vec![code(0, &json("m: {a: i64, ...};")), code(1, "m: {a: str};")]);
+    assert!(e.contains("`m.a` is str"), "{e}");
+    for body in [
+        "m: {a: i64};",
+        "m: {a: i64, ...};",
+        "m: {a: i64} = m as {a: i64}; m: {a: i64};",
+    ] {
         let plan = ok(vec![code(0, &json("m: {a: i64, ...};")), code(1, body)]);
         let rows = run(&plan, &[r#"{"m":{"a":1}}"#]);
         assert_eq!(rows[0]["m"]["a"], 1, "{body}: {}", rows[0]);
@@ -5476,7 +5475,10 @@ fn a_string_key_on_a_name_is_one_name_everywhere() {
     let plan = ok(vec![code(0, r#"($)["a"] = 1; b = at($, "a"); c = ($)["a"];"#)]);
     assert_eq!(cols(&run(&plan, &["{}"]), &["a", "b", "c"]), rows![[1, 1, 1]]);
 
-    assert!(err(vec![code(0, r#"labels["k"]: str; labels["k"]: i64;"#)]).contains("is already str"));
+    assert!(
+        err(vec![code(0, r#"labels["k"]: str; labels["k"]: i64;"#)])
+            .contains("`labels.k` is i64, and `labels.k` is str")
+    );
     assert!(err(vec![code(0, "tags[0]: i64;")]).contains("parse error"));
 }
 
@@ -5795,11 +5797,11 @@ fn a_later_parser_keeps_what_its_input_lacks() {
         )
     };
     let earlier = || code(0, &json("o: {a: i64, ...}; inner: str;"));
-    let closed = DataType::Struct(vec![("a".to_string(), DataType::I64)], false);
-    let e = err(vec![earlier(), inner(&[("o", closed)])]);
-    assert!(e.contains("function 1: `o` is already {a: i64, ...}"), "{e}");
-    let open = DataType::Struct(vec![("a".to_string(), DataType::I64)], true);
-    let plan = ok(vec![earlier(), inner(&[("o", open)])]);
+    let wrong = DataType::Struct(vec![("a".to_string(), DataType::Str)], false);
+    let e = err(vec![earlier(), inner(&[("o", wrong)])]);
+    assert!(e.contains("function 1: `o.a` is str"), "{e}");
+    let met = DataType::Struct(vec![("a".to_string(), DataType::I64)], false);
+    let plan = ok(vec![earlier(), inner(&[("o", met)])]);
     let rows = run(
         &plan,
         &[
@@ -6082,7 +6084,7 @@ fn a_later_parsers_declared_name_replaces_the_paths_declared_under_it() {
     };
     let earlier = || code(0, &json("o: {a: i64, ...}; inner: str;"));
     let e = err(vec![earlier(), inner()]);
-    assert!(e.contains("function 1: `o` is already {a: i64, ...}"), "{e}");
+    assert!(e.contains("function 1: `o` is i64, and `o` is {a: i64, ...}"), "{e}");
     let plan = ok(vec![earlier(), code(2, "o: i64 = null;"), inner()]);
     let rows = run(&plan, &[r#"{"o":{"a":1},"inner":"{\"o\":5}"}"#]);
     assert_eq!(rows[0]["o"], 5);
@@ -6104,7 +6106,7 @@ fn a_later_parsers_declared_name_replaces_the_paths_declared_under_it() {
         code(0, &json("o: {a: i64, ...}; flag: bool; inner: str;")),
         guarded(2, "flag", grok),
     ]);
-    assert!(e.contains("`o` is already {a: i64, ...}"), "{e}");
+    assert!(e.contains("`o` is i64, and `o` is {a: i64, ...}"), "{e}");
 }
 
 /// An array literal with a variant in it, or items whose types do not meet, is an array of variants: each item keeps
@@ -6440,8 +6442,8 @@ fn a_later_key_replaces_a_copy_below_it() {
 // -- declarations and the coercion table ------------------------------------
 
 /// A parser's declaration coerces the record: a text that is the type's rendering arrives as the type, and a text that
-/// is not is null with the field's own failure. `name: type;` in code types only a name nothing binds and no open
-/// object may hold, so after a JSON parse, whose record is open, it is a compile error of its step.
+/// is not is null with the field's own failure. `name: type;` in code is `name: type = name;`, so after a JSON parse,
+/// whose record is open, it converts the key as the parser's declaration does.
 #[test]
 fn a_declaration_coerces_the_record() {
     let plan = ok(vec![code(0, &json("n: i64;")), code(1, "out = n + 1;")]);
@@ -6455,17 +6457,14 @@ fn a_declaration_coerces_the_record() {
         .map(|a| a.row)
         .collect();
     assert_eq!(refused, vec![1], "{:?}", errors.entries());
-    let e = err(vec![code(0, JSON), code(1, "n: i64; out = n + 1;")]);
-    assert!(
-        e.contains("function 1: `n` may be a key of the record; to give it a type, write `n: i64 = n`"),
-        "{e}"
-    );
+    let in_code = ok(vec![code(0, JSON), code(1, "n: i64; out = n + 1;")]);
+    assert_eq!(cols(&run(&in_code, &docs), &["out"]), rows![[42], [null], [3], [null]]);
 }
 
-/// A declaration states a name's type once, before anything binds it: the name is null, of that type, until a value is
-/// assigned. On a bound name of that type it restates the type and does nothing, so a called pipeline may declare
-/// what its caller writes. Of another type, on a path under a bound name, or on a key an open object may hold, it is a
-/// compile error that names the typed assignment, where one gives the name the declared type.
+/// A declaration, `name: type;`, is `name: type = name;`. Before anything binds the name it is null, of that type,
+/// until a value is assigned. On a bound name whose value fits it restates the type and does nothing, so a called
+/// pipeline may declare what its caller writes, and a key it names under an object joins the object. A value that does
+/// not fit is the compile error of any assignment.
 #[test]
 fn a_declaration_states_a_type_once() {
     let plan = ok(vec![code(0, "n: i64; out = n + 1;")]);
@@ -6475,17 +6474,15 @@ fn a_declaration_states_a_type_once() {
     for (body, want) in [
         (
             "x = 1; x: str;",
-            "`x` is already i64; to change the type of `x` to str, write `x: str = x as str`",
-        ),
-        (
-            "o = {b: 1}; o.a: str;",
-            "`o` is already {b: i64}; to change the type of `o` to {b: i64, a: str}, write `o: {b: i64, a: str} = o as {b: i64, a: str}`",
+            "`x` is str, and `x` is i64; to convert the value, write `x: str = x as str`",
         ),
         ("x = 1; x.a: str;", "`x` is i64 and has no fields"),
     ] {
         let e = err(vec![code(0, body)]);
         assert!(e.contains(want), "{body}: {e}");
     }
+    let plan = ok(vec![code(0, "o = {b: 1}; o.a: str;")]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["o"]), rows![[{"b": 1}]]);
 }
 
 /// A write to a bound leaf keeps the leaf's type (rule 5): the value is coerced to it, a pair the table lacks is a
@@ -6583,7 +6580,7 @@ fn a_variant_takes_a_default_by_presence() {
 }
 
 /// A typed assignment converts a name bound to a variant, by the same table. A refusal is null, and an error on the
-/// row. A declaration on that name is a compile error that points at the assignment.
+/// row. A declaration on that name converts it the same way.
 #[test]
 fn a_typed_assignment_converts_a_bound_variant() {
     let plan = ok(vec![
@@ -6607,16 +6604,13 @@ fn a_typed_assignment_converts_a_bound_variant() {
         "{:?}",
         errors.entries()
     );
-    let e = err(vec![pairs(), build(1, "m"), code(2, "q = m.o; q: i64; out = q + 1;")]);
-    assert!(
-        e.contains("`q` is already variant; to change the type of `q` to i64, write `q: i64 = q as i64`"),
-        "{e}"
-    );
+    let bare = ok(vec![pairs(), build(1, "m"), code(2, "q = m.o; q: i64; out = q + 1;")]);
+    assert_eq!(cols(&run(&bare, &docs), &["out"]), rows![[8], [null]]);
     // A declaration cannot change a type a value already has.
     let e = err(vec![code(0, JSON), code(1, "x = \"5\"; x: i64;")]);
-    assert!(e.contains("already str"), "{e}");
+    assert!(e.contains("`x` is i64, and `x` is str"), "{e}");
     let e = err(vec![code(0, JSON), code(1, "let l = 1; l: str;")]);
-    assert!(e.contains("local"), "{e}");
+    assert!(e.contains("`l` is str, and `l` is i64"), "{e}");
 }
 
 /// `name: type = expr` converts nothing of known type: it widens `i64` to `f64` and takes null, and any other pair
@@ -7054,10 +7048,7 @@ fn a_conversion_to_an_object_type_converts_each_variant_leaf() {
     let rows = run(&plan, &[&doc]);
     assert_eq!(cols(&rows, &["out", "kv"]), rows![[3, "2"]]);
     let e = err(vec![code(0, "q = {a: 1}; q: i64;")]);
-    assert!(
-        e.contains("`q` is already {a: i64}; to change the type of `q` to i64"),
-        "{e}"
-    );
+    assert!(e.contains("`q` is i64, and `q` is {a: i64}"), "{e}");
 }
 
 /// An object written over an object replaces it, type and all (O.3-O.7). A variant is no object, so it converts to
@@ -7180,8 +7171,8 @@ fn an_open_conversion_of_a_variant_keeps_the_keys_it_does_not_name() {
     assert_eq!(rows[1]["p"], json!({"a": 0}));
 }
 
-/// A declaration over a variant, `q: {name: str} = q`, gives the keys it names a type and keeps each other key, and so
-/// does an `as`.
+/// A declaration over a variant, `q: {name: str} = q` or `q: {name: str};`, gives the keys it names a type and keeps
+/// each other key, and so does an `as`.
 #[test]
 fn a_declaration_over_a_variant_keeps_the_keys_it_does_not_name() {
     let plan = ok(vec![
@@ -7195,11 +7186,8 @@ fn a_declaration_over_a_variant_keeps_the_keys_it_does_not_name() {
     assert_eq!(rows[1]["q"], json!({"name": "bo"}), "{rows:?}");
     let errors = run_scoped_on(&plan, &docs, None);
     assert!(errors.entries().is_empty(), "{:?}", errors.entries());
-    let e = err(vec![code(0, JSON), code(1, "q = $.user; q: {name: str};")]);
-    assert!(
-        e.contains("`q` is already variant; to change the type of `q` to {name: str}, write `q: {name: str} = q as {name: str}`"),
-        "{e}"
-    );
+    let bare = ok(vec![code(0, JSON), code(1, "q = $.user; q: {name: str};")]);
+    assert_eq!(run(&bare, &docs)[0]["q"], rows[0]["q"]);
 }
 
 /// A declaration of an object type over a variant converts it: a value that does not fit, a leaf's, a nested
@@ -7729,8 +7717,8 @@ fn an_object_literal_as_a_value_lays_down_what_it_does_bound_to_a_name() {
     }
 }
 
-/// A path under a variant is typed by converting the variant to an open object holding it, `q: {a: str, ...} = q`, at
-/// any depth. A declaration of the path is a compile error that names that conversion.
+/// A path under a variant is typed by converting the variant to an open object holding it, at any depth: by a
+/// declaration of the path, or by `q: {a: str, ...} = q`.
 #[test]
 fn a_path_under_a_variant_is_converted_not_declared() {
     let docs = [
@@ -7738,32 +7726,23 @@ fn a_path_under_a_variant_is_converted_not_declared() {
         r#"{"user": {"name": 7}}"#,
         r#"{"user": 3}"#,
     ];
-    for (path, ty, to, conversion) in [
-        ("q.name", "str", "{name: str, ...}", "q: {name: str, ...} = q"),
-        (
-            "q.a.b",
-            "i64",
-            "{a: {b: i64, ...}, ...}",
-            "q: {a: {b: i64, ...}, ...} = q",
-        ),
+    for (path, ty, conversion) in [
+        ("q.name", "str", "q: {name: str, ...} = q"),
+        ("q.a.b", "i64", "q: {a: {b: i64, ...}, ...} = q"),
     ] {
-        let e = err(vec![
-            code(0, JSON),
-            code(1, &format!("q = $.user; {path}: {ty}; n = {path};")),
-        ]);
-        let want = format!("`q` is already variant; to change the type of `q` to {to}, write `{conversion} as {to}`");
-        assert!(e.contains(&want), "{path}: {e}");
-        let rows = run(
-            &ok(vec![
-                code(0, JSON),
-                code(1, &format!("q = $.user; {conversion}; n = {path};")),
-            ]),
-            &docs,
-        );
-        assert!(
-            rows[0]["n"] == json!("ann") || rows[0]["n"] == json!(7),
-            "{conversion}: {rows:?}"
-        );
+        for typed in [format!("{path}: {ty}"), conversion.to_string()] {
+            let rows = run(
+                &ok(vec![
+                    code(0, JSON),
+                    code(1, &format!("q = $.user; {typed}; n = {path};")),
+                ]),
+                &docs,
+            );
+            assert!(
+                rows[0]["n"] == json!("ann") || rows[0]["n"] == json!(7),
+                "{typed}: {rows:?}"
+            );
+        }
     }
 }
 

@@ -220,11 +220,6 @@ impl SymbolTable {
         self.root.object(name)
     }
 
-    /// The deepest object on `name`'s path, with its name and the rest of `name` below it.
-    pub(crate) fn deepest<'n>(&self, name: &'n str) -> (&Object, &'n str, &'n str) {
-        self.root.deepest(name)
-    }
-
     /// The leaf a path meets on its way to `name`, with its slot.
     pub(crate) fn leaf_above<'n>(&self, name: &'n str) -> Option<(&'n str, SlotId)> {
         self.root.leaf_above(name)

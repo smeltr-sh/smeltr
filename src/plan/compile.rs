@@ -17,7 +17,7 @@ use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
 use crate::expr::ast::{Catch, Expr, ExprKind, Region, Site, Span, Stmt, Value};
 use crate::expr::inline::{PRELUDE_FUNCTIONS, is_reserved, typed_null};
 use crate::expr::ir::{Ir, IrKind, Layer, flatten};
-use crate::expr::parse::parse_block_shaped;
+use crate::expr::parse::{declared, parse_block_shaped};
 use crate::ops::BinOp;
 use crate::plan::config::{
     CompileError, FunctionKind, GrokPatterns, LookupTable, ParserKind, PipelineConfig, Step, TimeSource,
@@ -42,11 +42,6 @@ fn text_field(kind: &FunctionKind) -> Option<&'static str> {
         FunctionKind::Drop { .. } => Some("condition"),
         _ => None,
     }
-}
-
-/// The compile error for giving `name`, a local, a declared type.
-fn local_declared(name: &str) -> String {
-    format!("`{name}` is a local; its type is its value's")
 }
 
 /// Parse an expression's source, the error naming the step it belongs to.
@@ -1443,72 +1438,17 @@ impl<'p> Compiler<'p> {
         self.instrs.push(Instr::new(op, out, out_ty, reach, f));
     }
 
-    /// Carries out `name: type;`: gives `name`, which nothing binds yet, a type. Its value is null until one is
-    /// assigned. Declaring the type a name already has does nothing, so a called pipeline may declare the fields its
-    /// caller binds. Any other declaration is a compile error, because `name: type = value` is what changes a type.
-    fn declare(&mut self, name: &str, to: &DataType, id: FunctionId) -> Result<(), CompileError> {
-        let message = if self.syms.is_local_itself(name) {
-            local_declared(name)
-        } else if name == tree::ROOT {
-            "`$` is the record, which its parsers type".to_string()
-        } else if let Some(node) = self.syms.node(name) {
-            let held = node_type(&self.syms, node);
-            if held == *to {
-                return Ok(());
-            }
-            self.already(name, held, to)
-        } else if let Some((above, slot)) = self.syms.leaf_above(name) {
-            match self.syms.type_of(slot) {
-                // `q.a: str` names `q: {a: str, ...}`.
-                DataType::Variant => self.already(
-                    above,
-                    DataType::Variant,
-                    &tree::nested(tree::object_keys(&name[above.len() + 1..]), to.clone(), true),
-                ),
-                t => format!("`{above}` is {} and has no fields", t.spell()),
-            }
-        } else {
-            match self.syms.deepest(name) {
-                (o, at, _) if !self.syms.no_keys(o) => {
-                    let whose = if at.is_empty() {
-                        "the record".to_string()
-                    } else {
-                        format!("`{at}`")
-                    };
-                    let to = to.spell();
-                    format!("`{name}` may be a key of {whose}; to give it a type, write `{name}: {to} = {name}`")
-                }
-                (_, "", _) => {
-                    // Nothing holds the name yet: it is null, of its type, until a value is assigned.
-                    let null = typed_null(to, Span::default());
-                    self.assign(name, &null, false, true, Here { guard: None, id })?;
-                    return Ok(());
-                }
-                // `o.b: str` under `o: {a: i64}` names `o: {a: i64, b: str}`.
-                (o, at, rest) => {
-                    let held = node_type(&self.syms, &Node::Object(o.clone()));
-                    let DataType::Struct(mut fields, open) = held.clone() else {
-                        unreachable!("an object's type")
-                    };
-                    let key = tree::segments(rest).next().unwrap_or_default();
-                    let below = tree::key_under(tree::head(rest), rest);
-                    fields.push((
-                        key.to_string(),
-                        tree::nested(tree::object_keys(below), to.clone(), false),
-                    ));
-                    self.already(at, held, &DataType::Struct(fields, open))
-                }
-            }
+    /// Carries out `name: type;`, which is `name: type = name;`: the value `name` has meets the type as any assigned value
+    /// does, and where it has none it is null, of that type.
+    fn declare(&mut self, name: &str, to: &DataType, span: Span, here: Here) -> Result<(), CompileError> {
+        if name == tree::ROOT {
+            return fail(Some(here.id), "`$` is the record, which its parsers type");
+        }
+        let held = match self.value_type(name) {
+            DataType::Null if self.syms.object(name).is_none() => typed_null(to, span),
+            _ => Expr::new(span, ExprKind::Field(name.to_string())),
         };
-        fail(Some(id), message)
-    }
-
-    /// The compile error for declaring `name` as `to` where it is already `held`. It says how to convert the value.
-    fn already(&self, name: &str, held: DataType, to: &DataType) -> String {
-        let (held_s, to_s) = (held.spell(), to.spell());
-        format!(
-            "`{name}` is already {held_s}; to change the type of `{name}` to {to_s}, write `{name}: {to_s} = {name} as {to_s}`"
-        )
+        self.assign(name, &declared(name, Some(to.clone()), held), false, true, here)
     }
 
     /// Carries out `target[key] = value` where only the row knows the key: on each row, the field that `key` names
@@ -2296,7 +2236,7 @@ impl<'p> Compiler<'p> {
             Stmt::Assign {
                 target, value, retypes, ..
             } => self.assign(target, value, false, *retypes, here),
-            Stmt::Declare { name, ty, .. } => self.declare(name, ty, id),
+            Stmt::Declare { name, ty, name_span } => self.declare(name, ty, *name_span, here),
             // Checked, then discarded: there are no side effects.
             Stmt::Expr(e) => {
                 self.answer_cut(e, id);

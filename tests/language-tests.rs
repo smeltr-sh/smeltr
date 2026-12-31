@@ -369,8 +369,8 @@ cases! {
         ["{}"], Error(&["`x`", r#"`x = "5" as i64`"#]);
     a_value_that_fails_on_every_row_is_a_compile_error: r#"x: i64; x = "a";"#,
         ["{}"], Error(&["`x`", r#"`x := "a"`"#]);
-    a_bare_declaration_after_an_open_parse_is_a_compile_error: "Object.assign($, json(_raw)) x: i64;",
-        [r#"{"v": "a"}"#], Error(&["`x`", "`x: i64 = x`"]);
+    a_bare_declaration_after_an_open_parse_converts_the_key: "Object.assign($, json(_raw)) x: i64;",
+        [r#"{"x": "5"}"#, r#"{"v": "a"}"#], Rows(&[(r#"{"x": 5}"#, None), (r#"{"v": "a"}"#, None)]);
     a_plain_assignment_does_not_change_a_type: r#"y: array<str>; y = "x";"#,
         ["{}"], Error(&["`y`"]);
     a_typed_assignment_changes_a_type: r#"y: array<str>; y: str = "x";"#,

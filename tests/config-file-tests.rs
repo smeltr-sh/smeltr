@@ -217,7 +217,7 @@ fn a_second_parser_cannot_declare_a_bound_name_another_type() {
     let e = compile(&system.pipelines[0], &smeltr::plan::fields::SourceMeta::KAFKA)
         .unwrap_err()
         .to_string();
-    assert!(e.contains("`ts` is already datetime"), "{e}");
+    assert!(e.contains("`ts` is i64, and `ts` is datetime"), "{e}");
 }
 
 /// A key the second parser's input lacks on a row leaves the name's value alone: each parser assigns a declared name by
@@ -368,11 +368,10 @@ fn a_routing_field_set_before_a_parser_survives_it() {
     );
 }
 
-/// A declaration in code of a key no parser declared is a compile error that names the conversion. Neither parser
-/// declares `ts`, so the key passes through in the record's unclaimed fields: `ts: i64;` in the code step after them
-/// is an error that points at `ts: i64 = ts`. The error names that step.
+/// A declaration in code of a key no parser declared converts it. Neither parser declares `ts`, so the key passes
+/// through in the record's unclaimed fields, and `ts: i64;` in the code step after them is `ts: i64 = ts;`.
 #[test]
-fn a_declaration_in_code_of_a_key_no_parser_declared_does_not_compile() {
+fn a_declaration_in_code_of_a_key_no_parser_declared_converts_it() {
     let json = r#"{
       "version": 1,
       "pipelines": [{
@@ -387,15 +386,7 @@ fn a_declaration_in_code_of_a_key_no_parser_declared_does_not_compile() {
     }"#;
     let system = load_str(json).unwrap_or_else(|e| panic!("load failed: {e}"));
     let pipeline = &system.pipelines[0];
-    let err = compile(pipeline, &smeltr::plan::fields::SourceMeta::KAFKA)
-        .expect_err("a declaration of a name nothing bound must not compile");
-    let conversion = "`ts` may be a key of the record; to give it a type, write `ts: i64 = ts`";
-    assert!(err.message.contains(conversion), "{err}");
-    assert_eq!(
-        system.step_id_for(Some(pipeline.id), err.function).as_deref(),
-        Some("e"),
-        "{err}"
-    );
+    compile(pipeline, &smeltr::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// A declaration is a definite write, so a later parser leaves the name alone.
