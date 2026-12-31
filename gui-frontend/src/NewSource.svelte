@@ -6,7 +6,8 @@
   import SourceFields from './SourceFields.svelte';
   import { SOURCE_KINDS } from './sourceKinds';
   import { SOURCE_TYPES, blankSource, isSql, isTable, typeLabel, typeOf } from './sources';
-  import type { KafkaFacts, SourceDto } from './api';
+  import type { SourceDto } from './api/types';
+  import type { KafkaFacts } from './api/leader';
 
   let {
     open,

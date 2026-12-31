@@ -67,7 +67,7 @@
     type ByteSpan,
     type Mark,
   } from './errorMarks';
-  import { formatCode, type Completions } from './api';
+  import { formatCode, type Completions } from './api/preview';
   import { beginReconcile, endReconcile } from './owedAnswers';
   import { producedSchemas } from './producedSchemas.svelte';
   import RequirementMark from './RequirementMark.svelte';

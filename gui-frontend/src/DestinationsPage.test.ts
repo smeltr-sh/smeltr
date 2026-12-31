@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { DestinationDto } from './api';
+import type { DestinationDto } from './api/types';
 import type { HttpDestination } from './http';
 import {
   at,

@@ -1,7 +1,8 @@
 // Schemas as the GUI shows them: who uses a schema, a search over their fields, and a schema handed over as a file.
 
 import { fileStem } from './download';
-import type { ExportFormat, PipelineDto, Requirement, SchemaDto } from './api';
+import type { PipelineDto, Requirement, SchemaDto } from './api/types';
+import type { ExportFormat } from './api/schemas';
 
 /** A field's requirements, in order: what a schema asks of a row, and OCSF's levels. */
 export const REQUIREMENTS: Requirement[] = ['required', 'recommended', 'optional'];

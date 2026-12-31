@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { Difference } from './api';
+import type { Difference } from './api/tests';
 import { differenceNote, rowDifferences } from './testDiff';
 
 // Test row 1 made three documents: the first two on rows 11 and 12, the third sent nowhere and not on screen.

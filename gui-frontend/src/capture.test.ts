@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { CaptureStatus, HeldRecord, SourceDto } from './api';
+import type { SourceDto } from './api/types';
+import type { CaptureStatus, HeldRecord } from './api/capture';
 import {
   captureRequest,
   cellText,

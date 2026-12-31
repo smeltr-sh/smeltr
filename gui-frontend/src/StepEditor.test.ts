@@ -3,7 +3,7 @@ import { render } from 'svelte/server';
 import StepEditor from './StepEditor.svelte';
 import { readSeparator, showSeparator } from './SeparatorInput.svelte';
 import type { FieldSpec, PreviewError, Step } from './pipeline';
-import { setScope } from './api';
+import { setScope } from './api/branch';
 import { load, signedOut } from './session';
 
 /** The classes on the card tag of the step with this id. */

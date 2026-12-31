@@ -15,13 +15,9 @@
   import Button, { BUSY } from './Button.svelte';
   import Field from './Field.svelte';
   import Panel from './Panel.svelte';
-  import {
-    SHARED_SCOPE,
-    configAt,
-    type MergeConflict,
-    type MergeConflicts,
-    type MergeSide,
-  } from './api';
+  import { SHARED_SCOPE } from './api/branch';
+  import { configAt } from './api/config';
+  import type { MergeConflict, MergeConflicts, MergeSide } from './api/changes';
   import { conflictLabel } from './conflictLabel';
   import { scopeOf } from './objectChanges';
   import { bundleRoutes } from './routeFlow';

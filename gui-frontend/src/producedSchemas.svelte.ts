@@ -5,7 +5,7 @@
 
 import { getContext, setContext } from 'svelte';
 import { SchemaTree } from './schemaTree';
-import type { SchemaDto } from './api';
+import type { SchemaDto } from './api/types';
 
 const CONTEXT = Symbol('produced schemas');
 

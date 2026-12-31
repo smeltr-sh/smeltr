@@ -11,7 +11,7 @@
  */
 
 import { getContext, setContext, tick } from 'svelte';
-import type { ApiError, MutationResult } from './api';
+import type { ApiError, MutationResult } from './api/client';
 import { errors } from './errors.svelte';
 
 const VALIDATION = Symbol('validation');

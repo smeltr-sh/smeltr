@@ -44,7 +44,8 @@
   import RowsChart from './RowsChart.svelte';
   import Segmented from './Segmented.svelte';
   import StateMark from './StateMark.svelte';
-  import { markWarning, type ApiError, type PastSpan, type Sender } from './api';
+  import type { ApiError } from './api/client';
+  import { markWarning, type PastSpan, type Sender } from './api/stats';
   import type { Busy } from './busy.svelte';
   import { lasted } from './time';
 

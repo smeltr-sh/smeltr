@@ -1,6 +1,6 @@
 // What a pipeline says of its own fields (`__destination.columnDescriptions`), which an opened record shows and writes.
 
-import type { PreviewResult } from './api';
+import type { PreviewResult } from './api/preview';
 import { type KeySpan, keySpans, pushKey } from './names';
 import { newStep, type Step } from './pipeline';
 

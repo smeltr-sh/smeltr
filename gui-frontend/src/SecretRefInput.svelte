@@ -14,13 +14,8 @@
 -->
 <script lang="ts">
   import { isAdministrator } from './access';
-  import {
-    currentVersion,
-    isLeaderStored,
-    type SecretDto,
-    type SecretFormat,
-    type SecretRef,
-  } from './api';
+  import { isLeaderStored, type SecretRef } from './api/types';
+  import { currentVersion, type SecretDto, type SecretFormat } from './api/secrets';
   import InlineError from './InlineError.svelte';
   import NewSecret from './NewSecret.svelte';
   import PickOrNew from './PickOrNew.svelte';

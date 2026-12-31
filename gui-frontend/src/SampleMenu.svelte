@@ -12,7 +12,7 @@
   import TestTally from './TestTally.svelte';
   import type { Standing } from './objectChanges';
   import { count, dateTime } from './time';
-  import { capturedAt, type SampleSummary } from './api';
+  import { capturedAt, type SampleSummary } from './api/samples';
   import { HELD_NAME } from './sampleChoices.svelte';
 
   let {

@@ -1,5 +1,6 @@
 import { onDestroy } from 'svelte';
-import { SAVED_EVENT, type MutationResult, type SaveConflict, type SavedDetail } from './api';
+import type { MutationResult, SaveConflict } from './api/client';
+import { SAVED_EVENT, type SavedDetail } from './api/branch';
 import { Baseline } from './baseline.svelte';
 import { summarizeChanges, type ChangeRow } from './diff';
 import { hold, verdictFor, type Held } from './edits';

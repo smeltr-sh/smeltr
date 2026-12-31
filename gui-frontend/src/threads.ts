@@ -1,7 +1,8 @@
 // A change's comment threads, folded from its timeline: the comment that
 // starts each one, its replies, and whether it is resolved.
 
-import type { CommentAnchor, ConfigSection, TimelineEvent } from './api';
+import type { ConfigSection } from './api/config';
+import type { CommentAnchor, TimelineEvent } from './api/changes';
 import type { ObjectChange, StepChange } from './objectChanges';
 
 export interface Thread {

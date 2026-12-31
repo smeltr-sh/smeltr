@@ -1,7 +1,7 @@
 // What an editor's Connections line shows (user story A5, blast radius): the rows of one object's
 // connections, the line they fold into, and where each name leads.
 
-import type { Connected, ConnectionKind, ConnectionsResponse } from './api';
+import type { Connected, ConnectionKind, ConnectionsResponse } from './api/config';
 import { quoted } from './map';
 
 /** How many names a row shows before the rest fold into "and N more". */

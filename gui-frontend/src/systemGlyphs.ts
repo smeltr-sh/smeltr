@@ -1,4 +1,4 @@
-import type { MapNode, MapSystem } from './api';
+import type { MapNode, MapSystem } from './api/stats';
 import type { Glyph } from './stepGlyphs';
 
 // A pail: handle, drafted rim, tapered body. One sign for an object store, read from or written to:

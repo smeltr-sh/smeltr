@@ -59,24 +59,21 @@
   import RangePicker from './RangePicker.svelte';
   import { chartRange, lastChartRange, rangeOfMinutes } from './map';
   import { TableSort } from './sort.svelte';
+  import { errorText } from './api/client';
+  import { MAIN_BRANCH } from './api/branch';
   import {
-    errorText,
     listWorkers,
     liveGroups,
-    getFlow,
-    getSeries,
     listWarnings,
-    history as mainHistory,
     restartWorker,
     conditionLabel,
-    MAIN_BRANCH,
     type Workers,
     type WorkerStatus,
     type WorkerGroupDto,
-    type FlowKind,
-    type SeriesAnswerDto,
     type WarningDto,
-  } from './api';
+  } from './api/fleet';
+  import { getFlow, getSeries, type FlowKind, type SeriesAnswerDto } from './api/stats';
+  import { history as mainHistory } from './api/changes';
   import {
     canAsk,
     countWorkers,

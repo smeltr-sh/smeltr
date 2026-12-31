@@ -5,7 +5,7 @@
 // under a page that still shows the old context. This asks first, so the
 // write never happens unless the reader means it to.
 
-import { currentBranch, setBranch, setScope } from './api';
+import { currentBranch, setBranch, setScope } from './api/branch';
 import { ask } from './Confirm.svelte';
 import { heldLabel, listHeld } from './edits';
 

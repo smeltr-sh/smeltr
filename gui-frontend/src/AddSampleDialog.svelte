@@ -28,20 +28,18 @@
   import { mintSampleId } from './ids';
   import { neverLocked } from './Locked.svelte';
   import { count } from './time';
+  import { errorText } from './api/client';
+  import type { SourceDto } from './api/types';
+  import { putSourcesAndRoutes, sourcesInScope } from './api/config';
+  import { putSample } from './api/samples';
   import {
-    errorText,
     holdPaste,
-    kafkaFacts,
-    NO_KAFKA_FACTS,
-    putSample,
-    putSourcesAndRoutes,
     recordsFromText,
-    sourcesInScope,
     saveCapture,
     type CaptureStatus,
     type CaptureBatchDto,
-    type SourceDto,
-  } from './api';
+  } from './api/capture';
+  import { kafkaFacts, NO_KAFKA_FACTS } from './api/leader';
   import { heldCount, pastedTable } from './capture';
   import { NOT_IN_DEMO, canEdit, mayCapture } from './access';
 

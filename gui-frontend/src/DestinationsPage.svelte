@@ -7,7 +7,8 @@
   import { provideValidation } from './validation.svelte';
   import SectionPage from './SectionPage.svelte';
   import { SectionEditor } from './sectionEditor.svelte';
-  import { sharedConfig, kafkaFacts, NO_KAFKA_FACTS, type KafkaFacts } from './api';
+  import { sharedConfig } from './api/config';
+  import { kafkaFacts, NO_KAFKA_FACTS, type KafkaFacts } from './api/leader';
   import DocsLink from './DocsLink.svelte';
   import { docsOfType } from './docs.svelte';
   import ObjectList from './ObjectList.svelte';
@@ -16,17 +17,15 @@
   import { BUILT_IN, lay, overrideCount, problems } from './exceptions';
   import DestinationFields from './DestinationFields.svelte';
   import CaptureFlow from './CaptureFlow.svelte';
-  import {
-    currentScope,
-    setScope,
-    SHARED_SCOPE,
-    putDestinations,
-    type DestinationDto,
-    type ExceptionsDto,
-    type FileConfigDto,
-    type PipelineDto,
-    type RouteDto,
-  } from './api';
+  import type {
+    DestinationDto,
+    ExceptionsDto,
+    FileConfigDto,
+    PipelineDto,
+    RouteDto,
+  } from './api/types';
+  import { currentScope, setScope, SHARED_SCOPE } from './api/branch';
+  import { putDestinations } from './api/config';
   import { mayCapture } from './access';
   import { bundleRoutes } from './routeFlow';
   import { at, typeLabel, writes } from './destinations';

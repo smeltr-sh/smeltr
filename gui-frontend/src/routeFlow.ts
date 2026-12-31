@@ -8,7 +8,7 @@
 // The card holds one thing the bundle cannot: a destination brought onto it that no rule sends to yet. It
 // lives on the card only, so the card can warn about it, and a reload forgets it.
 
-import type { DeliverRuleDto, FileConfigDto, RouteDto } from './api';
+import type { DeliverRuleDto, FileConfigDto, RouteDto } from './api/types';
 import { elbow } from './map';
 
 export type Point = { x: number; y: number };

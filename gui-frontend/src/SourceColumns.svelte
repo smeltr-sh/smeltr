@@ -3,7 +3,7 @@
   becomes, and the first rows a worker read (`ColumnRun`). Before any read, the declared fields.
 -->
 <script module lang="ts">
-  import type { SqlColumn, SqlField } from './api';
+  import type { SqlColumn, SqlField } from './api/types';
 
   /** The columns to show: those `read`, or before any read, the declared `fields`. */
   export const shownColumns = (read: SqlColumn[], fields: SqlField[]): SqlColumn[] =>
@@ -15,7 +15,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import Field from './Field.svelte';
-  import { FIELD_TYPES } from './api';
+  import { FIELD_TYPES } from './api/types';
   import { cellText } from './capture';
 
   let {

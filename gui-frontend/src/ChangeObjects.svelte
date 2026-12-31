@@ -11,25 +11,19 @@
   import InlineError from './InlineError.svelte';
   import { reported } from './errors.svelte';
   import { Latest } from './latest.svelte';
+  import { errorText, errorMessage } from './api/client';
+  import { SHARED_SCOPE } from './api/branch';
+  import { configAt, lookupFileAt, undoChanges, type UndoTarget } from './api/config';
+  import { unreadableAt } from './api/transfer';
+  import { sampleAt } from './api/samples';
+  import { testAt, type TestResult, type TestSummary } from './api/tests';
   import {
-    SHARED_SCOPE,
     commitDiff,
-    configAt,
-    lookupFileAt,
-    sampleAt,
-    testAt,
-    unreadableAt,
-    undoChanges,
-    errorText,
-    errorMessage,
     type BranchDto,
-    type TestResult,
-    type TestSummary,
     type CommentAnchor,
     type TimelineEvent,
-    type UndoTarget,
-    type SchemaFindingDto,
-  } from './api';
+  } from './api/changes';
+  import type { SchemaFindingDto } from './api/schemas';
   import {
     LOOKUPS,
     SAMPLES,

@@ -15,7 +15,7 @@ import {
   writeSecurity,
   type Security,
 } from './kafka';
-import type { KafkaProps } from './api';
+import type { KafkaProps } from './api/types';
 
 const kafka = {
   tlsProps: new Set(['ssl.ca.location']),

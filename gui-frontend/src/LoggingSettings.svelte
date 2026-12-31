@@ -18,7 +18,7 @@
     type LevelOverrideDto,
     type LogLevelsDto,
     type LogLevelsResult,
-  } from './api';
+  } from './api/fleet';
 
   /** An absent default, shown as a choice of its own: each process keeps its startup log level. */
   const STARTUP = '';

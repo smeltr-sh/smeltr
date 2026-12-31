@@ -21,26 +21,21 @@
   import InlineError from './InlineError.svelte';
   import { escapeTaken } from './escape';
   import PageHeader from './PageHeader.svelte';
+  import type { SourceDto, DestinationDto } from './api/types';
+  import { setScope, SHARED_SCOPE } from './api/branch';
+  import { getConfig, sharedConfig, getPipelineCallers } from './api/config';
+  import { listWorkerGroups, type WorkerGroupDto } from './api/fleet';
   import {
-    getConfig,
-    sharedConfig,
     getMap,
     getMapMeasurements,
-    getPipelineCallers,
-    listWorkerGroups,
-    setScope,
-    SHARED_SCOPE,
     streamsIn,
     type MapGroupError,
     type MapNode,
-    type SourceDto,
-    type DestinationDto,
     type NodeReadingDto,
     type MapResponse,
     type MeasurementsResponse,
     type UnmatchedStreamsDto,
-    type WorkerGroupDto,
-  } from './api';
+  } from './api/stats';
   import { bundleRoutes } from './routeFlow';
   import FocusView, { FOCUS_TABS, type FocusTab } from './FocusView.svelte';
   import MapRows from './MapRows.svelte';

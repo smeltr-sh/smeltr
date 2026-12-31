@@ -7,7 +7,7 @@
   import Field from './Field.svelte';
   import InlineError from './InlineError.svelte';
   import SaveConflictPanel from './SaveConflict.svelte';
-  import { errorText, type MutationResult, type SaveConflict } from './api';
+  import { errorText, type MutationResult, type SaveConflict } from './api/client';
   import { Busy } from './busy.svelte';
   import { count } from './time';
 

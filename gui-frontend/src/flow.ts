@@ -6,7 +6,7 @@
 // (`src/leader/series.rs`) -- and every function here keeps that distinction rather than
 // filling it in.
 
-import type { FlowKind, FlowNormalDto, SeriesAnswerDto } from './api';
+import type { FlowKind, FlowNormalDto, SeriesAnswerDto } from './api/stats';
 
 /** How many rows the ranked table shows (Main storyboard). */
 export const FURTHEST_FROM_NORMAL_LIMIT = 8;

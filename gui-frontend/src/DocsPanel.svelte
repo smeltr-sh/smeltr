@@ -5,7 +5,7 @@
   shows. On a narrow window it covers the page.
 -->
 <script lang="ts">
-  import { docsPage } from './api';
+  import { docsPage } from './api/leader';
   import CrossButton from './CrossButton.svelte';
   import Divider from './Divider.svelte';
   import { docs, follow, groupOf, partsOf, settingId, SITE } from './docs.svelte';

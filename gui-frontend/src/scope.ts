@@ -9,7 +9,8 @@
  * rather than in a group's own manifest; the caller passes it in as
  * `sharedHue`.
  */
-import { SHARED_SCOPE, type WorkerGroupDto } from './api';
+import { SHARED_SCOPE } from './api/branch';
+import type { WorkerGroupDto } from './api/fleet';
 
 /** The last worker groups read, held for the page's life rather than a component's.
  *

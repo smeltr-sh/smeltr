@@ -1,6 +1,6 @@
 // The metric samples on a heartbeat, as the Status page names and lists them.
 
-import type { MetricSampleDto } from './api';
+import type { MetricSampleDto } from './api/fleet';
 
 /** Label values are joined on a character no label can contain. */
 const SEP = '\u0000';

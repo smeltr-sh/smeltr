@@ -12,7 +12,8 @@ import { untrack } from 'svelte';
 import { isAdministrator, viewsAGroup } from './access';
 import { session } from './session';
 import { viewFromParams, type MetricsView } from './metricsView';
-import { SHARED_SCOPE, type MapNodeKind } from './api';
+import { SHARED_SCOPE } from './api/branch';
+import type { MapNodeKind } from './api/stats';
 
 /** `me` is what belongs to the person signed in, reached from their name chip rather than a tab of its own. */
 export type Tab = 'status' | 'map' | 'build' | 'changes' | 'admin' | 'me';

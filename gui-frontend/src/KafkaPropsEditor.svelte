@@ -7,7 +7,8 @@
 -->
 <script lang="ts">
   import PropsEditor from './PropsEditor.svelte';
-  import type { KafkaFacts, KafkaProps } from './api';
+  import type { KafkaProps } from './api/types';
+  import type { KafkaFacts } from './api/leader';
   import { propertyRefusal, SECTION_PROPS } from './kafka';
 
   let {

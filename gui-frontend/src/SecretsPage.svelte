@@ -25,19 +25,19 @@
   import EncryptionKeySettings, { keyProblem } from './EncryptionKeySettings.svelte';
   import { SECRETS_TABS, secretsHash, type SecretsSection } from './nav';
   import { TableSort } from './sort.svelte';
+  import { errorText } from './api/client';
+  import { currentBranch } from './api/branch';
   import {
-    errorText,
     listSecrets,
     storeSecretValue,
     deleteSecret,
     verifySecret,
     pointSecretNow,
     currentVersion,
-    currentBranch,
     getEncryptionKey,
     type EncryptionKeyDto,
     type SecretDto,
-  } from './api';
+  } from './api/secrets';
   import { ago } from './time';
 
   let { section }: { section: SecretsSection } = $props();

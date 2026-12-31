@@ -3,7 +3,7 @@
 
 import { valueAt } from './capture';
 import { WorkerRead, type ReadOn } from './workerRead.svelte';
-import type { SourceDto, SqlColumn, SqlVerdict } from './api';
+import type { SourceDto, SqlColumn, SqlVerdict } from './api/types';
 
 /** How many rows it reads. */
 export const RUN_ROWS = 20;

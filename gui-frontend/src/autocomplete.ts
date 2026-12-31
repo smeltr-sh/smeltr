@@ -2,7 +2,7 @@
 // is being typed, and which functions match it, in what order.
 
 import type { StdFuncEntry } from './stdlib';
-import type { Completions } from './api';
+import type { Completions } from './api/preview';
 import { tokenize } from '../../website/src/lib/highlight/highlight';
 
 export interface CurrentWord {

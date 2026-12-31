@@ -29,17 +29,19 @@
   import SecondaryTabs from './SecondaryTabs.svelte';
   import { SYSTEM_SECTIONS, type SystemSection } from './nav';
   import {
-    getSessionSettings,
-    putSessionSettings,
-    getSystemInfo,
     getUpdateSettings,
     checkForRelease,
     putUpdateSettings,
+    type UpdateSettingsDto,
+  } from './api/fleet';
+  import {
+    getSessionSettings,
+    putSessionSettings,
+    getSystemInfo,
     refused,
     type SessionSettingsDto,
     type SystemInfoDto,
-    type UpdateSettingsDto,
-  } from './api';
+  } from './api/leader';
 
   let { section }: { section: SystemSection } = $props();
 

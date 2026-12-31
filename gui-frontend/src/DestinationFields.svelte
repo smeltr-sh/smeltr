@@ -45,13 +45,13 @@
     type Compression,
     type OtlpSignal,
     type Acks,
-    type KafkaFacts,
     type Newlines,
     COMPRESSIONS,
     ACKS,
     STORAGE_CLASSES,
     SFTP_MIN_STALL_AFTER,
-  } from './api';
+  } from './api/types';
+  import type { KafkaFacts } from './api/leader';
   import LimitedInput from './LimitedInput.svelte';
   import { exactBytes } from './bytes';
   import {

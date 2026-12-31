@@ -4,7 +4,7 @@
 -->
 <script lang="ts">
   import Field from './Field.svelte';
-  import type { RoleDto } from './api';
+  import type { RoleDto } from './api/people';
 
   let { roles, chosen = $bindable([]) }: { roles: RoleDto[]; chosen?: string[] } = $props();
 

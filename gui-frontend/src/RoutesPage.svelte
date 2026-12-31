@@ -66,26 +66,19 @@
     withCategories,
     type ExceptionsDto,
   } from './exceptions';
+  import type { MutationResult } from './api/client';
   import {
-    sharedConfig,
-    currentScope,
-    SHARED_SCOPE,
-    setScope,
-    getMapMeasurements,
-    putSourcesAndRoutes,
-    putDestinations,
-    kafkaFacts,
-    NO_KAFKA_FACTS,
-    type KafkaFacts,
     type RouteDto,
     type DestinationDto,
     type SourceDto,
-    type MutationResult,
     type FileConfigDto,
-    type AskAt,
-    completions,
     TAG_FIELD,
-  } from './api';
+  } from './api/types';
+  import { currentScope, SHARED_SCOPE, setScope } from './api/branch';
+  import { sharedConfig, putSourcesAndRoutes, putDestinations } from './api/config';
+  import { type AskAt, completions } from './api/preview';
+  import { getMapMeasurements } from './api/stats';
+  import { kafkaFacts, NO_KAFKA_FACTS, type KafkaFacts } from './api/leader';
   import { mintRouteId } from './ids';
   import { newPipelineHash, routeBackHash, ROUTES_TABS, type Making, type OpenTest } from './nav';
   import { SectionEditor, SectionEditors } from './sectionEditor.svelte';

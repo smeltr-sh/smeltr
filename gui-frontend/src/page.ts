@@ -1,6 +1,6 @@
 // Helpers shared by the config pages.
 
-import { errorMessage } from './api';
+import { errorMessage } from './api/client';
 
 /** `errors` is what the text itself got wrong; what the leader refused, the error bar says. */
 export type JsonSaveResult = { ok: boolean; errors: string };

@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import AuthScreen from './AuthScreen.svelte';
-import { SHARED_SCOPE, setScope } from './api';
+import { SHARED_SCOPE, setScope } from './api/branch';
 
 let screen: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;

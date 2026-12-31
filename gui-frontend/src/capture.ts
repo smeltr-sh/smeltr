@@ -4,6 +4,8 @@
 
 import { count } from './time';
 import { keySpans } from './names';
+import type { SourceDto, StartPosition } from './api/types';
+import type { SampleRecordDto } from './api/samples';
 import type {
   CaptureBatchDto,
   CaptureColumnDto,
@@ -11,11 +13,8 @@ import type {
   CaptureStatus,
   CaptureWorkerDto,
   HeldRecord,
-  SampleRecordDto,
-  SourceDto,
-  StartPosition,
   startCapture,
-} from './api';
+} from './api/capture';
 
 /** The name of the column that holds an object's fields no other column names (`plan::tree::UNCLAIMED`): alone for
  * the root's, after the object's path and a dot for any other's. */

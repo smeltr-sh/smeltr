@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount, type ComponentProps } from 'svelte';
-import type { CaptureStatus } from './api';
+import type { CaptureStatus } from './api/capture';
 
 const api = vi.hoisted(() => ({
   captureStatus: vi.fn(),
@@ -9,9 +9,12 @@ const api = vi.hoisted(() => ({
   discardCapture: vi.fn(),
   stopCapture: vi.fn(),
 }));
-vi.mock('./api', async (actual) => ({
-  ...(await actual<typeof import('./api')>()),
+vi.mock('./api/capture', async (actual) => ({
+  ...(await actual<typeof import('./api/capture')>()),
   ...api,
+}));
+vi.mock('./api/branch', async (actual) => ({
+  ...(await actual<typeof import('./api/branch')>()),
   currentScope: () => 'default',
 }));
 

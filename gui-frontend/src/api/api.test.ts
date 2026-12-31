@@ -1,27 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  recordsFromText,
-  recordLine,
-  needsBranch,
-  listTests,
-  runTests,
-  mintEnrollmentCode,
-  uploadLookupFile,
-  getConfig,
-  putSourcesAndRoutes,
-  overwriteBranch,
-  bringCurrent,
-  MAIN_BRANCH,
-  setBranch,
-  captureStatus,
-  listPipelines,
-  listSamples,
-  listEnrollmentCodes,
-  history,
-  SAVED_EVENT,
-  type SavedDetail,
-} from './api';
-import { errors } from './errors.svelte';
+import { needsBranch, MAIN_BRANCH, setBranch, SAVED_EVENT, type SavedDetail } from './branch';
+import { uploadLookupFile, getConfig, putSourcesAndRoutes, listPipelines } from './config';
+import { recordLine, listSamples } from './samples';
+import { listTests, runTests } from './tests';
+import { recordsFromText, captureStatus } from './capture';
+import { mintEnrollmentCode, listEnrollmentCodes } from './fleet';
+import { overwriteBranch, bringCurrent, history } from './changes';
+import { errors } from '../errors.svelte';
 
 // A fresh browser opens on main, where a write first asks for a branch; the writes here are an analyst's on one.
 beforeEach(() => setBranch('work'));

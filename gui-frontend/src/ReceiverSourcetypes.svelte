@@ -3,7 +3,7 @@
   named, or named with no line breaker, is an event per line, as `DEFAULT_LINE_BREAKER` breaks it.
 -->
 <script module lang="ts">
-  import type { Sourcetype } from './api';
+  import type { Sourcetype } from './api/types';
   import { shadowed } from './KeyedRows.svelte';
 
   /** Splunk's default `LINE_BREAKER`, which a row's blank line breaker stands for: its hint. */

@@ -3,7 +3,7 @@
 // The Rust side is the authority: `config_file::load` refuses each of these. Everything here says the same thing
 // earlier, in the row or field that caused it.
 
-import type { DestinationDto, SourceDto, TlsDto } from './api';
+import type { DestinationDto, SourceDto, TlsDto } from './api/types';
 
 export type HttpDestination = Extract<DestinationDto, { type: 'http' }>;
 /** A destination that POSTs to a URL with headers: `http`, `prometheus` with the remote_write body, and `otlp`

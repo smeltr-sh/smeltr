@@ -4,7 +4,7 @@
   both show it. A turn runs on the leader; this reads the conversation until the turn ends.
 -->
 <script module lang="ts">
-  import { listAgentModels, refused as refusedCall, type AgentModelDto } from './api';
+  import { listAgentModels, refused as refusedCall, type AgentModelDto } from './api/leader';
 
   /** The models are asked of the provider once a page load, by whichever view opens first. */
   let models: Promise<{ models: AgentModelDto[]; default: string } | null> | null = null;
@@ -28,9 +28,8 @@
   import ContextGauge from './ContextGauge.svelte';
   import { ask } from './Confirm.svelte';
   import InlineError from './InlineError.svelte';
+  import { currentBranch, currentScope } from './api/branch';
   import {
-    currentBranch,
-    currentScope,
     deleteConversation,
     getConversation,
     refused,
@@ -42,7 +41,7 @@
     type AgentPage,
     type ConversationItem,
     type Effort,
-  } from './api';
+  } from './api/leader';
   import { parseRoute, trail } from './nav';
   import { session } from './session';
   import { Polled } from './poll.svelte';

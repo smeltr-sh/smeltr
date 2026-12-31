@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
 
 const formatCode = vi.fn();
-vi.mock('./api', () => ({ formatCode }));
+vi.mock('./api/preview', () => ({ formatCode }));
 
 const { default: ValidatedField } = await import('./ValidatedField.svelte');
 

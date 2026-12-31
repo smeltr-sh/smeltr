@@ -1,4 +1,5 @@
-import { configAt, SHARED_SCOPE } from './api';
+import { SHARED_SCOPE } from './api/branch';
+import { configAt } from './api/config';
 import { bundleRoutes } from './routeFlow';
 
 /** Pipeline names by id. A pipeline's id is a key nobody chose, so a page shows its name. */

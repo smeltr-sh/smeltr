@@ -3,7 +3,7 @@
 // what that shape can express; everything it produces is the wire format the
 // loader accepts, tag for tag.
 
-import type { OnboardProposal } from './api';
+import type { OnboardProposal } from './api/preview';
 import type { ByteSpan } from './errorMarks';
 import type { PipelineNames } from './pipelineNames';
 

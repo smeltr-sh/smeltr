@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { QueueFillDto } from './api';
+import type { QueueFillDto } from './api/stats';
 import {
   expectedSlots,
   millis,

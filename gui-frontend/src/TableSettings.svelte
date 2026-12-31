@@ -10,7 +10,7 @@
   Mutates `value` in place.
 -->
 <script lang="ts" module>
-  import type { OtherKeys, TableChanges } from './api';
+  import type { OtherKeys, TableChanges } from './api/types';
   import type { ByteCount } from './bytes';
 
   type TableShape = TableChanges &
@@ -39,7 +39,7 @@
   import OtherKeysField from './OtherKeysField.svelte';
   import Toggle from './Toggle.svelte';
   import TokenListInput from './TokenListInput.svelte';
-  import { LIMITS } from './api';
+  import { LIMITS } from './api/types';
   import { byteCount } from './bytes';
 
   let {

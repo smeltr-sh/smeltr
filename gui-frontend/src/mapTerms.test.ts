@@ -1,12 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type {
-  MapNode,
-  NodeReadingDto,
-  QueueSummaryDto,
-  WarningCondition,
-  WarningDto,
-  WarningSeverity,
-} from './api';
+import type { WarningCondition, WarningDto, WarningSeverity } from './api/fleet';
+import type { MapNode, NodeReadingDto, QueueSummaryDto } from './api/stats';
 import {
   applySuggestion,
   attention,

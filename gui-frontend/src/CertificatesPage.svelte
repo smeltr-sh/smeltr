@@ -29,13 +29,13 @@
     ISSUED_VALIDITY_DAYS,
     replaceCertificate,
     deleteSecret,
-    OWN_CERTIFICATE,
     currentVersion,
-    shownFingerprint,
     type CertificateDto,
     type KeyType,
     DEFAULT_KEY_TYPE,
-  } from './api';
+  } from './api/secrets';
+  import { OWN_CERTIFICATE } from './api/leader';
+  import { shownFingerprint } from './api/schemas';
   import { ago, expiringSoon, expiry } from './time';
 
   let { adding: startAdding = false }: { adding?: boolean } = $props();

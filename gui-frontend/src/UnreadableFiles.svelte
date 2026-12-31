@@ -11,7 +11,8 @@
   import Ticked from './Ticked.svelte';
   import Button, { BUSY } from './Button.svelte';
   import type { Snippet } from 'svelte';
-  import { currentScope, deleteConfigFile, unreadableFiles, type UnreadableFileDto } from './api';
+  import { currentScope } from './api/branch';
+  import { deleteConfigFile, unreadableFiles, type UnreadableFileDto } from './api/transfer';
   import { ask } from './Confirm.svelte';
   import { editable } from './access';
   import { aboutFile, fileHash } from './unreadable';

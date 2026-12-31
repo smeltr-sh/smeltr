@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { DeliverRuleDto, RouteDto } from './api';
+import type { DeliverRuleDto, RouteDto } from './api/types';
 import {
   at,
   canMove,

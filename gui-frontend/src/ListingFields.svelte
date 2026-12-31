@@ -15,7 +15,7 @@
     type ListingSettings,
     type ListStart,
     type ReadWhen,
-  } from './api';
+  } from './api/types';
 
   /** `move` only beside a prefix: every key is under an empty one, so a moved key would be listed again. The load
    * drops a leading `/`, so `/` is empty too. */

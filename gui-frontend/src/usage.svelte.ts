@@ -2,7 +2,7 @@
 // weighs a little when it ranks (`autocomplete.ts`).
 
 import { SvelteMap } from 'svelte/reactivity';
-import type { PipelineDto } from './api';
+import type { PipelineDto } from './api/types';
 
 /** Calls by function name, across the pipelines the editor last read. */
 export const functionUsage = new SvelteMap<string, number>();

@@ -14,13 +14,9 @@
  * in one commit through `SectionEditors`.
  */
 
-import {
-  getConfig,
-  type FileConfigDto,
-  type GetConfigResult,
-  type MutationResult,
-  type SaveConflict,
-} from './api';
+import type { MutationResult, SaveConflict } from './api/client';
+import type { FileConfigDto, GetConfigResult } from './api/types';
+import { getConfig } from './api/config';
 import { HeldEditor, type HeldOptions } from './heldEditor.svelte';
 import { saveArrayFromJson, type JsonSaveResult } from './page';
 import type { Validation } from './validation.svelte';

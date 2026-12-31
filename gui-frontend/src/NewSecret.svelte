@@ -10,7 +10,7 @@
   import Nested from './Nested.svelte';
   import PasswordField from './PasswordField.svelte';
   import Dialog from './Dialog.svelte';
-  import { createSecret, type SecretDto } from './api';
+  import { createSecret, type SecretDto } from './api/secrets';
 
   let {
     open,

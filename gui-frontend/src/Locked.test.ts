@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRawSnippet, mount, unmount } from 'svelte';
 import Locked from './Locked.svelte';
-import { setScope } from './api';
+import { setScope } from './api/branch';
 import { load, signedOut } from './session';
 
 let locked: ReturnType<typeof mount> | undefined;

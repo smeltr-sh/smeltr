@@ -13,7 +13,7 @@
   import { bandPath, bandRect, maxOf, slotAt, sparklinePath, valueLabel, xAt } from './sparkline';
   import { clockTime, dateTime, lasted } from './time';
   import StateMark from './StateMark.svelte';
-  import type { ExpectedPointDto, WarningReason } from './api';
+  import type { ExpectedPointDto, WarningReason } from './api/stats';
 
   type Series = { label: string; color: string; points: (number | null)[] };
 

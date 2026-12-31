@@ -2,7 +2,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import SourceFields from './SourceFields.svelte';
-import { NO_KAFKA_FACTS, type SourceDto } from './api';
+import type { SourceDto } from './api/types';
+import { NO_KAFKA_FACTS } from './api/leader';
 
 let shown: ReturnType<typeof mount> | undefined;
 // Its fields read the leader's catalogs (secrets and the like), which no test here answers.

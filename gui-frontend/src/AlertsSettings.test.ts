@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import type { AlertSettingsDto } from './api';
+import type { AlertSettingsDto } from './api/fleet';
 
 import AlertsSettings from './AlertsSettings.svelte';
 

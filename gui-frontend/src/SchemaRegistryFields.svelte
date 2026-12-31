@@ -5,7 +5,7 @@
 <script lang="ts">
   import Field from './Field.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
-  import type { SchemaRegistry } from './api';
+  import type { SchemaRegistry } from './api/types';
 
   let {
     registry,

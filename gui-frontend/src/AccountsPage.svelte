@@ -32,22 +32,22 @@
   import { ACCOUNTS_TABS, accountsHash, type AccountsSection } from './nav';
   import { LEVELS } from './access';
   import { scopeHue } from './scope';
+  import { SHARED_SCOPE } from './api/branch';
+  import { listWorkerGroups } from './api/fleet';
   import {
-    SHARED_SCOPE,
     changeAccount,
     createKeyAccount,
     createLocalAccount,
     deleteRole,
     listAccounts,
     listRoles,
-    listWorkerGroups,
     putRole,
-    refused,
     type AccountDto,
     type CreatedKeyDto,
     type RoleDto,
     type TemporaryPasswordDto,
-  } from './api';
+  } from './api/people';
+  import { refused } from './api/leader';
   import { session, type AccessLevel } from './session';
 
   let { section }: { section: AccountsSection } = $props();

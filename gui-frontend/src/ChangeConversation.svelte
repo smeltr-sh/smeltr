@@ -16,16 +16,16 @@
   import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import Locked from './Locked.svelte';
+  import { errorText } from './api/client';
   import {
     closeChange,
     commentOnChange,
-    errorText,
     openChange,
     reviewChange,
     type BranchMutationResult,
     type ChangeDto,
     type TimelineEvent,
-  } from './api';
+  } from './api/changes';
   import { conversation, eventVerb } from './conversation';
   import ConversationEntry from './ConversationEntry.svelte';
   import ConversationEvent from './ConversationEvent.svelte';

@@ -7,7 +7,7 @@
 -->
 <script module lang="ts">
   import type { NumberedStep, Step } from './pipeline';
-  import type { Difference } from './api';
+  import type { Difference } from './api/tests';
   import type { Describing } from './columnDescriptions';
 
   /** One row: a record on either side of what was done to it. */
@@ -98,15 +98,9 @@
     typeAt,
     type Declared,
   } from './recordDiff';
-  import {
-    getTest,
-    isInternal,
-    type DictionaryOut,
-    type MissingField,
-    type PreviewResult,
-    type TestDto,
-    testFields,
-  } from './api';
+  import { isInternal } from './api/samples';
+  import type { DictionaryOut, MissingField, PreviewResult } from './api/preview';
+  import { getTest, type TestDto, testFields } from './api/tests';
 
   let {
     rows,

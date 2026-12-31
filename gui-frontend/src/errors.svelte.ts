@@ -12,7 +12,7 @@
  * twice.
  */
 
-import type { ApiError } from './api';
+import type { ApiError } from './api/client';
 
 /** How a call's failure is shown: in the bar, beside its own control, or as a popup that collapses into the bar. */
 export type Weight = 'bar' | 'quiet' | 'severe';

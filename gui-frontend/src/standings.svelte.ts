@@ -1,5 +1,5 @@
 import { editable } from './access';
-import { runTests } from './api';
+import { runTests } from './api/tests';
 import { Latest } from './latest.svelte';
 import { standingOf, type Standing } from './objectChanges';
 

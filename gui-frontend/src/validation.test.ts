@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Validation } from './validation.svelte';
 import { errors } from './errors.svelte';
-import type { ApiError, MutationResult } from './api';
+import type { ApiError, MutationResult } from './api/client';
 
 const error = (message: string, more: Partial<ApiError> = {}): ApiError => ({
   pipeline: null,

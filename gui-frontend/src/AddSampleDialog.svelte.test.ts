@@ -1,12 +1,15 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import type { CaptureBatchDto } from './api';
+import type { CaptureBatchDto } from './api/capture';
 import { errors } from './errors.svelte';
 import type { SampleWay } from './AddSampleDialog.svelte';
 
 const api = vi.hoisted(() => ({ sourcesInScope: vi.fn() }));
-vi.mock('./api', async (actual) => ({ ...(await actual<typeof import('./api')>()), ...api }));
+vi.mock('./api/config', async (actual) => ({
+  ...(await actual<typeof import('./api/config')>()),
+  ...api,
+}));
 
 const { default: AddSampleDialog } = await import('./AddSampleDialog.svelte');
 

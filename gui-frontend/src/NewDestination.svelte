@@ -5,7 +5,8 @@
   import NewObject from './NewObject.svelte';
   import DestinationFields from './DestinationFields.svelte';
   import { DESTINATION_TYPES, blankDestination, typeLabel } from './destinations';
-  import type { DestinationDto, KafkaFacts } from './api';
+  import type { DestinationDto } from './api/types';
+  import type { KafkaFacts } from './api/leader';
 
   let {
     open,

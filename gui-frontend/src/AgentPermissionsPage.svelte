@@ -16,14 +16,14 @@
   import Field from './Field.svelte';
   import { LEVELS, isAdministrator, levelOf } from './access';
   import { scopeHue } from './scope';
+  import { SHARED_SCOPE } from './api/branch';
+  import { listWorkerGroups } from './api/fleet';
   import {
-    SHARED_SCOPE,
     getAgentPermissions,
-    listWorkerGroups,
     putAgentPermissions,
     refused,
     type AgentPermissionsDto,
-  } from './api';
+  } from './api/leader';
   import { session, type AccessLevel } from './session';
 
   /** Kept as saved for someone who no longer holds the administrator role, who is not offered it. */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { filledFrom, fromSchema, setFormat, type Read } from './AvroRead.svelte';
-import type { CaptureStatus } from './api';
+import type { CaptureStatus } from './api/capture';
 
 describe("a source's format", () => {
   it('drops what Avro refuses, and starts a stream registry', () => {

@@ -26,7 +26,7 @@
   import ChipPicker from './ChipPicker.svelte';
   import Help from './Help.svelte';
   import Toggle from './Toggle.svelte';
-  import type { DictionaryOut } from './api';
+  import type { DictionaryOut } from './api/preview';
   import { producedSchemas } from './producedSchemas.svelte';
   import RequirementMark from './RequirementMark.svelte';
   import { SvelteSet } from 'svelte/reactivity';

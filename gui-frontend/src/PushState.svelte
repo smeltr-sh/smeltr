@@ -4,7 +4,7 @@
   carries no `push`.
 -->
 <script module lang="ts">
-  import type { BranchDto as Branch } from './api';
+  import type { BranchDto as Branch } from './api/changes';
 
   /** The word this shows first, for a column that sorts by it. */
   export function pushWord(b: Branch): string | undefined {
@@ -19,7 +19,8 @@
   import Button, { BUSY } from './Button.svelte';
   import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
-  import { errorText, overwriteBranch, type BranchDto } from './api';
+  import { errorText } from './api/client';
+  import { overwriteBranch, type BranchDto } from './api/changes';
   import { shortCommit } from './time';
   import { ask } from './Confirm.svelte';
   import Help from './Help.svelte';

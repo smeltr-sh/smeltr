@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { MapSystem } from './api';
+import type { MapSystem } from './api/stats';
 import {
   mapGlyph,
   PIPELINE_GLYPH,

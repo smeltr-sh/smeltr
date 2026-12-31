@@ -1,7 +1,7 @@
 // The fields of the schemas a pipeline produces, one level at a time, as the editor offers them: the name boxes'
 // suggestions (`ValidatedField`) and the Fields menu (`FieldsMenu`) list the same fields in the same order.
 
-import type { Requirement, SchemaDto, SchemaFieldDto } from './api';
+import type { Requirement, SchemaDto, SchemaFieldDto } from './api/types';
 
 /** One key under a path: a field the schemas declare there, the fields under it, or both. */
 export interface SchemaChild {

@@ -5,13 +5,13 @@
 -->
 <script lang="ts">
   import Sparkline from './Sparkline.svelte';
+  import { errorText } from './api/client';
   import {
-    errorText,
     getSourceChart,
     type Sender,
     type SourceChartResponse,
     type WarningReason,
-  } from './api';
+  } from './api/stats';
   import { expectedSlots } from './focus';
   import { Latest } from './latest.svelte';
   import { lasted } from './time';

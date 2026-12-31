@@ -13,7 +13,7 @@
     type ScopedImpact,
     type TestResult,
     type TestSummary,
-  } from './api';
+  } from './api/tests';
   import { count } from './time';
   import { checksOf, standingOf, testsCovering, type Standing } from './objectChanges';
   import Help from './Help.svelte';

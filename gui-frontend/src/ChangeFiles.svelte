@@ -6,7 +6,8 @@
   listed above its file, and one on a file the diff does not hold above them all.
 -->
 <script lang="ts">
-  import { commitDiff, errorText, type CommentAnchor, type FileChangeDto } from './api';
+  import { errorText } from './api/client';
+  import { commitDiff, type CommentAnchor, type FileChangeDto } from './api/changes';
   import { openOnBranch } from './unsavedGuard';
   import { count, shortPath } from './time';
   import { editorFor } from './nav';

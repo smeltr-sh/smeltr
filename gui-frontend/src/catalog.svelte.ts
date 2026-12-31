@@ -4,7 +4,7 @@
  * the list as it is when opened. It is read again when a picker adds to it.
  */
 
-import { listCertificates, listSecrets, type CertificateDto, type SecretDto } from './api';
+import { listCertificates, listSecrets, type CertificateDto, type SecretDto } from './api/secrets';
 import { Latest } from './latest.svelte';
 
 export interface Catalog<T> {

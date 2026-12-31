@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { MergeConflict } from './api';
+import type { MergeConflict } from './api/changes';
 import { conflictLabel } from './conflictLabel';
 
 function conflict(path: string, work: string | null, id?: string): MergeConflict {

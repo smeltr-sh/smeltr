@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { ListingSettings } from './api';
+import type { ListingSettings } from './api/types';
 import { LISTED } from './sources';
 import { render } from 'svelte/server';
 import ListingFields, {

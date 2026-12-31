@@ -18,14 +18,9 @@
   import { SvelteSet } from 'svelte/reactivity';
   import FindBox, { type FindFilter, type FindRefusal } from './FindBox.svelte';
   import FindError from './FindError.svelte';
-  import {
-    getSample,
-    previewPipeline,
-    putSample,
-    type CaptureColumnDto,
-    type CapturedRowDto,
-    type SampleDto,
-  } from './api';
+  import { getSample, putSample, type SampleDto } from './api/samples';
+  import { previewPipeline } from './api/preview';
+  import type { CaptureColumnDto, CapturedRowDto } from './api/capture';
   import { buildFileConfig } from './pipeline';
   import {
     cellMistyped,

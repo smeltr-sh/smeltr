@@ -33,21 +33,18 @@
   import InlineError from './InlineError.svelte';
   import { RESOURCES_TABS } from './nav';
   import { parseCsv, serializeCsv, stepsReading, withGuesses } from './lookups';
+  import { errorText, errorMessage } from './api/client';
+  import type { LookupTableDto, PipelineDto } from './api/types';
+  import { currentScope, SHARED_SCOPE } from './api/branch';
   import {
-    currentScope,
-    SHARED_SCOPE,
     sharedConfig,
     getLookupColumns,
     getLookupFile,
     getLookupMmdb,
     putLookupTables,
     uploadLookupFile,
-    errorText,
-    errorMessage,
-    type LookupTableDto,
     type LookupMmdbResult,
-    type PipelineDto,
-  } from './api';
+  } from './api/config';
   import { editable } from './access';
   import Dialog from './Dialog.svelte';
   import Field from './Field.svelte';

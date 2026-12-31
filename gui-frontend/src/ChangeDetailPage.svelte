@@ -10,6 +10,16 @@
   import { reported, unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import Locked from './Locked.svelte';
+  import { errorMessage, errorText } from './api/client';
+  import { leaveBranch, SAVED_EVENT, SHARED_SCOPE, MAIN_BRANCH } from './api/branch';
+  import {
+    listTests,
+    runTests,
+    scopedKey,
+    type ScopedImpact,
+    type TestResult,
+    type TestSummary,
+  } from './api/tests';
   import {
     listBranches,
     bringCurrent,
@@ -18,26 +28,13 @@
     deployChange,
     history,
     retitleChange,
-    leaveBranch,
-    listTests,
-    branchSchemaFindings,
-    runTests,
-    errorMessage,
-    errorText,
-    scopedKey,
-    SAVED_EVENT,
-    SHARED_SCOPE,
-    MAIN_BRANCH,
     type BranchDto,
     type MergeConflicts,
     type MergeSide,
     type ChangeDto,
-    type SchemaFindingDto,
-    type ScopedImpact,
-    type TestResult,
-    type TestSummary,
     type TimelineEvent,
-  } from './api';
+  } from './api/changes';
+  import { branchSchemaFindings, type SchemaFindingDto } from './api/schemas';
   import { reviews, testsTally } from './review';
   import { ago, count, shortCommit, pathParts } from './time';
   import ShowAll from './ShowAll.svelte';

@@ -14,15 +14,8 @@
   import GlyphMark from './GlyphMark.svelte';
   import { finds } from './finds';
   import { ICONS } from './icons';
-  import {
-    SCOPE_EVENT,
-    SHARED_SCOPE,
-    currentScope,
-    leaveScope,
-    listWorkerGroups,
-    setScope,
-    type WorkerGroupDto,
-  } from './api';
+  import { SCOPE_EVENT, SHARED_SCOPE, currentScope, leaveScope, setScope } from './api/branch';
+  import { listWorkerGroups, type WorkerGroupDto } from './api/fleet';
   import { isAdministrator, levelIn } from './access';
   import { lastScopeRead, rememberScopeRead, scopeHue } from './scope';
   import { dropScope } from './edits';

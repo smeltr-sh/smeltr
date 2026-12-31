@@ -25,7 +25,7 @@
   import type { Snippet } from 'svelte';
   import Field from './Field.svelte';
   import PickOrNew from './PickOrNew.svelte';
-  import type { CertificateDto } from './api';
+  import type { CertificateDto } from './api/secrets';
   import { certificates as catalog } from './catalog.svelte';
   import { expiry } from './time';
 

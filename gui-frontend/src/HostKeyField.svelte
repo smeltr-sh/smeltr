@@ -6,7 +6,8 @@
   import Button, { BUSY } from './Button.svelte';
   import Field from './Field.svelte';
   import InlineError from './InlineError.svelte';
-  import type { HostKey, SftpAccess } from './api';
+  import type { SftpAccess } from './api/types';
+  import type { HostKey } from './api/capture';
   import { ANSWER_SECS, WorkerRead } from './workerRead.svelte';
 
   let { value }: { value: SftpAccess } = $props();

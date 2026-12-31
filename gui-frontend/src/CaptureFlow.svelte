@@ -45,26 +45,18 @@
   import { mintSampleId } from './ids';
   import { NOT_IN_DEMO, canEdit } from './access';
   import { neverLocked } from './Locked.svelte';
+  import { errorText } from './api/client';
+  import type { DestinationDto, SourceDto, FileConfigDto } from './api/types';
+  import { currentBranch, currentScope, SHARED_SCOPE } from './api/branch';
+  import { getConfig, configAt } from './api/config';
   import {
-    getConfig,
-    configAt,
-    currentBranch,
-    currentScope,
-    SHARED_SCOPE,
-    liveGroups,
-    saveCapture,
-    errorText,
-    MAX_SAMPLE_RECORDS,
-    type CaptureStatus,
-    type DestinationDto,
-    type SourceDto,
-    type WorkerGroupDto,
-    type FileConfigDto,
     type AskAt,
     type CaptureFilterCheck,
     completions,
     checkCaptureFilter,
-  } from './api';
+  } from './api/preview';
+  import { saveCapture, MAX_SAMPLE_RECORDS, type CaptureStatus } from './api/capture';
+  import { liveGroups, type WorkerGroupDto } from './api/fleet';
 
   let {
     target,

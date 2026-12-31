@@ -1,14 +1,17 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
-import type { FieldNowDto, Sender, SenderNowDto, SourcePastResponse } from './api';
+import type { FieldNowDto, Sender, SenderNowDto, SourcePastResponse } from './api/stats';
 
 const api = vi.hoisted(() => ({
   getSourceSenders: vi.fn(),
   getSourcePast: vi.fn(),
   getSourceChart: vi.fn(() => new Promise(() => {})),
 }));
-vi.mock('./api', async (actual) => ({ ...(await actual<typeof import('./api')>()), ...api }));
+vi.mock('./api/stats', async (actual) => ({
+  ...(await actual<typeof import('./api/stats')>()),
+  ...api,
+}));
 
 const { default: SendersTab } = await import('./SendersTab.svelte');
 

@@ -5,7 +5,7 @@
 -->
 <script lang="ts" module>
   import { byteCount } from './bytes';
-  import { LIMITS, type Compression } from './api';
+  import { LIMITS, type Compression } from './api/types';
   import type { ByteCount } from './bytes';
 
   /** The settings the Delivery section holds, as every table destination names them. */
@@ -37,7 +37,7 @@
   import Field from './Field.svelte';
   import CompressionLevel from './CompressionLevel.svelte';
   import { exactBytes } from './bytes';
-  import { COMPRESSIONS } from './api';
+  import { COMPRESSIONS } from './api/types';
 
   let {
     value: d,

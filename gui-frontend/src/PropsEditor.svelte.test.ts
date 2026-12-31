@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
 import PropsEditor from './PropsEditor.svelte';
-import type { SecretRef } from './api';
+import type { SecretRef } from './api/types';
 
 let shown: ReturnType<typeof mount> | undefined;
 // The secret picker reads the leader's catalog, which no test here answers.

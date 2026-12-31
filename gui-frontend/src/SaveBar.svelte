@@ -11,7 +11,7 @@
 <script lang="ts">
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { pageValidation } from './validation.svelte';
-  import { currentBranch, currentScope } from './api';
+  import { currentBranch, currentScope } from './api/branch';
   import { editable } from './access';
   import { keepClear } from './keepClear';
 

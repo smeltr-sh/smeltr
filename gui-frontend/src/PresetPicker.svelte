@@ -6,7 +6,7 @@
   import { ask } from './Confirm.svelte';
   import Help from './Help.svelte';
   import Segmented from './Segmented.svelte';
-  import type { Preset } from './api';
+  import type { Preset } from './api/stats';
 
   let {
     value,

@@ -30,6 +30,8 @@
   import SortButton from './SortButton.svelte';
   import { TableSort } from './sort.svelte';
   import { scopeHue } from './scope';
+  import { errorText, errorMessage } from './api/client';
+  import { currentBranch, leaveScope, SHARED_SCOPE } from './api/branch';
   import {
     type AdminActionResult,
     listWorkerGroups,
@@ -47,11 +49,6 @@
     removeWorker,
     getWorkerSettings,
     putWorkerSettings,
-    currentBranch,
-    leaveScope,
-    errorText,
-    errorMessage,
-    SHARED_SCOPE,
     type EnrollmentCodeDto,
     type MintedEnrollmentCode,
     type MintEnrollmentCodeRequest,
@@ -59,7 +56,7 @@
     type WorkerSettingsDto,
     type WorkerGroupDto,
     type WorkerStatus,
-  } from './api';
+  } from './api/fleet';
   import { canAsk, canRemove, rowsOf, type WorkerRow } from './workers';
   import { ago, expiry } from './time';
   import { WORKERS_TABS, type WorkersSection } from './nav';

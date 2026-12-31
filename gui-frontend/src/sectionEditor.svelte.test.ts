@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 
 const api = vi.hoisted(() => ({ getConfig: vi.fn() }));
-vi.mock('./api', async (actual) => ({ ...(await actual()), ...api }));
+vi.mock('./api/config', async (actual) => ({ ...(await actual()), ...api }));
 
 const { default: Probe } = await import('./EditorProbe.svelte');
 const { SectionEditor, SectionEditors } = await import('./sectionEditor.svelte');

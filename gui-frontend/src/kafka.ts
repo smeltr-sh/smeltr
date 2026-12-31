@@ -7,7 +7,8 @@
 // refuses a mechanism the build cannot select. Everything here says the same thing earlier, in the
 // field that caused it.
 
-import type { KafkaFacts, KafkaProps, SecretRef } from './api';
+import type { KafkaProps, SecretRef } from './api/types';
+import type { KafkaFacts } from './api/leader';
 import { onLoopback, UNENCRYPTED } from './http';
 
 // -- the read position ------------------------------------------------------

@@ -28,12 +28,11 @@
   import {
     listSamples,
     deleteSample,
-    listTests,
     capturedAt,
     getSample,
     type SampleSummary,
-    type TestSummary,
-  } from './api';
+  } from './api/samples';
+  import { listTests, type TestSummary } from './api/tests';
   import { tableRecords } from './capture';
 
   const readOnly = !editable();

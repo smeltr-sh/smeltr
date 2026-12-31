@@ -3,12 +3,12 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount, type ComponentProps } from 'svelte';
 
 const listBranches = vi.hoisted(() => vi.fn());
-vi.mock('./api', async (actual) => ({
-  ...(await actual<typeof import('./api')>()),
+vi.mock('./api/changes', async (actual) => ({
+  ...(await actual<typeof import('./api/changes')>()),
   listBranches,
 }));
 
-const { SAVED_EVENT } = await import('./api');
+const { SAVED_EVENT } = await import('./api/branch');
 const { default: ReviewBar } = await import('./ReviewBar.svelte');
 
 let shown: ReturnType<typeof mount> | undefined;

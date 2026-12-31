@@ -14,7 +14,7 @@
   same way, or, where the caller offers it, made in the pipeline editor (`onnewpipeline`).
 -->
 <script lang="ts">
-  import type { AskAt } from './api';
+  import type { AskAt } from './api/preview';
   import { tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import Help from './Help.svelte';
@@ -27,7 +27,8 @@
   import type { Attachment } from 'svelte/attachments';
   import { editable } from './access';
   import { lessMotion } from './glide';
-  import type { ApiError, DeliverRuleDto, RouteDto } from './api';
+  import type { ApiError } from './api/client';
+  import type { DeliverRuleDto, RouteDto } from './api/types';
   import { answerText, type Answer } from './exceptions';
   import {
     at,

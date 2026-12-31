@@ -7,7 +7,7 @@
 <script lang="ts">
   import { Latest } from './latest.svelte';
   import { untrack } from 'svelte';
-  import type { DictionaryOut } from './api';
+  import type { DictionaryOut } from './api/preview';
   import { declaredRecord, type Declared } from './recordDiff';
   import { keySpans, pushKey } from './names';
   import FieldTree, { flat, matching, type TreeNode as Node } from './FieldTree.svelte';

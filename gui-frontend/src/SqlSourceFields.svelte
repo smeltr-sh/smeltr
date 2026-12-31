@@ -19,15 +19,15 @@
   import { ColumnRun, RUN_ROWS, seconds } from './columnRun.svelte';
   import { highlight } from '../../website/src/lib/highlight/highlight';
   import { mintSampleId } from './ids';
+  import { errorText } from './api/client';
   import {
-    errorText,
     LIMITS,
-    saveCapture,
     sqlStatement,
     type SourceDto,
     type SqlColumn,
     type SqlStatementsResult,
-  } from './api';
+  } from './api/types';
+  import { saveCapture } from './api/capture';
   import {
     bindNotes,
     canOrder,

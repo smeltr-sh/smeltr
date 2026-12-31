@@ -2,7 +2,7 @@
 // window's buckets laid onto a fixed grid, and one page of a destination's worker queues.
 // `FocusView.svelte` draws what these return.
 
-import type { ExpectedPointDto, QueueFillDto, SpreadDto } from './api';
+import type { ExpectedPointDto, QueueFillDto, SpreadDto } from './api/stats';
 
 /** What a pipeline spent across all its steps -- the denominator every bar is drawn against, summed
  * once rather than once per row. */

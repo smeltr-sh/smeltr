@@ -6,7 +6,7 @@
   import GlyphMark from './GlyphMark.svelte';
   import { ICONS } from './icons';
   import { count } from './time';
-  import type { RoutePreviewResult } from './api';
+  import type { RoutePreviewResult } from './api/preview';
   import type { RouteCounts } from './routeCounts';
 
   let {

@@ -5,7 +5,7 @@
 <script lang="ts">
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
-  import type { OtherKeys } from './api';
+  import type { OtherKeys } from './api/types';
 
   /** `each` is offered only where the destination can give a key a column of its own. */
   let { value, each = true }: { value: OtherKeys; each?: boolean } = $props();

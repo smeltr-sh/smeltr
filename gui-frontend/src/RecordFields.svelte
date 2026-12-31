@@ -26,7 +26,7 @@
   import { describedField, type Describing } from './columnDescriptions';
   import FieldColumnDescription from './FieldColumnDescription.svelte';
   import { tick } from 'svelte';
-  import type { FieldDifference } from './api';
+  import type { FieldDifference } from './api/tests';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { formatDiffValue } from './diff';
   import type { NumberedStep, Step } from './pipeline';

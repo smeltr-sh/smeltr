@@ -1,4 +1,4 @@
-import type { WarningSeverity } from './api';
+import type { WarningSeverity } from './api/fleet';
 import type { Glyph } from './stepGlyphs';
 
 /** The four states the GUI signs (STYLE_GUIDE.md, Glyphs). */

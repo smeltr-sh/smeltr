@@ -4,7 +4,7 @@
   takes only some of them.
 -->
 <script module lang="ts">
-  import type { KeyType } from './api';
+  import type { KeyType } from './api/secrets';
   export const KEY_TYPES: { value: KeyType; label: string }[] = [
     { value: 'p384', label: 'ECDSA P-384' },
     { value: 'p256', label: 'ECDSA P-256' },

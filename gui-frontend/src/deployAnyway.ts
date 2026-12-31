@@ -1,5 +1,5 @@
 import { ask } from './Confirm.svelte';
-import type { BranchMutationResult } from './api';
+import type { BranchMutationResult } from './api/changes';
 
 /** Runs `deploy`. When it answers what is wrong with what it deploys, asks
  * twice -- what is wrong, and what the workers will do -- then runs it again

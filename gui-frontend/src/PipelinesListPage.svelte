@@ -11,17 +11,10 @@
   import { ask } from './Confirm.svelte';
   import ObjectList from './ObjectList.svelte';
   import { NOT_IN_DEMO, editable } from './access';
-  import {
-    sharedConfig,
-    setScope,
-    SHARED_SCOPE,
-    listPipelines,
-    listTests,
-    deletePipeline,
-    putPipeline,
-    type PipelineDto,
-    type TestSummary,
-  } from './api';
+  import type { PipelineDto } from './api/types';
+  import { setScope, SHARED_SCOPE } from './api/branch';
+  import { sharedConfig, listPipelines, deletePipeline, putPipeline } from './api/config';
+  import { listTests, type TestSummary } from './api/tests';
   import { narrowedHash } from './connections';
   import { count } from './time';
   import ExportDialog from './ExportDialog.svelte';

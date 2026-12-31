@@ -4,7 +4,7 @@ import { pastedTable } from './capture';
 import { mount, tick, unmount } from 'svelte';
 import PipelineEditor from './PipelineEditor.svelte';
 import { RECOMPUTE_MS } from './FindBox.svelte';
-import { setBranch, setScope, SHARED_SCOPE } from './api';
+import { setBranch, setScope, SHARED_SCOPE } from './api/branch';
 import { dropAll } from './edits';
 import { editorAnswer, NO_CONNECTIONS } from './editorAnswers';
 import { load, signedOut } from './session';

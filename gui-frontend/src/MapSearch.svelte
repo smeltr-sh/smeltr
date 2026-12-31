@@ -4,7 +4,7 @@
   an object selects it.
 -->
 <script lang="ts">
-  import type { MapNode } from './api';
+  import type { MapNode } from './api/stats';
   import { applySuggestion, type Suggestion } from './mapTerms';
   import SearchBox from './SearchBox.svelte';
 

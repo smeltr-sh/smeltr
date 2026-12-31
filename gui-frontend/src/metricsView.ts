@@ -1,7 +1,7 @@
 // What the Metrics page asks (`leader::query`), as it rides in the hash: a view worth showing someone is a link, and
 // the agent links one.
 import catalog from '../../website/src/lib/metrics.json';
-import type { SeriesAnswerDto, SeriesDraw } from './api';
+import type { SeriesAnswerDto, SeriesDraw } from './api/stats';
 import { lastChartRange } from './map';
 
 export type MetricsView = {

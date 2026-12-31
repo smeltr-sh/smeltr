@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { TimelineEvent } from './api';
+import type { TimelineEvent } from './api/changes';
 import { conversation, eventVerb, initials } from './conversation';
 
 describe('initials', () => {

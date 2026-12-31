@@ -3,13 +3,8 @@
   names the schema registry its messages' schemas are in; an object is an Avro file, which holds its own.
 -->
 <script module lang="ts">
-  import type {
-    AvroField,
-    CaptureStatus,
-    FramingSettings,
-    SqlField,
-    StreamReadFormat,
-  } from './api';
+  import type { FramingSettings, SqlField, StreamReadFormat } from './api/types';
+  import type { AvroField, CaptureStatus } from './api/capture';
   import { valueAt } from './capture';
 
   /** What a source reading payloads holds that its format decides: Avro refuses an encoding and a framing beside
@@ -69,7 +64,7 @@
   import CrossButton from './CrossButton.svelte';
   import SchemaRegistryFields from './SchemaRegistryFields.svelte';
   import CaptureFlow from './CaptureFlow.svelte';
-  import { FIELD_TYPES, type SourceDto } from './api';
+  import { FIELD_TYPES, type SourceDto } from './api/types';
 
   let {
     value,

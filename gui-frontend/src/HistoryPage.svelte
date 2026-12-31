@@ -8,7 +8,7 @@
   import Button, { BUSY } from './Button.svelte';
   import { Load } from './load.svelte';
   import Locked from './Locked.svelte';
-  import { history, deployCommit, type CommitDto, type HeldDto } from './api';
+  import { history, deployCommit, type CommitDto, type HeldDto } from './api/changes';
   import { ago, shortCommit, pathParts } from './time';
   import ShowAll from './ShowAll.svelte';
   import { SvelteSet } from 'svelte/reactivity';

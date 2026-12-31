@@ -6,19 +6,16 @@
 
 import { settled } from './capture';
 import { rowsOf } from './workers';
+import { errorText, errorMessage } from './api/client';
+import { currentScope, SHARED_SCOPE } from './api/branch';
 import {
-  errorText,
   captureStatus,
-  currentScope,
   discardCapture,
-  errorMessage,
-  listWorkers,
-  liveGroups,
-  SHARED_SCOPE,
   startCapture,
   stopCapture,
   type CaptureStatus,
-} from './api';
+} from './api/capture';
+import { listWorkers, liveGroups } from './api/fleet';
 
 /** The group a capture of the source being edited asks: its scope's own. Under `shared/` the source runs in every
  * group, so it asks the first that has a worker heard from lately, else the first, and `set` takes it once the

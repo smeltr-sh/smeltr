@@ -11,7 +11,7 @@ import type {
   WarningSeverity,
   WorkerDto,
   WorkerStatus,
-} from './api';
+} from './api/fleet';
 
 /** How many of these are threads. A `worker` report is the process
  * itself -- the bootstrap placeholder, or the deploy-time gauges -- and

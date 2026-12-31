@@ -1,7 +1,8 @@
 // A Parser step's field proposal: what the sample's preview read, beside what the step produced in production
 // (`GET /api/streams`). Both are the parser's own counts, so a field reads the same from either.
 
-import type { ParserFieldProposal, ParserProposal, ParserShapeDto } from './api';
+import type { ParserFieldProposal, ParserProposal } from './api/preview';
+import type { ParserShapeDto } from './api/stats';
 import { proposedTypeSpec, type FieldSpec, type Step } from './pipeline';
 import { count } from './time';
 

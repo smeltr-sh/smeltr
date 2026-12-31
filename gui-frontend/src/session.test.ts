@@ -13,7 +13,7 @@ import {
   signIn,
   signedOut,
 } from './session';
-import { listWorkers, revokeWorker } from './api';
+import { listWorkers, revokeWorker } from './api/fleet';
 
 const SIGNED_IN = {
   authenticated: true,

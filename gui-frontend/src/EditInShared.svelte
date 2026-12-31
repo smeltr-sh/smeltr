@@ -4,7 +4,7 @@
   under `shared/`.
 -->
 <script lang="ts">
-  import { setScope, SHARED_SCOPE } from './api';
+  import { setScope, SHARED_SCOPE } from './api/branch';
 
   let { hash, label = 'edit in shared/' }: { hash: string; label?: string } = $props();
 </script>

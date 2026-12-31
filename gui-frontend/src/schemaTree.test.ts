@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { firstOf, matching, SchemaTree, typedPath } from './schemaTree';
-import type { Requirement, SchemaDto } from './api';
+import type { Requirement, SchemaDto } from './api/types';
 
 const schema = (id: string, fields: [string, string, Requirement?][]): SchemaDto => ({
   id,
