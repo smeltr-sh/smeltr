@@ -3170,7 +3170,7 @@ mod tests {
                 "a=one",
             ),
             (
-                r#"__destination.columnDescriptions.a = "one"; Object.assign($, { __destination: { columnDescriptions: { source: { ip: "two" } } } });"#,
+                r#"__destination.columnDescriptions.a = "one"; Object.assign(__destination, { columnDescriptions: { source: { ip: "two" } } });"#,
                 "a=one,source.ip=two",
             ),
             (
@@ -3265,8 +3265,8 @@ mod tests {
             ("a.b", "", "is not a field"),
             ("v.x", "", "is not a field"),
             ("__hidden", "", "is not a field"),
-            ("s", "$ = { n: n };", "is not a field"),
-            ("s", "$ = { moved: s };", "is not a field"),
+            ("s", "$ := { n: n };", "is not a field"),
+            ("s", "$ := { moved: s };", "is not a field"),
             ("source", "", "which is not text"),
             ("ok", "", "which is not text"),
             ("source.up", "", "which is not text"),
@@ -3419,6 +3419,11 @@ mod tests {
             warnings("a = 1; move(a, b); b = 2"),
             ["`b` is written again before anything reads it"]
         );
+        // A record assigned over a field writes it, null where the record has no such key.
+        assert_eq!(
+            warnings("x = 1; $ = {y: 2}"),
+            ["`x` is written again before anything reads it"]
+        );
         for body in [
             "let n = 1; x = n",
             "x = 1; x = x + 1",
@@ -3428,8 +3433,6 @@ mod tests {
             "_raw = \"a\"",
             "x: str; x = \"a\"",
             "x = null; x = 2",
-            // Replaced with the record, not deleted.
-            "x = 1; $ = {y: 2}",
             // A parse into the record writes each field it holds, its own input too, with what it finds there.
             "body = _raw; Object.assign($, json(body)); body = null",
         ] {

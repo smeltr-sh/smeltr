@@ -4722,7 +4722,7 @@ fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
         .find(|d| d.name == "lake")
         .unwrap()
         .id;
-    let expected = DataType::Struct(vec![("exception".into(), DataType::Variant)], true);
+    let expected = DataType::Struct(vec![("exception".into(), DataType::Variant)], false);
     let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(0)].record else {
         panic!("{:?}", compiled.records[&lake]);
     };

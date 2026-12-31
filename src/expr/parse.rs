@@ -2970,7 +2970,7 @@ mod tests {
             assert!(parse_block(src).is_err(), "{src} should be refused");
         }
 
-        // A `...` that ends an object type is read and changes nothing.
+        // A `...` in an object type is read and changes nothing.
         let open = |src: &str| match &parse_block(src).unwrap()[0] {
             Stmt::Declare { ty, .. } => ty.clone(),
             other => panic!("{other:?}"),
@@ -2979,34 +2979,24 @@ mod tests {
             open("x: {a: i64, ...};"),
             DataType::Struct(vec![("a".into(), DataType::I64)], false)
         );
-        assert_eq!(open("x: {...};"), DataType::Struct(vec![], true));
-        assert_eq!(open("x: {a: i64, ...,};").spell(), "{a: i64, ...}");
-        for src in ["x: {..., a: str};", "x: {...: str};"] {
-            assert!(parse_block(src).is_err(), "{src} should be refused");
-        }
-        // A dotted field is a path: the object type of its first key, open where the type it is written in is. A
-        // string is one key.
+        assert_eq!(open("x: {..., a: i64};"), open("x: {a: i64};"));
+        assert!(parse_block("x: {...: str};").is_err());
+        // A dotted field is a path: the object type of its first key. A string is one key.
         let spelled = |src: &str| open(src).spell();
         assert_eq!(
             spelled("x: {a.b: i64, a.c: str, d: f64};"),
             "{a: {b: i64, c: str}, d: f64}"
         );
-        assert_eq!(spelled("x: {a.b.c: i64, ...};"), "{a: {b: {c: i64, ...}, ...}, ...}");
+        assert_eq!(spelled("x: {a.b.c: i64, ...};"), "{a: {b: {c: i64}}}");
         assert_eq!(
             spelled("x: {a: {b: i64}, c.d: str, ...};"),
-            "{a: {b: i64}, c: {d: str, ...}, ...}"
+            "{a: {b: i64}, c: {d: str}}"
         );
         assert_eq!(spelled("x: {\"a.b\": i64, a.c: str};"), "{\"a.b\": i64, a: {c: str}}");
         assert_eq!(spelled("x: array<{a.b: i64}>;"), "array<{a: {b: i64}}>");
-        // Object types under one key merge field by field, open where either is open.
-        assert_eq!(
-            spelled("x: {a: {c: i64}, a.b: str, ...};"),
-            "{a: {c: i64, b: str, ...}, ...}"
-        );
-        assert_eq!(
-            spelled("x: {a.b: str, a: {c: i64, ...}};"),
-            "{a: {b: str, c: i64, ...}}"
-        );
+        // Object types under one key merge field by field.
+        assert_eq!(spelled("x: {a: {c: i64}, a.b: str, ...};"), "{a: {c: i64, b: str}}");
+        assert_eq!(spelled("x: {a.b: str, a: {c: i64, ...}};"), "{a: {b: str, c: i64}}");
         assert_eq!(
             spelled("x: {a.b.d: str, a: {b: {c: i64}}};"),
             "{a: {b: {d: str, c: i64}}}"
