@@ -647,7 +647,7 @@ fn an_undeclared_field_is_refused_where_it_is_read() {
     for (step, read, want) in [
         (1, "is_error = http.status >= 400;", "`http.status` is a variant"),
         (1, r#"is_web = host == "web01";"#, "`host` is a variant"),
-        (2, "if (flag) { y = 1; }", "condition is a variant"),
+        (2, "if (flag) { y = 1; }", "`flag` is a variant"),
     ] {
         let e = err(vec![json(""), code(step, read)]);
         assert_eq!(e.function, Some(FunctionId::new(step)), "{e:?}");
@@ -664,7 +664,7 @@ fn a_variant_is_refused_where_it_is_read() {
     for (step, read, name) in [
         (2, "is_error = m.status >= 400;", "`m.status` is a variant"),
         (2, r#"is_web = m.host == "web01";"#, "`m.host` is a variant"),
-        (3, "if (m.flag) { y = 1; }", "condition is a variant"),
+        (3, "if (m.flag) { y = 1; }", "`m.flag` is a variant"),
     ] {
         let e = err(vec![
             json("pairs: array<{key: str, value: str}>;"),
