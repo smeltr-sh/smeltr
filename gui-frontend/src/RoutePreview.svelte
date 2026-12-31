@@ -133,11 +133,7 @@
     const cut = locking;
     if (!cut) return { ok: false, errors: [] };
     const id = relocking ? opened!.test : name;
-    const res = await putTest(
-      id,
-      { name, sample: ran, fields: cut.fields, rows: cut.rows },
-      readAt,
-    );
+    const res = await putTest(id, { name, sample: ran, ...cut }, readAt);
     if (!res.ok) return res;
     await loadTests();
     judged = undefined;
