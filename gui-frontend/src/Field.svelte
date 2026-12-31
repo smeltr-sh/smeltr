@@ -44,6 +44,7 @@
     warning = null,
     field,
     group = false,
+    readable = false,
     bare = false,
     required = false,
     optional = false,
@@ -58,6 +59,9 @@
     warning?: string | null;
     field?: string;
     group?: boolean;
+    /** Set where a viewer still uses part of the group, such as its search: the group is not locked, and its caller
+     * locks what a viewer may not change. */
+    readable?: boolean;
     bare?: boolean;
     required?: boolean;
     optional?: boolean;
@@ -133,7 +137,7 @@
 >
   {#if group}
     {@render name()}
-    <Locked>{@render children()}</Locked>
+    {#if readable}{@render children()}{:else}<Locked>{@render children()}</Locked>{/if}
   {:else}
     <!-- The lock holds the label rather than sit in it: a `<label>` may not hold a `<fieldset>`.
          The `?` is no form control, so it stays open. -->

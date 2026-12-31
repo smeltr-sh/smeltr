@@ -8,7 +8,7 @@
   import {
     TABS,
     TAB_HOME,
-    PIPELINE_NAMES_EVENT,
+    TRAIL_NAMES_EVENT,
     exitOf,
     movedTo,
     parseRoute,
@@ -16,7 +16,7 @@
     showsScope,
     tabHome,
     trail,
-    type PipelineNames,
+    type TrailNames,
     type Route,
   } from './nav';
   import AuthScreen from './AuthScreen.svelte';
@@ -177,12 +177,12 @@
       .catch(() => {});
   });
 
-  /** Pipeline names the pages have announced, so a crumb names a pipeline rather than its id. */
-  let pipelineNames = $state<PipelineNames>({});
-  window.addEventListener(PIPELINE_NAMES_EVENT, (e) => {
-    pipelineNames = { ...pipelineNames, ...(e as CustomEvent<PipelineNames>).detail };
+  /** The names the pages have announced, so a crumb is a name rather than an id. */
+  let trailNames = $state<TrailNames>({});
+  window.addEventListener(TRAIL_NAMES_EVENT, (e) => {
+    trailNames = { ...trailNames, ...(e as CustomEvent<TrailNames>).detail };
   });
-  let crumbs = $derived(trail(route, pipelineNames));
+  let crumbs = $derived(trail(route, trailNames));
   /** The app itself is on screen, rather than signing in or changing a password. */
   let shellShown = $derived(
     asked && reachable && who.authenticated && !who.mustChangePassword && !changingPassword,
@@ -621,6 +621,8 @@
       <pages.destinations showJson={route.json} focus={route.focus} only={route.only} />
     {:else if route.page === 'samples'}
       <pages.samples />
+    {:else if route.page === 'sample'}
+      {#key route.id}<pages.sample id={route.id} />{/key}
     {:else if route.page === 'tests'}
       <pages.tests only={route.only} />
     {:else if route.page === 'pipelines'}

@@ -84,6 +84,7 @@ export type Route =
   // `only` narrows a list to the objects an editor's Connections linked to (`connections.ts`).
   | { tab: 'build'; page: 'destinations'; json: boolean; focus?: string; only?: string[] }
   | { tab: 'build'; page: 'samples' }
+  | { tab: 'build'; page: 'sample'; id: string }
   | { tab: 'build'; page: 'tests'; only?: string[] }
   // `sample` carries the choice from a sample row's "Run in a pipeline"
   // link, so the list can say which sample opening a pipeline will preview.
@@ -360,6 +361,7 @@ const SECTION_OF: Record<Route['page'], string | null> = {
   graph: null,
   destinations: 'Destinations',
   samples: 'Resources',
+  sample: 'Resources',
   tests: 'Resources',
   pipelines: 'Pipelines',
   routes: 'Routes',
@@ -397,6 +399,7 @@ export function section(route: Route): { items: SectionItem[]; here: string } | 
 const SCOPED_PAGES: ReadonlySet<Route['page']> = new Set([
   'destinations',
   'samples',
+  'sample',
   'tests',
   'pipelines',
   'pipeline',
@@ -614,6 +617,8 @@ export function parseRoute(hash: string): Route {
           ...backFrom(params),
         };
       }
+      if (parts[1] === 'samples' && parts[2])
+        return { tab: 'build', page: 'sample', id: decodeURIComponent(parts[2]) };
       return { tab: 'build', page: 'samples' };
     case 'changes':
       // `#/changes/branches` is an old link; it lands on the branch list.
@@ -663,27 +668,27 @@ export function parseRoute(hash: string): Route {
 
 export type Crumb = { label: string; hash?: string };
 
-/** Pipeline names by id, for the trail: a page drilled into a pipeline is
- * named by its URL's id, which nobody should have to read. */
-export type PipelineNames = Record<string, string>;
+/** Names for the trail, which shows them in place of the ids in the page's URL: a pipeline's by its id, a sample's by
+ * `samples/` and its id. */
+export type TrailNames = Record<string, string>;
 
-/** Raised with a `PipelineNames` whenever a page learns pipeline names. The
+/** Raised with a `TrailNames` whenever a page learns names. The
  * shell keeps them for `trail`, the way it draws its unsaved list from
  * `EDITS_EVENT`. */
-export const PIPELINE_NAMES_EVENT = 'smeltr:pipeline-names';
+export const TRAIL_NAMES_EVENT = 'smeltr:trail-names';
 
-/** Tells the shell what these pipelines are called. Safe to call from an
+/** Tells the shell what these pipelines or samples are called. Safe to call from an
  * effect: the shell's listener reads and writes its own state, and run
  * inside the caller's effect those reads would make it depend on its write. */
-export function announcePipelineNames(names: PipelineNames): void {
+export function announceNames(names: TrailNames): void {
   if (typeof window === 'undefined') return;
-  untrack(() => window.dispatchEvent(new CustomEvent(PIPELINE_NAMES_EVENT, { detail: names })));
+  untrack(() => window.dispatchEvent(new CustomEvent(TRAIL_NAMES_EVENT, { detail: names })));
 }
 
 /** A pipeline's name for the trail. A pipeline not saved yet reads as the
  * editor's own default name, and one whose name has not arrived as the word
  * alone. */
-function pipelineCrumb(id: string, names: PipelineNames): string {
+function pipelineCrumb(id: string, names: TrailNames): string {
   return names[id] ?? (id === 'new' ? 'New pipeline' : 'pipeline');
 }
 
@@ -693,11 +698,13 @@ function pipelineCrumb(id: string, names: PipelineNames): string {
  * Resources, whose pages share that one section crumb and so name
  * themselves here, the same way a `RESOURCES_TABS` entry names itself in
  * the tab strip. */
-function drilledInto(route: Route, names: PipelineNames): Crumb[] {
+function drilledInto(route: Route, names: TrailNames): Crumb[] {
   const [samplesTab, testsTab, lookupsTab, grokTab, schemasTab] = RESOURCES_TABS;
   switch (route.page) {
     case 'samples':
       return [{ label: samplesTab.label }];
+    case 'sample':
+      return [samplesTab, { label: names[`samples/${route.id}`] ?? 'sample' }];
     case 'tests':
       return [{ label: testsTab.label }];
     case 'lookups':
@@ -728,7 +735,7 @@ function drilledInto(route: Route, names: PipelineNames): Crumb[] {
  * tab, so there the section crumb would repeat the tab's and is dropped.
  * Every crumb but the last links back to where it names; the last is
  * always the page itself. A pipeline is named from `names`. */
-export function trail(route: Route, names: PipelineNames = {}): Crumb[] {
+export function trail(route: Route, names: TrailNames = {}): Crumb[] {
   // What belongs to the person signed in sits under no tab, so its trail is the page alone.
   if (route.tab === 'me') return [{ label: route.page === 'agent' ? 'Agent' : 'My agent' }];
   const tabLabel = TABS.find((t) => t.tab === route.tab)!.label;
@@ -759,7 +766,7 @@ export function exitOf(route: Route, crumbs: Crumb[]): string | undefined {
   return crumbs.at(-2)?.hash;
 }
 
-const DRILL_INS = new Set<Route['page']>(['pipeline', 'review']);
+const DRILL_INS = new Set<Route['page']>(['pipeline', 'sample', 'review']);
 
 /** The five section files, by the Build page that edits each. */
 /** Where an unsaved edit `edits.ts` is holding gets edited. Its names are the
@@ -767,8 +774,8 @@ const DRILL_INS = new Set<Route['page']>(['pipeline', 'review']);
  * takes the long way. Both halves matter: landing on the right editor in the
  * wrong group is the mistake the rail exists to catch. */
 export function editorForHeld(file: string): string | null {
-  const pipeline = /^pipelines\/(.+)$/.exec(file);
-  if (pipeline) return `#/build/pipelines/${encodeURIComponent(pipeline[1])}`;
+  const own = /^(pipelines|samples)\/(.+)$/.exec(file);
+  if (own) return `#/build/${own[1]}/${encodeURIComponent(own[2])}`;
   const page = HELD_PAGES[file];
   return page ? `#/build/${page}` : null;
 }

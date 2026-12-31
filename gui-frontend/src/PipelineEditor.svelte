@@ -127,7 +127,7 @@
   import { ICONS } from './icons';
   import { freeName } from './ids';
   import {
-    announcePipelineNames,
+    announceNames,
     newPipelineHash,
     withPipeline,
     type Making,
@@ -256,7 +256,7 @@
   // test reached from here (`nav.ts`, `trail`).
   $effect(() => {
     if (editor.loading) return;
-    announcePipelineNames({ ...pipelineNames, [id]: editor.value?.pipelineName ?? '' });
+    announceNames({ ...pipelineNames, [id]: editor.value?.pipelineName ?? '' });
   });
   // Read on the same branch as the scope's own, so the two halves are one
   // branch's view.

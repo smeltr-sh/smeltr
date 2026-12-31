@@ -1,20 +1,31 @@
 <!--
-  A saved sample, edited where its row is on the Samples page: its name, the source it stands
-  for, and its records (`sampleEdit.ts`). Ticking records and keeping or removing them, editing
-  a record's cells and pasting more all change a draft; Save writes it in one commit under the
-  same id, so every test on the sample still finds it, and Cancel leaves no trace.
+  A saved sample on a page of its own: its name, the source it stands for, and its records
+  (`sampleEdit.ts`). Ticking records and keeping or removing them, editing a record's cells and
+  pasting more all change a draft (`HeldEditor`); Save writes it in one commit under the same id,
+  so every test on the sample still finds it.
 
   An edit is a changed input to every test on the sample, so those are named before the save,
   which goes through whatever they would say: a config that breaks a test is always saved.
 -->
 <script lang="ts">
-  import { Busy } from './busy.svelte';
-  import { Load } from './load.svelte';
-  import Button, { BUSY, INCOMPLETE } from './Button.svelte';
+  import { HeldEditor } from './heldEditor.svelte';
+  import HeldEdit from './HeldEdit.svelte';
+  import SaveBar from './SaveBar.svelte';
+  import SaveConflictPanel from './SaveConflict.svelte';
+  import SectionShell from './SectionShell.svelte';
+  import PageHeader from './PageHeader.svelte';
+  import type { ChangeRow } from './diff';
+  import { announceNames } from './nav';
+  import { listTests } from './api/tests';
+  import { provideValidation } from './validation.svelte';
+  import Button from './Button.svelte';
   import Field from './Field.svelte';
+  import Locked from './Locked.svelte';
+  import { editable } from './access';
   import CrossButton from './CrossButton.svelte';
   import Clamped from './Clamped.svelte';
   import ShowAll, { SHOWN } from './ShowAll.svelte';
+  import { untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import FindBox, { type FindFilter, type FindRefusal } from './FindBox.svelte';
   import FindError from './FindError.svelte';
@@ -32,77 +43,107 @@
     type EditColumn,
   } from './sampleEdit';
 
-  let {
-    id,
-    tests,
-    oncancel,
-    onsaved,
-  }: {
-    id: string;
-    /** The names of the tests run over this sample. */
-    tests: string[];
-    oncancel: () => void;
-    onsaved: () => void;
-  } = $props();
+  let { id }: { id: string } = $props();
 
   /** A draft record, keyed so a row keeps its tick and its place while others are removed. */
   type Row = { key: number; row: CapturedRowDto; changed: boolean };
 
+  /** What the page edits. Its rows are read by its columns, so the two are kept together. */
+  type Draft = {
+    name: string;
+    source: string;
+    rows: Row[];
+    /** The table's columns, and those the editor shows of them. */
+    table: CaptureColumnDto[];
+    columns: EditColumn[];
+    pasted: string;
+  };
+
   let sample: SampleDto | null = $state(null);
-  /** The commit `sample` was read at. */
-  let readAt: string | undefined;
-  const pageLoad = new Load();
-  let name = $state('');
-  let source = $state('');
-  let rows: Row[] = $state([]);
-  /** The table's columns, and those the editor shows of them. */
-  let table: CaptureColumnDto[] = $state([]);
-  let columns: EditColumn[] = $state([]);
+  let draft: Draft = $state({
+    name: '',
+    source: '',
+    rows: [],
+    table: [],
+    columns: [],
+    pasted: '',
+  });
+  /** The names of the tests run over this sample. */
+  let tests: string[] = $state([]);
   let selected: Set<number> = $state(new Set());
   let editing: number | null = $state(null);
   let query = $state('');
   let find = $state<FindFilter>({ kind: 'none' });
-  /** How many records the sample holds as saved. */
-  let saved = $state(0);
   let findError = $state<FindRefusal | null>(null);
   let showAll = $state(false);
-  let pasted = $state('');
-  const saving = new Busy();
+  const validation = provideValidation('samples');
 
-  async function load() {
-    await pageLoad.run(async () => {
-      const got = await getSample(id);
-      if (!got.ok || !got.sample) return false;
-      sample = got.sample;
-      readAt = got.commit;
-      name = got.sample.name;
-      source = got.sample.source ?? '';
-      const held = editTable(got.sample);
-      table = held.columns;
-      columns = held.shown;
-      rows = held.rows.map((row, key) => ({ key, row, changed: false }));
-      saved = rows.length;
-    });
+  const editor: HeldEditor<Draft> = new HeldEditor<Draft>(() => `samples/${id}`, {
+    get: () => draft,
+    set: (value) => {
+      draft = value;
+      selected = new Set();
+      editing = null;
+    },
+    text: ({ name, source, rows, pasted }) =>
+      JSON.stringify([name, source, rows.map((r) => r.row), pasted]),
+    held: () => ({ value: JSON.stringify(draft), signature: editor.text, label: draft.name }),
+    changes: (_, held) => changesIn(JSON.parse(held) as Draft),
+  });
+
+  /** What bringing `held` back would change about the sample on screen. */
+  function changesIn(held: Draft): ChangeRow[] {
+    const said = [
+      held.name !== draft.name && `renamed from "${draft.name}" to "${held.name}"`,
+      held.source !== draft.source && `stands for ${held.source || 'no source'}`,
+      JSON.stringify([held.rows, held.pasted]) !== JSON.stringify([draft.rows, draft.pasted]) &&
+        'changes its records',
+    ];
+    return said.filter((s) => s !== false).map((summary) => ({ kind: 'changed', summary }));
   }
-  load();
+
+  /** Puts `read` on the page, as it was read at `commit`. */
+  function adopt(read: SampleDto, commit: string | undefined) {
+    sample = read;
+    const { rows, columns: table, shown: columns } = editTable(read);
+    const { name, source = '' } = read;
+    editor.adoptAt(
+      {
+        name,
+        source,
+        rows: rows.map((row, key) => ({ key, row, changed: false })),
+        table,
+        columns,
+        pasted: '',
+      },
+      commit,
+    );
+  }
+
+  void editor.run(async () => {
+    const got = await getSample(id);
+    if (!got.ok || !got.sample) return false;
+    adopt(got.sample, got.commit);
+  });
+  listTests().then((res) => {
+    tests = res.tests.filter((t) => t.sample === id).map((t) => t.name);
+  });
+  $effect(() => announceNames({ [`samples/${id}`]: sample?.name ?? 'sample' }));
 
   // An expression runs over the sample as saved, through no steps: its rows are the saved records' places, which are
   // the draft's keys until the draft changes a record or drops one.
   const config = JSON.stringify(buildFileConfig('sample', 'sample', [], [], []));
   const evaluate = (expression: string) =>
     previewPipeline({ config, sample: id, showInternal: true, filter: expression });
-  let drafted = $derived(
-    rows.length !== saved || rows.some((r) => r.changed) || pasted.trim() !== '',
-  );
   const keeps = (r: Row) =>
     find.kind === 'expression'
       ? find.rows.has(r.key)
       : find.kind !== 'keyword' || matches(r.row, find.text);
-  let found = $derived(rows.filter(keeps));
+  let found = $derived(draft.rows.filter(keeps));
   let shown = $derived(showAll ? found : found.slice(0, SHOWN));
-  let adding = $derived(pastedRows(pasted, table, columns));
+  let adding = $derived(pastedRows(draft.pasted, draft.table, draft.columns));
   let pasteError = $derived('error' in adding ? adding.error : '');
-  let total = $derived(rows.length + ('rows' in adding ? adding.rows.length : 0));
+  let total = $derived(draft.rows.length + ('rows' in adding ? adding.rows.length : 0));
   let allShownTicked = $derived(shown.length > 0 && shown.every((r) => selected.has(r.key)));
 
   function tick(keys: number[], on: boolean) {
@@ -116,7 +157,7 @@
 
   /** Keeps the ticked records, or drops them: across the whole sample, not only the rows a search shows. */
   function keepTicked(keep: boolean) {
-    rows = rows.filter((r) => selected.has(r.key) === keep);
+    draft.rows = draft.rows.filter((r) => selected.has(r.key) === keep);
     selected = new Set();
     editing = null;
   }
@@ -128,218 +169,237 @@
   const LONG = 60;
 
   function open(e: Event, key: number) {
-    if (!(e.target as Element).closest('.tick, .right, .more')) editing = key;
+    if (editable() && !(e.target as Element).closest('.tick, .right, .more')) editing = key;
   }
 
   function remove(key: number) {
-    rows = rows.filter((r) => r.key !== key);
+    draft.rows = draft.rows.filter((r) => r.key !== key);
     tick([key], false);
     if (editing === key) editing = null;
   }
 
   function setCell(key: number, column: EditColumn, text: string) {
-    rows = rows.map((r) =>
-      r.key === key ? { ...r, row: withCell(r.row, columns, column, text), changed: true } : r,
+    draft.rows = draft.rows.map((r) =>
+      r.key === key
+        ? { ...r, row: withCell(r.row, draft.columns, column, text), changed: true }
+        : r,
     );
   }
 
-  async function save() {
-    if (!sample || 'error' in adding) return;
-    const saved = sample;
-    await saving.run(async () => {
-      const edited = {
-        ...saved,
-        name: name.trim(),
-        source: source.trim() || undefined,
-        columns: table,
-        rows: [...rows.map((r) => r.row), ...adding.rows],
-      };
-      const res = await putSample(edited, readAt);
-      // A refusal is the error bar's to say.
-      if (res.ok) onsaved();
-    });
+  async function save(): Promise<boolean> {
+    if (!sample || 'error' in adding) return false;
+    // What was pasted becomes records of the draft, so the box is empty once they are saved.
+    const next = draft.rows.reduce((max, r) => Math.max(max, r.key + 1), 0);
+    const added = adding.rows.map((row, i) => ({ key: next + i, row, changed: true }));
+    draft = { ...draft, rows: [...draft.rows, ...added], pasted: '' };
+    const edited = {
+      ...sample,
+      name: draft.name.trim(),
+      source: draft.source.trim() || undefined,
+      columns: draft.table,
+      rows: draft.rows.map((r) => r.row),
+    };
+    const res = await editor.send($state.snapshot(draft) as Draft, () => putSample(edited, editor));
+    if (!res?.ok) return false;
+    // The leader stamps the records it was sent, so they are read again, unless that would lose an edit made since.
+    const got = await getSample(id);
+    if (got.sample && !editor.isDirty && !editor.gone) adopt(got.sample, got.commit);
+    return true;
   }
 
-  let canSave = $derived(name.trim() !== '' && total > 0 && pasteError === '' && !saving.on);
+  let canSave = $derived(draft.name.trim() !== '' && total > 0 && pasteError === '');
+  $effect(() => {
+    if (!canSave) return untrack(() => validation.mark());
+  });
 </script>
 
-{#if pageLoad.loadFailed}
-  <!-- The error bar says why. -->
-{:else if !sample}
-  <p class="dim">Loading…</p>
-{:else}
-  <form
-    class="form"
-    onsubmit={(e) => {
-      e.preventDefault();
-      if (canSave) void save();
-    }}
-  >
-    <div class="pair">
-      <Field required label="Name"><input bind:value={name} required /></Field>
-      <Field optional label="Source it stands for"><input bind:value={source} /></Field>
-    </div>
-
-    <Field label="Records" group>
-      <div class="actions">
-        <div class="search">
-          <FindBox
-            bind:query
-            bind:filter={find}
-            bind:error={findError}
-            {evaluate}
-            paused={drafted}
-            remember={`smeltr-sample-expressions:${id}`}
-            id="find-records"
-            label="Search records"
-            placeholder="Search records"
-          />
-        </div>
-        <span class="count">{selected.size} of {rows.length} selected</span>
-        <span class="spacer"></span>
-        <Button
-          type="button"
-          class="compact"
-          disabled={selected.size === 0 ? 'Select rows first.' : ''}
-          onclick={() => keepTicked(true)}>Keep only selected</Button
-        >
-        <Button
-          type="button"
-          class="compact"
-          disabled={selected.size === 0
-            ? 'Select rows first.'
-            : selected.size === rows.length
-              ? 'A sample keeps at least one row.'
-              : ''}
-          onclick={() => keepTicked(false)}>Remove selected</Button
-        >
+<SectionShell>
+  {#if editor.loading}
+    <p class="dim">Loading…</p>
+  {:else if !editor.loadFailed}
+    <PageHeader title={draft.name}>
+      <a class="btn" href={`#/build/pipelines/for/${encodeURIComponent(id)}`}>Run in a pipeline</a>
+    </PageHeader>
+    {#if editor.moved}
+      <HeldEdit
+        what="this sample"
+        rows={editor.moved.rows}
+        onrestore={() => editor.restoreHeld()}
+        ondiscard={() => editor.dropHeld()}
+      />
+    {/if}
+    {#if editor.conflict}
+      <SaveConflictPanel conflict={editor.conflict} onRetry={() => save()} />
+    {/if}
+    <div class="form">
+      <div class="pair">
+        <Field required label="Name"><input bind:value={draft.name} required /></Field>
+        <Field optional label="Source it stands for"><input bind:value={draft.source} /></Field>
       </div>
-      <FindError refusal={findError} />
-      {#if find.kind === 'paused'}
-        <p class="dim">
-          Not applied: an expression filters the saved sample, and you have unsaved changes.
-        </p>
-      {/if}
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th class="tick pin">
-                <input
-                  type="checkbox"
-                  aria-label="Select every record shown"
-                  checked={allShownTicked}
-                  onchange={(e) =>
-                    tick(
-                      shown.map((r) => r.key),
-                      e.currentTarget.checked,
-                    )}
-                />
-              </th>
-              <th class="num pin">#</th>
-              {#each columns as c (c.name)}
-                <th class="mono"
-                  >{c.name}{#if c.type}<small>{c.type}</small>{/if}</th
-                >
-              {/each}
-              <th class="pin end"></th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each shown as r (r.key)}
-              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-              <!-- Tabbing into a record opens it as surely as a click. Its tick and its remove leave it as it
-                   is: opening grows the row, and the next tick would land on the wrong place. -->
-              <tr
-                class:open={editing === r.key}
-                class:changed={r.changed && editing !== r.key}
-                onclick={(e) => open(e, r.key)}
-                onfocusin={(e) => open(e, r.key)}
-              >
-                <td class="tick pin">
+
+      <Field label="Records" group readable>
+        <div class="actions">
+          <div class="search">
+            <FindBox
+              bind:query
+              bind:filter={find}
+              bind:error={findError}
+              {evaluate}
+              paused={editor.isDirty}
+              remember={`smeltr-sample-expressions:${id}`}
+              id="find-records"
+              label="Search records"
+              placeholder="Search records"
+            />
+          </div>
+          <span class="count">{selected.size} of {draft.rows.length} selected</span>
+          <span class="spacer"></span>
+          <Locked>
+            <Button
+              type="button"
+              class="compact"
+              disabled={selected.size === 0 ? 'Select rows first.' : ''}
+              onclick={() => keepTicked(true)}>Keep only selected</Button
+            >
+            <Button
+              type="button"
+              class="compact"
+              disabled={selected.size === 0
+                ? 'Select rows first.'
+                : selected.size === draft.rows.length
+                  ? 'A sample keeps at least one row.'
+                  : ''}
+              onclick={() => keepTicked(false)}>Remove selected</Button
+            >
+          </Locked>
+        </div>
+        <FindError refusal={findError} />
+        {#if find.kind === 'paused'}
+          <p class="dim">
+            Not applied: an expression filters the saved sample, and you have unsaved changes.
+          </p>
+        {/if}
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="tick pin">
                   <input
                     type="checkbox"
-                    aria-label={`Select record ${r.key + 1}`}
-                    checked={selected.has(r.key)}
-                    onchange={(e) => tick([r.key], e.currentTarget.checked)}
+                    aria-label="Select every record shown"
+                    checked={allShownTicked}
+                    onchange={(e) =>
+                      tick(
+                        shown.map((r) => r.key),
+                        e.currentTarget.checked,
+                      )}
                   />
-                </td>
-                <td class="mono dim num pin">{r.key + 1}</td>
-                {#each columns as c (c.name)}
-                  {#if editing === r.key}
-                    <td>
-                      <input
-                        class="mono"
-                        aria-label={`${c.name}, record ${r.key + 1}`}
-                        aria-invalid={cellMistyped(r.row, c)}
-                        value={cellText(r.row, c)}
-                        onchange={(e) => setCell(r.key, c, e.currentTarget.value)}
-                        onkeydown={(e) => {
-                          // Enter settles the cell, as in a grid, rather than saving the whole sample.
-                          if (e.key !== 'Enter') return;
-                          e.preventDefault();
-                          setCell(r.key, c, e.currentTarget.value);
-                        }}
-                      />
-                    </td>
-                  {:else}
-                    {@const text = cellText(r.row, c)}
-                    {@const at = `${r.key}/${c.name}`}
-                    <td
-                      class="mono"
-                      class:long={text.length > LONG}
-                      class:error={cellMistyped(r.row, c)}
-                    >
-                      <Clamped
-                        {text}
-                        open={opened.has(at)}
-                        ontoggle={() => (opened.has(at) ? opened.delete(at) : opened.add(at))}
-                        label={`${c.name}, record ${r.key + 1}`}
-                      />
-                    </td>
-                  {/if}
+                </th>
+                <th class="num pin">#</th>
+                {#each draft.columns as c (c.name)}
+                  <th class="mono"
+                    >{c.name}{#if c.type}<small>{c.type}</small>{/if}</th
+                  >
                 {/each}
-                <td class="right pin end">
-                  <CrossButton
-                    removes
-                    label={`Remove record ${r.key + 1}`}
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      remove(r.key);
-                    }}
-                  />
-                </td>
+                <th class="pin end"></th>
               </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-      {#if found.length > shown.length}
-        <ShowAll
-          shown={shown.length}
-          of={String(found.length)}
-          onshowall={() => (showAll = true)}
-        />
+            </thead>
+            <tbody>
+              {#each shown as r (r.key)}
+                <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+                <!-- Tabbing into a record opens it as surely as a click. Its tick and its remove leave it as it
+                   is: opening grows the row, and the next tick would land on the wrong place. -->
+                <tr
+                  class:open={editing === r.key}
+                  class:changed={r.changed && editing !== r.key}
+                  onclick={(e) => open(e, r.key)}
+                  onfocusin={(e) => open(e, r.key)}
+                >
+                  <td class="tick pin">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select record ${r.key + 1}`}
+                      checked={selected.has(r.key)}
+                      onchange={(e) => tick([r.key], e.currentTarget.checked)}
+                    />
+                  </td>
+                  <td class="mono dim num pin">{r.key + 1}</td>
+                  {#each draft.columns as c (c.name)}
+                    {#if editing === r.key}
+                      <td>
+                        <input
+                          class="mono"
+                          aria-label={`${c.name}, record ${r.key + 1}`}
+                          aria-invalid={cellMistyped(r.row, c)}
+                          value={cellText(r.row, c)}
+                          onchange={(e) => setCell(r.key, c, e.currentTarget.value)}
+                          onkeydown={(e) => {
+                            // Enter settles the cell, as in a grid, rather than saving the whole sample.
+                            if (e.key !== 'Enter') return;
+                            e.preventDefault();
+                            setCell(r.key, c, e.currentTarget.value);
+                          }}
+                        />
+                      </td>
+                    {:else}
+                      {@const text = cellText(r.row, c)}
+                      {@const at = `${r.key}/${c.name}`}
+                      <td
+                        class="mono"
+                        class:long={text.length > LONG}
+                        class:error={cellMistyped(r.row, c)}
+                      >
+                        <Clamped
+                          {text}
+                          open={opened.has(at)}
+                          ontoggle={() => (opened.has(at) ? opened.delete(at) : opened.add(at))}
+                          label={`${c.name}, record ${r.key + 1}`}
+                        />
+                      </td>
+                    {/if}
+                  {/each}
+                  <td class="right pin end">
+                    <Locked
+                      ><CrossButton
+                        removes
+                        label={`Remove record ${r.key + 1}`}
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          remove(r.key);
+                        }}
+                      /></Locked
+                    >
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+        {#if found.length > shown.length}
+          <ShowAll
+            shown={shown.length}
+            of={String(found.length)}
+            onshowall={() => (showAll = true)}
+          />
+        {/if}
+      </Field>
+
+      <Field label="Add records" error={pasteError || null}>
+        <textarea rows="2" placeholder="One record per line" bind:value={draft.pasted}></textarea>
+      </Field>
+
+      {#if tests.length > 0}
+        <p class="critical">Lock again after saving: {tests.join(', ')}</p>
       {/if}
-    </Field>
-
-    <Field label="Add records" error={pasteError || null}>
-      <textarea rows="2" placeholder="One record per line" bind:value={pasted}></textarea>
-    </Field>
-
-    {#if tests.length > 0}
-      <p class="critical">Lock again after saving: {tests.join(', ')}</p>
-    {/if}
-
-    <div class="actions">
-      <span class="spacer"></span>
-      <Button type="button" onclick={oncancel} disabled={saving.on ? BUSY : ''}>Cancel</Button>
-      <Button class="primary" type="submit" disabled={saving.on ? BUSY : !canSave ? INCOMPLETE : ''}
-        >{saving.on ? 'Saving…' : 'Save sample'}</Button
-      >
     </div>
-  </form>
-{/if}
+    <SaveBar
+      dirty={editor.isDirty}
+      saving={editor.saving}
+      onsave={() => void save()}
+      ondiscard={() => editor.discard()}
+    />
+  {/if}
+</SectionShell>
 
 <style>
   .form {

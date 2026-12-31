@@ -96,8 +96,8 @@
   <p>
     Enter a name under <strong>Save as</strong> and select <strong>Save sample</strong>. Open the
     saved sample in your pipeline, run it, and inspect the output. Save an expected result as a
-    test, as <a href="/docs/steps#verify">Verify</a> describes. Choose
-    <strong>Edit</strong> on a sample's row under Build → Resources → Samples to change it.
+    test, as <a href="/docs/steps#verify">Verify</a> describes. To change a sample, open it under Build
+    → Resources → Samples.
   </p>
   <p>
     You need at least one captured record to save. Choose <strong>Discard</strong> if the records

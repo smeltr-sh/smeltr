@@ -137,6 +137,7 @@ const PAGE_DOCS: {
   graph: '/docs/map',
   destinations: '/docs/destinations',
   samples: '/docs/capture-sample',
+  sample: '/docs/capture-sample',
   tests: '/docs/steps#verify',
   pipelines: '/docs/steps',
   pipeline: '/docs/steps',
