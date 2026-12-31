@@ -143,8 +143,14 @@ impl Instr {
                     others.extend(objects.iter().map(|o| o.out));
                 }
             }
-            Op::Loop(l) => others.extend(l.accumulators.iter().map(|(_, after)| after)),
-            Op::ArrayFold(l) => others.extend(l.folds.iter().map(|fold| fold.out)),
+            Op::Loop(l) => {
+                others.extend(l.accumulators.iter().map(|(_, after)| after));
+                others.extend(l.left.iter().map(|(_, left)| left));
+            }
+            Op::ArrayFold(l) => {
+                others.extend(l.folds.iter().map(|fold| fold.out));
+                others.extend(l.left.iter().map(|(_, left)| left));
+            }
             _ => {}
         }
         // A loop's own output is the first of these, where it has any.
@@ -288,6 +294,9 @@ pub struct Loop {
     pub(crate) stay: SlotId,
     /// How long a loop with no array may run. One with an array ends with it.
     pub(crate) budget: Option<std::time::Duration>,
+    /// Each kind of region around the loop that a row leaves to from inside it, and the slot that says which rows
+    /// did. A `Leave` after the loop takes them there.
+    pub(crate) left: Vec<(Region, SlotId)>,
 }
 
 /// A `for` whose trips do not depend on one another: `body` runs once over every element of every row,
@@ -300,6 +309,8 @@ pub struct ArrayFold {
     /// The mask of the loop's region over the elements: a row takes no element after the first it is clear on.
     pub(crate) stay: SlotId,
     pub(crate) folds: Vec<Fold>,
+    /// As `Loop::left`.
+    pub(crate) left: Vec<(Region, SlotId)>,
 }
 
 impl ArrayFold {
@@ -491,6 +502,8 @@ struct Compiler<'p> {
     remasked: HashMap<SlotId, SlotId>,
     /// What the instructions of the list being compiled wrote in a `try` since its last `check`.
     unchecked: Vec<SlotId>,
+    /// The kinds of region outside the loop being compiled that a `Leave` in its body is to.
+    outward: Vec<Region>,
     /// What `type_at` asks: the type of an expression where a step begins.
     probe: Option<std::rc::Rc<Probe>>,
     /// What the Parser step being compiled gives its parse. Empty where code calls one.
@@ -569,6 +582,7 @@ impl<'p> Compiler<'p> {
             masks: vec![SLOT_LIVE],
             remasked: HashMap::new(),
             unchecked: Vec::new(),
+            outward: Vec::new(),
             syms: SymbolTable::new(ingest),
             res: ResourceBuilder::default(),
             instrs: Vec::new(),
@@ -2119,6 +2133,18 @@ impl<'p> Compiler<'p> {
         }
     }
 
+    /// Emits the `Leave` of `rows` out to the region at `region`, of the kind `to`.
+    fn emit_leave(&mut self, to: Region, region: usize, rows: SlotId, id: FunctionId) {
+        let wave = self.regions.iter().rposition(|r| *r == Region::Loop);
+        if wave.is_some_and(|wave| region < wave) && !self.outward.contains(&to) {
+            self.outward.push(to);
+        }
+        let out = self.syms.temp(DataType::Bool, Origin::Temp);
+        let mut leave = Instr::new(Op::Leave { to }, out, DataType::Bool, Some(self.now(rows)), id);
+        leave.exits = self.exits(region);
+        self.push(leave);
+    }
+
     /// Carries out `drop()`, `break`, `continue` or an inlined `return`: the rows of `here`'s guard leave every region
     /// out to the nearest `to`.
     fn leave(&mut self, to: Region, here: Here) -> Result<(), CompileError> {
@@ -2131,10 +2157,7 @@ impl<'p> Compiler<'p> {
                     self.exit(region, "", here);
                     self.reached = false;
                 }
-                let out = self.syms.temp(DataType::Bool, Origin::Temp);
-                let mut leave = Instr::new(Op::Leave { to }, out, DataType::Bool, Some(self.now(rows)), id);
-                leave.exits = self.exits(region);
-                self.push(leave);
+                self.emit_leave(to, region, rows, id);
             }
             _ => {
                 let word = if to == Region::Trip { "continue" } else { "break" };
@@ -2418,6 +2441,7 @@ impl<'p> Compiler<'p> {
     /// error, because its condition could never change.
     fn while_loop(&mut self, cond: &Expr, body: &[Stmt], next: &[Stmt], here: Here) -> Result<(), CompileError> {
         let Here { id, .. } = here;
+        let outward = std::mem::take(&mut self.outward);
         self.ready_loop(body, None, id)?;
         self.ready_loop(next, None, id)?;
         let mut ends = None;
@@ -2425,6 +2449,7 @@ impl<'p> Compiler<'p> {
             ends = Some(c.trip(Some((cond, next)), body, id)?);
             Ok(())
         })?;
+        let left = self.left(outward);
         let (stay, around) = ends.expect("the body has a trip");
         let mut computed = Vec::new();
         assigned(next, &mut computed);
@@ -2443,8 +2468,17 @@ impl<'p> Compiler<'p> {
             body: body_instrs,
             stay,
             budget: Some(crate::startup_config::loop_budget()),
+            left,
         };
         self.emit_loop(compiled, around, here)
+    }
+
+    /// The loop whose body was just compiled is done: gives a slot for each kind of region its rows left to, and takes
+    /// up `outward`, the kinds the loop around it had so far.
+    fn left(&mut self, outward: Vec<Region>) -> Vec<(Region, SlotId)> {
+        let left = std::mem::replace(&mut self.outward, outward);
+        let slot = |to| (to, self.syms.temp(DataType::Bool, Origin::Guard));
+        left.into_iter().map(slot).collect()
     }
 
     /// Emits the loop `compiled`. A row that left one of the regions `around` it leaves that region here, with what its
@@ -2457,8 +2491,13 @@ impl<'p> Compiler<'p> {
         };
         let entered = guard.filter(|_| !around.is_empty() || self.in_try());
         let entered = entered.map(|g| self.copy_guard(g, id));
+        let left = compiled.left.clone();
         self.emit_under(guard, Op::Loop(compiled), out, out_ty, id);
         self.note_written("", Here { guard: entered, id });
+        for (to, rows) in left {
+            let region = self.regions.iter().rposition(|region| *region == to);
+            self.emit_leave(to, region.expect("the body left to it"), rows, id);
+        }
         for to in around {
             self.exit(to, "", Here { guard: entered, id });
         }
@@ -2494,6 +2533,7 @@ impl<'p> Compiler<'p> {
 
         // Every place the body binds outside the loop variable is an accumulator. Each trip reads the
         // element's leaves from it first.
+        let outward = std::mem::take(&mut self.outward);
         self.ready_loop(body, Some(var), id)?;
         let mut ends = None;
         let (body_instrs, (_, accumulators)) = self.loop_body(Some(var), id, |c| {
@@ -2504,6 +2544,7 @@ impl<'p> Compiler<'p> {
             Ok(())
         })?;
         let (stay, around) = ends.expect("the body has a trip");
+        let left = self.left(outward);
         self.syms.close_scope(&scope);
 
         let compiled = Loop {
@@ -2512,6 +2553,7 @@ impl<'p> Compiler<'p> {
             body: body_instrs,
             stay,
             budget: None,
+            left,
         };
         self.emit_loop(compiled, around, here)
     }

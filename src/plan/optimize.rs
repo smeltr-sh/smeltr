@@ -125,6 +125,7 @@ fn fold_loop(
         folds: folds.collect::<Option<_>>()?,
         stay: l.stay,
         body,
+        left: l.left.clone(),
     })
 }
 

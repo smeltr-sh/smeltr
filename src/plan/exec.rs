@@ -641,10 +641,7 @@ fn run_loop(
             c.reclaim(ctx.pool);
         }
     }
-    // A row that left a region around the loop leaves it here, in the loop's batch.
-    for (row, to) in leaving {
-        leave(batch, ctx, &[row], Some(to));
-    }
+    put_left(&spec.left, &leaving, batch, ctx);
 
     if let Some(m) = scope.metrics {
         incr_per_function(m, scope.pipeline, function, "smeltr_rows_in_total", rows as u64);
@@ -992,11 +989,21 @@ fn run_array_fold(
         batch.put(fold.out, result, ctx.pool);
     }
     exploded.reclaim(ctx.pool);
-    // A row that left a region around the loop leaves it here, in the loop's batch.
-    for (element, to) in leaving {
-        if reached[element as usize] {
-            leave(batch, ctx, &[element_row[element as usize]], Some(to));
+    let reached = leaving.into_iter().filter(|&(element, _)| reached[element as usize]);
+    let leaving: Vec<_> = reached.map(|(element, to)| (element_row[element as usize], to)).collect();
+    put_left(&spec.left, &leaving, batch, ctx);
+}
+
+/// Writes a loop's `left` slots: for each kind of region around the loop, the rows of `leaving` that left to it.
+fn put_left(left: &[(Region, SlotId)], leaving: &[(u32, Region)], batch: &mut Batch, ctx: &mut Ctx) {
+    for &(to, slot) in left {
+        let mut rows = all_true(ctx.pool, batch.rows());
+        let bits = rows.bool_mut().expect("allocated as Bool").values;
+        bits.fill(0);
+        for &(row, _) in leaving.iter().filter(|(_, region)| *region == to) {
+            bits::set_row(bits, row as usize, true);
         }
+        batch.put(slot, rows, ctx.pool);
     }
 }
 
