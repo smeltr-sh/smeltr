@@ -662,7 +662,8 @@
         />
       {/key}
     {:else if route.page === 'file'}
-      <pages.file path={route.path} back={route.back} />
+      <!-- The page reads its file only once, so each file gets a new page. -->
+      {#key route.path}<pages.file path={route.path} back={route.back} />{/key}
     {:else if route.page === 'changes'}
       <pages.changes />
     {:else if route.page === 'review'}

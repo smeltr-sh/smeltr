@@ -19,17 +19,11 @@
   // base the rest of the editor holds.
   let readAt: string | undefined;
 
-  async function load(of: string) {
-    await pageLoad.run(async () => {
-      const res = await getConfigFile(of);
-      if (!res.ok) return false;
-      text = res.text;
-      readAt = res.commit;
-    });
-  }
-
-  $effect(() => {
-    void load(path);
+  void pageLoad.run(async () => {
+    const res = await getConfigFile(path);
+    if (!res.ok) return false;
+    text = res.text;
+    readAt = res.commit;
   });
 
   async function save(draft: string) {
