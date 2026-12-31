@@ -50,8 +50,7 @@ pub fn run_scoped<'a>(
     metrics: Option<&MetricsHandle>,
 ) {
     ctx.patterns = &plan.compiled_patterns;
-    let live = clearable(initial_live, ctx.pool);
-    batch.put(SLOT_LIVE, live, ctx.pool);
+    batch.put(SLOT_LIVE, initial_live, ctx.pool);
     let pipeline_region = OpenRegion {
         region: Region::Pipeline,
         mask: SLOT_LIVE,
@@ -162,7 +161,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
         Op::Unroll { array, clear } => run_unroll(*array, clear, instr.out, batch, layout, ctx),
         Op::Begin { region, mask } => {
             let col = match mask {
-                Some(mask) => clearable(eval(mask, batch, ctx), ctx.pool),
+                Some(mask) => eval(mask, batch, ctx),
                 None => all_true(ctx.pool, batch.rows()),
             };
             batch.put(instr.out, col, ctx.pool);
@@ -227,18 +226,24 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             }
         }
     }
-    // Each region it names goes on with a mask of its own, which `leave` takes the rows from.
+    // Each region it names goes on with a mask of its own: the one before without the rows.
     for (open, &(before, after)) in ctx.regions.iter_mut().rev().zip(&instr.exits) {
         let open = open.as_mut().expect("an instruction names the regions of its own batch");
         debug_assert_eq!(open.mask, before);
         let mut mask = all_true(ctx.pool, batch.rows());
+        let bits = mask.bool_mut().expect("allocated as Bool").values;
         for row in 0..batch.rows() {
-            bits::set_row(mask.bool_mut().unwrap().values, row, is_set(batch.peek(before), row));
+            bits::set_row(bits, row, is_set(batch.peek(before), row));
+        }
+        for &row in &leaving {
+            bits::set_row(bits, row as usize, false);
         }
         batch.put(after, mask, ctx.pool);
         open.mask = after;
     }
-    leave(batch, ctx, &leaving, to);
+    if let Some(to) = to {
+        leave_wave(ctx, &leaving, to);
+    }
 }
 
 /// Where in `ctx.errors` the exceptions begin that the `try` taking an exception has seen on this batch's rows: where
@@ -253,42 +258,13 @@ fn raised_from(ctx: &Ctx) -> usize {
     target.into_iter().chain(began).map(|r| r.mark).max().unwrap_or(0)
 }
 
-/// `rows` leave every region from the innermost out to their target: for a `Leave`, the nearest region of its kind
-/// `to`; for an exception, the nearest `try` with a `catch`, or with none the outermost `try`. A target beyond this
-/// batch's regions, before a wave's start, takes every region this batch runs: the row is done with the loop, and a
-/// `Leave` finishes in the loop's batch (`Ctx::leaving`). An exception finishes there on its own, as one there.
-fn leave(batch: &mut Batch, ctx: &mut Ctx, rows: &[u32], to: Option<Region>) {
-    let is = |r: &Option<OpenRegion>, f: &dyn Fn(Region) -> bool| r.is_some_and(|r| f(r.region));
-    let target = match to {
-        Some(to) => ctx.regions.iter().rposition(|r| is(r, &|k| k == to)),
-        None => (ctx.regions.iter())
-            .rposition(|r| is(r, &|k| k == Region::Try { catches: true }))
-            .or_else(|| {
-                ctx.regions
-                    .iter()
-                    .position(|r| is(r, &|k| matches!(k, Region::Try { .. })))
-            }),
-    };
-    let Some(target) = target else {
-        return;
-    };
-    let from = match ctx.regions.iter().rposition(Option::is_none) {
-        Some(wave) if wave > target => {
-            if let Some(to) = to {
-                ctx.leaving.extend(rows.iter().map(|&r| (r, to)));
-            }
-            wave + 1
-        }
-        _ => target,
-    };
-    for open in ctx.regions[from..].iter().flatten() {
-        let b = batch
-            .get_mut(open.mask, ctx.pool)
-            .bool_mut()
-            .expect("a region's mask is Bool");
-        for &row in rows {
-            bits::set_row(b.values, row as usize, false);
-        }
+/// Notes the `rows` that a `Leave` takes to a region of the kind `to` outside this batch, a loop's wave, for the loop
+/// to say which they were (`Loop::left`).
+fn leave_wave(ctx: &mut Ctx, rows: &[u32], to: Region) {
+    let target = ctx.regions.iter().rposition(|r| r.is_some_and(|r| r.region == to));
+    let wave = ctx.regions.iter().rposition(Option::is_none);
+    if wave.is_some_and(|wave| target.is_some_and(|target| wave > target)) {
+        ctx.leaving.extend(rows.iter().map(|&r| (r, to)));
     }
 }
 
@@ -1292,20 +1268,6 @@ fn fold_var(
         }
     }
     b.finish()
-}
-
-/// `mask` as a region's mask, whose bits `leave` clears: a Bool column with no null, false where `mask` is null.
-fn clearable(mask: Column, pool: &mut BufferPool) -> Column {
-    if mask.bool().is_ok_and(|b| !b.validity.has_nulls()) {
-        return mask;
-    }
-    let mut col = all_true(pool, mask.len());
-    let b = col.bool_mut().expect("allocated as Bool");
-    for row in 0..mask.len() {
-        bits::set_row(b.values, row, is_set(&mask, row));
-    }
-    mask.reclaim(pool);
-    col
 }
 
 fn all_true(pool: &mut crate::core::buffer::BufferPool, rows: usize) -> Column {
