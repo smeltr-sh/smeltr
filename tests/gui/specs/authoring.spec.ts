@@ -2278,6 +2278,7 @@ test('A1: an unsaved sample edit is kept from page to page, and asked about befo
 
   await goto(admin, leader, '#/build');
   await open('first');
+  await expect(admin.getByRole('navigation', { name: 'Where you are' })).toContainText('first');
   await added.fill('two');
   await close();
   await open('second');

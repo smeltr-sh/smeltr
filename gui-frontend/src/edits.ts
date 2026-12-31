@@ -25,11 +25,11 @@ import { SESSION_EVENT } from './session';
 
 /** One file's unsaved work. */
 export interface Held {
-  /** Which file: a section's name, or `pipelines/<id>`. */
+  /** Which file: a section's name, `pipelines/<id>` or `samples/<id>`. */
   file: string;
-  /** What a reader calls the file, where `file` holds an id nobody should
-   * have to read: a pipeline's name. Absent on a section, whose key is
-   * already its name. */
+  /** What a reader calls the file, where `file` has an id nobody should
+   * have to read: a pipeline's or a sample's name. Absent on a section,
+   * whose key is already its name. */
   label?: string;
   /** The branch it was typed on. A record on any other branch is dropped. */
   branch: string;
@@ -38,10 +38,11 @@ export interface Held {
   /** What was typed, serialized so the page can put it back. */
   value: string;
   /** The form `value` is compared by, where the page's own dirty check reads
-   * another form than the one it restores from. The pipeline editor is the
-   * case: it restores its own model of the steps and compares their
-   * `stepToDto` form. Absent where the two are the same thing, which is every
-   * page whose value is already what it compares. */
+   * a different form from the one it restores. The pipeline editor restores
+   * its own model of the steps and compares their `stepToDto` form, and the
+   * sample editor restores its whole draft and compares what a save sends.
+   * Absent where the two are the same thing, which is every page whose value
+   * is already what it compares. */
   signature?: string;
   /** What the file held when the typing started, in the same form as
    * `signature` -- the page's own baseline, normalized its own way. */
@@ -188,10 +189,10 @@ export function verdictFor(file: string, fresh: string): Verdict {
 }
 
 /** What to call `record`'s file to a reader: its label, or for a pipeline
- * held without one, the word alone rather than its id. */
+ * or sample kept without one, the word alone rather than its id. */
 export function heldLabel(record: Held): string {
   if (record.label) return record.label;
-  return record.file.startsWith('pipelines/') ? 'pipeline' : record.file;
+  return /^(pipeline|sample)s\//.exec(record.file)?.[1] ?? record.file;
 }
 
 /** Whether anything is held, which is what the leave warning asks. */

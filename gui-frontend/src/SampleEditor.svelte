@@ -85,19 +85,19 @@
       selected = new Set();
       editing = null;
     },
-    text: ({ name, source, rows, pasted }) =>
-      JSON.stringify([name, source, rows.map((r) => r.row), pasted]),
+    text: ({ name, source, rows, table, pasted }) =>
+      JSON.stringify([name, source, rows.map((r) => r.row), table, pasted]),
     held: () => ({ value: JSON.stringify(draft), signature: editor.text, label: draft.name }),
     changes: (_, held) => changesIn(JSON.parse(held) as Draft),
   });
 
+  const recordsOf = ({ rows, table, pasted }: Draft) => JSON.stringify([rows, table, pasted]);
   /** What bringing `held` back would change about the sample on screen. */
   function changesIn(held: Draft): ChangeRow[] {
     const said = [
       held.name !== draft.name && `renamed from "${draft.name}" to "${held.name}"`,
       held.source !== draft.source && `stands for ${held.source || 'no source'}`,
-      JSON.stringify([held.rows, held.pasted]) !== JSON.stringify([draft.rows, draft.pasted]) &&
-        'changes its records',
+      recordsOf(held) !== recordsOf(draft) && 'changes its records',
     ];
     return said.filter((s) => s !== false).map((summary) => ({ kind: 'changed', summary }));
   }
@@ -487,7 +487,7 @@
     position: sticky;
     left: 0;
     z-index: 1;
-    background: var(--panel);
+    background: var(--bg);
   }
   .num.pin {
     left: 2rem;
@@ -511,6 +511,6 @@
     box-shadow: inset 3px 0 0 var(--added);
   }
   tr.changed > .pin {
-    background: color-mix(in oklch, var(--added) 7%, var(--panel));
+    background: color-mix(in oklch, var(--added) 7%, var(--bg));
   }
 </style>

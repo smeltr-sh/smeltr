@@ -172,8 +172,9 @@ describe('what the leave warning and the shell read', () => {
   it('names a pipeline by the label it was held with, and a section by its file', () => {
     hold('pipelines/pipeline-x7k2m9q1', { ...edit('[1]', '[]'), label: 'orders cleanup' });
     hold('pipelines/pipeline-0ld00001', edit('[1]', '[]'));
+    hold('samples/s1', edit('[1]', '[]'));
     hold('sources', edit('[1]', '[]'));
-    expect(listHeld().map(heldLabel)).toEqual(['orders cleanup', 'pipeline', 'sources']);
+    expect(listHeld().map(heldLabel)).toEqual(['orders cleanup', 'pipeline', 'sample', 'sources']);
   });
 
   /** The session is over. The next person to sign in on this machine must not

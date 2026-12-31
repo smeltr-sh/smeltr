@@ -2,7 +2,7 @@ import { onDestroy } from 'svelte';
 import type { MutationResult, SaveConflict } from './api/client';
 import { Baseline } from './baseline.svelte';
 import { summarizeChanges, type ChangeRow } from './diff';
-import { hold, verdictFor, type Held } from './edits';
+import { drop, hold, heldFor, verdictFor, type Held } from './edits';
 import { errors, reported } from './errors.svelte';
 
 export type HeldOptions<T> = {
@@ -136,12 +136,15 @@ export class HeldEditor<T> extends Baseline<T> {
     this.conflict = null;
     // Captured before the await: an edit made while this request is in flight must still
     // read as unsaved, not be folded into the baseline this request never sent.
-    const submitted = this.textOf(value);
+    const [file, submitted] = [this.#file(), this.textOf(value)];
     try {
       const res = await request();
       if (res.ok) {
         this.settled(value, submitted);
         this.readAtCommit = res.commit ?? null;
+        // The effect that forgets a saved edit stops when the page is left. What was typed after the save stays kept.
+        const held = this.gone ? heldFor(file) : undefined;
+        if (held && (held.signature ?? held.value) === submitted) drop(file);
       } else if (res.conflict) {
         this.conflict = res.conflict;
         // The panel on the page shows this. Once the page is gone, the error bar does.

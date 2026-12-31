@@ -4,7 +4,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import SampleEditor from './SampleEditor.svelte';
 import { setBranch } from './api/branch';
 import type { SampleDto } from './api/samples';
-import { dropAll } from './edits';
+import { dropAll, listHeld } from './edits';
 import { editorAnswer } from './editorAnswers';
 import { errors } from './errors.svelte';
 import { load, signedOut } from './session';
@@ -106,6 +106,34 @@ describe('the sample editor', () => {
     button('Discard')!.click();
     flushSync();
     expect(input('Name').value).toBe('sent');
+  });
+
+  it('keeps nothing of an edit whose save lands after the page is left', async () => {
+    const save = Promise.withResolvers<void>();
+    answered = save.promise;
+    await open();
+    type('Add records', 'three');
+    button('Save')!.click();
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    flushSync();
+    await unmount(shown!);
+    shown = undefined;
+    expect(listHeld()).toHaveLength(1);
+    save.resolve();
+    await vi.waitFor(() => expect(listHeld()).toHaveLength(0));
+  });
+
+  it('asks before an edit goes over a column that was renamed since', async () => {
+    await open();
+    type('Name', 'mine');
+    await unmount(shown!);
+    held = { ...held, columns: [{ name: 'message', type: 'str' }] };
+    await open();
+    expect(document.body.textContent).toContain(
+      'this sample changed while your edits were waiting',
+    );
+    expect(document.body.textContent).toContain('changes its records');
+    expect(input('Name').value).toBe('orders');
   });
 
   it('holds Save back while the sample has no name or a paste does not read', async () => {
