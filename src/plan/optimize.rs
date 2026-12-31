@@ -36,17 +36,14 @@ fn forward_copies(plan: &mut Plan) {
         IrKind::Field(slot) if plan.slot_layout[slot] == plan.slot_layout[out] => _ = copies.insert(out, slot),
         _ => {}
     });
-    // A slot is one value wherever it is read, but for these. A slot a loop carries is the trip's value inside the loop
-    // and the row's outside it. An unroll releases a slot by its name.
+    // A slot is one value wherever it is read, but for a slot a loop carries: the trip's value inside the loop and the
+    // row's outside it.
     let mut placed: Vec<SlotId> = Vec::new();
-    every_body(&mut plan.instrs, &mut |instrs| {
-        for instr in instrs {
-            match &instr.op {
-                Op::Loop(l) => placed.extend(l.accumulators.iter().flat_map(|&(before, after)| [before, after])),
-                Op::Unroll { clear, .. } => placed.extend(clear),
-                _ => {}
-            }
-        }
+    every_instr_mut(&mut plan.instrs, &mut |instr| match &mut instr.op {
+        Op::Loop(l) => placed.extend(l.accumulators.iter().flat_map(|&(before, after)| [before, after])),
+        // A copy raises no exception, so no `Check` need come after it.
+        Op::Check { covers } => covers.retain(|slot| !copies.contains_key(slot)),
+        _ => {}
     });
     copies.retain(|copy, from| !placed.contains(copy) && !placed.contains(from));
     let copied = |mut slot: SlotId| {

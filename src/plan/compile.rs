@@ -74,8 +74,6 @@ pub(crate) enum Use {
     Read,
     /// Writes it to the batch the instruction runs on.
     Write,
-    /// Frees it in the batch the instruction runs on.
-    Release,
     /// A loop writes it to a trip's wave before the body runs.
     Fill,
     /// A loop reads it from a trip's wave after the body ran.
@@ -85,7 +83,8 @@ pub(crate) enum Use {
 }
 
 /// Where an instruction holds a slot, and how it uses each. Reading the uses and changing them come from this one
-/// list, so neither misses a place the other knows. The instructions of a loop's body hold their own.
+/// list, so neither misses a place the other knows. The instructions of a loop's body hold their own. What `liveness`
+/// and `name_tries` fill in is worked out from the finished plan, and is no use of a slot.
 macro_rules! slot_uses {
     ($name:ident, $ir:ident $(, $mut:tt)?) => {
         pub(crate) fn $name(&$($mut)? self, f: &mut impl FnMut(Use, &$($mut)? SlotId)) {
@@ -96,9 +95,6 @@ macro_rules! slot_uses {
             for (before, after) in &$($mut)? self.exits {
                 f(Use::Read, before);
                 f(Use::Write, after);
-            }
-            if let Some(dead) = &$($mut)? self.reuse {
-                f(Use::Release, dead);
             }
             match &$($mut)? self.op {
                 Op::Eval { ir } | Op::Begin { mask: Some(ir), .. } => $ir(ir, f),
@@ -143,13 +139,7 @@ macro_rules! slot_uses {
                         f(Use::Write, left);
                     }
                 }
-                Op::Unroll { array, clear } => {
-                    f(Use::Read, array);
-                    for slot in clear {
-                        f(Use::Release, slot);
-                    }
-                }
-                Op::End { mask } => f(Use::Read, mask),
+                Op::Unroll { array, .. } | Op::End { mask: array } => f(Use::Read, array),
                 Op::Try(TryStep::Throw { caught, .. }) => f(Use::Read, caught),
                 Op::Check { covers } => {
                     for slot in covers {

@@ -322,10 +322,13 @@ mod tests {
         let mut plan = compile(&pipeline, &SourceMeta::KAFKA).unwrap();
         let slots = plan.slot_layout.len();
         plan.rename(&mut |_, slot| SlotId::at(slot.index() + slots));
-        // The names a `catch` cites are filled from the finished plan, by slot.
+        // What is worked out from the finished plan is no use of a slot.
         crate::plan::compile::every_instr_mut(&mut plan.instrs, &mut |instr| {
-            if let Op::Try(TryStep::Caught { names, .. }) = &mut instr.op {
-                *names = Default::default();
+            instr.reuse = None;
+            match &mut instr.op {
+                Op::Try(TryStep::Caught { names, .. }) => *names = Default::default(),
+                Op::Unroll { clear, .. } => clear.clear(),
+                _ => {}
             }
         });
         let text = format!("{:?}", plan.instrs);
