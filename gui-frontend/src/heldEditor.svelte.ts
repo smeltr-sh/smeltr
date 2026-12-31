@@ -9,21 +9,21 @@ export type HeldOptions<T> = {
   /** The value on screen: the page's own `$state`, read and written through these. */
   get: () => T;
   set: (value: T) => void;
-  /** The value as the baseline carries it, and as it is held unless `held` says otherwise. JSON unless the value has a
-   * shape JSON cannot carry as is. */
+  /** The value as the baseline compares it, and as it is kept unless `held` says otherwise. JSON, unless JSON cannot
+   * carry the value as is. */
   text?: (value: T) => string;
-  /** What is held read back, for a restore. */
+  /** Reads back what was kept, for a restore. */
   parse?: (text: string) => T;
-  /** What is held for the edit, where that is not its text alone (`Held`). */
+  /** What is kept for the edit, where that is not its text alone (`Held`). */
   held?: () => Pick<Held, 'value' | 'signature' | 'label'>;
-  /** Holds the edit a moment after it is made, and at once when the page is left, where building what is held reads more
-   * than the dirty check should. `reads` names what it depends on, since it is not read until then. */
+  /** For an edit that costs more to build than the dirty check should: keeps it a moment after it is made, and at once
+   * when the page is left. `reads` names what it depends on, because the edit is not built until then. */
   heldAfter?: { ms: number; reads: () => void };
   /** What bringing `held` back would change about the file, which is `fresh`. */
   changes?: (fresh: string, held: string) => ChangeRow[];
 };
 
-/** A form over one file of the bundle: the commit the file was read at, the edit held for the tab's life (`edits.ts`),
+/** A form over one file of the bundle: the commit the file was read at, the edit kept for the tab's life (`edits.ts`),
  * and a save with the two refusals it can meet, a message or a branch that moved (`SaveConflict`). */
 export class HeldEditor<T> extends Baseline<T> {
   readonly #file: () => string;
@@ -42,8 +42,8 @@ export class HeldEditor<T> extends Baseline<T> {
   moved: { value: string; rows: ChangeRow[] } | null = $state(null);
   #gone = false;
 
-  /** Made where a component is made: it holds the edit through an effect of that component's. `file` is the name its
-   * edit is held under. */
+  /** Make it while a component is made: it keeps the edit through an effect of that component. `file` is the name the
+   * edit is kept under. */
   constructor(file: () => string, opts: HeldOptions<T>) {
     const text = opts.text ?? ((value: T) => JSON.stringify(value));
     super(opts.set, () => text(opts.get()));
@@ -56,7 +56,8 @@ export class HeldEditor<T> extends Baseline<T> {
     // this page destroys the component, since `App.svelte` draws one page per arm
     // of its `{#if}`, and the work should outlive that.
     //
-    // This is the only thing that writes the record while the file stays put, so
+    // This is the only thing that writes the record while the file's name
+    // stays the same, so
     // there is no list of paths that must remember to clear it. A page that is
     // clean holds nothing, and every way of becoming clean -- a save landing,
     // Discard, the reader undoing what they typed -- runs through here. It is left
@@ -85,7 +86,7 @@ export class HeldEditor<T> extends Baseline<T> {
     });
   }
 
-  /** Puts the file on screen as it was read at `commit`, or the edit held for it. */
+  /** Puts the file on screen as it was read at `commit`, or the edit kept for it. */
   adoptAt(value: T, commit: string | undefined): void {
     this.put(value);
     this.readAtCommit = commit ?? null;
@@ -142,7 +143,7 @@ export class HeldEditor<T> extends Baseline<T> {
         this.readAtCommit = res.commit ?? null;
       } else if (res.conflict) {
         this.conflict = res.conflict;
-        // The panel that shows it is on the page: once that is gone, the error bar says it.
+        // The panel on the page shows this. Once the page is gone, the error bar does.
         if (!this.#gone) errors.shown(res.errors);
       }
       return res;

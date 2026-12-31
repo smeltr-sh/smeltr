@@ -183,14 +183,14 @@
   //
   // `signature` is what auto-run tracks: the steps the preview is sent, so neither
   // a rename nor typing in a row still being written (`unfinished.svelte.ts`)
-  // re-runs it. It is the narrower half of what `editor` compares, name included.
+  // re-runs it. `editor` compares these and the name too.
   function signatureOf(theSteps: Step[]): string {
     return JSON.stringify(theSteps.map(stepToDto));
   }
-  /** A draft of the pipeline. One held by a build before Produces has none. */
+  /** A draft of the pipeline. One kept by a build before Produces has none. */
   type Draft = { pipelineName: string; steps: Step[]; produces?: string[] };
-  /** The steps are compared as the leader stores them, and held as the editor has them. Produces is added only when it
-   * names a schema, so a draft held by a build before Produces still compares. */
+  /** The steps are compared as the leader stores them, and kept as the editor has them. Produces is added only when it
+   * names a schema, so a draft kept by a build before Produces still compares. */
   function editSignatureOf({ pipelineName, steps, produces = [] }: Draft): string {
     const produced = produces.length > 0 ? '::' + JSON.stringify(produces) : '';
     return pipelineName + '::' + signatureOf(steps) + produced;
