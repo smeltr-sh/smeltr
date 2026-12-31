@@ -191,7 +191,6 @@ export async function listWarnings(opts: { info?: boolean } = {}): Promise<Warni
   return (await readJson<{ warnings: WarningDto[] }>(url)).warnings;
 }
 
-/** Clamped leader-side to at least one minute and at most thirty days. */
 /** One log the fleet delivered. `fields` is the list of
  * `[name, {kind, value}]` pairs the call site passed, carried through
  * rather than reshaped -- see `logs.ts`'s `fields` for reading it. */
