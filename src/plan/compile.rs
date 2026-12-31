@@ -1559,7 +1559,7 @@ impl<'p> Compiler<'p> {
             let field = tree::join(name, path);
             let coerced = assign_ir(any, ty, &assignment(&field, target), written)?;
             let named = select(vec![(named.clone(), coerced)], null_ir(ty.clone(), span));
-            let slot = self.syms.alloc(tree::join(name, path), ty.clone(), Origin::Temp);
+            let slot = self.syms.alloc(tree::join(name, path), named.ty.clone(), Origin::Temp);
             Ok(self.computed(named, slot, here))
         };
         let laid = match lay_key(object, &key, &value, span, &mut fit) {
