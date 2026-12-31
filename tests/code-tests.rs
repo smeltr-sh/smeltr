@@ -5995,6 +5995,89 @@ fn a_parser_reads_the_datetimes_inside_its_declared_objects_and_arrays() {
     assert_eq!(run(&plan, &[r#"{"inner":"15/03/2024 07:30"}"#])[0]["ts"], json!(t));
 }
 
+/// A parser reads a date in the format its declaration gives, at the top, inside an object and inside an array of
+/// objects. A date the input lacks writes nothing. One that does not match its format is null, with an exception, and
+/// the values beside it stay.
+#[test]
+fn a_parser_reads_each_formatted_date_where_it_is() {
+    let format = || TimeSource::Format("%d/%m/%Y %H:%M".into());
+    let at = |time| TimeSource::Fields(vec![("at".to_string(), time)]);
+    let object = |keys: &[(&str, DataType)]| {
+        let keys = keys.iter().map(|(key, ty)| (key.to_string(), ty.clone()));
+        DataType::Struct(keys.collect(), false)
+    };
+    let element = object(&[("at", DataType::DateTime), ("e", DataType::I64)]);
+    let declared = [
+        ("ts", DataType::DateTime, format()),
+        ("o", object(&[("at", DataType::DateTime)]), at(format())),
+        (
+            "r",
+            DataType::Array(Box::new(element)),
+            TimeSource::Each(Box::new(at(format()))),
+        ),
+        ("d.at", DataType::DateTime, format()),
+        ("auto", DataType::DateTime, TimeSource::Auto),
+    ];
+    let declared = declared.map(|(name, ty, time)| DeclaredField {
+        name: name.to_string(),
+        ty,
+        time_source: Some(time),
+    });
+    let good = "15/03/2024 07:30";
+    let t = "2024-03-15T07:30:00.000000Z";
+    let auto = "2024-03-15T07:30:00Z";
+    let cases = [
+        (
+            json!({"ts": good, "o": {"at": good, "k": 1}, "r": [{"at": good, "e": 1}, {"at": good}], "d": {"at": good}, "auto": auto}),
+            json!({"ts": t, "o": {"at": t, "k": 1}, "r": [{"at": t, "e": 1}, {"at": t}], "d": {"at": t}, "auto": t}),
+            0,
+        ),
+        (json!({}), json!({}), 0),
+        (
+            json!({"n": 1, "o": {"k": 1}, "r": [{"e": 1}]}),
+            json!({"n": 1, "o": {"k": 1}, "r": [{"e": 1}]}),
+            0,
+        ),
+        (json!({"r": []}), json!({"r": []}), 0),
+        (json!({"ts": "x", "n": 1}), json!({"n": 1}), 1),
+        (json!({"o": {"at": "x", "k": 1}}), json!({"o": {"k": 1}}), 1),
+        (
+            json!({"r": [{"at": "x", "e": 1}, {"at": good}]}),
+            json!({"r": [{"e": 1}, {"at": t}]}),
+            1,
+        ),
+        (json!({"d": {"at": "x", "k": 1}}), json!({"d": {"k": 1}}), 1),
+    ];
+    for into in ["$", "app", "parsed"] {
+        let plan = ok(vec![func(
+            0,
+            FunctionKind::Parser {
+                input: "_raw".to_string(),
+                into: into.to_string(),
+                kind: ParserKind::Json { split_dots: false },
+                declared: declared.to_vec(),
+            },
+        )]);
+        for (input, want, exceptions) in &cases {
+            let doc = input.to_string();
+            let row = run(&plan, &[&doc]).remove(0);
+            let got = if into == "$" { Some(&row) } else { row.get(into) };
+            for key in ["ts", "o", "r", "d", "auto", "n"] {
+                assert_eq!(
+                    got.and_then(|got| got.get(key)),
+                    want.get(key),
+                    "{into}: `{key}` of {doc}"
+                );
+            }
+            assert_eq!(
+                run_scoped_on(&plan, &[&doc], None).entries().len(),
+                *exceptions,
+                "{into}: {doc}"
+            );
+        }
+    }
+}
+
 /// A later parser's declared name replaces what an earlier parser passed through under it, as an assignment does.
 /// Under a guard, the earlier parser's declared value stands where the guard does not hold.
 #[test]

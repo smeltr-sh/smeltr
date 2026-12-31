@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use crate::core::column::DataType;
-use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
+use crate::expr::ast::{Expr, ExprKind, Function, Parameter, Span, Stmt, Value};
 use crate::expr::parse::{declared, move_stmts, parse_type};
 use crate::plan::config::{DeclaredField, FunctionKind, LookupStep, MatchKind, Multiplicity, ParserKind, TimeSource};
 use crate::plan::tree;
@@ -147,7 +147,12 @@ pub(crate) fn drop(cond: Option<Expr>) -> Vec<Stmt> {
     .collect()
 }
 
-/// `Object.assign(into, json(input) as T)`, and the call each other kind makes, `T` an object of `fields`.
+/// The local that gets what a Parser step's parse returns. No code can write a name with `#`.
+const PARSED: &str = "#parsed";
+
+/// `Object.assign(into, json(input) as T)`, and the call each other kind makes, `T` an object of `fields`. Where a
+/// field has a time format, the parse goes to a local first: `T` reads that field as text, and `parseTime` converts it
+/// there.
 pub(crate) fn parser(
     input: &str,
     into: &str,
@@ -198,12 +203,61 @@ pub(crate) fn parser(
         }
     };
     let parse = with_value(parse, "splitDots", boolean(kind.split_dots()));
-    let typed = fields
-        .iter()
-        .map(|d| (d.name.as_str(), d.ty.clone(), d.time_source.as_ref()));
+    let mut read = DataType::Struct(Vec::new(), true);
+    let mut before = Vec::new();
+    for d in fields {
+        nest(&mut read, &d.name, read_type(&d.ty, d.time_source.as_ref()));
+        let name = tree::join(PARSED, &d.name);
+        let value = d.time_source.as_ref().and_then(|time| convert(&name, time));
+        before.extend(value.map(|value| Stmt::typed(name, value)));
+    }
+    let mut parse = coerce(read, parse);
+    if !before.is_empty() {
+        before.insert(0, Stmt::local(PARSED.to_string(), parse));
+        parse = field(PARSED);
+    }
+    let typed = fields.iter().map(|d| (d.name.as_str(), &d.ty));
     let mut lowered = assign(into, typed, parse, held);
+    lowered.body.splice(0..0, before);
     lowered.body.extend(rebuild(input, kind));
     lowered
+}
+
+/// The type a parse reads a field of type `ty` at: `ty`, except that each `datetime` that `time` gives a format is read
+/// as text.
+fn read_type(ty: &DataType, time: Option<&TimeSource>) -> DataType {
+    match (ty, time) {
+        (_, Some(TimeSource::Format(_))) => DataType::Str,
+        (DataType::Array(element), Some(TimeSource::Each(time))) => {
+            DataType::Array(Box::new(read_type(element, Some(time))))
+        }
+        (DataType::Struct(fields, open), Some(TimeSource::Fields(times))) => {
+            let time = |key: &String| times.iter().find(|(k, _)| k == key).map(|(_, time)| time);
+            let fields = fields.iter().map(|(k, ty)| (k.clone(), read_type(ty, time(k))));
+            DataType::Struct(fields.collect(), *open)
+        }
+        _ => ty.clone(),
+    }
+}
+
+/// `name`, with `parseTime` converting the text of each field that `time` gives a format. `None` where `time` has no
+/// format.
+fn convert(name: &str, time: &TimeSource) -> Option<Expr> {
+    match time {
+        TimeSource::Auto => None,
+        TimeSource::Format(format) => Some(call("parseTime", vec![field(name), string(format)])),
+        TimeSource::Fields(times) => {
+            let converted = times
+                .iter()
+                .filter_map(|(key, time)| Some((Some(key.clone()), convert(&tree::child(name, key), time)?)));
+            let entries: Vec<_> = std::iter::once((None, field(name))).chain(converted).collect();
+            (entries.len() > 1).then(|| Expr::new(Span::default(), ExprKind::Object(entries)))
+        }
+        TimeSource::Each(time) => {
+            let element = convert("e", time)?;
+            Some(call("map", vec![field(name), arrow("e", element)]))
+        }
+    }
 }
 
 /// `input = csvRebuild(input, …)` or `kvRebuild`, where the parser rebuilds its input and skips something; with
@@ -291,27 +345,31 @@ pub(crate) fn lookup(
         typed.push((name, ty, field.and_then(|f| f.time_source.as_ref())));
     }
     options.push(("fields", fields));
+    let mut read = DataType::Struct(Vec::new(), true);
+    let mut formats = Vec::new();
+    for (name, ty, time) in &typed {
+        nest(&mut read, name, ty.clone());
+        formats.extend(time.and_then(time_expr).map(|format| (name.as_str(), format)));
+    }
     let parse = call("lookup", vec![string(table), field(input), object(options)]);
-    let typed = typed.iter().map(|(name, ty, time)| (name.as_str(), ty.clone(), *time));
+    let parse = coerce(read, with_option(parse, "formats", formats));
+    let typed = typed.iter().map(|(name, ty, _)| (name.as_str(), ty));
     Ok(assign(into, typed, parse, held))
 }
 
-/// `Object.assign(into, parse as T)`, or `into := parse as T` where `into` is unbound: `T` is an open object of
-/// `fields`, and the parse's `formats` reads each formatted `datetime`. A field the record may hold already is converted
-/// after it, so it has its type on every row.
+/// `Object.assign(into, parse)`, or `into := parse` where `into` is unbound: `parse` is an open object of `fields`. A
+/// field the record may already have is converted after the merge, so it has its type on every row.
 fn assign<'f>(
     into: &str,
-    fields: impl Iterator<Item = (&'f str, DataType, Option<&'f TimeSource>)>,
+    fields: impl Iterator<Item = (&'f str, &'f DataType)>,
     parse: Expr,
     held: impl Fn(&str) -> Held,
 ) -> Lowered {
     let mut lowered = Lowered::default();
-    let mut shape = DataType::Struct(Vec::new(), true);
-    let mut formats = Vec::new();
-    for (key, ty, time) in fields {
+    for (key, ty) in fields {
         let name = tree::join(into, key);
         match held(&name) {
-            Held::Bound(t) if t == ty => {}
+            Held::Bound(t) if t == *ty => {}
             // Refused: the name has another type.
             Held::Bound(_) => lowered.body.push(Stmt::Declare {
                 name,
@@ -320,26 +378,17 @@ fn assign<'f>(
             }),
             Held::Free => {}
             Held::Key => {
-                let (ty, value) = (ty.clone(), Box::new(field(&name)));
-                let convert = Expr::new(Span::default(), ExprKind::Coerce { ty, value });
-                lowered.after.push(Stmt::typed(name, convert));
+                let converted = coerce(ty.clone(), field(&name));
+                lowered.after.push(Stmt::typed(name, converted));
             }
         }
-        if let Some(format) = time.and_then(time_expr) {
-            formats.push((key, format));
-        }
-        nest(&mut shape, key, ty);
     }
-    let parse = with_option(parse, "formats", formats);
-    let value = Box::new(parse);
-    let parse = Expr::new(Span::default(), ExprKind::Coerce { ty: shape, value });
     if let Held::Free = held(into) {
         lowered.body.push(Stmt::typed(into.to_string(), parse));
         return lowered;
     }
     if let Held::Key = held(into) {
-        let (ty, value) = (DataType::Struct(Vec::new(), true), Box::new(field(into)));
-        let open = Expr::new(Span::default(), ExprKind::Coerce { ty, value });
+        let open = coerce(DataType::Struct(Vec::new(), true), field(into));
         lowered.body.push(Stmt::typed(into.to_string(), open));
     }
     let merged = Expr::new(
@@ -396,6 +445,27 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
         args,
     };
     Expr::new(Span::default(), kind)
+}
+
+/// `value as ty`.
+fn coerce(ty: DataType, value: Expr) -> Expr {
+    let value = Box::new(value);
+    Expr::new(Span::default(), ExprKind::Coerce { ty, value })
+}
+
+/// `param => value`.
+fn arrow(param: &str, value: Expr) -> Expr {
+    let param = Parameter {
+        name: param.to_string(),
+        span: Span::default(),
+        ty: None,
+    };
+    let function = Function {
+        params: vec![param],
+        ret: None,
+        body: vec![Stmt::Return(value)],
+    };
+    Expr::new(Span::default(), ExprKind::Arrow(function))
 }
 
 pub(crate) fn field(name: &str) -> Expr {
