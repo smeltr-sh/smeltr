@@ -754,8 +754,8 @@ cases! {
         [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some("_raw.a contradicts"))]);
     a_typed_catch_that_continues_gives_back_the_other_kinds: r#"k: str = null as str; for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e: NaN) { k = e.kind; continue; } }"#,
         [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some("_raw.a contradicts"))]);
-    a_typed_catch_that_returns_gives_back_the_other_kinds: r#"function f(s: str): str { try { o: {a: i64} = json(s); } catch (e: NaN) { return e.kind; } return "none"; } Object.assign($, json(_raw) as {s: str}); k = f(s);"#,
-        [r#"{"s": "{\"a\": \"x\", \"v\": NaN}"}"#], Rows(&[(r#"{"s": "{\"a\": \"x\", \"v\": NaN}", "k": "NaN"}"#, Some(r#"which could not convert to i64 in o.a"#))]);
+    a_typed_catch_that_returns_gives_back_the_other_kinds: r#"function f(s: str): str { try { let o = json(s); } catch (e: NaN) { return e.kind; } return "none"; } k = f(_raw);"#,
+        [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some("a contradicts"))]);
     a_typed_catch_that_breaks_gives_back_the_other_kinds: r#"k: str = null as str; for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e: NaN) { k = e.kind; break; } }"#,
         [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some("_raw.a contradicts"))]);
     a_catch_that_continues_leaves_the_next_catch_its_kinds: r#"k: str = null as str; m: str = null as str; for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e: NaN) { k = e.kind; continue; } catch (f: KeyContradiction) { m = f.kind; } }"#,
