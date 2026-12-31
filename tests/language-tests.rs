@@ -1507,34 +1507,20 @@ cases! {
         r#"o: {a: str, b: {c: str}, ...} = json(_raw); o.b = null; p = o; c: str = o.b.c ?? "none";"#,
         [r#"{"a": "x", "b": {"c": "y"}}"#],
         Rows(&[(r#"{"o": {"a": "x"}, "p": {"a": "x"}, "c": "none"}"#, None)]);
-    // A format belongs to a conversion: `datetime("format")` after `as` reads text in that format, and the result is a
-    // plain `datetime`.
-    a_conversion_reads_a_datetime_in_its_format: r#"t = _raw as datetime("%d/%m/%Y %H:%M");"#,
-        ["15/03/2024 07:30", "nope"],
+    // A date in a format is read by `parseTime`, wherever the text is: `datetime` always reads the common shapes, and no
+    // parse takes a format.
+    a_date_in_a_format_is_read_by_parse_time:
+        r#"x = json(_raw) as {ts: str, n: i64}; t = parseTime(x.ts, "%d/%m/%Y %H:%M"); delete(x);"#,
+        [r#"{"ts": "15/03/2024 07:30", "n": 5}"#, r#"{"ts": "nope", "n": 5}"#],
         Rows(&[(r#"{"t": "2024-03-15T07:30:00.000000Z"}"#, None), ("{}", Some("nope"))]);
-    a_conversion_in_a_format_is_parse_time: r#"a = _raw as datetime("%d/%m/%Y %H:%M"); b = parseTime(_raw, "%d/%m/%Y %H:%M");"#,
-        ["15/03/2024 07:30", "nope"],
-        Rows(&[(r#"{"a": "2024-03-15T07:30:00.000000Z", "b": "2024-03-15T07:30:00.000000Z"}"#, None), ("{}", Some("nope"))]);
-    a_format_converts_its_key_of_an_object: r#"x = json(_raw) as {ts: datetime("%d/%m/%Y %H:%M"), n: i64};"#,
-        [r#"{"ts": "15/03/2024 07:30", "n": "5", "a": 1}"#],
-        Rows(&[(r#"{"x": {"ts": "2024-03-15T07:30:00.000000Z", "n": 5, "a": 1}}"#, None)]);
-    a_format_reaches_inside_an_object_and_an_array:
-        r#"x = json(_raw) as {r: array<{at: datetime("%d/%m/%Y %H:%M"), on: datetime}>, o: {at: datetime("%d/%m/%Y %H:%M")}};"#,
-        [r#"{"r": [{"at": "15/03/2024 07:30", "on": 1710487800}], "o": {"at": "15/03/2024 07:30"}}"#],
-        Rows(&[(r#"{"x": {"r": [{"at": "2024-03-15T07:30:00.000000Z", "on": "2024-03-15T07:30:00.000000Z"}], "o": {"at": "2024-03-15T07:30:00.000000Z"}}}"#, None)]);
-    // A declaration converts its value, so it reads text in its format too, and its type is a plain `datetime`.
-    a_declaration_reads_a_datetime_in_its_format:
-        r#"a: datetime("%d/%m/%Y %H:%M") = _raw; b: str = _raw; b: datetime("%d/%m/%Y %H:%M"); let c: datetime("%d/%m/%Y %H:%M") = _raw; d = c;"#,
-        ["15/03/2024 07:30"],
-        Rows(&[(r#"{"a": "2024-03-15T07:30:00.000000Z", "b": "2024-03-15T07:30:00.000000Z", "d": "2024-03-15T07:30:00.000000Z"}"#, None)]);
-    // A format says how text becomes a datetime. A value that is a datetime already is left as it is.
-    a_format_leaves_a_datetime_as_it_is: r#"a: datetime = _raw; b = a as datetime("%Y"); c = (a as datetime("%Y")) == a; delete(a);"#,
-        ["2024-03-15T07:30:00Z"],
-        Rows(&[(r#"{"b": "2024-03-15T07:30:00.000000Z", "c": true}"#, None)]);
-    a_format_is_text: r#"t = _raw as datetime(3);"#,
-        ["2024"], Error(&["the format as text"]);
-    a_format_closes_its_bracket: r#"t = _raw as datetime("%Y";"#,
-        ["2024"], Error(&["`)` after the format"]);
+    a_date_in_a_format_inside_an_object_is_read_by_parse_time:
+        r#"x = json(_raw) as {o: {at: str}}; x := {...x, o: {...x.o, at: parseTime(x.o.at, "%d/%m/%Y %H:%M")}};"#,
+        [r#"{"o": {"at": "15/03/2024 07:30", "k": 1}}"#],
+        Rows(&[(r#"{"x": {"o": {"at": "2024-03-15T07:30:00.000000Z", "k": 1}}}"#, None)]);
+    a_date_in_a_format_inside_an_array_is_read_by_parse_time:
+        r#"x = json(_raw) as {r: array<{at: str}>}; ats = map(x.r, e => parseTime(e.at, "%d/%m/%Y %H:%M")); delete(x);"#,
+        [r#"{"r": [{"at": "15/03/2024 07:30"}, {"at": "16/03/2024 07:30"}]}"#],
+        Rows(&[(r#"{"ats": ["2024-03-15T07:30:00.000000Z", "2024-03-16T07:30:00.000000Z"]}"#, None)]);
     a_parse_takes_no_formats: r#"x = json(_raw, {formats: {ts: "%Y"}}) as {ts: datetime};"#,
         [r#"{"ts": "2024"}"#], Error(&["formats"]);
     formats_reads_a_datetime_in_its_format:
