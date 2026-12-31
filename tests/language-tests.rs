@@ -1849,6 +1849,31 @@ fn a_value_written_to_the_record_may_not_name_its_destination() {
     }
 }
 
+/// A record cannot route itself. Its data may hold a key named `__destination`, and no way of taking data in sets the
+/// record's destination from it: a parse, a merge, an assignment, a spread, a computed key, a walk over the keys.
+#[test]
+fn a_key_named_destination_in_the_data_never_sets_the_destination() {
+    let evil = r#"{"topic": "evil"}"#;
+    let row = format!(
+        r#"{{"__destination": {evil}, "t": "z", "k": "__destination", "path": "__destination.topic", "o": {evil}}}"#
+    );
+    for takes in [
+        "Object.assign($, json(_raw));",
+        "$ = json(_raw);",
+        "$ := json(_raw);",
+        "let v = json(_raw); $ = {...$, ...v};",
+        "let v = json(_raw); Object.assign($, v, v);",
+        "let v = json(_raw); if ((v.k as str) == \"__destination\") { Object.assign($, v); }",
+        "let v = json(_raw); let k = v.k as str; $[k] = \"evil\";",
+        "let v = json(_raw); let k = v.path as str; $[k] = \"evil\";",
+        "let v = json(_raw) as {...}; for (let k of keys(v)) { $[k] = \"evil\"; }",
+        "let v = json(_raw); r = {...v}; Object.assign($, r);",
+    ] {
+        let code = format!("let t = (json(_raw) as {{t: str}}).t; __destination = {{topic: t}}; {takes}");
+        assert_eq!(topics(&code, &[&row]), [Some("z")], "{code}");
+    }
+}
+
 /// A field first written in an `if` has the type of that write in the rest of the `if`, so a topic takes it there.
 #[test]
 fn a_topic_takes_a_field_first_written_in_the_same_if() {

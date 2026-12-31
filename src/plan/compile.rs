@@ -3171,9 +3171,9 @@ mod tests {
             r#"for (let x of a.split(",")) { if (x == "y") { __destination.bloomFilters = ["b"]; } }"#,
             r#"__destination.bloomFilters = ["a"]; __destination.bloomFilters = null;"#,
             r#"function on(t) { __destination.table = t; __destination.bloomFilters = ["a"]; } on("t");"#,
-            r#"Object.assign($, { __destination: { bloomFilters: ["a"] } });"#,
-            r#"if (a == "x") { Object.assign($, { __destination: { bloomFilters: ["a"] } }); }"#,
-            r#"__destination.table = "t"; Object.assign($, { __destination: { bloomFilters: ["a"] } });"#,
+            r#"Object.assign(__destination, { bloomFilters: ["a"] });"#,
+            r#"if (a == "x") { Object.assign(__destination, { bloomFilters: ["a"] }); }"#,
+            r#"__destination.table = "t"; Object.assign(__destination, { bloomFilters: ["a"] });"#,
             r#"__destination.bloomFilters = ["a"]; Object.assign($, json(b));"#,
             r#"__destination.bloomFilters = ["a"]; if (a == "x") { Object.assign($, json(b)); }"#,
             r#"__destination.bloomFilters = ["a"]; try { Object.assign(__destination, { table: "t" }); } catch { }"#,
@@ -3888,7 +3888,6 @@ mod tests {
             "x = false; move(x, __live)",
             "__live = false; move(__live, x)",
             "let __live = false; x = __live",
-            r#"Object.assign($, grok(_raw, ["%{WORD:__live}"]))"#,
         ] {
             let plan = compile(&code_pipeline(body), &SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{body}: {e:?}"));
             assert!(!plan.warnings.iter().any(|w| w.message.contains("__live")), "{body}");
