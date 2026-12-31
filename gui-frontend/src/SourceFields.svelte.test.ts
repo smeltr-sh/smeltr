@@ -68,7 +68,8 @@ it('marks Advanced where an API source sets anything under it, and only there', 
   const poll = [{ start: 'new' }, { pollIntervalSecs: 7 }, { trustPublic: true }];
   const own = [{ sinceOverlapSecs: 60 }, { scope: 'read' }, { encoding: 'utf-8' }];
   const marked = (source: object) => {
-    form(source as SourceDto);
+    const held = $state(source as SourceDto);
+    form(held);
     const found = document.querySelector('.modified') !== null;
     unmount(shown!);
     shown = undefined;
