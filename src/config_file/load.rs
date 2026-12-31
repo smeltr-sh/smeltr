@@ -620,7 +620,7 @@ fn to_timed_type(dto: &DataTypeDto) -> Result<(DataType, Option<TimeSource>), St
             let time = time.map(|t| TimeSource::Each(Box::new(t)));
             Ok((DataType::Array(Box::new(ty)), time))
         }
-        DataTypeDto::Compound(CompoundTypeDto::Struct { fields, open }) => {
+        DataTypeDto::Compound(CompoundTypeDto::Struct { fields, .. }) => {
             let mut times = Vec::new();
             let fields = fields
                 .iter()
@@ -631,7 +631,7 @@ fn to_timed_type(dto: &DataTypeDto) -> Result<(DataType, Option<TimeSource>), St
                 })
                 .collect::<Result<_, String>>()?;
             let time = (!times.is_empty()).then_some(TimeSource::Fields(times));
-            Ok((DataType::Struct(fields, *open), time))
+            Ok((DataType::Struct(fields, false), time))
         }
     }
 }
@@ -2354,8 +2354,8 @@ mod tests {
     }
 
     #[test]
-    fn a_struct_is_open_where_it_says_so() {
-        for (open, want) in [(r#", "open": true"#, true), ("", false)] {
+    fn a_struct_with_the_retired_open_loads_as_one_without() {
+        for open in [r#", "open": true"#, ""] {
             let system = load_str(&declaring(&format!(
                 r#"{{ "type": "struct", "fields": [{{ "name": "a", "type": "i64" }}]{open} }}"#
             )))
@@ -2368,7 +2368,7 @@ mod tests {
             };
             assert_eq!(
                 declared[0].ty,
-                DataType::Struct(vec![("a".into(), DataType::I64)], want)
+                DataType::Struct(vec![("a".into(), DataType::I64)], false)
             );
         }
     }

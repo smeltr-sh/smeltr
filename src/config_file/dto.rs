@@ -2550,12 +2550,13 @@ pub enum CompoundTypeDto {
     Array {
         of: Box<DataTypeDto>,
     },
-    /// An object: its named fields, and whether it is open: a read reaches its unclaimed fields, each value a
-    /// variant. A closed object carries no `open`.
+    /// An object: its named fields. It keeps every other key as one of its unclaimed fields.
     Struct {
         fields: Vec<FieldDto>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        open: bool,
+        /// Retired in 1.5.1: read and dropped, so a file 1.5.0 wrote still loads; to be deleted in 2.0.
+        #[serde(default, rename = "open", skip_serializing)]
+        #[schemars(skip)]
+        _open: serde::de::IgnoredAny,
     },
     /// `rename` pins the wire spelling: `rename_all` alone would camelCase this variant's name to `"dateTime"`,
     /// lowercasing only the leading `D` and leaving the inner `T` capitalized.
@@ -2785,16 +2786,13 @@ mod tests {
         ));
     }
 
-    /// Pins the wire shape the GUI writes: a closed object carries no `open` key, and an open one says so.
+    /// A file that 1.5.0 wrote with `open` on an object still loads, and the next save drops the key.
     #[test]
-    fn an_object_writes_open_only_when_open() {
-        for json in [
-            r#"{"type":"struct","fields":[{"name":"a","type":"i64"}]}"#,
-            r#"{"type":"struct","fields":[{"name":"a","type":"i64"}],"open":true}"#,
-            r#"{"type":"struct","fields":[],"open":true}"#,
-        ] {
-            let dto: DataTypeDto = serde_json::from_str(json).unwrap();
-            assert_eq!(serde_json::to_string(&dto).unwrap(), json);
+    fn an_object_reads_a_retired_open_and_writes_none() {
+        let written = r#"{"type":"struct","fields":[{"name":"a","type":"i64"}]}"#;
+        for json in [written.to_string(), written.replace("}]}", r#"}],"open":true}"#)] {
+            let dto: DataTypeDto = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&dto).unwrap(), written);
         }
     }
 
