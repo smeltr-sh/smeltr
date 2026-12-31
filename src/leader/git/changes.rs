@@ -1053,7 +1053,7 @@ pub(super) mod tests {
         open_change(&repo, "parked", "Something", "", &Actor::system()).unwrap();
         delete_branch(&data, "parked", None).unwrap();
 
-        create_branch(&data, "parked").unwrap();
+        create_branch(&data, "parked", None).unwrap();
         assert_eq!(
             read_change(&repo, "parked").unwrap(),
             None,

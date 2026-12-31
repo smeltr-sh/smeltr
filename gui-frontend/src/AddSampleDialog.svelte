@@ -41,6 +41,7 @@
     type CaptureStatus,
     type CaptureBatchDto,
     type SourceDto,
+    type ReadAt,
   } from './api';
   import { heldCount, pastedTable } from './capture';
   import { NOT_IN_DEMO, canEdit, mayCapture } from './access';
@@ -55,6 +56,7 @@
     input,
     oncancel,
     onsaved,
+    base,
   }: {
     open: boolean;
     /** Opens straight at this way's form, without the catalog. */
@@ -63,6 +65,8 @@
     target?: ComponentProps<typeof CaptureFlow>['target'];
     /** A source not saved yet that the capture reads in place of `target`'s source (`CaptureFlow`). */
     editing?: ComponentProps<typeof CaptureFlow>['editing'];
+    /** The commit the page read, from a page with a save of its own (`saveCapture`). */
+    base?: ReadAt;
     /** What to do with a capture or a paste the leader keeps for the person after Use these records. Without it, a
      * paste is only saved. */
     onuse?: ComponentProps<typeof CaptureFlow>['onuse'];
@@ -117,7 +121,7 @@
   /** This scope's own sources and the commit they were read at, which a source added here is saved with. Null until
    * read: a save replaces the whole list, so none is offered before it is known. */
   let own = $state.raw<SourceDto[] | null>(null);
-  let readAt = $state<string | null>(null);
+  let readAt = $state.raw<ReadAt>({ readAtCommit: null });
   /** A source is being added for the sample to stand for (`NewSource`). */
   let addingSource = $state(false);
   let kafka = $state(NO_KAFKA_FACTS);
@@ -164,7 +168,11 @@
       sources.length === 0
     ) {
       // If the list cannot be read, it offers no source, and the records are used or saved standing for none.
-      void readingSources.ask(sourcesInScope, (read) => ({ ids: sources, own, readAt } = read));
+      void readingSources.ask(sourcesInScope, (read) => {
+        ({ ids: sources, own } = read);
+        // If the page under this dialog read the same commit, a save here moves its commit too.
+        readAt = base?.readAtCommit === read.readAt ? base : { readAtCommit: read.readAt };
+      });
     }
   }
 
@@ -178,10 +186,11 @@
   async function addSource(made: SourceDto) {
     if (own === null) return;
     const all = [...own, made];
-    const res = await putSourcesAndRoutes({ sources: all }, readAt);
-    if (!res.ok) return;
+    const at = readAt;
+    const res = await putSourcesAndRoutes({ sources: all }, at);
+    // If the dialog was opened again during the save, keep the sources it read then.
+    if (!res.ok || readAt !== at) return;
     own = all;
-    readAt = res.commit ?? null;
     sources = [...sources, made.id];
     source = made.id;
     addingSource = false;
@@ -201,12 +210,8 @@
     if (way === 'input') return saveInput();
     await busy.run(async () => {
       const id = mintSampleId();
-      const res = await putSample({
-        id,
-        name: name.trim(),
-        source: source || undefined,
-        ...table!,
-      });
+      const sample = { id, name: name.trim(), source: source || undefined, ...table! };
+      const res = await putSample(sample, base);
       // A refusal is the dialog's error bar's to say.
       if (res.ok) onsaved?.(id);
     });
@@ -221,6 +226,7 @@
       const id = mintSampleId();
       const res = await saveCapture(input.session, id, name.trim(), {
         source: source || undefined,
+        base,
       });
       if (res.ok) onsaved?.(id);
       else error = errorText(res.errors) || 'could not save';
@@ -349,7 +355,6 @@
   unavailable={sources}
   {kafka}
   {readAt}
-  onsaved={(commit) => (readAt = commit)}
   onadd={addSource}
   oncancel={() => (addingSource = false)}
 />
@@ -361,6 +366,7 @@
     {onuse}
     {oncancel}
     onback={start ? undefined : () => pick(null)}
+    {base}
     {onsaved}
   />
 {/if}

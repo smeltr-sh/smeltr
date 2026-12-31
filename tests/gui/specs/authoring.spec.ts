@@ -703,6 +703,262 @@ test('A1: a refused save is not shown over the next pipeline', async ({ admin, a
   await expect(refused).toHaveCount(0);
 });
 
+// W9, a pipeline somebody else saved meanwhile. Picking a sample reads the branch where they left it, and the author's
+// save is still refused. Their edit goes to a new branch.
+test('W9: a save is refused where the pipeline changed, whatever was read since, and goes to a new branch', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const put = (name: string) =>
+    api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name, steps: [] });
+  const nameOn = async (branch: string) =>
+    (await api.get(`/api/areas/shared/pipelines/mine?branch=${branch}`)).pipeline.name;
+  await api.put(`/api/areas/shared/samples/s1${ON}`, {
+    id: 's1',
+    name: 's1',
+    ...pasted([{ a: 1 }]),
+  });
+  await put('read');
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('read');
+  await settled(admin);
+  await put('theirs');
+  const read = admin.waitForResponse((r) => r.url().includes('/samples/s1'));
+  await admin
+    .locator('.columns')
+    .getByRole('button', { name: /sample/i })
+    .first()
+    .click();
+  await admin.getByText('s1', { exact: true }).last().click();
+  await read;
+  await settled(admin);
+  await name.fill('mine');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('This branch moved while you were editing.')).toBeVisible();
+  expect(await nameOn('work')).toBe('theirs');
+  await admin.getByRole('button', { name: 'Put my edit on a new branch' }).click();
+  await admin.getByPlaceholder('a name for the branch').fill('fork');
+  await admin.keyboard.press('Enter');
+  await expect.poll(() => nameOn('fork').catch(() => '')).toBe('mine');
+});
+
+// W9, when an edit is put on a new branch, a change deployed since the edit was read shows up as a conflict.
+test('W9: an edit put on a new branch does not undo a pipeline deployed since', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const put = (branch: string, id: string, name: string) =>
+    api.put(`/api/areas/shared/pipelines/${id}?branch=${branch}`, { id, name, steps: [] });
+  await put('first', 'mine', 'read');
+  await api.openChange('first', 'Add mine');
+  await api.deploy('first');
+  await put('work', 'beside', 'beside');
+  await put('second', 'mine', 'theirs');
+  await api.openChange('second', 'Rename mine');
+  await api.deploy('second');
+
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('read');
+  await settled(admin);
+  await put('work', 'beside', 'moved');
+  await name.fill('edited');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await admin.getByRole('button', { name: 'Put my edit on a new branch' }).click();
+  await admin.getByPlaceholder('a name for the branch').fill('fork');
+  await admin.keyboard.press('Enter');
+  const forked = () => api.get('/api/areas/shared/pipelines/mine?branch=fork');
+  await expect.poll(async () => (await forked().catch(() => null))?.pipeline.name).toBe('edited');
+
+  await api.openChange('fork', 'Edit mine');
+  await goto(admin, leader, '#/changes/review/fork');
+  await expect(admin.getByRole('button', { name: 'Approve & deploy' })).toBeDisabled();
+  await admin.getByRole('button', { name: 'Bring current' }).click();
+  await expect(admin.getByRole('heading', { name: 'Conflicts' })).toBeVisible();
+  const version = (side: string) => admin.getByRole('group', { name: side, exact: true });
+  await expect(version('Main')).toContainText('theirs');
+  await expect(version('This branch')).toContainText('edited');
+});
+
+// W9, when a branch is deployed while an author edits a pipeline on it, their edit goes to a new branch, and they choose
+// between their edit and the deployed pipeline.
+test('W9: an edit on a branch deployed meanwhile is put on a new branch and deploys', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const put = (branch: string, name: string) =>
+    api.put(`/api/areas/shared/pipelines/mine?branch=${branch}`, { id: 'mine', name, steps: [] });
+  await put('work', 'read');
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('read');
+  await settled(admin);
+  await api.openChange('work', 'Add mine');
+  await api.deploy('work');
+  await name.fill('edited');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await admin.getByRole('button', { name: 'Put my edit on a new branch' }).click();
+  await admin.getByPlaceholder('a name for the branch').fill('fork');
+  await admin.keyboard.press('Enter');
+  const on = async (branch: string) =>
+    (await api.get(`/api/areas/shared/pipelines/mine?branch=${branch}`)).pipeline?.name;
+  await expect.poll(() => on('fork').catch(() => '')).toBe('edited');
+
+  await api.openChange('fork', 'Edit mine');
+  await goto(admin, leader, '#/changes/review/fork');
+  await admin.getByRole('button', { name: 'Bring current' }).click();
+  await expect(admin.getByRole('heading', { name: 'Conflicts' })).toBeVisible();
+  await admin.getByLabel('Keep').selectOption('work');
+  await admin.getByRole('button', { name: 'Apply' }).click();
+  await expect(admin.getByText('Current with main', { exact: true })).toBeVisible();
+  await api.deploy('fork');
+  expect(await on('main')).toBe('edited');
+});
+
+// A1, an author saves a sample beside the pipeline they are editing, which moves the branch: their next save lands.
+test('A1: a pipeline saves after a schema, a source, a sample and a test are saved beside it', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'read', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('read');
+  await settled(admin);
+  await name.fill('mine');
+  await admin.getByRole('button', { name: 'Add a schema it produces' }).click();
+  const schema = admin.getByRole('dialog');
+  await schema.getByRole('button', { name: 'Empty schema', exact: true }).click();
+  await schema.getByLabel('id', { exact: true }).fill('made');
+  await schema.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(schema).toBeHidden();
+  await admin
+    .locator('.columns')
+    .getByRole('button', { name: /sample/i })
+    .first()
+    .click();
+  await admin.getByRole('button', { name: 'Add sample' }).click();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Paste' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'paste a sample' });
+  await dialog.getByLabel('Name').fill('beside');
+  await dialog.getByLabel(/^Records/).fill('{"id":1}');
+  await pick(dialog.getByLabel(/^Source it stands for/), { label: '+ New source\u2026' });
+  const source = admin.getByRole('dialog', { name: 'add source' });
+  await source.getByRole('button', { name: /^Local, each worker/ }).click();
+  await source.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
+  const form = admin.getByRole('dialog', { name: /new smeltr metrics source/ });
+  await form.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(form).toBeHidden();
+  await dialog.getByRole('button', { name: 'Save sample' }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect
+    .poll(async () => (await api.get(`/api/areas/shared/pipelines/mine${ON}`)).pipeline.name)
+    .toBe('mine');
+  await admin.getByRole('button', { name: 'Lock this as a test' }).click();
+  const lock = admin.getByRole('dialog', { name: 'Lock this as a test' });
+  await lock.getByRole('textbox', { name: 'Name' }).fill('beside too');
+  await lock.getByRole('button', { name: 'Lock' }).click();
+  await expect(lock).toBeHidden();
+  await name.fill('mine again');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect
+    .poll(async () => (await api.get(`/api/areas/shared/pipelines/mine${ON}`)).pipeline.name)
+    .toBe('mine again');
+});
+
+// W9, a schema somebody else added meanwhile stays when the author makes one from a pipeline's Produces.
+test('W9: a schema made from a pipeline keeps one added since the page was read', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put(`/api/areas/shared/samples/s1${ON}`, {
+    id: 's1',
+    name: 's1',
+    ...pasted([{ _raw: 'x' }]),
+  });
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'read', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await expect(admin.getByRole('textbox', { name: 'pipeline name' })).toHaveValue('read');
+  await settled(admin);
+  await api.put(`/api/areas/shared/schemas${ON}`, [
+    { id: 'theirs', fields: [{ field: 'a', type: 'str' }] },
+  ]);
+  const read = admin.waitForResponse((r) => r.url().includes('/samples/s1'));
+  await admin
+    .locator('.columns')
+    .getByRole('button', { name: /sample/i })
+    .first()
+    .click();
+  await admin.getByText('s1', { exact: true }).last().click();
+  await read;
+  await settled(admin);
+  await admin.getByRole('button', { name: 'Add a schema it produces' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Empty schema', exact: true }).click();
+  await dialog.getByLabel('id', { exact: true }).fill('made');
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const { config } = await api.get(`/api/areas/shared${ON}`);
+  expect(config.schemas.map((s: { id: string }) => s.id).sort()).toEqual(['made', 'theirs']);
+});
+
+// W9, a pipeline somebody saved after the list was read is not filed in the older form that the list still has.
+test('W9: a pipeline that changed since the list was read is not filed over', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const put = (steps: object[]) =>
+    api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'mine', steps });
+  await put([]);
+  await goto(admin, leader, '#/build/pipelines');
+  await expect(admin.getByRole('link', { name: 'mine', exact: true })).toBeVisible();
+  await settled(admin);
+  const theirs = { type: 'code', id: 'theirs', filter: 'true', disabled: false, body: 'a = 1' };
+  await put([theirs]);
+  await openRowMenu(admin, 'More actions for mine');
+  await admin.getByRole('button', { name: 'Folder…' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'folder for mine' });
+  await dialog.getByRole('combobox', { name: 'folder' }).click();
+  await admin.getByRole('option', { name: '+ New folder…' }).click();
+  await dialog.getByRole('textbox', { name: 'new folder' }).fill('emea');
+  await dialog.getByRole('button', { name: 'Set folder' }).click();
+  await expect(admin.locator('.error-bar')).toContainText('moved');
+  const { pipeline } = await api.get(`/api/areas/shared/pipelines/mine${ON}`);
+  expect([pipeline.steps.map((s: { id: string }) => s.id), pipeline.folder]).toEqual([
+    ['theirs'],
+    undefined,
+  ]);
+});
+
+// W9, a sample somebody saved while the author edits it keeps what they saved.
+test('W9: a sample that changed since it was opened is not saved over', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const put = (name: string) =>
+    api.put(`/api/areas/shared/samples/s1${ON}`, { id: 's1', name, ...pasted([{ a: 1 }]) });
+  await put('read');
+  await goto(admin, leader, '#/build');
+  await openRowMenu(admin, 'More actions for read');
+  await admin.getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(admin.getByRole('group', { name: 'Records' })).toBeVisible();
+  await settled(admin);
+  await put('theirs');
+  await admin.getByLabel('Name', { exact: true }).fill('mine');
+  await admin.getByRole('button', { name: /^Save/ }).click();
+  await expect(admin.locator('.error-bar')).toContainText('moved');
+  expect((await api.get(`/api/areas/shared/samples/s1${ON}`)).sample.name).toBe('theirs');
+});
+
 // A1, an author goes from a called pipeline to the pipeline that calls it. While the caller loads, the page already
 // shows its name.
 test('A1: a caller opened from the pipeline it calls shows its own name and runs', async ({
@@ -3737,6 +3993,34 @@ test('A11: a lock the branch moved under says so in its dialog, and locks once r
   await dialog.getByRole('button', { name: 'Lock' }).click();
   await expect(dialog).toHaveCount(0);
   const { tests } = await api.get(`/api/areas/shared/tests${ON}`);
+  expect(tests.map((t: { name: string }) => t.name)).toEqual(['orders keep their id']);
+});
+
+// A11, when a lock is refused because the branch moved, the dialog can save it on a new branch.
+test('A11: a lock the branch moved under is put on a new branch', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const sample = { id: 'orders-sample', name: 'orders', records: ORDERS };
+  await jsonPipeline(api, 'orders', [{ name: 'id', type: 'i64' }], sample);
+  await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
+  const lock = admin.getByRole('button', { name: 'Lock this as a test' });
+  await expect(lock).toBeEnabled({ timeout: 15_000 });
+  await api.put(`/api/areas/shared/samples/other${ON}`, {
+    id: 'other',
+    name: 'other',
+    ...pasted([{ _raw: '{"id":9}' }]),
+  });
+  await lock.click();
+  const dialog = admin.getByRole('dialog', { name: 'Lock this as a test' });
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('orders keep their id');
+  await dialog.getByRole('button', { name: 'Lock' }).click();
+  await dialog.getByRole('button', { name: 'Put my edit on a new branch' }).click();
+  await dialog.getByPlaceholder('a name for the branch').fill('fork');
+  await admin.keyboard.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  const { tests } = await api.get('/api/areas/shared/tests?branch=fork');
   expect(tests.map((t: { name: string }) => t.name)).toEqual(['orders keep their id']);
 });
 

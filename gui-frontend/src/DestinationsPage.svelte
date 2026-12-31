@@ -232,6 +232,7 @@
     {#if capturing !== null && captureGroup}
       <CaptureFlow
         target={{ kind: 'destination', ...capturing, group: captureGroup }}
+        base={editor}
         oncancel={() => (capturing = null)}
       />
     {/if}

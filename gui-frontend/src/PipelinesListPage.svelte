@@ -50,6 +50,8 @@
   );
 
   let pipelines: PipelineDto[] = $state([]);
+  /** The commit `pipelines` was read at. */
+  let readAt = $state<string>();
   /** `shared/`'s own, which this group runs too. Listed here and edited where they live: a pipeline in
    * `shared/` is every group's, and this page writes one scope. */
   let sharedPipelines: PipelineDto[] = $state([]);
@@ -84,6 +86,7 @@
     await pageLoad.run(async () => {
       const res = await listPipelines();
       pipelines = res.pipelines;
+      readAt = res.commit;
       if (!res.ok) bundleProblems = res.errors.map((e) => e.message);
       sharedPipelines = (await sharedConfig())?.pipelines ?? [];
     });
@@ -92,8 +95,8 @@
 
   /** Saves `pipeline` under `folder` at once: the list has no Save of its own. */
   async function refile(pipeline: PipelineDto, folder: string) {
-    if ((await putPipeline(pipeline.id, { ...pipeline, folder: folder || undefined })).ok)
-      await load();
+    const filed = { ...pipeline, folder: folder || undefined };
+    if ((await putPipeline(pipeline.id, filed, readAt)).ok) await load();
   }
 
   async function remove(id: string, name: string) {
@@ -106,7 +109,7 @@
     if (!ok) return;
     deletingId = id;
     try {
-      const res = await deletePipeline(id);
+      const res = await deletePipeline(id, readAt);
       if (res.ok) {
         await load();
       }
@@ -205,7 +208,7 @@
   name={exporting?.name ?? ''}
   oncancel={() => (exporting = null)}
 />
-<MoveDialog bind:moving bind:areas dirty={false} onmoved={() => void load()} />
+<MoveDialog bind:moving bind:areas dirty={false} {readAt} onmoved={() => void load()} />
 <ImportDialog
   open={importing}
   oncancel={() => (importing = false)}

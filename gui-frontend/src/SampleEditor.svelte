@@ -54,6 +54,8 @@
   type Row = { key: number; row: CapturedRowDto; changed: boolean };
 
   let sample: SampleDto | null = $state(null);
+  /** The commit `sample` was read at. */
+  let readAt: string | undefined;
   const pageLoad = new Load();
   let name = $state('');
   let source = $state('');
@@ -77,6 +79,7 @@
       const got = await getSample(id);
       if (!got.ok || !got.sample) return false;
       sample = got.sample;
+      readAt = got.commit;
       name = got.sample.name;
       source = got.sample.source ?? '';
       const held = editTable(got.sample);
@@ -149,13 +152,14 @@
     if (!sample || 'error' in adding) return;
     const saved = sample;
     await saving.run(async () => {
-      const res = await putSample({
+      const edited = {
         ...saved,
         name: name.trim(),
         source: source.trim() || undefined,
         columns: table,
         rows: [...rows.map((r) => r.row), ...adding.rows],
-      });
+      };
+      const res = await putSample(edited, readAt);
       // A refusal is the error bar's to say.
       if (res.ok) onsaved();
     });

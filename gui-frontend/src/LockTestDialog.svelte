@@ -65,11 +65,7 @@
     <span class="dim">{count(fields, 'field')} on {count(rows, 'row')}</span>
     <InlineError message={error} />
     {#if conflict}
-      <SaveConflictPanel
-        {conflict}
-        onDiscard={() => location.reload()}
-        onRetry={async () => (await onlock(name.trim())).ok}
-      />
+      <SaveConflictPanel {conflict} onRetry={async () => (await onlock(name.trim())).ok} />
     {/if}
   </div>
   {#snippet actions()}

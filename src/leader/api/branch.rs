@@ -45,9 +45,11 @@ pub(crate) fn routes() -> Routes<AppState> {
                     list_branches,
                 )
                 .post(
-                    "Create a work branch from main",
-                    "Send the returned `head` as the base commit of your first save.",
+                    "Create a work branch",
+                    "The branch starts at `main` unless you give the full id of another commit. Send the returned \
+                     `head` as the base commit of your first save.",
                     refusing! { create_branch,
+                        404 => "There is no commit with this id. Check the spelling of `from`.",
                         409 => "A branch already has this name. Use another name.",
                         409 => "This name clashes with another branch's name, as `fix` does with `fix/parser`. Use \
                             another name.",
@@ -706,6 +708,7 @@ fn findings_at(
 #[serde(deny_unknown_fields)]
 pub struct CreateBranchRequest {
     name: String,
+    from: Option<String>,
 }
 
 #[derive(Default, serde::Serialize, schemars::JsonSchema)]
@@ -741,7 +744,7 @@ impl BranchMutation {
     }
 }
 
-/// Start a branch at `main` deliberately, rather than by saving onto a name nobody has used. Both are how a branch
+/// Start a branch deliberately, rather than by saving onto a name nobody has used. Both are how a branch
 /// comes to exist (design doc, Config plane); this is the one the GUI offers when an author parks one piece of work
 /// and picks
 /// up another.
@@ -753,7 +756,8 @@ async fn create_branch(
     Json(req): Json<CreateBranchRequest>,
 ) -> Result<Envelope<BranchMutation>, Refusal> {
     let event = accounts::event_for(&actor, "branch-create", &req.name, "ok");
-    let create = blocking(move || git::create_branch(&leader_data_dir(), &req.name).map_err(Refusal::from));
+    let create =
+        blocking(move || git::create_branch(&leader_data_dir(), &req.name, req.from.as_deref()).map_err(Refusal::from));
     let created = accounts::audited(state.store.clone(), create, move |_| Some(event)).await;
     Ok(BranchMutation::done(Some(created?)))
 }
@@ -1535,7 +1539,7 @@ mod tests {
             ],
             "seed main",
         );
-        git::create_branch(&data, "work").unwrap();
+        git::create_branch(&data, "work", None).unwrap();
         let q = pipeline("q");
         save(
             &data,
@@ -1577,7 +1581,7 @@ mod tests {
             ],
             "seed main",
         );
-        git::create_branch(&data, "work").unwrap();
+        git::create_branch(&data, "work", None).unwrap();
         // The branch writes `user`, which main lacked, and requires `ip` besides.
         let p = br#"{"id":"p","name":"p","produces":["login"],
                      "steps":[{"id":"s","type":"code","body":"$.user = \"u\";"}]}"#;
@@ -1607,8 +1611,8 @@ mod tests {
         let data = temp_dir("two-sources");
         seed_main(&data, &["west"]);
         let repo = repo_at(&data).unwrap();
-        git::create_branch(&data, "work").unwrap();
-        git::create_branch(&data, "work2").unwrap();
+        git::create_branch(&data, "work", None).unwrap();
+        git::create_branch(&data, "work2", None).unwrap();
         let path = "groups/west/sources.json";
         let source = |id: &str| format!(r#"[{{"id":"{id}","type":"metrics","bucketSeconds":10}}]"#);
         save(&data, "work", &[(path, source("a").as_bytes())], "source a");
@@ -1653,7 +1657,7 @@ mod tests {
         let path = "groups/west/sources.json";
         let source = |d: &str| format!(r#"[{{"id":"a","type":"metrics","bucketSeconds":{d}}}]"#);
         save(&data, "main", &[(path, source("10").as_bytes())], "base");
-        git::create_branch(&data, "work").unwrap();
+        git::create_branch(&data, "work", None).unwrap();
         let work = save(&data, "work", &[(path, source("20").as_bytes())], "work");
         save(&data, "main", &[(path, source("30").as_bytes())], "main");
         let repo = repo_at(&data).unwrap();
@@ -2230,7 +2234,7 @@ mod tests {
     fn a_branch_touching_nothing_reaches_no_scope() {
         let data = temp_dir("no-touch");
         seed_main(&data, &["west"]);
-        git::create_branch(&data, "work").unwrap();
+        git::create_branch(&data, "work", None).unwrap();
         assert!(scopes_touched(&data, "work").unwrap().is_empty());
     }
 }

@@ -490,6 +490,11 @@
     };
   }
 
+  /** Saves `draft` against the commit this page read. A new pipeline has none. */
+  function put(id: string, draft: Draft) {
+    return putPipeline(id, dtoOf(id, draft), editor.readAtCommit);
+  }
+
   /** Moves on once `saved` is saved: back to the route being made, or to the pipeline's own address. */
   function leaveSaved(saved: string) {
     if (back) location.hash = withPipeline(back, saved);
@@ -516,9 +521,7 @@
     saveMessage = '';
     saveErrors = [];
     const submitted = { pipelineName, steps: $state.snapshot(steps), produces: [...produces] };
-    const res = await editor.send(submitted, () =>
-      putPipeline(targetId, dtoOf(targetId, submitted)),
-    );
+    const res = await editor.send(submitted, () => put(targetId, submitted));
     if (!res) return false;
     // What a save refused, or broke although it was saved, is placed on the steps it concerns.
     if (!res.conflict && res.errors.length > 0) {
@@ -569,7 +572,7 @@
     }
     const savingId = id;
     const targetId = pipelineId;
-    const res = await putPipeline(targetId, dtoOf(targetId, parsed));
+    const res = await put(targetId, parsed);
     if (res.ok) {
       if (editor.gone && id === savingId) return { ok: true, errors: '' };
       drop(`pipelines/${savingId}`);
@@ -1000,13 +1003,14 @@
     const cut = locking;
     if (!cut) return { ok: false, errors: [] };
     const id = relocking ? opened!.test : name;
-    const res = await putTest(id, {
+    const lock = {
       name,
       pipeline: loadedId,
       sample: selectedSample,
       fields: cut.fields,
       rows: cut.rows,
-    });
+    };
+    const res = await putTest(id, lock, editor);
     if (!res.ok) return res;
     await loadTests();
     judged = undefined;
@@ -1525,6 +1529,7 @@
         shared={sharedSchemas}
         own={ownSchemas}
         config={ownConfig}
+        readAt={editor}
         importers={otherPipelines.map((p) => ({ id: p.id, name: p.name }))}
         onmade={(schema) => ownSchemas.push(schema)}
         findings={result?.ok ? (result.schema_findings ?? 0) : undefined}
@@ -1541,11 +1546,7 @@
       {/if}
 
       {#if editor.conflict}
-        <SaveConflictPanel
-          conflict={editor.conflict}
-          onDiscard={() => location.reload()}
-          onRetry={() => save()}
-        />
+        <SaveConflictPanel conflict={editor.conflict} onRetry={() => save()} />
       {/if}
 
       <div
@@ -1718,6 +1719,7 @@
         target={captureAt ?? captureTarget}
         editing={captureAt || !editedSource ? undefined : { source: editedSource, maxMatches: 100 }}
         onuse={useCapture}
+        base={editor}
         output={savingOutput ? () => outputOf(savingOutput!.rows, savingOutput!.fields) : undefined}
         input={savingInput && choices.held ? choices.held : undefined}
         oncancel={() => {

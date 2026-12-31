@@ -18,6 +18,7 @@ import {
   listSamples,
   listEnrollmentCodes,
   history,
+  SAVED_EVENT,
 } from './api';
 import { errors } from './errors.svelte';
 
@@ -223,7 +224,11 @@ describe('what a body is sent as', () => {
   // extractor rejects every upload -- silently, since nothing else changes.
   it('leaves FormData to name itself, boundary and all', async () => {
     captureFetch();
-    await uploadLookupFile(new File(['a,b\n1,2\n'], 'rates.csv', { type: 'text/csv' }));
+    await uploadLookupFile(
+      new File(['a,b\n1,2\n'], 'rates.csv', { type: 'text/csv' }),
+      undefined,
+      'c1',
+    );
     expect(new Headers(sent?.headers).has('content-type')).toBe(false);
     expect(sent?.body).toBeInstanceOf(FormData);
   });
@@ -301,11 +306,8 @@ describe('overwriting the host', () => {
 });
 
 // The base commit is what lets the leader refuse a save onto a branch that moved
-// (user-stories.md, W9). It is the commit of the last adopting read, which is the
-// write's own read only for as long as the editor that made the edit is still on
-// screen. An edit that outlives its read has to carry its own, or the read that
-// would notice the move is the read that adopts the new head and there is nothing
-// left to refuse.
+// (user-stories.md, W9). It is the commit of the read the write's content came
+// from, which the caller names, whatever was read since.
 describe('the commit a write is judged against', () => {
   let sent: RequestInit | undefined;
 
@@ -314,7 +316,7 @@ describe('the commit a write is judged against', () => {
     vi.unstubAllGlobals();
   });
 
-  /** Answers every call with `commit`, so a read moves the shared base to it. */
+  /** Answers every call with `commit`. */
   function serve(commit: string) {
     vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
       sent = init;
@@ -326,36 +328,25 @@ describe('the commit a write is judged against', () => {
     return new Headers(sent?.headers).get('x-smeltr-base-commit');
   }
 
-  it('is the last read, for a write whose own read it was', async () => {
-    serve('c1');
-    await getConfig();
-    await putSourcesAndRoutes({ sources: [] });
-    expect(baseSent()).toBe('c1');
-  });
-
-  it('is the one an edit was made against, when that edit outlived its read', async () => {
-    serve('c1');
-    await getConfig();
+  it('is the one the caller names, whatever was read since', async () => {
     serve('c2');
     await getConfig();
     await putSourcesAndRoutes({ sources: [] }, 'c1');
     expect(baseSent()).toBe('c1');
   });
 
-  it('is absent when the caller says the edit is against no commit', async () => {
+  it('is absent when the write is against no commit, whatever was read before', async () => {
     serve('c1');
     await getConfig();
     await putSourcesAndRoutes({ sources: [] }, null);
     expect(baseSent()).toBe(null);
   });
 
-  /** `undefined` is "I did not say", not "against nothing". A page that never
-   * held its edit passes nothing and still gets the shared base. */
-  it('falls back to the last read when the caller passes nothing', async () => {
-    serve('c1');
-    await getConfig();
-    await putSourcesAndRoutes({ sources: [] }, undefined);
-    expect(baseSent()).toBe('c1');
+  it('is the one its page read at, which the write moves to the commit it made', async () => {
+    const page = { readAtCommit: 'c1' };
+    serve('c2');
+    await putSourcesAndRoutes({ sources: [] }, page);
+    expect([baseSent(), page.readAtCommit]).toEqual(['c1', 'c2']);
   });
 });
 
@@ -422,7 +413,7 @@ describe('what a call that succeeded answers beside it', () => {
 
   it('is shown after a save', async () => {
     answering(['unknown source "gone"']);
-    await putSourcesAndRoutes({ sources: [] });
+    await putSourcesAndRoutes({ sources: [] }, 'c1');
     expect(
       errors.entries.some((e) => e.errors.some((x) => x.message === 'unknown source "gone"')),
     ).toBe(true);

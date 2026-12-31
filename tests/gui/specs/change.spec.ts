@@ -563,6 +563,11 @@ test('a save onto a branch that moved is refused, showing both versions', async 
   await expect(admin.locator('pre').filter({ hasText: 'shapes' })).toBeVisible();
   await expect(admin.getByRole('button', { name: /^sizes/ })).toBeVisible();
   expect(await tablesOn(api, 'work-here')).toEqual(['colors', 'shapes']);
+
+  await admin.getByRole('button', { name: 'Put my edit on a new branch' }).click();
+  await admin.getByPlaceholder('a name for the branch').fill('mine');
+  await admin.keyboard.press('Enter');
+  await expect.poll(() => tablesOn(api, 'mine').catch(() => [])).toEqual(['colors', 'sizes']);
 });
 
 test('the branch list shows every branch with its state, and deletes one', async ({

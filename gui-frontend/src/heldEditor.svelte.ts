@@ -33,8 +33,7 @@ export class HeldEditor<T> extends Baseline<T> {
 
   saving = $state(false);
   conflict = $state<SaveConflict | null>(null);
-  /** The commit `saved` was read at. A section's save is made against it,
-   * not against the shared base, which another page's read can move. */
+  /** The commit `saved` was read at. A save is made against it. */
   readAtCommit: string | null = $state(null);
   /** Set when an edit held from an earlier visit was made against a different
    * file than the one just read. What is on screen stays the file; the panel

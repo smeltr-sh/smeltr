@@ -8,12 +8,7 @@
  * `scope.ts` holds the last worker-group read for the same reason.
  *
  * A record is one file's worth of unsaved work: what was typed, what the file
- * held when the typing started, and the commit that reading was at. The last
- * of those is what keeps the leader's refusal real. The base commit `api.ts`
- * sends is the commit of the last adopting read, which is an editor's own read
- * for as long as that editor stays on screen; an edit that outlives its read
- * has to carry its own, or the read that would notice the branch moved is the
- * same read that adopts the new head.
+ * held when the typing started, and the commit that reading was at.
  *
  * The module knows nothing about what a value holds. A page hands over strings
  * it already makes -- each keeps a serialized `saved` baseline for its own
@@ -51,9 +46,7 @@ export interface Held {
   /** What the file held when the typing started, in the same form as
    * `signature` -- the page's own baseline, normalized its own way. */
   baseline: string;
-  /** The commit `baseline` was read at, and what a save of `value` must be
-   * judged against. `null` where the read carried no commit, which sends no
-   * header and skips the check, the way a first write on a fresh branch does. */
+  /** The commit `baseline` was read at. `null` where the read carried no commit. */
   readAtCommit: string | null;
 }
 

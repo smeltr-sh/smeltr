@@ -50,6 +50,7 @@ it("does not put an earlier test's run under the test opened since", async () =>
       config: {} as FileConfigDto,
       dirty: false,
       sources: ['in'],
+      readAt: { readAtCommit: 'c1' },
       test: { test: 't1', sample: 's1' },
     },
   });

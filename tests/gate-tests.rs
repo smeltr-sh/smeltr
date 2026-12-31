@@ -6192,8 +6192,8 @@ fn git_examples() -> Vec<(String, serde_json::Value)> {
     runtime.spawn(async move { axum::serve(listener, host).await.unwrap() });
     on.example("POST /api/settings/git-remote/sync", &[]);
 
-    git::create_branch(&dir, "rename-logs").unwrap();
-    git::create_branch(&on.leader.data_dir, "rename-logs").unwrap();
+    git::create_branch(&dir, "rename-logs", None).unwrap();
+    git::create_branch(&on.leader.data_dir, "rename-logs", None).unwrap();
     let repo = git::repo_path(&on.leader.data_dir);
     let author = smeltr::leader::store::Actor::system();
     let save = |repo: &std::path::Path, text: &str| {

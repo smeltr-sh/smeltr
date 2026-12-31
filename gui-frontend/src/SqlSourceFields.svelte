@@ -27,6 +27,7 @@
     type SourceDto,
     type SqlColumn,
     type SqlStatementsResult,
+    type ReadAt,
   } from './api';
   import {
     bindNotes,
@@ -50,13 +51,10 @@
   let {
     source,
     readAt,
-    onsaved,
   }: {
     source: SqlSource;
     /** The commit the page read its sources at. A sample is saved against it, so its commit follows that one. */
-    readAt?: string | null;
-    /** Told the sample's commit, which the page's next save is made against: nothing else moved the branch. */
-    onsaved?: (commit: string) => void;
+    readAt?: ReadAt;
   } = $props();
   /** The port the database listens on when none is named. */
   const defaultPort = $derived(source.type === 'mysql' ? 3306 : 5432);
@@ -178,8 +176,6 @@
       });
       if (!res.ok) run.error = errorText(res.errors) || 'Could not save the rows.';
       else {
-        // Without a read commit the save was checked against nothing, so it says nothing of what else moved.
-        if (res.commit && readAt) onsaved?.(res.commit);
         run.capture.release();
         sampled = source.id;
       }

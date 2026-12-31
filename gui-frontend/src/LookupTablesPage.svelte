@@ -277,17 +277,11 @@
     uploading = true;
     uploadError = '';
     try {
-      const data = await uploadLookupFile(
-        file,
-        t.type === 'csv' ? t.delimiter : undefined,
-        editor.readAtCommit,
-      );
+      const data = await uploadLookupFile(file, t.type === 'csv' ? t.delimiter : undefined, editor);
       if (!data.ok || !data.path) {
         uploadError = errorText(data.errors) || 'the upload was refused';
         return;
       }
-      // The upload is this page's own commit, made against what it read, so the next save is too.
-      editor.readAtCommit = data.commit ?? editor.readAtCommit;
       t.path = data.path;
       if (t.type === 'csv') {
         // The file replaces any edited rows, so they are read again from it.

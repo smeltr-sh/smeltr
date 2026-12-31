@@ -1463,9 +1463,9 @@ async function listing<T>(read: Promise<T | RefusedAnswer>): Promise<T> {
 
 // -- the branch being edited ----------------------------------------------
 //
-// Every config call names the branch it reads or writes and the commit it
-// last saw. The leader refuses a save against a branch that has moved past
-// that commit, so `configJson` is the one place both travel from.
+// Every config call names the branch it reads or writes, and a write names the
+// commit its content was read at too. The leader refuses a write to a branch
+// that has moved past that commit.
 
 /** What the fleet runs. It always exists, which is why it is where a
  * branch that stops existing sends you. */
@@ -1481,7 +1481,6 @@ function loadBranch(): string {
 }
 
 let branch = loadBranch();
-let baseCommit: string | null = null;
 
 export function currentBranch(): string {
   return branch;
@@ -1508,11 +1507,9 @@ function startBranch(chosen: string): void {
     window.dispatchEvent(new CustomEvent(BRANCH_STARTED_EVENT, { detail: { to: chosen } }));
 }
 
-/** Switch branches. The commit is dropped with it: it names a place on the
- * branch being left. */
+/** Switch branches. */
 export function setBranch(name: string): void {
   branch = name;
-  baseCommit = null;
   store(BRANCH_KEY, name);
 }
 
@@ -1589,11 +1586,9 @@ export function currentScope(): string {
 
 /** Switch to scope `name`, and open `hash` there when given. The shell mounts
  * the page in view afresh on a switch, so nothing read under the old scope
- * outlives it. The commit is dropped with it, for the reason `setBranch` gives
- * -- a different scope is a different bundle. */
+ * outlives it. */
 export function setScope(name: string, hash?: string): void {
   scope = name;
-  baseCommit = null;
   store(SCOPE_KEY, name);
   if (typeof window !== 'undefined') {
     // The shell draws the scope -- the chip, the rail's hue and the page
@@ -1610,17 +1605,10 @@ export const SCOPE_EVENT = 'smeltr:scope';
 /** Leave `name` if it is the scope in hand, because the group it names no
  * longer exists -- a group's manifest can live only on a branch, and that
  * branch can go. Same treatment as `leaveBranch`, and for the same reason: a
- * page holds what it read, and what it read was scope-branded.
- *
- * `setScope` drops the base commit with the scope, since it ordinarily named a bundle this scope
- * no longer reads. `keepBase` overrides that for the one case where it does not: the write that
- * made `name` worth leaving -- deleting the group it named -- already moved the base past that
- * write, on the branch as a whole rather than on any one scope's bundle, and a leave right after
- * must not throw that away and send the next write with no base at all. */
-export function leaveScope(name: string, keepBase?: string | null): boolean {
+ * page holds what it read, and what it read was scope-branded. */
+export function leaveScope(name: string): boolean {
   if (scope !== name) return false;
   setScope(SHARED_SCOPE);
-  if (keepBase) baseCommit = keepBase;
   return true;
 }
 
@@ -1634,86 +1622,52 @@ function inArea(rest: string, area: string = scope): string {
   return `/api/areas/${encodeURIComponent(area)}${rest}`;
 }
 
-/** What a config call needs beyond its URL and its body. Each field is
- * documented on `configJson`, the only thing that reads one. */
-interface ConfigCall {
-  adopt?: boolean;
-  base?: string | null;
-  /** How a failure is shown (`apiJson`). */
-  weight?: Weight;
+/** The commit a write's content was read at. The leader refuses the write if the branch has moved past it. A write with
+ * none is not checked, because its content was read from no commit, such as a new sample's. */
+type Base = ReadAt | string | null | undefined;
+/** The commit a page read its content at. A write that takes a page's `ReadAt` as its base moves it on to the commit the
+ * write made, because nothing else moved the branch in between. */
+export type ReadAt = { readAtCommit: string | null };
+
+/** A read of the current branch. */
+function configRead<T>(url: string, weight?: Weight): Promise<T> {
+  return apiJson(branched(url), undefined, weight);
 }
 
-/** A config call: branch in the query, base commit on a write, and the
- * commit in the answer kept for the next one. A write reaching `main` asks
+/** A write to the current branch, made against `base`. A write reaching `main` asks
  * for a branch first (`needsBranch`), so no caller here can forget and every
- * one of them lands the same way a first edit always has.
- * A refused save carries no commit, so the base stays what it was until a
- * read moves it.
- *
- * `adopt` decides whether this call's commit becomes the shared base, and
- * defaults to true: ordinarily a GET here is the page's own primary read,
- * the one its own save is meant to land against, same as a write's commit
- * becomes the base for the write that follows it. Pass `false` for a GET
- * that is not that -- an auxiliary roster fetched beside the page's real
- * read, say -- so it cannot race that read and silently move the base to a
- * commit the editor never actually saw its content at, hiding a real
- * conflict on the save that follows.
- *
- * `base` is the commit this write was made against, for a caller that knows
- * its own. The shared base is the commit of the last adopting read, which is
- * the write's own read for as long as the editor that made it stays on
- * screen. An edit that outlives its read does not have that: the read that
- * would notice the branch moved is the same read that adopts the new head,
- * so by the time such an edit is saved the shared base is the head and the
- * leader has nothing left to refuse. Passing the commit the edit was read at
- * is what keeps the check real. Absent means the shared base, which is right
- * wherever the two are the same thing; `null` means this write is against no
- * commit, which sends no header and skips the check, where absent would fall
- * back to a commit the write was never against. */
-async function configJson<T extends { commit?: string | null }>(
+ * one of them lands the same way a first edit always has. `weight` is how a
+ * failure is shown (`apiJson`). */
+async function configWrite<T extends { commit?: string | null }>(
   url: string,
-  init?: RequestInit,
-  { adopt = true, base, weight }: ConfigCall = {},
+  init: RequestInit,
+  base: Base,
+  weight?: Weight,
 ): Promise<T> {
-  const method = init?.method;
-  const write = !!method && method !== 'GET';
-  if (needsBranch(branch, method)) {
+  if (needsBranch(branch, init.method)) {
     const chosen = askForBranch ? await askForBranch(await branchFor(editedBy(url))) : null;
     if (!chosen) {
       const refused = noBranchChosen<T>();
-      answered(errors.call(method ?? 'GET', url, weight ?? 'bar'), refused);
+      answered(errors.call(init.method!, url, weight ?? 'bar'), refused);
       return refused;
     }
     // `askForBranch` answers only with a branch this names for the first time -- an existing one
     // takes the caller straight to a reload instead, so its own unseen state is never in play
-    // here. The branch a write like that starts still forks from whatever `main` actually is by
-    // the time it lands, which can have moved past what the editor read. `setBranch` would drop
-    // that reading along with the branch it belonged to; carrying it through as this first
-    // write's base lets the server refuse if `main` did move, the same compare-and-swap check
-    // every other write already gets.
-    const reviewed = baseCommit;
+    // here. The branch still forks from whatever `main` is by the time the write lands, so `base`,
+    // read on `main`, lets the leader refuse if `main` moved.
     startBranch(chosen);
-    baseCommit = reviewed;
   }
-  const headers = new Headers(init?.headers);
-  // The two empty values mean different things, so this cannot take a default
-  // the way `adopt` does: `undefined` is "I did not say", which
-  // takes the shared base, and `null` is "against no commit", which sends
-  // nothing.
-  const against = base === undefined ? baseCommit : base;
-  if (write && against) {
-    headers.set('x-smeltr-base-commit', against);
-  }
+  const page = typeof base === 'string' ? { readAtCommit: base } : base;
+  const sent = page?.readAtCommit;
+  const headers = new Headers(init.headers);
+  if (sent) headers.set('x-smeltr-base-commit', sent);
   const result = await apiJson<T>(branched(url), { ...init, headers }, weight);
-  if (result.commit && adopt) {
-    baseCommit = result.commit;
-  }
   // A refused save carries no commit, so this fires only where the branch
   // really moved. The shell's review bar counts what is waiting on it, and
   // nothing else would tell it that number just changed.
-  if (result.commit && write && typeof window !== 'undefined') {
+  if (result.commit && typeof window !== 'undefined')
     window.dispatchEvent(new CustomEvent(SAVED_EVENT));
-  }
+  if (result.commit && sent && page?.readAtCommit === sent) page.readAtCommit = result.commit;
   return result;
 }
 
@@ -1723,7 +1677,7 @@ function json(method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', body: unknown): Reque
 }
 
 export function getConfig(): Promise<GetConfigResult> {
-  return configJson(inArea(''));
+  return configRead(inArea(''));
 }
 
 /** A save landed on the branch it was aimed at. */
@@ -1772,7 +1726,6 @@ export async function sourcesInScope(): Promise<{
   own: SourceDto[];
   readAt: string | null;
 }> {
-  // Read as `configAt` reads, so the base commit a save is checked against stays where the page read it.
   const [mine, shared] = await Promise.all([
     configAt(currentBranch(), currentScope()),
     sharedConfig(),
@@ -1823,9 +1776,9 @@ export async function undoChanges(
 
 export function putDestinations(
   destinations: DestinationDto[],
-  base?: string | null,
+  base: Base,
 ): Promise<MutationResult> {
-  return configJson(inArea('/destinations'), json('PUT', destinations), { base });
+  return configWrite(inArea('/destinations'), json('PUT', destinations), base);
 }
 
 /** What the leader reads out of a PEM: every certificate in it, or why it is
@@ -1852,27 +1805,27 @@ export function putSourcesAndRoutes(
     routes?: RouteDto[];
     exceptions?: ExceptionsDto | null;
   },
-  base?: string | null,
+  base: Base,
 ): Promise<MutationResult> {
-  return configJson(inArea('/sources-and-routes'), json('PUT', saved), { base });
+  return configWrite(inArea('/sources-and-routes'), json('PUT', saved), base);
 }
 
 export function putGrokPatterns(
   grokPatterns: GrokPatternDto[],
-  base?: string | null,
+  base: Base,
 ): Promise<MutationResult> {
-  return configJson(inArea('/grok-patterns'), json('PUT', grokPatterns), { base });
+  return configWrite(inArea('/grok-patterns'), json('PUT', grokPatterns), base);
 }
 
-export function putSchemas(schemas: SchemaDto[], base?: string | null): Promise<MutationResult> {
-  return configJson(inArea('/schemas'), json('PUT', schemas), { base });
+export function putSchemas(schemas: SchemaDto[], base: Base): Promise<MutationResult> {
+  return configWrite(inArea('/schemas'), json('PUT', schemas), base);
 }
 
 export function putLookupTables(
   lookupTables: LookupTableDto[],
-  base?: string | null,
+  base: Base,
 ): Promise<MutationResult> {
-  return configJson(inArea('/lookups'), json('PUT', lookupTables), { base });
+  return configWrite(inArea('/lookups'), json('PUT', lookupTables), base);
 }
 
 /** A lookup file upload: one commit on the branch, like every other save. */
@@ -1888,17 +1841,13 @@ export interface UploadLookupResult {
  * commit the caller read, as `putLookupTables` takes it. */
 export function uploadLookupFile(
   file: File,
-  delimiter?: string,
-  base?: string | null,
+  delimiter: string | undefined,
+  base: Base,
 ): Promise<UploadLookupResult> {
   const body = new FormData();
   body.append('file', file);
   const q = delimiter ? `?${new URLSearchParams({ delimiter })}` : '';
-  return configJson(
-    inArea(`/lookups/upload${q}`),
-    { method: 'POST', body },
-    { base, weight: 'quiet' },
-  );
+  return configWrite(inArea(`/lookups/upload${q}`), { method: 'POST', body }, base, 'quiet');
 }
 
 /** A CSV lookup file's whole text. */
@@ -1906,7 +1855,7 @@ type LookupFileResult = { ok: boolean; errors: ApiError[]; text?: string; commit
 
 export function getLookupFile(path: string): Promise<LookupFileResult> {
   const q = new URLSearchParams({ path });
-  return configJson(inArea(`/lookups/file?${q}`), undefined, { adopt: false, weight: 'quiet' });
+  return configRead(inArea(`/lookups/file?${q}`), 'quiet');
 }
 
 /** A CSV lookup file's whole text at commit `at` of `onBranch`, as `configAt` reads a bundle. */
@@ -1951,15 +1900,12 @@ export function getLookupColumns(
 ): Promise<LookupColumnsResult> {
   const q = new URLSearchParams({ path: table.path, type: table.type });
   if (table.type === 'csv') q.set('delimiter', table.delimiter);
-  return configJson(inArea(`/lookups/columns?${q}`, area), undefined, {
-    adopt: false,
-    weight: 'quiet',
-  });
+  return configRead(inArea(`/lookups/columns?${q}`, area), 'quiet');
 }
 
 export function getLookupMmdb(path: string, ip?: string): Promise<LookupMmdbResult> {
   const q = new URLSearchParams(ip ? { path, ip } : { path });
-  return configJson(inArea(`/lookups/mmdb?${q}`), undefined, { adopt: false, weight: 'quiet' });
+  return configRead(inArea(`/lookups/mmdb?${q}`), 'quiet');
 }
 
 // -- files that do not load --------------------------------------------------
@@ -1984,10 +1930,9 @@ export interface UnreadableFilesResult {
   commit?: string;
 }
 
-/** The files of `inScope`'s bundle that do not load. Not the page's own read, so it does not
- * move the base. */
+/** The files of `inScope`'s bundle that do not load. */
 export function unreadableFiles(inScope: string = scope): Promise<UnreadableFilesResult> {
-  return configJson(inArea('/unreadable', inScope), undefined, { adopt: false });
+  return configRead(inArea('/unreadable', inScope));
 }
 
 /** `unreadableFiles` at commit `at` of `onBranch`, as `configAt` reads a bundle. */
@@ -2018,41 +1963,35 @@ function fileRoute(path: string): string {
 
 /** One file's raw text, by its full path. The path names its area, so the chip's is not used. */
 export function getConfigFile(path: string): Promise<ConfigFileResult> {
-  return configJson(fileRoute(path));
+  return configRead(fileRoute(path));
 }
 
-export function putConfigFile(
-  path: string,
-  text: string,
-  base?: string | null,
-): Promise<MutationResult> {
-  return configJson(fileRoute(path), json('PUT', { text }), { base });
+export function putConfigFile(path: string, text: string, base: Base): Promise<MutationResult> {
+  return configWrite(fileRoute(path), json('PUT', { text }), base);
 }
 
-export function deleteConfigFile(path: string, base?: string | null): Promise<MutationResult> {
-  return configJson(fileRoute(path), { method: 'DELETE' }, { base });
+export function deleteConfigFile(path: string, base: Base): Promise<MutationResult> {
+  return configWrite(fileRoute(path), { method: 'DELETE' }, base);
 }
 
 export function listPipelines(): Promise<ListPipelinesResult> {
-  return listing(configJson(inArea('/pipelines')));
+  return listing(configRead(inArea('/pipelines')));
 }
 
 export function getPipeline(id: string): Promise<GetPipelineResult> {
-  return configJson(inArea(`/pipelines/${encodeURIComponent(id)}`));
+  return configRead(inArea(`/pipelines/${encodeURIComponent(id)}`));
 }
 
 export function putPipeline(
   id: string,
   pipeline: PipelineDto,
-  base?: string | null,
+  base: Base,
 ): Promise<MutationResult> {
-  return configJson(inArea(`/pipelines/${encodeURIComponent(id)}`), json('PUT', pipeline), {
-    base,
-  });
+  return configWrite(inArea(`/pipelines/${encodeURIComponent(id)}`), json('PUT', pipeline), base);
 }
 
-export function deletePipeline(id: string): Promise<MutationResult> {
-  return configJson(inArea(`/pipelines/${encodeURIComponent(id)}`), { method: 'DELETE' });
+export function deletePipeline(id: string, base: Base): Promise<MutationResult> {
+  return configWrite(inArea(`/pipelines/${encodeURIComponent(id)}`), { method: 'DELETE' }, base);
 }
 
 // -- export -----------------------------------------------------------------
@@ -2104,9 +2043,7 @@ function exportRoute(id: string, routes: boolean, rest = '', leftOut: PartId[] =
 
 /** Everything the export of `id` can hold, so a person can choose what to leave out. */
 export function exportContents(id: string, routes: boolean): Promise<ExportContentsResult> {
-  return configJson<ExportContentsResult>(exportRoute(id, routes, '/contents'), undefined, {
-    adopt: false,
-  });
+  return configRead<ExportContentsResult>(exportRoute(id, routes, '/contents'));
 }
 
 /** The export itself, without `leftOut`. A plain link rather than a fetch: the browser names the file and puts it
@@ -2193,7 +2130,7 @@ export function importExport(
   body.append('file', file);
   if (answers) body.append('answers', JSON.stringify(answers));
   const path = answers ? '/imports' : '/preview/imports';
-  return configJson(inArea(path, into), { method: 'POST', body }, { base: at ?? null });
+  return configWrite(inArea(path, into), { method: 'POST', body }, at);
 }
 
 /** What a person calls each kind of object, capitalized, as a list of them shows it. */
@@ -2234,13 +2171,13 @@ export interface MoveAsk {
 }
 
 /** What moving `ask` from the chip's area would do. Writes nothing. */
-export function previewMove(ask: MoveAsk, base?: string | null): Promise<MoveResult> {
-  return configJson(inArea('/preview/moves'), json('POST', ask), { base });
+export function previewMove(ask: MoveAsk, base: Base): Promise<MoveResult> {
+  return configWrite(inArea('/preview/moves'), json('POST', ask), base);
 }
 
 /** `ask` from the chip's area, written in one commit against `base`. */
-export function moveObjects(ask: MoveAsk, base?: string | null): Promise<MoveResult> {
-  return configJson(inArea('/moves'), json('POST', ask), { base });
+export function moveObjects(ask: MoveAsk, base: Base): Promise<MoveResult> {
+  return configWrite(inArea('/moves'), json('POST', ask), base);
 }
 
 // -- samples ----------------------------------------------------------------
@@ -2329,11 +2266,11 @@ export interface GetSampleResult {
 }
 
 export function listSamples(): Promise<ListSamplesResult> {
-  return listing(configJson(inArea('/samples')));
+  return listing(configRead(inArea('/samples')));
 }
 
 export function getSample(id: string): Promise<GetSampleResult> {
-  return configJson(inArea(`/samples/${encodeURIComponent(id)}`));
+  return configRead(inArea(`/samples/${encodeURIComponent(id)}`));
 }
 
 /** One sample of `inScope` at commit `at` of `onBranch`, read as `configAt` reads a bundle. */
@@ -2348,12 +2285,16 @@ export function sampleAt(
 }
 
 /** Create or replace, by the sample's own id. */
-export function putSample(sample: SampleDto): Promise<MutationResult> {
-  return configJson(inArea(`/samples/${encodeURIComponent(sample.id)}`), json('PUT', sample));
+export function putSample(sample: SampleDto, base: Base): Promise<MutationResult> {
+  return configWrite(
+    inArea(`/samples/${encodeURIComponent(sample.id)}`),
+    json('PUT', sample),
+    base,
+  );
 }
 
-export function deleteSample(id: string): Promise<MutationResult> {
-  return configJson(inArea(`/samples/${encodeURIComponent(id)}`), { method: 'DELETE' });
+export function deleteSample(id: string, base: Base): Promise<MutationResult> {
+  return configWrite(inArea(`/samples/${encodeURIComponent(id)}`), { method: 'DELETE' }, base);
 }
 
 // -- pipeline preview ---------------------------------------------------
@@ -2662,7 +2603,7 @@ export function proposeOnboard(records: SampleRecordDto[]): Promise<OnboardPropo
 //
 // A test locks a pipeline's expected output over a saved sample, at the
 // instant it ran (`config_file::test`). Locking is a save like any other,
-// through `configJson`. Running writes nothing: a result is not a
+// through `configWrite`. Running writes nothing: a result is not a
 // function of the commit alone, since `now()` and a reference-less
 // `parseTime` read the clock, so it is computed on every ask.
 
@@ -2912,12 +2853,12 @@ export type FieldDifference = { path: string; locked?: unknown; made: boolean };
 
 /** Lock test `id`, or replace the one under that id, holding the fields and rows of the preview on screen. Locking
  * needs the pipeline saved, so the branch runs what the preview ran. */
-export function putTest(id: string, lock: Lock): Promise<MutationResult> {
-  return configJson(inArea(`/tests/${encodeURIComponent(id)}`), json('PUT', lock));
+export function putTest(id: string, lock: Lock, base: Base): Promise<MutationResult> {
+  return configWrite(inArea(`/tests/${encodeURIComponent(id)}`), json('PUT', lock), base);
 }
 
-export function deleteTest(id: string): Promise<MutationResult> {
-  return configJson(inArea(`/tests/${encodeURIComponent(id)}`), { method: 'DELETE' });
+export function deleteTest(id: string, base: Base): Promise<MutationResult> {
+  return configWrite(inArea(`/tests/${encodeURIComponent(id)}`), { method: 'DELETE' }, base);
 }
 
 /** Run tests against a branch, other than the one being edited when `onBranch` names one -- a change under
@@ -3490,7 +3431,7 @@ export function stopCapture(
   );
 }
 
-/** Saving is a commit on a branch, so it goes through `configJson` like every
+/** Saving is a commit on a branch, so it goes through `configWrite` like every
  * other save. `id` is the new sample's, minted by `mintSampleId`. */
 export function saveCapture(
   session: string,
@@ -3504,17 +3445,19 @@ export function saveCapture(
     /** The source the records stand for where they name none, such as a capture at a destination or a paste with
      * none. Records that name one keep their own. */
     source?: string;
-    /** As `configJson`'s: the commit the caller read, when it keeps its own. */
-    base?: string | null;
+    /** The commit the page read, passed by a page with a save of its own, so that its next save can be made against
+     * the sample's commit. */
+    base: Base;
     /** The scope the sample is saved into, when it is not the chip's: the source's own. */
     into?: string;
-  } = {},
+  },
 ): Promise<SaveCaptureResult & { commit?: string }> {
-  return configJson(
+  return configWrite(
     inArea('/samples', into),
     json('POST', { capture: session, id, name, source }),
     // A capture says what went wrong in its own flow, from start to save.
-    { base, weight: 'quiet' },
+    base,
+    'quiet',
   );
 }
 
@@ -3732,18 +3675,13 @@ export interface ListWorkerGroupsResult {
   groups: WorkerGroupDto[];
   /** `shared`'s hue, in degrees. Absent where nothing has been chosen for it. */
   sharedHue?: number;
-  /** The commit this list read the branch at. Adopted as the base for a write that follows without
-   * one of its own to read first -- delete, in particular. */
+  /** The commit this list read the branch at. */
   commit?: string;
 }
 
-/** Every group the branch being edited holds, each marked `deployed` when `main` holds it too.
- * `asBase` adopts the commit this reads as the base for a write that follows -- the Groups page's
- * own delete workflow, which has nothing else to read first. Every other caller -- a picker's
- * roster, the map -- leaves it false, so a read racing the page's own does not silently move the
- * base out from under an edit already in flight. */
-export function listWorkerGroups(asBase = false): Promise<ListWorkerGroupsResult> {
-  return configJson('/api/worker-groups', undefined, { adopt: asBase });
+/** Every group the branch being edited holds, each marked `deployed` when `main` holds it too. */
+export function listWorkerGroups(): Promise<ListWorkerGroupsResult> {
+  return configRead('/api/worker-groups');
 }
 
 export interface CreateWorkerGroupResult {
@@ -3763,11 +3701,13 @@ export interface CreateWorkerGroupResult {
 export function createWorkerGroup(
   id: string,
   name: string,
+  base: Base,
   hue?: number,
 ): Promise<CreateWorkerGroupResult> {
-  return configJson(
+  return configWrite(
     '/api/worker-groups',
     json('POST', { id, name, ...(hue === undefined ? {} : { hue }) }),
+    base,
   );
 }
 
@@ -3775,12 +3715,17 @@ export function createWorkerGroup(
  * it is live once a change carrying it deploys. Creating and renaming are
  * separate calls because an id that is taken and an id that is free need
  * different answers. */
-export function updateWorkerGroup(id: string, name: string): Promise<CreateWorkerGroupResult> {
-  return configJson(
+export function updateWorkerGroup(
+  id: string,
+  name: string,
+  base: Base,
+): Promise<CreateWorkerGroupResult> {
+  return configWrite(
     `/api/worker-groups/${encodeURIComponent(id)}`,
     json('PUT', { name }),
+    base,
     // Refused beside the name being edited.
-    { weight: 'quiet' },
+    'quiet',
   );
 }
 
@@ -3789,8 +3734,8 @@ export function updateWorkerGroup(id: string, name: string): Promise<CreateWorke
  * reverted like any other. It does not touch workers: once it deploys, one
  * still running under this id has nothing to run and stops its pipelines
  * until it is moved to another group or shut down. */
-export function deleteWorkerGroup(id: string): Promise<CreateWorkerGroupResult> {
-  return configJson(`/api/worker-groups/${encodeURIComponent(id)}`, { method: 'DELETE' });
+export function deleteWorkerGroup(id: string, base: Base): Promise<CreateWorkerGroupResult> {
+  return configWrite(`/api/worker-groups/${encodeURIComponent(id)}`, { method: 'DELETE' }, base);
 }
 
 export type SetGroupHueResult = { ok: boolean; errors: ApiError[] };
@@ -4242,8 +4187,8 @@ export async function pointSecretAt(
     json('POST', { version, branch }),
   );
   // A config write like any other -- it drafts or advances a change -- but it goes through
-  // apiJson rather than configJson, since it takes its branch in the body and carries no base
-  // commit for configJson's compare-and-swap to track. That must not also cost it the one other
+  // apiJson rather than configWrite, since it takes its branch in the body and carries no base
+  // commit for the leader to check. That must not also cost it the one other
   // thing a write's response does: telling the review bar a change just moved.
   if (result.ok && result.commit && typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(SAVED_EVENT));
@@ -5335,8 +5280,9 @@ function post<T>(url: string, body?: unknown, weight?: Weight): Promise<T> {
   return apiJson(url, json('POST', body ?? {}), weight);
 }
 
-export function createBranch(name: string): Promise<BranchMutationResult> {
-  return post('/api/branches', { name });
+/** Starts branch `name` at the commit `from`, or at `main`. */
+export function createBranch(name: string, from?: string): Promise<BranchMutationResult> {
+  return post('/api/branches', { name, from });
 }
 
 export function deleteBranch(name: string): Promise<BranchMutationResult> {

@@ -6,14 +6,13 @@
   import SourceFields from './SourceFields.svelte';
   import { SOURCE_KINDS } from './sourceKinds';
   import { SOURCE_TYPES, blankSource, isSql, isTable, typeLabel, typeOf } from './sources';
-  import type { KafkaFacts, SourceDto } from './api';
+  import type { KafkaFacts, SourceDto, ReadAt } from './api';
 
   let {
     open,
     unavailable,
     kafka,
     readAt,
-    onsaved,
     from,
     onadd,
     oncancel,
@@ -24,8 +23,7 @@
     unavailable: string[];
     kafka: KafkaFacts;
     /** The commit the caller read, for what `SourceFields` saves on its own. */
-    readAt: string | null;
-    onsaved: (commit: string) => void;
+    readAt: ReadAt;
     /** A source to copy (`NewObject`). */
     from?: SourceDto;
     /** Takes the source. The dialog stays open until its owner closes it. */
@@ -53,6 +51,6 @@
   {oncancel}
 >
   {#snippet fields(draft)}
-    <SourceFields source={draft} {kafka} {readAt} {onsaved} />
+    <SourceFields source={draft} {kafka} {readAt} />
   {/snippet}
 </NewObject>

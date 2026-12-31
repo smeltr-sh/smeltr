@@ -78,16 +78,19 @@
    * created and not yet deployed, or deleted here but still live on `main` -- would enroll fine
    * and then fail to run. Minting stops at the same line the worker's own validation would. */
   let mintableGroups = $derived(groups.filter((g) => g.deployed));
+  /** The commit `groups` was read at. */
+  let readAt: string | undefined;
   let sharedHue: number | null = $state(null);
   let workerRows: WorkerRow[] = $state([]);
   let codes = $state<EnrollmentCodeDto[]>([]);
   const pageLoad = new Load();
 
   /** The groups, the workers and their threads: what a worker's state is drawn from. */
-  const readRoster = () => Promise.all([listWorkerGroups(true), listWorkers()]);
+  const readRoster = () => Promise.all([listWorkerGroups(), listWorkers()]);
 
   function adoptRoster([g, roster]: Awaited<ReturnType<typeof readRoster>>) {
     groups = g.ok ? g.groups : [];
+    readAt = g.commit;
     sharedHue = g.ok ? (g.sharedHue ?? null) : null;
     workerRows = rowsOf(roster.workers);
   }
@@ -193,7 +196,7 @@
     renameSaving = true;
     renameError = '';
     try {
-      const res = await updateWorkerGroup(id, name);
+      const res = await updateWorkerGroup(id, name, readAt);
       if (!res.ok) {
         renameError = errorText(res.errors) || 'could not rename the group';
         return;
@@ -241,17 +244,15 @@
       // itself has actually landed -- a refused delete (a stale base commit, say) then leaves both
       // the group and its enrollment codes untouched, instead of enrollment codes gone for a group
       // that is still there.
-      const res = await deleteWorkerGroup(id);
+      const res = await deleteWorkerGroup(id, readAt);
       if (!res.ok) return;
       // The scope chip holds what a Build page reads and where its saves land -- deleting the
       // group it names leaves a save nothing to write to, and the next one would recreate the
       // group the delete just removed. Same treatment `leaveBranch` gives a branch that's gone.
       // Done as soon as the delete itself has landed, whatever happens to the enrollment codes
       // below: a failed withdrawal must not leave the scope pointed at a group that is already
-      // gone. `res.commit` is kept as the base across the switch -- it is the branch's own tip
-      // after this delete, valid for the next write whatever scope is active, and leaving must
-      // not trade it for no base at all.
-      leaveScope(id, res.commit);
+      // gone.
+      leaveScope(id);
       dropScope(id);
       // The group is already gone at this point, so retrying Delete cannot pick a failed
       // withdrawal back up -- attempt every one, rather than stopping at the first, or an
@@ -353,7 +354,7 @@
     const name = newGroupName.trim();
     const id = newGroupId.trim();
     await groupSaving.run(async () => {
-      const res = await createWorkerGroup(id, name);
+      const res = await createWorkerGroup(id, name, readAt);
       if (!res.ok) return;
       cancelGroup();
       groupSaved = { id, branch: currentBranch(), kind: 'created' };

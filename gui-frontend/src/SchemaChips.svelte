@@ -4,7 +4,7 @@
   once, and names it in the list.
 -->
 <script lang="ts">
-  import { putSchemas, type FileConfigDto, type SchemaDto } from './api';
+  import { getConfig, putSchemas, type FileConfigDto, type SchemaDto, type ReadAt } from './api';
   import RemovableChip from './RemovableChip.svelte';
   import PickOrNew from './PickOrNew.svelte';
   import NewSchema, { schemaOf, type SchemaDraft } from './NewSchema.svelte';
@@ -14,6 +14,7 @@
     shared,
     own,
     config,
+    readAt,
     importers,
     adding,
     onmade,
@@ -22,16 +23,18 @@
     ids: string[];
     /** `shared/`'s schemas, offered to add. */
     shared: SchemaDto[];
-    /** The scope's schemas, offered to add; a new schema is saved with them. */
+    /** The scope's schemas, offered to add. */
     own: SchemaDto[];
     /** The scope's bundle as the leader reads it, which a schema import's pipeline runs in. */
     config: FileConfigDto | null;
+    /** The page under the chips, whose commit moves when a new schema is saved. */
+    readAt: ReadAt;
     /** The pipelines an import may run. */
     importers: { id: string; name: string }[];
     /** The add choice's name, read out: "Add a schema it produces". */
     adding: string;
-    /** Called with the schema New schema made and the commit its save made. */
-    onmade: (schema: SchemaDto, commit: string | null) => void;
+    /** Called with the schema that New schema made. */
+    onmade: (schema: SchemaDto) => void;
     readOnly?: boolean;
   } = $props();
 
@@ -41,9 +44,14 @@
 
   async function make(draft: SchemaDraft) {
     const schema = await schemaOf(draft, config);
-    const saved = await putSchemas([...$state.snapshot(own), schema]);
+    // The save replaces the whole list, so the list is read again: someone may have added a schema since the page was
+    // read.
+    const read = await getConfig();
+    if (!read.config) throw new Error(read.errors.map((e) => e.message).join(' '));
+    const base = read.commit === readAt.readAtCommit ? readAt : read.commit;
+    const saved = await putSchemas([...(read.config.schemas ?? []), schema], base);
     if (!saved.ok) throw new Error(saved.errors.map((e) => e.message).join(' '));
-    onmade(schema, saved.commit ?? null);
+    onmade(schema);
     ids = [...ids, schema.id];
     making = false;
   }
