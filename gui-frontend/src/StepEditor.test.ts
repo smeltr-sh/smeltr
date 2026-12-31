@@ -250,8 +250,7 @@ describe('a parser step’s fields', () => {
             kind: 'array',
             of: {
               kind: 'object',
-              open: false,
-              fields: [id, { name: 'team', ty: { kind: 'object', fields: [id], open: true } }],
+              fields: [id, { name: 'team', ty: { kind: 'object', fields: [id] } }],
             },
           },
         },
@@ -260,7 +259,6 @@ describe('a parser step’s fields', () => {
     expect(body.match(/class="nested/g)).toHaveLength(2);
     expect(body.match(/aria-label="object field name"/g)).toHaveLength(3);
     expect(body).toContain('aria-label="team type"');
-    expect(body.match(/aria-label="open"/g)).toHaveLength(2);
   });
 
   it('shows an array of arrays’ element under it, with only array types to pick', () => {

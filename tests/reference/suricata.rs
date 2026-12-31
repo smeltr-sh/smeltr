@@ -498,22 +498,21 @@ pub const EVE_OBJECTS: &[&str] = &[
 pub fn steps() -> Vec<Value> {
     let s = |n: &str| json!({"name": n, "type": "str"});
     let i = |n: &str| json!({"name": n, "type": "i64"});
-    let open =
-        |n: &str, fields: Vec<Value>| json!({"name": n, "type": {"type": "struct", "open": true, "fields": fields}});
+    let object = |n: &str, fields: Vec<Value>| json!({"name": n, "type": {"type": "struct", "fields": fields}});
     let parse = json!({
         "id": "eve", "type": "parser", "input": "_raw", "kind": {"type": "json"},
         "declared": [
             {"name": "timestamp", "type": {"type": "datetime", "format": "%Y-%m-%dT%H:%M:%S.%f%z"}},
             s("event_type"), i("flow_id"), s("in_iface"), s("src_ip"), i("src_port"), s("dest_ip"), i("dest_port"),
             s("proto"), s("app_proto"), s("community_id"),
-            open("alert", vec![s("action"), i("signature_id"), s("signature"), s("category"), i("severity")]),
-            open("flow", vec![i("pkts_toserver"), i("pkts_toclient"), i("bytes_toserver"), i("bytes_toclient"), s("start"), s("end")]),
-            open("dns", vec![s("type"), i("id"), s("rrname"), s("rrtype"), s("rcode")]),
-            open("http", vec![s("hostname"), s("url"), s("http_user_agent"), s("http_method"), i("status"), i("length")]),
-            open("tls", vec![s("sni"), s("version"), s("subject"), s("issuerdn")]),
-            open("fileinfo", vec![s("filename"), i("size"), s("md5"), s("sha1"), s("sha256")]),
-            open("smtp", vec![s("helo"), s("mail_from")]),
-            open("email", vec![s("subject")]),
+            object("alert", vec![s("action"), i("signature_id"), s("signature"), s("category"), i("severity")]),
+            object("flow", vec![i("pkts_toserver"), i("pkts_toclient"), i("bytes_toserver"), i("bytes_toclient"), s("start"), s("end")]),
+            object("dns", vec![s("type"), i("id"), s("rrname"), s("rrtype"), s("rcode")]),
+            object("http", vec![s("hostname"), s("url"), s("http_user_agent"), s("http_method"), i("status"), i("length")]),
+            object("tls", vec![s("sni"), s("version"), s("subject"), s("issuerdn")]),
+            object("fileinfo", vec![s("filename"), i("size"), s("md5"), s("sha1"), s("sha256")]),
+            object("smtp", vec![s("helo"), s("mail_from")]),
+            object("email", vec![s("subject")]),
         ],
     });
     let eval = |id: &str, sets: &[(&str, &str)]| {

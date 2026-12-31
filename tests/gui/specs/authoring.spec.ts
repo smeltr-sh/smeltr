@@ -2297,7 +2297,7 @@ test('A2: a parser declares objects and arrays inside each other, to any depth',
         { name: 'userIdentity', type: { type: 'struct', fields: [str('type'), str('arn')] } },
         {
           name: 'resources',
-          type: { type: 'array', of: { type: 'struct', fields: [str('ARN')], open: true } },
+          type: { type: 'array', of: { type: 'struct', fields: [str('ARN')] } },
         },
         { name: 'grid', type: { type: 'array', of: { type: 'array', of: 'str' } } },
       ],
@@ -2324,18 +2324,12 @@ test('A2: a parser declares objects and arrays inside each other, to any depth',
   );
   await expect(admin.getByRole('combobox', { name: 'grid type' })).toHaveValue('array of arrays');
   await expect(admin.getByRole('combobox', { name: 'element type' })).toHaveValue('array of str');
-  // Records, userIdentity and resources each have an open switch, and only resources' is on.
-  await expect(admin.getByRole('switch', { name: 'open', exact: true })).toHaveCount(3);
-  await expect(admin.getByRole('switch', { name: 'open', exact: true, checked: true })).toHaveCount(
-    1,
-  );
   await admin.screenshot({ path: 'results/nested-types.png', fullPage: true });
 
   // One more level of array, and an object inside the object inside the array.
   await admin.getByRole('combobox', { name: 'element type' }).selectOption('array of arrays');
   await admin.getByRole('combobox', { name: 'element type' }).nth(1).selectOption('array of i64');
   await admin.getByRole('combobox', { name: 'arn type', exact: true }).selectOption('object');
-  await expect(admin.getByRole('switch', { name: 'open', exact: true })).toHaveCount(4);
   await admin.screenshot({ path: 'results/nested-types-edited.png', fullPage: true });
 
   await admin.getByRole('button', { name: 'Save', exact: true }).click();

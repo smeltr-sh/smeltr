@@ -129,11 +129,10 @@
     <code>{'{"status":200,}'}</code>; it does not support other JSON5 extensions.
   </p>
   <p>
-    Fields you do not declare pass through to the output. Nested fields use dots:
-    <code>event.dataset</code> is the field <code>dataset</code> inside the object
-    <code>event</code>. To declare an object, choose the type <code>object</code> and list its
-    fields. A closed object keeps only the fields you list and drops its other fields; turn on
-    <strong>open</strong> to keep them.
+    Fields you do not declare pass through to the output, including those inside a declared object.
+    Nested fields use dots: <code>event.dataset</code> is the field <code>dataset</code> inside the
+    object <code>event</code>. To declare an object, choose the type <code>object</code> and list
+    its fields.
   </p>
 
   <h3 id="xml-elements">XML elements</h3>

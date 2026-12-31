@@ -458,26 +458,16 @@
         {/snippet}
       </FieldRow>
     {/each}
-    <div class="adds">
-      {#if !readOnly}
+    {#if !readOnly}
+      <div class="adds">
         <button
           type="button"
           class="add-small"
           onclick={() => obj.fields.push({ name: '', ty: { kind: 'named', name: 'str' } })}
           >+ field</button
         >
-      {/if}
-      <label class="inline rows-label">
-        <Toggle disabled={readOnly} bind:checked={obj.open} ariaLabel="open" />
-        <span class="field-name">
-          open
-          <Help label="open" field="declared">
-            Closed, an object holds only the fields above and the parse drops every other key. Open,
-            the other keys stay in the output.
-          </Help>
-        </span>
-      </label>
-    </div>
+      </div>
+    {/if}
   {/if}
 {/snippet}
 
