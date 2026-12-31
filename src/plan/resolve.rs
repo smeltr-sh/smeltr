@@ -980,7 +980,9 @@ fn with_other_keys(from: &DataType, to: &DataType) -> DataType {
             let held = |key: &String| from.iter().find(|(name, _)| name == key).map_or(&absent, |(_, ty)| ty);
             let named = to.iter().map(|(key, to)| (key.clone(), with_other_keys(held(key), to)));
             let others = from.iter().filter(|(key, _)| to.iter().all(|(name, _)| name != key));
-            Struct(named.chain(others.cloned()).collect(), *from_open || *to_open)
+            // Sorted by key, as the name tree and an object literal are, so one type has one spelling.
+            let fields: BTreeMap<_, _> = named.chain(others.cloned()).collect();
+            Struct(fields.into_iter().collect(), *from_open || *to_open)
         }
         _ => to.clone(),
     }
