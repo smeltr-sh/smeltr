@@ -5,7 +5,7 @@
   its id. Move is the commit, against the commit the page read.
 -->
 <script module lang="ts">
-  import type { ImportPart } from './api';
+  import type { ImportPart } from './api/transfer';
 
   /** An object to move. `pullOne` marks a source that one worker of a group reads at a time (`SOURCE_KIND`); the
    * group keeps its read position. */
@@ -27,15 +27,9 @@
   import Dialog from './Dialog.svelte';
   import Field from './Field.svelte';
   import PickOrNew from './PickOrNew.svelte';
-  import {
-    PART_NAMES,
-    SHARED_SCOPE,
-    currentScope,
-    moveObjects,
-    previewMove,
-    errorMessage,
-    type MoveRow,
-  } from './api';
+  import { errorMessage } from './api/client';
+  import { SHARED_SCOPE, currentScope } from './api/branch';
+  import { PART_NAMES, moveObjects, previewMove, type MoveRow } from './api/transfer';
   import { editableAreas, type Area } from './areas';
   import { untrack } from 'svelte';
 

@@ -4,7 +4,7 @@
   column and writes each token as `{token, acknowledgement}`.
 -->
 <script module lang="ts">
-  import type { HecToken, SecretRef } from './api';
+  import type { HecToken, SecretRef } from './api/types';
   import { shadowed } from './KeyedRows.svelte';
 
   /** One token as it is edited: its credential is `undefined` while it is still being named. */

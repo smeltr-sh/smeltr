@@ -1,16 +1,20 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import type { CaptureStatus, SftpAccess } from './api';
+import type { SftpAccess } from './api/types';
+import type { CaptureStatus } from './api/capture';
 
 const api = vi.hoisted(() => ({
   captureStatus: vi.fn(),
   startCapture: vi.fn(),
   discardCapture: vi.fn(),
 }));
-vi.mock('./api', async (actual) => ({
-  ...(await actual<typeof import('./api')>()),
+vi.mock('./api/capture', async (actual) => ({
+  ...(await actual<typeof import('./api/capture')>()),
   ...api,
+}));
+vi.mock('./api/branch', async (actual) => ({
+  ...(await actual<typeof import('./api/branch')>()),
   currentScope: () => 'default',
 }));
 

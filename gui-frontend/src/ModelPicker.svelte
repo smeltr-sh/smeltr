@@ -5,7 +5,7 @@
 -->
 <script lang="ts">
   import ChipPicker from './ChipPicker.svelte';
-  import type { AgentModelDto, Effort } from './api';
+  import type { AgentModelDto, Effort } from './api/leader';
 
   let {
     models,

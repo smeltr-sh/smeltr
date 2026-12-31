@@ -14,7 +14,8 @@
   host key have no default, so they sit in the credential's half.
 -->
 <script module lang="ts">
-  import { SFTP_PORT, type ObjectStore, type SecretFormat } from './api';
+  import { SFTP_PORT, type ObjectStore } from './api/types';
+  import type { SecretFormat } from './api/secrets';
 
   /** Whose access the block draws: an object store's, an Iceberg table's S3 storage, which names no credential
    * of its own when the catalog vends one, an Event Hubs namespace's, a data collection rule's, or an
@@ -361,7 +362,7 @@
   import UrlField from './UrlField.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
   import LimitedInput from './LimitedInput.svelte';
-  import type { SecretRef, SftpAccess } from './api';
+  import type { SecretRef, SftpAccess } from './api/types';
 
   let {
     store,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { render } from 'svelte/server';
-import type { MapNode, MapSystem } from './api';
+import type { MapNode, MapSystem } from './api/stats';
 import FocusView from './FocusView.svelte';
 
 /** The panel of a source of `system`, as text. */

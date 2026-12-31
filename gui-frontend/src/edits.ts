@@ -20,7 +20,7 @@
  * lands one and refuses the other keeps the half that is still unsaved.
  */
 
-import { BRANCH_STARTED_EVENT, currentBranch, currentScope, MAIN_BRANCH } from './api';
+import { BRANCH_STARTED_EVENT, currentBranch, currentScope, MAIN_BRANCH } from './api/branch';
 import { SESSION_EVENT } from './session';
 
 /** One file's unsaved work. */

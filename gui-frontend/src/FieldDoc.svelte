@@ -4,7 +4,7 @@
   from the row that names it.
 -->
 <script lang="ts">
-  import type { SchemaFieldDto } from './api';
+  import type { SchemaFieldDto } from './api/types';
   import FieldDescription from './FieldDescription.svelte';
   import RequirementMark from './RequirementMark.svelte';
   import { ownElasticsearchType } from './schemas';

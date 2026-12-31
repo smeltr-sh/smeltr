@@ -5,23 +5,19 @@
 // by id within their section; a pipeline's steps by their own id, so a step
 // that was edited reads as changed rather than as one removed and one added.
 
+import type { FileConfigDto } from './api/types';
+import { SHARED_SCOPE } from './api/branch';
+import type { ConfigSection, UndoTarget } from './api/config';
+import { recordLine, sampleSource, type SampleDto, type SampleRecordDto } from './api/samples';
 import {
-  SHARED_SCOPE,
-  recordLine,
-  sampleSource,
   scopedKey,
-  type ConfigSection,
-  type FileConfigDto,
   type Outcome,
-  type HeldRecord,
-  type SampleDto,
-  type SampleRecordDto,
   type TestDto,
   testOutcomes,
   type TestResult,
   type TestSummary,
-  type UndoTarget,
-} from './api';
+} from './api/tests';
+import type { HeldRecord } from './api/capture';
 import { tableRecords } from './capture';
 import { diffObjects, type DiffEntry } from './diff';
 import { count } from './time';

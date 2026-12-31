@@ -9,7 +9,7 @@
   import OtherKeysField from './OtherKeysField.svelte';
   import RequestDelivery, { requestDeliveryModified } from './RequestDelivery.svelte';
   import SqlConnectionFields from './SqlConnectionFields.svelte';
-  import type { DestinationDto } from './api';
+  import type { DestinationDto } from './api/types';
 
   let { value: d }: { value: Extract<DestinationDto, { type: 'postgres' }> } = $props();
 </script>

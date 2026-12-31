@@ -15,7 +15,7 @@
   import ChipPicker from './ChipPicker.svelte';
   import { EDITS_EVENT, heldLabel, listHeld, type Held } from './edits';
   import { editorForHeld } from './nav';
-  import { setScope, SHARED_SCOPE } from './api';
+  import { setScope, SHARED_SCOPE } from './api/branch';
 
   let open = $state(false);
   let held: Held[] = $state(listHeld());

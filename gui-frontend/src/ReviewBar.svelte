@@ -14,7 +14,8 @@
 -->
 <script lang="ts">
   import { Latest } from './latest.svelte';
-  import { CHANGE_EVENT, SAVED_EVENT, listBranches, type BranchDto } from './api';
+  import { SAVED_EVENT } from './api/branch';
+  import { CHANGE_EVENT, listBranches, type BranchDto } from './api/changes';
   import { count } from './time';
 
   let {

@@ -49,6 +49,6 @@ leader.wake((now) => {
   window.dispatchEvent(new Event(WAKING_EVENT));
 });
 // The GUI remembers its branch across tabs and builds, and this tab may not hold it: leave it, as for a deleted one.
-const { currentBranch, leaveBranch } = await import('../api');
+const { currentBranch, leaveBranch } = await import('../api/branch');
 if (!leader.holds(currentBranch())) leaveBranch(currentBranch());
 await import('../main');

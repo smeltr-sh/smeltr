@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { mount, unmount } from 'svelte';
 import Version from './Version.svelte';
-import type { SystemInfoDto } from './api';
+import type { SystemInfoDto } from './api/leader';
 
 let shown: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;

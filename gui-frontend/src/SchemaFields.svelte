@@ -6,7 +6,7 @@
   shows its first fields until Show all.
 -->
 <script lang="ts">
-  import type { Requirement, SchemaDto, SchemaFieldDto } from './api';
+  import type { Requirement, SchemaDto, SchemaFieldDto } from './api/types';
   import Help from './Help.svelte';
   import Segmented from './Segmented.svelte';
   import ShowAll, { SHOWN } from './ShowAll.svelte';

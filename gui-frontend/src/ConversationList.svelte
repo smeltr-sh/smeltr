@@ -5,7 +5,7 @@
   import { ago } from './time';
   import { firstLineText } from './markdown';
   import { Polled } from './poll.svelte';
-  import { listConversations, refused, type ConversationSummaryDto } from './api';
+  import { listConversations, refused, type ConversationSummaryDto } from './api/leader';
 
   let { open }: { open?: string } = $props();
 

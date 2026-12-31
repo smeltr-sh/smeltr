@@ -1,5 +1,6 @@
 /** What a source is, by its type: its name, what the map draws it as, and a new one of it. */
-import type { Framing, FramingSettings, MapSystem, ObjectStore, ReadWhen, SourceDto } from './api';
+import type { Framing, FramingSettings, ObjectStore, ReadWhen, SourceDto } from './api/types';
+import type { MapSystem } from './api/stats';
 import type { CatalogType } from './TypeCatalog.svelte';
 import { SOURCE_KIND, type SourceKind } from './sourceKinds';
 import { SYSTEM_GLYPHS, SYSTEM_LABELS } from './systemGlyphs';

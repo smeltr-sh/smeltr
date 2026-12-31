@@ -3,7 +3,7 @@
   from what it locks.
 -->
 <script lang="ts">
-  import { type Verdict } from './api';
+  import type { Verdict } from './api/tests';
   import { diffObjects, formatDiffValue, type DiffEntry } from './diff';
   import { count } from './time';
   import { outcomeText } from './objectChanges';

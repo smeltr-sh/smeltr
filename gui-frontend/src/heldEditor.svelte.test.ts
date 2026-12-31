@@ -1,7 +1,9 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import { putSchemas, SHARED_SCOPE, setBranch, setScope, type MutationResult } from './api';
+import type { MutationResult } from './api/client';
+import { SHARED_SCOPE, setBranch, setScope } from './api/branch';
+import { putSchemas } from './api/config';
 import EditorProbe from './EditorProbe.svelte';
 import { dropAll, heldFor } from './edits';
 import { errors } from './errors.svelte';

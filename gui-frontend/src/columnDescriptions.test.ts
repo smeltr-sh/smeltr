@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import type { PreviewResult } from './api';
+import type { PreviewResult } from './api/preview';
 import { describeColumn, describedBy, describedField } from './columnDescriptions';
 import type { Step } from './pipeline';
 

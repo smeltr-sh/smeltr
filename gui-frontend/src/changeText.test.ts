@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { changeText, describe as describeValue, type ScopeChange } from './changeText';
-import type { DeliverRuleDto, FileConfigDto } from './api';
+import type { DeliverRuleDto, FileConfigDto } from './api/types';
 
 const base: FileConfigDto = {
   version: 1,

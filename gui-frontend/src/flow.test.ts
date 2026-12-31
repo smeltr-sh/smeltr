@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { FlowNormalDto, SeriesAnswerDto } from './api';
+import type { FlowNormalDto, SeriesAnswerDto } from './api/stats';
 import { denseAnswer, furthestFromNormal, lastClosedBucket } from './flow';
 
 describe('denseAnswer', () => {

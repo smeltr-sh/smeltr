@@ -1,4 +1,4 @@
-import type { Difference, FieldDifference } from './api';
+import type { Difference, FieldDifference } from './api/tests';
 import { sentText } from './objectChanges';
 
 /** How one row on screen differs from what the open test locks. */

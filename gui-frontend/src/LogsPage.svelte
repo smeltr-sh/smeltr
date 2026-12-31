@@ -30,14 +30,14 @@
   import { untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import {
-    getLogs,
     listWorkers,
     liveGroups,
-    type LogRowDto,
-    type MapNodeKind,
     type WorkerDto,
     type WorkerGroupDto,
-  } from './api';
+    getLogs,
+    type LogRowDto,
+  } from './api/fleet';
+  import type { MapNodeKind } from './api/stats';
   import { clockTime } from './time';
   import {
     LEVELS,

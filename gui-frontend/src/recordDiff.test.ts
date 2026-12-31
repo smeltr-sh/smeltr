@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isInternal } from './api';
+import { isInternal } from './api/samples';
 import {
   pathLines,
   runMarks,

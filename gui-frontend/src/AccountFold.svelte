@@ -17,7 +17,6 @@
     createKey,
     DEFAULT_KEY_DAYS,
     deleteAccount,
-    refused,
     resetAccountPassword,
     revokeAccountSessions,
     revokeKey,
@@ -26,7 +25,8 @@
     type CreatedKeyDto,
     type RoleDto,
     type TemporaryPasswordDto,
-  } from './api';
+  } from './api/people';
+  import { refused } from './api/leader';
 
   let {
     account,

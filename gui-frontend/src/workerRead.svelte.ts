@@ -3,7 +3,8 @@
 
 import { onDestroy } from 'svelte';
 import { CaptureSession, groupToAsk } from './captureSession.svelte';
-import type { CaptureStatus, SourceDto } from './api';
+import type { SourceDto } from './api/types';
+import type { CaptureStatus } from './api/capture';
 
 /** How long a read waits for a worker to answer before it gives up. */
 export const ANSWER_SECS = 30;

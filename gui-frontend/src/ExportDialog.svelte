@@ -16,7 +16,7 @@
     type ExportContents,
     type ImportPart,
     type Named,
-  } from './api';
+  } from './api/transfer';
   import { bytes } from './bytes';
 
   let {

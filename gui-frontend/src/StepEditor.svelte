@@ -60,7 +60,7 @@
   import Button from './Button.svelte';
   import DocsLink from './DocsLink.svelte';
   import { provideDocs } from './docs.svelte';
-  import type { AskAt, DictionaryOut } from './api';
+  import type { AskAt, DictionaryOut, PreviewResult } from './api/preview';
   import InlineError from './InlineError.svelte';
   import StepList from './StepList.svelte';
   import ValidatedField from './ValidatedField.svelte';
@@ -119,13 +119,9 @@
   import StepGlyph from './StepGlyph.svelte';
   import StateMark from './StateMark.svelte';
   import Ticked from './Ticked.svelte';
-  import {
-    getLookupColumns,
-    SHARED_SCOPE,
-    type GrokPatternDto,
-    type LookupTableDto,
-    type PreviewResult,
-  } from './api';
+  import type { GrokPatternDto, LookupTableDto } from './api/types';
+  import { SHARED_SCOPE } from './api/branch';
+  import { getLookupColumns } from './api/config';
   import { sharedGrokSuggestions } from './grokPatterns';
   import { unfinishedRows } from './unfinished.svelte';
   import { editable } from './access';

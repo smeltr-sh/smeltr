@@ -1,4 +1,4 @@
-import { errorMessage } from './api';
+import { errorMessage } from './api/client';
 
 /** A call that a page makes again as what it shows changes, such as the preview of steps being edited. Only the newest
  * call's answer is taken, so an older one that arrives late never replaces it. */

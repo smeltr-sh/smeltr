@@ -2,7 +2,7 @@
 // thread states each part's max as `smeltr_memory_part_bytes`; what a part holds now comes from
 // whichever thread measures it. Most parts have no such measure, and those read as absent.
 
-import type { MetricSampleDto, ThreadHealth } from './api';
+import type { MetricSampleDto, ThreadHealth } from './api/fleet';
 
 /** Whose part this is: a source's, a destination's, or the worker's own. */
 export type PartOwner = { kind: 'source' | 'destination'; id: string } | null;

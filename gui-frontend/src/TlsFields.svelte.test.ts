@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import TlsFields from './TlsFields.svelte';
-import type { TlsDto } from './api';
+import type { TlsDto } from './api/types';
 
 let shown: ReturnType<typeof mount> | undefined;
 // The picker lists the leader's certificates and the field reads its PEM back, which no test here answers.

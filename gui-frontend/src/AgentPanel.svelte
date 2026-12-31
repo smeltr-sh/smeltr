@@ -11,7 +11,7 @@
   import { Polled } from './poll.svelte';
   import { store, stored } from './stored';
   import { firstLineText } from './markdown';
-  import { listConversations, refused, type ConversationSummaryDto } from './api';
+  import { listConversations, refused, type ConversationSummaryDto } from './api/leader';
 
   let { onclose }: { onclose: () => void } = $props();
 

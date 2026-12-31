@@ -20,17 +20,15 @@
   import SchemaFields from './SchemaFields.svelte';
   import NewSchema, { schemaOf, type SchemaDraft } from './NewSchema.svelte';
   import { RESOURCES_TABS } from './nav';
-  import {
-    exportSchema,
-    type ExportFormat,
-    sharedConfig,
-    putSchemas,
-    type FileConfigDto,
-    type PipelineDto,
-    type SchemaDto,
-    type Requirement,
-    type SchemaFieldDto,
-  } from './api';
+  import type {
+    FileConfigDto,
+    PipelineDto,
+    SchemaDto,
+    Requirement,
+    SchemaFieldDto,
+  } from './api/types';
+  import { sharedConfig, putSchemas } from './api/config';
+  import { exportSchema, type ExportFormat } from './api/schemas';
   import { fileName, matchesOf, producersOf } from './schemas';
   import { downloadJson } from './download';
   import { idProblem } from './ids';

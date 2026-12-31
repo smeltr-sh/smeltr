@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CaptureStatus } from './api';
+import type { CaptureStatus } from './api/capture';
 
 const api = vi.hoisted(() => ({
   captureStatus: vi.fn(),
@@ -8,8 +8,8 @@ const api = vi.hoisted(() => ({
   discardCapture: vi.fn(),
 }));
 
-vi.mock('./api', () => ({
-  ...api,
+vi.mock('./api/capture', () => api);
+vi.mock('./api/client', () => ({
   errorMessage: (e: unknown) => (e instanceof Error ? e.message : String(e)),
   errorText: (errors: { message: string }[]) => errors.map((e) => e.message).join('; '),
 }));

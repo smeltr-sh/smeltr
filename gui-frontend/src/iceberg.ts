@@ -3,7 +3,7 @@
 // The Rust side is the authority: `config_file::load::destination::iceberg` refuses each of these. Everything here says
 // the same thing earlier, in the field that caused it.
 
-import type { DestinationDto, IcebergTable } from './api';
+import type { DestinationDto, IcebergTable } from './api/types';
 import { accessModified, credentialOf } from './ConnectorAccess.svelte';
 import { tlsRefusal } from './http';
 

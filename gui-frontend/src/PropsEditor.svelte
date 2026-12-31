@@ -27,7 +27,8 @@
   import KeyedRows, { shadowed } from './KeyedRows.svelte';
   import { untrack, type Snippet } from 'svelte';
   import SecretRefInput from './SecretRefInput.svelte';
-  import type { SecretFormat, SecretRef } from './api';
+  import type { SecretRef } from './api/types';
+  import type { SecretFormat } from './api/secrets';
 
   // `value` is a plain prop: this mutates the `$state` element it is handed
   // and never reassigns it.

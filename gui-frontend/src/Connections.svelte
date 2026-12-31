@@ -6,14 +6,13 @@
 <script lang="ts">
   import { Latest } from './latest.svelte';
   import Collapsible from './Collapsible.svelte';
+  import { currentBranch, setScope } from './api/branch';
   import {
-    currentBranch,
     getConnections,
-    setScope,
     type Connected,
     type ConnectionKind,
     type ConnectionsResponse,
-  } from './api';
+  } from './api/config';
   import { SHOWN, listHash, mapHash, objectHash, rows, summary, type Row } from './connections';
   import { names } from './names.svelte';
 

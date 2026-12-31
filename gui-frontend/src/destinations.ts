@@ -8,7 +8,7 @@ import {
   type ObjectStore,
   type OtherKeys,
   type SchemaRegistry,
-} from './api';
+} from './api/types';
 import { byteCount } from './bytes';
 import { accessModified } from './ConnectorAccess.svelte';
 import { requestDeliveryModified } from './RequestDelivery.svelte';

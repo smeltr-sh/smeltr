@@ -39,7 +39,7 @@
   import { BUSY, INCOMPLETE } from './Button.svelte';
   import { Baseline } from './baseline.svelte';
   import InlineError from './InlineError.svelte';
-  import { getOidcSettings, putOidcSettings, refused, type OidcSettingsDto } from './api';
+  import { getOidcSettings, putOidcSettings, refused, type OidcSettingsDto } from './api/leader';
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';
   import Setting from './Setting.svelte';

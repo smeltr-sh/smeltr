@@ -20,8 +20,8 @@ const row = {
     ['source', str('payments')],
   ],
 };
-vi.mock('./api', async (original) => ({
-  ...(await original<typeof import('./api')>()),
+vi.mock('./api/fleet', async (original) => ({
+  ...(await original<typeof import('./api/fleet')>()),
   getLogs: async () => ({
     rows: [row],
     limit: 200,

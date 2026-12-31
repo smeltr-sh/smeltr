@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { CommentAnchor, TimelineEvent } from './api';
+import type { CommentAnchor, TimelineEvent } from './api/changes';
 import type { ObjectChange } from './objectChanges';
 import {
   anchorLabel,

@@ -3,15 +3,13 @@
 // a column per field inside that, named by its path (`__source.offset`).
 
 import { keySpans } from './names';
+import { isInternal, type SampleDto, type SampleRecordDto } from './api/samples';
 import {
-  isInternal,
   pastedElements,
   recordsFromText,
   type CaptureColumnDto,
   type CapturedRowDto,
-  type SampleDto,
-  type SampleRecordDto,
-} from './api';
+} from './api/capture';
 import { columnPath, heldTable, recordRow } from './capture';
 
 /** One column of the editor: column `at` of the table, or `field` of the object that column's cells hold. */

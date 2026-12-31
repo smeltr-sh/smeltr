@@ -2,7 +2,7 @@
 // names its file relative to its bundle (`config_file::bundle::load_lenient`) or by its full
 // path, while the list always names it by its full path in the repository.
 
-import type { UnreadableFileDto } from './api';
+import type { UnreadableFileDto } from './api/transfer';
 
 /** Whether a load error is one of `files` failing to load: its message is `<path>: <why>`,
  * the path relative to the bundle or the repository. */

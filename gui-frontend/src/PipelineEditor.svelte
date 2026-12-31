@@ -61,52 +61,46 @@
   import { provideProducedSchemas } from './producedSchemas.svelte';
   import RemovableChip from './RemovableChip.svelte';
   import { declaredRecord, type Declared } from './recordDiff';
+  import { errorText, type ApiError, errorMessage, type MutationResult } from './api/client';
   import {
-    sharedConfig,
-    getPipeline,
-    putPipeline,
-    getConfig,
-    getConnections,
-    listBranches,
-    pipelineAt,
-    undoChanges,
-    currentBranch,
-    currentScope,
-    MAIN_BRANCH,
-    listTests,
-    heldChoice,
-    heldSession,
-    type CaptureStatus,
-    type ConnectionsResponse,
-    proposeOnboard,
-    SHARED_SCOPE,
-    previewFailure,
-    previewPipeline,
-    completions,
-    type AskAt,
-    type DictionaryOut,
-    type Dictionary,
     TAG_FIELD,
-    errorText,
-    type ApiError,
-    errorMessage,
     type GrokPatternDto,
     type SchemaDto,
     type FileConfigDto,
     type SourceDto,
     type LookupTableDto,
     type PipelineDto,
+  } from './api/types';
+  import { currentBranch, currentScope, MAIN_BRANCH, SHARED_SCOPE } from './api/branch';
+  import {
+    sharedConfig,
+    getPipeline,
+    putPipeline,
+    getConfig,
+    getConnections,
+    pipelineAt,
+    undoChanges,
+    type ConnectionsResponse,
     type Connected,
-    type CaptureBatchDto,
-    type SampleRecordDto,
-    type TestSummary,
+  } from './api/config';
+  import type { SampleRecordDto } from './api/samples';
+  import {
+    heldChoice,
+    heldSession,
+    proposeOnboard,
+    previewFailure,
+    previewPipeline,
+    completions,
+    type AskAt,
+    type DictionaryOut,
+    type Dictionary,
     type PreviewResult,
     type ParserProposal,
-    parsersIn,
-    putTest,
-    type MutationResult,
-    type ShownCut,
-  } from './api';
+  } from './api/preview';
+  import { listTests, type TestSummary, putTest, type ShownCut } from './api/tests';
+  import type { CaptureStatus, CaptureBatchDto } from './api/capture';
+  import { parsersIn } from './api/stats';
+  import { listBranches } from './api/changes';
   import ChipPicker from './ChipPicker.svelte';
   import Divider from './Divider.svelte';
   import JumpLinks from './JumpLinks.svelte';

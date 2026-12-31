@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { FieldShapeDto, ParserFieldProposal, ParserShapeDto } from './api';
+import type { ParserFieldProposal } from './api/preview';
+import type { FieldShapeDto, ParserShapeDto } from './api/stats';
 import { productionOf, proposalRows } from './proposal';
 
 const field = (name: string, over: Partial<FieldShapeDto> = {}): FieldShapeDto => ({

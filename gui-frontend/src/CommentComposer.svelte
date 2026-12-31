@@ -7,7 +7,8 @@
   import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import Locked from './Locked.svelte';
-  import { commentOnChange, errorText, type CommentAnchor } from './api';
+  import { errorText } from './api/client';
+  import { commentOnChange, type CommentAnchor } from './api/changes';
 
   let {
     branch,

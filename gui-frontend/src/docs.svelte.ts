@@ -3,7 +3,7 @@
 import { getContext, setContext } from 'svelte';
 import { destinations, sources } from '../../website/src/lib/docs-nav/connections';
 import { docsGroups, pagesOf, type Group } from '../../website/src/lib/docs-nav/nav';
-import type { DocsPageDto, DocsSectionDto } from './api';
+import type { DocsPageDto, DocsSectionDto } from './api/leader';
 import type { Route } from './nav';
 import { store, stored } from './stored';
 

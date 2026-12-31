@@ -2,7 +2,7 @@
   What every API source takes under Advanced: who it connects as, what its first poll asks for, and how often.
 -->
 <script module lang="ts">
-  import { LIMITS, type ListStart } from './api';
+  import { LIMITS, type ListStart } from './api/types';
   import { tlsSet } from './http';
   import type { ApiSource } from './sources';
 

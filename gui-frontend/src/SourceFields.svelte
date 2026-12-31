@@ -25,15 +25,9 @@
   import SqlSourceFields from './SqlSourceFields.svelte';
   import AvroRead from './AvroRead.svelte';
   import LimitedInput from './LimitedInput.svelte';
-  import {
-    currentScope,
-    SHARED_SCOPE,
-    LIMITS,
-    type SourceDto,
-    type KafkaFacts,
-    type FramingSettings,
-    type ReadAt,
-  } from './api';
+  import { LIMITS, type SourceDto, type FramingSettings } from './api/types';
+  import { currentScope, SHARED_SCOPE, type ReadAt } from './api/branch';
+  import type { KafkaFacts } from './api/leader';
   import { tlsSet } from './http';
   import { brokersWarning, setByHand } from './kafka';
   import TimePicker from './TimePicker.svelte';

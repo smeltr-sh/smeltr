@@ -3,7 +3,7 @@
   "optional". `text` says it in other words, such as an object's "24 recommended", in the requirement's color.
 -->
 <script lang="ts">
-  import type { Requirement } from './api';
+  import type { Requirement } from './api/types';
   import { REQUIREMENT_MARK } from './schemas';
 
   let { of, text }: { of: Requirement; text?: string } = $props();

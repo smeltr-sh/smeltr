@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { Framing } from './api';
+import type { Framing } from './api/types';
 import { setFraming } from './sources';
 
 type Framed = { framing?: Framing; lineBreaker?: string };

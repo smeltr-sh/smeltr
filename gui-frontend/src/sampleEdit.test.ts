@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { SampleDto } from './api';
+import type { SampleDto } from './api/samples';
 import { pastedTable } from './capture';
 import {
   cellMistyped,

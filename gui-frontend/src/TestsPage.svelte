@@ -28,18 +28,10 @@
   import { checksOf, standingOf } from './objectChanges';
   import { editable } from './access';
   import { names } from './names.svelte';
-  import {
-    listSamples,
-    listTests,
-    runTests,
-    deleteTest,
-    currentBranch,
-    currentScope,
-    errorText,
-    type SampleSummary,
-    type TestSummary,
-    type TestResult,
-  } from './api';
+  import { errorText } from './api/client';
+  import { currentBranch, currentScope } from './api/branch';
+  import { listSamples, type SampleSummary } from './api/samples';
+  import { listTests, runTests, deleteTest, type TestSummary, type TestResult } from './api/tests';
 
   let { only }: { only?: string[] } = $props();
 

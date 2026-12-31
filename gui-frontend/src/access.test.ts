@@ -11,7 +11,7 @@ import {
   levelOf,
   settleScope,
 } from './access';
-import { currentScope, setScope } from './api';
+import { currentScope, setScope } from './api/branch';
 import { load, signedOut } from './session';
 
 function signInAs(access: { administrator: boolean; areas: Record<string, string> }) {

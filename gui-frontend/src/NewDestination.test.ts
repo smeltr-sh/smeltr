@@ -2,7 +2,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import NewDestination from './NewDestination.svelte';
-import { NO_KAFKA_FACTS, type DestinationDto } from './api';
+import type { DestinationDto } from './api/types';
+import { NO_KAFKA_FACTS } from './api/leader';
 
 let shown: ReturnType<typeof mount> | undefined;
 // Its fields read the leader's catalogs (certificates and the like), which no test here answers.

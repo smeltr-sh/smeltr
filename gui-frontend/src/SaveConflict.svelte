@@ -12,7 +12,9 @@
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { reported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
-  import { commitDiff, createBranch, setBranch, type SaveConflict } from './api';
+  import type { SaveConflict } from './api/client';
+  import { setBranch } from './api/branch';
+  import { commitDiff, createBranch } from './api/changes';
   import { shortCommit } from './time';
 
   let {

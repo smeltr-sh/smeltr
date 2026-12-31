@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
 import Field from './Field.svelte';
 import TlsFields from './TlsFields.svelte';
-import { setScope } from './api';
+import { setScope } from './api/branch';
 import { load, signedOut } from './session';
 
 let field: ReturnType<typeof mount> | undefined;

@@ -7,7 +7,8 @@
   import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import Locked from './Locked.svelte';
-  import { commentOnChange, errorText, resolveThread, type BranchMutationResult } from './api';
+  import { errorText } from './api/client';
+  import { commentOnChange, resolveThread, type BranchMutationResult } from './api/changes';
   import Avatar from './Avatar.svelte';
   import type { Thread } from './threads';
   import { ago } from './time';

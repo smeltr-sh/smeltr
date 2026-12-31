@@ -1,8 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 const bundles: Record<string, { id: string; name: string }[] | Error> = {};
-vi.mock('./api', () => ({
-  SHARED_SCOPE: 'shared',
+vi.mock('./api/config', () => ({
   configAt: async (_branch: string, scope: string) => {
     const b = bundles[scope];
     if (b instanceof Error) throw b;

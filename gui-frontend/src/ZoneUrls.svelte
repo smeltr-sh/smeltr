@@ -4,7 +4,7 @@
 -->
 <script module lang="ts">
   import { tlsRefusal, urlWarning } from './http';
-  import type { TlsDto } from './api';
+  import type { TlsDto } from './api/types';
   import { shadowed } from './KeyedRows.svelte';
 
   /** One zone as it is edited: its name and its URL. */

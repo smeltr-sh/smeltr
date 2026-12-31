@@ -18,7 +18,7 @@
   import Figure from './Figure.svelte';
   import Figures from './Figures.svelte';
   import { heldCount, heldRows, progressText, shownRecords, workerChips } from './capture';
-  import { captureEndText, type CaptureStatus } from './api';
+  import { captureEndText, type CaptureStatus } from './api/capture';
   import { downloadRecords } from './download';
   import { NOT_IN_DEMO } from './access';
 

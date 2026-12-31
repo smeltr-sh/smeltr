@@ -29,15 +29,10 @@
   import { count } from './time';
   import { downloadRecords } from './download';
   import { type Declared } from './recordDiff';
-  import {
-    sampleSource,
-    type ShownCut,
-    type PreviewResult,
-    type PreviewRow,
-    heldSession,
-    type CaptureBatchDto,
-    type SampleRecordDto,
-  } from './api';
+  import { sampleSource, type SampleRecordDto } from './api/samples';
+  import { type PreviewResult, type PreviewRow, heldSession } from './api/preview';
+  import type { ShownCut } from './api/tests';
+  import type { CaptureBatchDto } from './api/capture';
   import { tableRecords } from './capture';
 
   let {

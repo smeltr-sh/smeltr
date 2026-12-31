@@ -1,4 +1,4 @@
-import type { ConnectionsResponse } from './api';
+import type { ConnectionsResponse } from './api/config';
 import type { AccessDto, SessionDto } from './session';
 
 /** The connections of a pipeline that no other object uses. */

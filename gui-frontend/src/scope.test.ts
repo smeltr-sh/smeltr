@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { defaultHue, scopeHue } from './scope';
-import { SHARED_SCOPE, type WorkerGroupDto } from './api';
+import { SHARED_SCOPE } from './api/branch';
+import type { WorkerGroupDto } from './api/fleet';
 
 const group = (id: string, hue?: number): WorkerGroupDto => ({
   id,

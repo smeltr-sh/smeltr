@@ -2,7 +2,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import PipelineEditor from './PipelineEditor.svelte';
-import { setBranch, setScope, SHARED_SCOPE, type ApiError, type PipelineDto } from './api';
+import type { ApiError } from './api/client';
+import type { PipelineDto } from './api/types';
+import { setBranch, setScope, SHARED_SCOPE } from './api/branch';
 import { dropAll, hold, listHeld } from './edits';
 import { editorAnswer } from './editorAnswers';
 import { mintPipelineId } from './ids';

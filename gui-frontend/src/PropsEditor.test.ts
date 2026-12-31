@@ -4,7 +4,8 @@ import { createRawSnippet } from 'svelte';
 import PropsEditor from './PropsEditor.svelte';
 import { headerRefusal } from './http';
 import KafkaPropsEditor from './KafkaPropsEditor.svelte';
-import { NO_KAFKA_FACTS, type KafkaProps } from './api';
+import type { KafkaProps } from './api/types';
+import { NO_KAFKA_FACTS } from './api/leader';
 
 describe('the Kafka properties editor', () => {
   it('shows what was typed by hand, and leaves the security section its own', () => {

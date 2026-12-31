@@ -4,7 +4,9 @@
   once, and names it in the list.
 -->
 <script lang="ts">
-  import { getConfig, putSchemas, type FileConfigDto, type SchemaDto, type ReadAt } from './api';
+  import type { FileConfigDto, SchemaDto } from './api/types';
+  import type { ReadAt } from './api/branch';
+  import { getConfig, putSchemas } from './api/config';
   import RemovableChip from './RemovableChip.svelte';
   import PickOrNew from './PickOrNew.svelte';
   import NewSchema, { schemaOf, type SchemaDraft } from './NewSchema.svelte';

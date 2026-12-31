@@ -9,7 +9,7 @@
 // sentence; a change touching many is a count over a body that lists them,
 // which is the shape a commit message already has.
 
-import type { DeliverRuleDto, FileConfigDto } from './api';
+import type { DeliverRuleDto, FileConfigDto } from './api/types';
 import { diffObjects } from './diff';
 import {
   SECTIONS,

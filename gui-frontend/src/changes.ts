@@ -1,6 +1,6 @@
 // What a branch under review is, shared by the pages that offer review.
 
-import type { BranchDto, ChangeDto } from './api';
+import type { BranchDto, ChangeDto } from './api/changes';
 
 /** A branch whose change is open: the only state that can be reviewed,
  * deployed, or closed. */

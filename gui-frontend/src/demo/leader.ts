@@ -8,17 +8,11 @@
 // and sample it is about. Everything else is what the staged fleet answered when `just demo-fixtures` recorded it,
 // moved to the visitor's now.
 
-import type {
-  ApiError,
-  CaptureBatchDto,
-  CaptureEndDto,
-  CaptureStatusDto,
-  Lock,
-  LockedResult,
-  LogRowDto,
-  SampleDto,
-  SampleRecordDto,
-} from '../api';
+import type { ApiError } from '../api/client';
+import type { SampleDto, SampleRecordDto } from '../api/samples';
+import type { Lock, LockedResult } from '../api/tests';
+import type { CaptureBatchDto, CaptureEndDto, CaptureStatusDto } from '../api/capture';
+import type { LogRowDto } from '../api/fleet';
 import { heldTable } from '../capture';
 import { parseCsv } from '../lookups';
 import { fields } from '../logs';

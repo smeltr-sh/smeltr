@@ -17,6 +17,8 @@
   import { Load } from './load.svelte';
   import InlineError from './InlineError.svelte';
   import InlineSaveBar from './InlineSaveBar.svelte';
+  import { type DescribedCertificate, type KeyType, DEFAULT_KEY_TYPE } from './api/secrets';
+  import type { AccountRefusal } from './api/people';
   import {
     abandonRotation,
     AUTHORITY_URL,
@@ -38,15 +40,11 @@
     type AcmeDnsProvider,
     type AcmeDto,
     type AcmeSettings,
-    type AccountRefusal,
     type CertificateSource,
     type CertificatesDto,
-    type DescribedCertificate,
-    type KeyType,
-    DEFAULT_KEY_TYPE,
     type RotationDto,
-    shownFingerprint,
-  } from './api';
+  } from './api/leader';
+  import { shownFingerprint } from './api/schemas';
   import { ask } from './Confirm.svelte';
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';

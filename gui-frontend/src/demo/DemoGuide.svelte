@@ -8,7 +8,7 @@
   import { onMount } from 'svelte';
   import { Latest } from '../latest.svelte';
   import CopyButton from '../CopyButton.svelte';
-  import { currentBranch, setScope } from '../api';
+  import { currentBranch, setScope } from '../api/branch';
   import {
     CHANGED_EVENT,
     TASKS,

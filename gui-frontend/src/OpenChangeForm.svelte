@@ -12,15 +12,10 @@
   import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import Locked from './Locked.svelte';
-  import {
-    SHARED_SCOPE,
-    SAVED_EVENT,
-    branchDiff,
-    configAt,
-    openChange,
-    runTests,
-    type BranchDto,
-  } from './api';
+  import { SHARED_SCOPE, SAVED_EVENT } from './api/branch';
+  import { configAt } from './api/config';
+  import { runTests } from './api/tests';
+  import { branchDiff, openChange, type BranchDto } from './api/changes';
   import { tick } from 'svelte';
   import { changeText, type ScopeChange } from './changeText';
   import { scopeOf } from './objectChanges';

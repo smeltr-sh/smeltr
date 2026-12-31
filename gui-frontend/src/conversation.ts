@@ -1,6 +1,6 @@
 // A change's conversation: its timeline, read for display.
 
-import type { TimelineEvent } from './api';
+import type { TimelineEvent } from './api/changes';
 
 /** Up to two letters naming a person in a circle: the first letters of the
  * first and last word of the name. */

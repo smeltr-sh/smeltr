@@ -4,7 +4,7 @@
   `compression` unset, and a change of codec drops the level.
 -->
 <script lang="ts" module>
-  import type { DestinationDto, HttpCompression } from './api';
+  import type { DestinationDto, HttpCompression } from './api/types';
 
   /** The settings the fields hold. */
   export type RequestCompression = Extract<

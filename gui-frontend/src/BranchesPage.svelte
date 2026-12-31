@@ -18,18 +18,9 @@
   import Chips, { type ChipItem } from './Chips.svelte';
   import { ownerOf } from './branchNames';
   import { ago, count } from './time';
-  import {
-    listBranches,
-    createBranch,
-    deleteBranch,
-    currentBranch,
-    setBranch,
-    leaveBranch,
-    listTests,
-    runTests,
-    scopedKey,
-    type BranchDto,
-  } from './api';
+  import { currentBranch, setBranch, leaveBranch } from './api/branch';
+  import { listTests, runTests, scopedKey } from './api/tests';
+  import { listBranches, createBranch, deleteBranch, type BranchDto } from './api/changes';
   import { isOpen, type OpenChange } from './changes';
   import { confirmContextSwitch } from './unsavedGuard';
   import { heldLabel, listHeld } from './edits';

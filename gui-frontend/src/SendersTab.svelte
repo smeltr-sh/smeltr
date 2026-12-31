@@ -17,21 +17,19 @@
   import StateMark from './StateMark.svelte';
   import WarningList, { WAS, askMark } from './WarningList.svelte';
   import { holds } from './access';
+  import { errorMessage, errorText, type ApiError } from './api/client';
   import {
-    errorMessage,
-    errorText,
     getSourcePast,
     getSourceSenders,
     markWarning,
     putSenderFields,
     putSourcePreset,
-    type ApiError,
     type FieldNowDto,
     type Preset,
     type Sender,
     type SenderNowDto,
     type SourcePastResponse,
-  } from './api';
+  } from './api/stats';
   import { Busy } from './busy.svelte';
   import { expectedSlots, perSecond, slotTimes } from './focus';
   import { count } from './time';

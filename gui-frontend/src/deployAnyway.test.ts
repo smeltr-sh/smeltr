@@ -6,7 +6,7 @@ const ask = vi.hoisted(() => vi.fn<(q: Question) => Promise<boolean | null>>());
 vi.mock('./Confirm.svelte', () => ({ ask }));
 
 import { deployAsking } from './deployAnyway';
-import type { BranchMutationResult } from './api';
+import type { BranchMutationResult } from './api/changes';
 
 const refused = {
   ok: false,

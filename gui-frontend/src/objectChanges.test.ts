@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { pastedTable } from './capture';
-import type { FileConfigDto, Outcome, TestResult, TestSummary } from './api';
+import type { FileConfigDto } from './api/types';
+import type { Outcome, TestResult, TestSummary } from './api/tests';
 import {
   canonicalJson,
   checksOf,

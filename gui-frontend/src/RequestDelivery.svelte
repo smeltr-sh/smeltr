@@ -5,7 +5,7 @@
 -->
 <script lang="ts" module>
   import { byteCount } from './bytes';
-  import { LIMITS } from './api';
+  import { LIMITS } from './api/types';
   import type { ByteCount } from './bytes';
 
   /** The settings the fields hold, as every request destination names them; a size is `maxRequestBytes` or

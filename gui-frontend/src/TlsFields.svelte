@@ -14,13 +14,11 @@
   import InlineError from './InlineError.svelte';
   import Toggle from './Toggle.svelte';
   import TokenListInput from './TokenListInput.svelte';
-  import {
-    describeCertificates,
-    errorMessage,
-    type DescribedCertificate,
-    type TlsDto,
-    shownFingerprint,
-  } from './api';
+  import { errorMessage } from './api/client';
+  import type { TlsDto } from './api/types';
+  import { describeCertificates } from './api/config';
+  import type { DescribedCertificate } from './api/secrets';
+  import { shownFingerprint } from './api/schemas';
   import { tlsSet } from './http';
   import { expiry } from './time';
 

@@ -18,7 +18,7 @@ import type {
   WarningDto,
   WorkerDto,
   WorkerStatus,
-} from './api';
+} from './api/fleet';
 
 function thread(
   workerId: string,

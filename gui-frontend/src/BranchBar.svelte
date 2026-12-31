@@ -8,7 +8,7 @@
   import ReviewBar from './ReviewBar.svelte';
   import Strip from './Strip.svelte';
   import OpenChangeForm from './OpenChangeForm.svelte';
-  import type { BranchDto } from './api';
+  import type { BranchDto } from './api/changes';
 
   let { branch }: { branch: string } = $props();
 

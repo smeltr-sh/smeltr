@@ -33,14 +33,13 @@
   import { toHash as logsHash } from './logs';
   import Button, { FIRST_PAGE, LAST_PAGE } from './Button.svelte';
   import { chartRange, type SourceGap } from './map';
+  import { errorText, type ApiError } from './api/client';
+  import { conditionLabel } from './api/fleet';
   import {
-    conditionLabel,
-    errorText,
     getSourceChart,
     getSourcePast,
     getStats,
     putSourcePreset,
-    type ApiError,
     type DeliverEdge,
     type MapNode,
     type NodeReadingDto,
@@ -52,7 +51,7 @@
     type SourcePastResponse,
     type SpreadDto,
     type StatsResponse,
-  } from './api';
+  } from './api/stats';
   import { holds } from './access';
   import { Busy } from './busy.svelte';
   import { count, dateTime, lasted } from './time';

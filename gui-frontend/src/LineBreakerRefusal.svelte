@@ -3,7 +3,8 @@
   take it. The server judges, as the save does.
 -->
 <script lang="ts">
-  import { errorText, lineBreakerVerdict } from './api';
+  import { errorText } from './api/client';
+  import { lineBreakerVerdict } from './api/preview';
   import { untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
 

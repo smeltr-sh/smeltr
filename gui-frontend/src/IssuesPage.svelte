@@ -19,16 +19,15 @@
   import { ask } from './Confirm.svelte';
   import { WAS, askMark } from './WarningList.svelte';
   import { holds } from './access';
+  import { setScope } from './api/branch';
   import {
     listWarnings,
-    markWarning,
-    resetSourceHistory,
-    setScope,
     conditionLabel,
     type WarningCondition,
     type WarningDto,
     type WarningSeverity,
-  } from './api';
+  } from './api/fleet';
+  import { markWarning, resetSourceHistory } from './api/stats';
   import { ago } from './time';
   import StateMark from './StateMark.svelte';
   import { severityState } from './stateGlyphs';

@@ -1,6 +1,7 @@
 // The areas an object may be moved into: `shared` and the worker groups the person edits.
 
-import { SHARED_SCOPE, currentScope, listWorkerGroups } from './api';
+import { SHARED_SCOPE, currentScope } from './api/branch';
+import { listWorkerGroups } from './api/fleet';
 import { canEdit } from './access';
 
 /** An area, by the name a person reads for it. */

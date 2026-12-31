@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount, tick, unmount } from 'svelte';
 import PipelineEditor from './PipelineEditor.svelte';
-import { setBranch, setScope, SHARED_SCOPE } from './api';
+import { setBranch, setScope, SHARED_SCOPE } from './api/branch';
 import { dropAll } from './edits';
 import { editorAnswer } from './editorAnswers';
 import { load, signedOut } from './session';

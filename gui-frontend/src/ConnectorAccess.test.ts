@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { render } from 'svelte/server';
-import type { SourceDto } from './api';
+import type { SourceDto } from './api/types';
 import {
   accessModified,
   credentialOf,

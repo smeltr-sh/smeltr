@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { Connected, ConnectionsResponse } from './api';
+import type { Connected, ConnectionsResponse } from './api/config';
 import { listHash, mapHash, objectHash, rows, summary } from './connections';
 
 const at = (kind: Connected['kind'], id: string, area = 'network'): Connected => ({

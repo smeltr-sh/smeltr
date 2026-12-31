@@ -7,7 +7,7 @@
   import FieldTree, { pathTree, type TreeNode as Node } from './FieldTree.svelte';
   import { declaredPath, type Step } from './pipeline';
   import { typeOf } from './lookups';
-  import type { LookupTableDto } from './api';
+  import type { LookupTableDto } from './api/types';
 
   let {
     step,

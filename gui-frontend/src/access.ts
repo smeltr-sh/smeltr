@@ -5,7 +5,7 @@
 // here, and a shared component (`Field`, `ObjectList`) asks `editable()` rather than each page
 // deciding for itself.
 
-import { SHARED_SCOPE, currentScope, scopeStored, setScope } from './api';
+import { SHARED_SCOPE, currentScope, scopeStored, setScope } from './api/branch';
 import { parseRoute, showsScope } from './nav';
 import { session, type AccessDto, type AccessLevel } from './session';
 

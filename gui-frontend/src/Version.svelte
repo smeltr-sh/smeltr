@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
   import Help from './Help.svelte';
-  import type { SystemInfoDto } from './api';
+  import type { SystemInfoDto } from './api/leader';
 
   let {
     info,

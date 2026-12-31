@@ -3,7 +3,7 @@
 // The Rust side is the authority: `config_file::load::destination::delta` refuses each of these. Everything here says
 // the same thing earlier, in the field that caused it.
 
-import type { DeltaTable, DestinationDto } from './api';
+import type { DeltaTable, DestinationDto } from './api/types';
 import { accessModified } from './ConnectorAccess.svelte';
 import { PLAIN_HTTP_TLS, tlsSet } from './http';
 

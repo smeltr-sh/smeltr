@@ -3,14 +3,9 @@
 // on the fleet as it reads now, each with how many objects it matches. Pure, so the page wires it
 // to its own state and the tests run it on a fleet of their own.
 
-import {
-  SHARED_SCOPE,
-  conditionLabel,
-  type MapNode,
-  type NodeReadingDto,
-  type WarningCondition,
-  type WarningDto,
-} from './api';
+import { SHARED_SCOPE } from './api/branch';
+import { conditionLabel, type WarningCondition, type WarningDto } from './api/fleet';
+import type { MapNode, NodeReadingDto } from './api/stats';
 import { percent, rows } from './focus';
 import { ago } from './time';
 

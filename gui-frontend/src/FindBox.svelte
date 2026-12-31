@@ -28,7 +28,7 @@
   import type { Snippet } from 'svelte';
   import { untrack } from 'svelte';
   import SearchBox from './SearchBox.svelte';
-  import { previewFailure, type PreviewResult } from './api';
+  import { previewFailure, type PreviewResult } from './api/preview';
   import { store, storedJson } from './stored';
 
   let {

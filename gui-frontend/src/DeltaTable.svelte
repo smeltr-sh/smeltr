@@ -10,7 +10,7 @@
   import UrlField from './UrlField.svelte';
   import ConnectorAccess from './ConnectorAccess.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
-  import type { DeltaTable } from './api';
+  import type { DeltaTable } from './api/types';
   import {
     TABLE_NAMINGS,
     catalogTableRefusal,

@@ -11,19 +11,17 @@
   import Dialog from './Dialog.svelte';
   import Field from './Field.svelte';
   import PickOrNew from './PickOrNew.svelte';
+  import { SHARED_SCOPE } from './api/branch';
   import {
     PART_NAMES,
-    SHARED_SCOPE,
     importExport,
-    listCertificates,
-    listSecrets,
-    listWorkerGroups,
-    type WorkerGroupDto,
     type ImportAnswers,
     type ImportCredential,
     type ImportListed,
     type ImportPart,
-  } from './api';
+  } from './api/transfer';
+  import { listWorkerGroups, type WorkerGroupDto } from './api/fleet';
+  import { listCertificates, listSecrets } from './api/secrets';
   import { diffObjects, formatDiffValue } from './diff';
 
   let {

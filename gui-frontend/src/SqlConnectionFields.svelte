@@ -9,7 +9,7 @@
   import Nested from './Nested.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
   import TlsFields from './TlsFields.svelte';
-  import type { SqlConnection } from './api';
+  import type { SqlConnection } from './api/types';
 
   let {
     value,

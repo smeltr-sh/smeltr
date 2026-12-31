@@ -8,7 +8,9 @@
   import Help from './Help.svelte';
   import { LOOKUP_COLUMN_TYPE_GROUPS } from './pipeline';
   import { typed, typeOf } from './lookups';
-  import { errorMessage, errorText, getLookupColumns, type LookupTableDto } from './api';
+  import { errorMessage, errorText } from './api/client';
+  import type { LookupTableDto } from './api/types';
+  import { getLookupColumns } from './api/config';
 
   let {
     table,

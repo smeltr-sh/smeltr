@@ -14,7 +14,7 @@
   import SourceColumns, { shownColumns } from './SourceColumns.svelte';
   import StartAt from './StartAt.svelte';
   import TlsFields from './TlsFields.svelte';
-  import { LIMITS, type SourceDto } from './api';
+  import { LIMITS, type SourceDto } from './api/types';
   import { ColumnRun, seconds } from './columnRun.svelte';
   import * as delta from './delta';
   import * as iceberg from './iceberg';

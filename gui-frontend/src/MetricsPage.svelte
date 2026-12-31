@@ -19,19 +19,21 @@
   import { chartRange, rangeOfMinutes } from './map';
   import { clockTime } from './time';
   import { names } from './names.svelte';
+  import { MAIN_BRANCH } from './api/branch';
   import {
     conditionLabel,
+    listWarnings,
+    type WarningCondition,
     getLogs,
+    type LogRowDto,
+  } from './api/fleet';
+  import {
     getSeries,
     getSeriesMetrics,
-    history,
-    listWarnings,
-    MAIN_BRANCH,
-    type LogRowDto,
     type SeriesAnswerDto,
     type StoredMetricDto,
-    type WarningCondition,
-  } from './api';
+  } from './api/stats';
+  import { history } from './api/changes';
   import {
     WEEK_MINUTES,
     fitsBeside,

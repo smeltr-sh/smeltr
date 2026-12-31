@@ -6,20 +6,24 @@
 -->
 <script lang="ts" module>
   import type { CatalogType } from './TypeCatalog.svelte';
-  import type {
-    CsvColumns,
-    CsvPreview,
-    EcsRequirements,
-    FileConfigDto,
-    OcsfClass,
-    OcsfProfile,
-    OtlpSignal,
-    Requirement,
-    SchemaDto,
-    SchemaReadFormat,
-    SchemaStandards,
-  } from './api';
-  import { FIELD_TYPES, importSchema, readSchema } from './api';
+  import {
+    type FileConfigDto,
+    type OtlpSignal,
+    type Requirement,
+    type SchemaDto,
+    FIELD_TYPES,
+  } from './api/types';
+  import {
+    type CsvColumns,
+    type CsvPreview,
+    type EcsRequirements,
+    type OcsfClass,
+    type OcsfProfile,
+    type SchemaReadFormat,
+    type SchemaStandards,
+    importSchema,
+    readSchema,
+  } from './api/schemas';
   import { REQUIREMENTS } from './schemas';
 
   /** The leader's answer to which releases of ECS and OCSF it carries, asked once: a page may hold a New schema per
@@ -208,7 +212,7 @@
   import PickOrNew from './PickOrNew.svelte';
   import { suggestId } from './ids';
   import LineBreakerField from './LineBreakerField.svelte';
-  import { getSchemaStandards, type StandardRelease } from './api';
+  import { getSchemaStandards, type StandardRelease } from './api/schemas';
   import Segmented from './Segmented.svelte';
   import { count } from './time';
   import Help from './Help.svelte';

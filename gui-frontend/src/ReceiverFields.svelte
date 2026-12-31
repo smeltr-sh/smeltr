@@ -12,7 +12,7 @@
   import TlsFields from './TlsFields.svelte';
   import Toggle from './Toggle.svelte';
   import TokenListInput from './TokenListInput.svelte';
-  import { LIMITS, type OtlpSignal } from './api';
+  import { LIMITS, type OtlpSignal } from './api/types';
   import { tlsSet } from './http';
   import { setFraming, typeOf, type ReceiverSource } from './sources';
   import { validationContext } from './validation.svelte';

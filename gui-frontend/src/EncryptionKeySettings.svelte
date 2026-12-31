@@ -6,7 +6,7 @@
   again.
 -->
 <script module lang="ts">
-  import type { EncryptionKeyDto } from './api';
+  import type { EncryptionKeyDto } from './api/secrets';
 
   /** The critical line while the key is broken, or '' while it is not. `where` ends it: on the Secrets tab
    * it says where Regenerate is. */
@@ -28,7 +28,8 @@
   import Panel from './Panel.svelte';
   import Setting from './Setting.svelte';
   import { ask } from './Confirm.svelte';
-  import { errorText, getEncryptionKey, regenerateEncryptionKey } from './api';
+  import { errorText } from './api/client';
+  import { getEncryptionKey, regenerateEncryptionKey } from './api/secrets';
 
   /** Read by the Secrets page, which shows it on both tabs; a regeneration writes the new standing back. */
   let { key = $bindable() }: { key: EncryptionKeyDto } = $props();

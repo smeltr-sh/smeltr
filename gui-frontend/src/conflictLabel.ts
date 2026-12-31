@@ -2,7 +2,7 @@
 // the object as the rest of the GUI names it. A pipeline's id and a route's
 // are minted, never read, so neither is the name; they stay in the JSON.
 
-import type { MergeConflict } from './api';
+import type { MergeConflict } from './api/changes';
 
 const SECTIONS: Record<string, string> = {
   'sources.json': 'Source',

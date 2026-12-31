@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { TestResult, TimelineEvent } from './api';
+import type { TestResult } from './api/tests';
+import type { TimelineEvent } from './api/changes';
 import { canSubmit, latestVerdicts, reviews, testsTally } from './review';
 
 const ev = (

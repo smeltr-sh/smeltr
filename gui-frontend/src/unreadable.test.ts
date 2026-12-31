@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { UnreadableFileDto } from './api';
+import type { UnreadableFileDto } from './api/transfer';
 import { parseRoute, trail } from './nav';
 import { aboutFile, fileHash } from './unreadable';
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { MetricSampleDto, ThreadHealth, ThreadKind } from './api';
+import type { MetricSampleDto, ThreadHealth, ThreadKind } from './api/fleet';
 import { PART_METRIC, isOver, workerMemory } from './memoryParts';
 
 function gauge(metric: string, labels: [string, string][], value: number): MetricSampleDto {

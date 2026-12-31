@@ -59,20 +59,17 @@
   import { ICONS } from './icons';
   import {
     currentBranch,
-    listBranches,
     setBranch,
     currentScope,
     SCOPE_EVENT,
     leaveScope,
-    listWorkerGroups,
     SHARED_SCOPE,
     onBranchNeeded,
     MAIN_BRANCH,
-    getSystemInfo,
-    type BranchDto,
-    type SystemInfoDto,
-    type WorkerGroupDto,
-  } from './api';
+  } from './api/branch';
+  import { listWorkerGroups, type WorkerGroupDto } from './api/fleet';
+  import { listBranches, type BranchDto } from './api/changes';
+  import { getSystemInfo, type SystemInfoDto } from './api/leader';
 
   /** A hash from the flat GUI is rewritten before it is parsed, so an old
    * bookmark lands on the page it named rather than on Status. */

@@ -1,18 +1,25 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount, type ComponentProps } from 'svelte';
-import type { CaptureStatus } from './api';
+import type { CaptureStatus } from './api/capture';
 
 const api = vi.hoisted(() => ({
   captureStatus: vi.fn(),
   startCapture: vi.fn(),
   stopCapture: vi.fn(),
   discardCapture: vi.fn(),
-  sqlStatement: vi.fn(),
 }));
-vi.mock('./api', async (actual) => ({
-  ...(await actual<typeof import('./api')>()),
+const sqlStatement = vi.hoisted(() => vi.fn());
+vi.mock('./api/capture', async (actual) => ({
+  ...(await actual<typeof import('./api/capture')>()),
   ...api,
+}));
+vi.mock('./api/preview', async (actual) => ({
+  ...(await actual<typeof import('./api/preview')>()),
+  sqlStatement,
+}));
+vi.mock('./api/branch', async (actual) => ({
+  ...(await actual<typeof import('./api/branch')>()),
   currentScope: () => 'default',
 }));
 
@@ -46,7 +53,7 @@ beforeEach(() => {
     return Promise.resolve({ ok: true, capture });
   });
   api.discardCapture.mockReset().mockResolvedValue({ ok: true });
-  api.sqlStatement.mockReset().mockResolvedValue({ ok: true });
+  sqlStatement.mockReset().mockResolvedValue({ ok: true });
 });
 afterEach(() => {
   if (shown) unmount(shown);

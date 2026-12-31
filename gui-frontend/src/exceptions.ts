@@ -3,7 +3,7 @@
 // test there reads the `CATEGORIES` line and the `KINDS` lines below, so keep
 // each one line, in the Rust order.
 
-import type { DestinationDto } from './api';
+import type { DestinationDto } from './api/types';
 
 // prettier-ignore
 export const CATEGORIES = ['parse', 'math', 'limits', 'encoding', 'delivery'] as const;

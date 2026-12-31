@@ -6,7 +6,7 @@
 <script lang="ts">
   import Ticked from './Ticked.svelte';
   import Recommends from './Recommends.svelte';
-  import type { SchemaFindingDto } from './api';
+  import type { SchemaFindingDto } from './api/schemas';
   import { openOnBranch } from './unsavedGuard';
 
   let {

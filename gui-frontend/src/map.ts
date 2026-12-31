@@ -15,7 +15,7 @@ import type {
   RouteEdge,
   UnmatchedEdge,
   UnmatchedStreamsDto,
-} from './api';
+} from './api/stats';
 import { TERM_FIELDS, termFor, termsFor } from './mapTerms';
 import { store, stored } from './stored';
 

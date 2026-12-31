@@ -12,7 +12,7 @@ import {
   listHeld,
   verdictFor,
 } from './edits';
-import { setBranch, setScope, SHARED_SCOPE } from './api';
+import { setBranch, setScope, SHARED_SCOPE } from './api/branch';
 
 const edit = (value: string, baseline: string, readAtCommit: string | null = 'c1') => ({
   value,

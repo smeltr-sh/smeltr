@@ -7,7 +7,7 @@
   import LimitedInput from './LimitedInput.svelte';
   import LineBreakerField from './LineBreakerField.svelte';
   import Nested from './Nested.svelte';
-  import type { Framing, FramingSettings } from './api';
+  import type { Framing, FramingSettings } from './api/types';
   import { setFraming } from './sources';
 
   let { source, kindDefault = 'lines' }: { source: FramingSettings; kindDefault?: Framing } =

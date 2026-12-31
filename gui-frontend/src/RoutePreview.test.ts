@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
 import RoutePreview from './RoutePreview.svelte';
-import type { FileConfigDto } from './api';
+import type { FileConfigDto } from './api/types';
 
 // happy-dom has no popovers, which the sample menu opens in.
 HTMLElement.prototype.showPopover ??= function () {};

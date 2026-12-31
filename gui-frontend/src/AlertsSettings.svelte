@@ -25,7 +25,7 @@
     type AlertSettingsDto,
     type AlertSettingsResult,
     type WarningCondition,
-  } from './api';
+  } from './api/fleet';
   import Dialog from './Dialog.svelte';
   import Field from './Field.svelte';
   import UrlField from './UrlField.svelte';

@@ -10,7 +10,7 @@
   import UrlField from './UrlField.svelte';
   import ConnectorAccess from './ConnectorAccess.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
-  import type { IcebergTable } from './api';
+  import type { IcebergTable } from './api/types';
   import {
     SIGN_INS,
     SIGNING_NAMES,

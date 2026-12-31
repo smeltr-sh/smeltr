@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
 import ChangeObjects from './ChangeObjects.svelte';
-import type { BranchDto } from './api';
+import type { BranchDto } from './api/changes';
 
 let page: ReturnType<typeof mount> | undefined;
 afterEach(async () => {

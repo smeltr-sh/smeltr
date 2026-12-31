@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { isOpen } from './changes';
-import type { BranchDto } from './api';
+import type { BranchDto } from './api/changes';
 
 const branch = (change?: BranchDto['change']): BranchDto => ({ name: 'work', change }) as BranchDto;
 

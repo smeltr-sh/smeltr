@@ -25,13 +25,9 @@
   import Field from './Field.svelte';
   import ValidatedField from './ValidatedField.svelte';
   import { RESOURCES_TABS } from './nav';
-  import {
-    currentScope,
-    SHARED_SCOPE,
-    sharedConfig,
-    putGrokPatterns,
-    type GrokPatternDto,
-  } from './api';
+  import type { GrokPatternDto } from './api/types';
+  import { currentScope, SHARED_SCOPE } from './api/branch';
+  import { sharedConfig, putGrokPatterns } from './api/config';
   import { count } from './time';
   import {
     builtinRegex,

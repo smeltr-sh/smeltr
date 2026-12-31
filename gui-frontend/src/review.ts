@@ -1,7 +1,8 @@
 // Where a change's review stands: its reviewers' verdicts, its tests, and
 // what the composer may send.
 
-import type { TestResult, TimelineEvent } from './api';
+import type { TestResult } from './api/tests';
+import type { TimelineEvent } from './api/changes';
 
 type VerdictEvent = TimelineEvent & { kind: 'approved' | 'changes-requested' };
 

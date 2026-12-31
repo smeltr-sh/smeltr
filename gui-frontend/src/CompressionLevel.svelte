@@ -5,7 +5,7 @@
 -->
 <script lang="ts">
   import Field from './Field.svelte';
-  import { compressionLevels, type Compression, type Compressor } from './api';
+  import { compressionLevels, type Compression, type Compressor } from './api/types';
 
   let {
     value,

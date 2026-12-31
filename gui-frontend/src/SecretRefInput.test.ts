@@ -2,7 +2,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import SecretRefInput from './SecretRefInput.svelte';
-import type { SecretFormat, SecretRef } from './api';
+import type { SecretRef } from './api/types';
+import type { SecretFormat } from './api/secrets';
 
 // happy-dom has no popovers; these empty stand-ins let the suggestion list open.
 HTMLElement.prototype.showPopover ??= function () {};

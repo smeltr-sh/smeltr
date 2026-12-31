@@ -1,4 +1,4 @@
-import type { RoutePreviewResult, RoutePreviewRow } from './api';
+import type { RoutePreviewResult, RoutePreviewRow } from './api/preview';
 
 /** The totals of a route preview's run, which the tiles show and the diagram draws. */
 export interface RouteCounts {

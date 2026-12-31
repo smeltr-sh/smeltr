@@ -15,7 +15,7 @@
     putAgentInstructions,
     refused,
     type AgentInstructionsDto,
-  } from './api';
+  } from './api/leader';
 
   let instructions = $state('');
   const form = new Baseline<AgentInstructionsDto>(

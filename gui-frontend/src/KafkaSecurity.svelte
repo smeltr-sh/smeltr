@@ -23,7 +23,7 @@
     TLS_PROTOCOLS,
     type Protocol,
   } from './kafka';
-  import type { KafkaProps, SecretRef } from './api';
+  import type { KafkaProps, SecretRef } from './api/types';
 
   let {
     value,

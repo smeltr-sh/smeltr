@@ -5,7 +5,7 @@
   service it was issued by.
 -->
 <script module lang="ts">
-  import type { ModelProvider } from './api';
+  import type { ModelProvider } from './api/leader';
 
   /** Each provider, with the endpoint and model a new setting starts from. Another OpenAI-compatible service has
    * neither: only its administrator knows them. */
@@ -70,7 +70,7 @@
   import { BUSY, INCOMPLETE } from './Button.svelte';
   import { Baseline } from './baseline.svelte';
   import InlineError from './InlineError.svelte';
-  import { getAgentSettings, putAgentSettings, refused, type AgentSettingsDto } from './api';
+  import { getAgentSettings, putAgentSettings, refused, type AgentSettingsDto } from './api/leader';
   import { recheck } from './session';
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';

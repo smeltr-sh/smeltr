@@ -16,7 +16,7 @@
     syncRemote,
     type RemoteSettingsDto,
     type RemoteSettingsResult,
-  } from './api';
+  } from './api/leader';
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';
   import InlineSaveBar from './InlineSaveBar.svelte';

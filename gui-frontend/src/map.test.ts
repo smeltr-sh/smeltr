@@ -8,7 +8,7 @@ import type {
   MapNode,
   RouteEdge,
   UnmatchedEdge,
-} from './api';
+} from './api/stats';
 import {
   ARROW_RUN,
   COL_GAP,

@@ -3,17 +3,9 @@
 // reads them through this, so each offers the same choices.
 
 import { heldCount } from './capture';
-import {
-  capturedRecords,
-  getSample,
-  heldChoice,
-  heldSession,
-  listSamples,
-  myCapture,
-  type CaptureStatus,
-  type SampleRecordDto,
-  type SampleSummary,
-} from './api';
+import { getSample, listSamples, type SampleRecordDto, type SampleSummary } from './api/samples';
+import { heldChoice, heldSession } from './api/preview';
+import { capturedRecords, myCapture, type CaptureStatus } from './api/capture';
 import { tableRecords } from './capture';
 
 export class SampleChoices {

@@ -24,20 +24,12 @@
   import { editable } from './access';
   import { Standings } from './standings.svelte';
   import { recordsOf, SampleChoices } from './sampleChoices.svelte';
-  import {
-    heldSession,
-    putTest,
-    type MutationResult,
-    type ShownCut,
-    routePreview,
-    listTests,
-    errorText,
-    type TestSummary,
-    type FileConfigDto,
-    type RoutePreviewResult,
-    type SampleRecordDto,
-    type ReadAt,
-  } from './api';
+  import { type MutationResult, errorText } from './api/client';
+  import type { FileConfigDto } from './api/types';
+  import type { ReadAt } from './api/branch';
+  import type { SampleRecordDto } from './api/samples';
+  import { heldSession, routePreview, type RoutePreviewResult } from './api/preview';
+  import { putTest, type ShownCut, listTests, type TestSummary } from './api/tests';
   import { nameOf } from './exceptions';
   import { addressTest, type OpenTest } from './nav';
 

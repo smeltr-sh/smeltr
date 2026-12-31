@@ -5,7 +5,7 @@
 -->
 <script lang="ts">
   import { Load } from './load.svelte';
-  import { getConfigFile, putConfigFile } from './api';
+  import { getConfigFile, putConfigFile } from './api/transfer';
   import JsonEditPage from './JsonEditPage.svelte';
   import SectionShell from './SectionShell.svelte';
   import { canEdit } from './access';
