@@ -1010,7 +1010,7 @@
       fields: cut.fields,
       rows: cut.rows,
     };
-    const res = await putTest(id, lock, editor.readAtCommit);
+    const res = await putTest(id, lock, editor);
     if (!res.ok) return res;
     await loadTests();
     judged = undefined;
@@ -1529,6 +1529,7 @@
         shared={sharedSchemas}
         own={ownSchemas}
         config={ownConfig}
+        readAt={editor}
         importers={otherPipelines.map((p) => ({ id: p.id, name: p.name }))}
         onmade={(schema) => ownSchemas.push(schema)}
         findings={result?.ok ? (result.schema_findings ?? 0) : undefined}
@@ -1718,7 +1719,7 @@
         target={captureAt ?? captureTarget}
         editing={captureAt || !editedSource ? undefined : { source: editedSource, maxMatches: 100 }}
         onuse={useCapture}
-        base={editor.readAtCommit}
+        base={editor}
         output={savingOutput ? () => outputOf(savingOutput!.rows, savingOutput!.fields) : undefined}
         input={savingInput && choices.held ? choices.held : undefined}
         oncancel={() => {
