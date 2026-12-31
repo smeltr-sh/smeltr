@@ -5,11 +5,15 @@ use smeltr::core::id::DestId;
 use std::time::Duration;
 
 use crate::harness::fake::{AsyncDestination, FakeDestination};
-use smeltr::io::{BatchCompletion, BatchId, Destination, IoError, Opener, OutgoingRecord, OwnedRecord, SalvageTarget};
+use smeltr::io::{
+    BatchCompletion, BatchId, Destination, IoError, Opener, OutgoingRecord, OwnedRecord, Rejection, SalvageTarget,
+    Unsent,
+};
 use smeltr::memory_bank::{MemoryAccount, MemoryBank};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::runtime::egress::{Egress, EgressHandle};
 use smeltr::runtime::handoff::{Acks, BlockCause, Ready, Report, Reports, Returned};
+use smeltr::sync::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -112,6 +116,29 @@ fn offer(h: &mut Handle, batch: u64, rows: &[OutgoingRecord<'_>]) -> bool {
 /// Hand `rows` to `h` as `batch`, which has room for them.
 fn hand(h: &mut Handle, batch: u64, rows: &[OutgoingRecord<'_>]) {
     assert!(offer(h, batch, rows), "the destination has room");
+}
+
+/// A destination that can prepare no batch.
+struct Away {
+    send: Box<dyn Fn(BatchId, &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> + Send + Sync>,
+    /// Runs before each `prepare` fails.
+    preparing: Box<dyn Fn() + Send + Sync>,
+    /// The batch that landed since the last poll.
+    landed: Box<dyn Fn() -> Option<BatchId> + Send + Sync>,
+}
+
+impl Destination for Away {
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
+        (self.send)(batch, rows)
+    }
+    fn prepare(&self, _: &[OwnedRecord]) -> Result<(), IoError> {
+        (self.preparing)();
+        Err(IoError::transient("the catalog is away"))
+    }
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        let landed = (self.landed)().into_iter();
+        Ok(landed.map(|batch| completion(batch, Vec::new())).collect())
+    }
 }
 
 /// Whether `h` has room for a delivery unit of one row of `bytes` now. The room is given back at once.
@@ -660,69 +687,6 @@ fn the_requests_a_destination_has_open_are_reported_and_only_when_it_opens_its_o
     completions(&mut h, 1).unwrap();
     std::thread::sleep(SETTLED);
     assert_eq!(gauge(&quiet), None, "no loop, no series");
-}
-
-/// While an outage makes each `prepare` wait and fail, the destination is still polled before the next one.
-#[test]
-fn a_destination_is_polled_between_the_batches_it_cannot_prepare() {
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Call {
-        Prepare,
-        Poll,
-    }
-
-    struct Down {
-        calls: Arc<smeltr::sync::Mutex<Vec<Call>>>,
-        /// The first `prepare` waits for it, so the other batches wait behind it.
-        go: smeltr::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-    }
-
-    impl Destination for Down {
-        fn send(&self, _: u64, _: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
-            Err(smeltr::io::Unsent::Waits)
-        }
-        fn prepare(&self, _: &[OwnedRecord]) -> Result<(), IoError> {
-            let first = !self.calls.lock().contains(&Call::Prepare);
-            self.calls.lock().push(Call::Prepare);
-            if first {
-                self.go.lock().recv_timeout(timeout()).unwrap();
-            }
-            Err(IoError::transient("the catalog is away"))
-        }
-        fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
-            self.calls.lock().push(Call::Poll);
-            Ok(Vec::new())
-        }
-    }
-
-    const BATCHES: usize = 4;
-    let calls = Arc::new(smeltr::sync::Mutex::new(Vec::new()));
-    let (go, wait) = std::sync::mpsc::channel();
-    let egress = Egress::start(
-        DestId::new(0),
-        "d",
-        Box::new(Down {
-            calls: calls.clone(),
-            go: smeltr::sync::Mutex::new(wait),
-        }),
-        timeout(),
-        BUDGET,
-        crate::harness::account(BUDGET),
-        metrics(),
-    );
-    let mut h = Handle::of(&egress);
-    for batch in 0..BATCHES {
-        hand(&mut h, batch as u64, &[OutgoingRecord::new(b"row")]);
-    }
-    go.send(()).unwrap();
-    wait_until("each batch to be prepared", timeout(), || {
-        calls.lock().iter().filter(|c| **c == Call::Prepare).count() >= BATCHES
-    });
-    let calls = calls.lock().clone();
-    assert!(
-        !calls.windows(2).any(|pair| pair == [Call::Prepare, Call::Prepare]),
-        "{calls:?}"
-    );
 }
 
 /// The egress thread owns the client, so it is the one writer of the
@@ -1466,51 +1430,34 @@ fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
 /// batch again.
 #[test]
 fn a_capture_sees_a_kept_row_whose_batch_cannot_be_sent_again() {
-    a_capture_sees_a_kept_row(|| smeltr::io::Unsent::Waits);
-    a_capture_sees_a_kept_row(|| smeltr::io::Unsent::Failed(IoError::transient("the queue is full")));
+    a_capture_sees_a_kept_row(|| Unsent::Waits);
+    a_capture_sees_a_kept_row(|| Unsent::Failed(IoError::transient("the queue is full")));
 }
 
-fn a_capture_sees_a_kept_row(unsent: fn() -> smeltr::io::Unsent) {
+fn a_capture_sees_a_kept_row(unsent: fn() -> Unsent) {
     use smeltr::heartbeat::CaptureInvitation;
-
-    /// Refuses the row of the first batch it is sent. It answers later batches with `unsent`, and prepares none.
-    struct Away {
-        refused: smeltr::sync::Mutex<Option<BatchId>>,
-        sent: Arc<AtomicUsize>,
-        unsent: fn() -> smeltr::io::Unsent,
-    }
-
-    impl Destination for Away {
-        fn send(&self, batch: u64, rows: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
-            if self.sent.fetch_add(1, Ordering::Relaxed) > 0 {
-                return Err((self.unsent)());
-            }
-            *self.refused.lock() = Some(batch);
-            Ok(vec![smeltr::io::Rejection::of(rows, 0, "bad row")])
-        }
-        fn prepare(&self, _: &[OwnedRecord]) -> Result<(), IoError> {
-            Err(IoError::transient("the catalog is away"))
-        }
-        fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
-            let refused = self.refused.lock().take();
-            Ok(refused
-                .map(|batch| BatchCompletion::answered(batch, Vec::new()))
-                .into_iter()
-                .collect())
-        }
-    }
 
     let captures = crate::harness::captures();
     let registry = Arc::new(Metrics::new());
-    let sent = Arc::new(AtomicUsize::new(0));
+    let (sent, refused) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
+    let dest = Away {
+        send: Box::new({
+            let (sent, refused) = (sent.clone(), refused.clone());
+            move |batch, rows| match sent.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    *refused.lock() = Some(batch);
+                    Ok(vec![Rejection::of(rows, 0, "bad row")])
+                }
+                _ => Err(unsent()),
+            }
+        }),
+        preparing: Box::new(|| ()),
+        landed: Box::new(move || refused.lock().take()),
+    };
     let egress = Egress::start(
         DestId::new(0),
         "es",
-        Box::new(Away {
-            refused: smeltr::sync::Mutex::new(None),
-            sent: sent.clone(),
-            unsent,
-        }),
+        Box::new(dest),
         timeout(),
         BUDGET,
         crate::harness::account(BUDGET),
@@ -1987,59 +1934,46 @@ fn a_route_that_keeps_failing_holds_the_stall_and_backs_off_alone() {
 /// A batch that is being prepared again has not been delivered, so another batch that lands does not clear the stall.
 #[test]
 fn a_batch_landing_while_a_failed_one_is_prepared_again_does_not_clear_the_stall() {
-    /// Prepares no batch of `BAD`. The batch it takes lands on the pass that hands a `BAD` one over again.
-    struct OneDown {
-        taken: smeltr::sync::Mutex<Option<BatchId>>,
-        handed_again: AtomicBool,
-        landed: Arc<AtomicBool>,
-        /// Once the other batch has landed, `prepare` of the `BAD` batch does not return until the test ends.
-        end: smeltr::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-        preparing: Arc<AtomicBool>,
-    }
     const BAD: &[u8] = b"bad";
-
-    impl Destination for OneDown {
-        fn send(&self, batch: u64, rows: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
-            if rows[0].value == BAD {
-                self.handed_again.store(true, Ordering::Relaxed);
-                return Err(smeltr::io::Unsent::Waits);
-            }
-            *self.taken.lock() = Some(batch);
-            Ok(Vec::new())
-        }
-        fn prepare(&self, _: &[OwnedRecord]) -> Result<(), IoError> {
-            if self.landed.load(Ordering::Relaxed) {
-                self.preparing.store(true, Ordering::Relaxed);
-                let _ = self.end.lock().recv_timeout(timeout() * 2);
-            }
-            Err(IoError::transient("the catalog is away"))
-        }
-        fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
-            if !self.handed_again.swap(false, Ordering::Relaxed) {
-                return Ok(Vec::new());
-            }
-            let landed = self.taken.lock().take();
-            self.landed.fetch_or(landed.is_some(), Ordering::Relaxed);
-            Ok(landed
-                .map(|batch| BatchCompletion::answered(batch, Vec::new()))
-                .into_iter()
-                .collect())
-        }
-    }
-
     let registry = Arc::new(Metrics::new());
     let (landed, preparing) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let (end, ends) = std::sync::mpsc::channel::<()>();
+    // The good batch lands on the pass that hands the bad one over again.
+    let (taken, handed_again) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
+    let dest = Away {
+        send: Box::new({
+            let (taken, handed_again) = (taken.clone(), handed_again.clone());
+            move |batch, rows| {
+                if rows[0].value == BAD {
+                    handed_again.store(true, Ordering::Relaxed);
+                    return Err(Unsent::Waits);
+                }
+                *taken.lock() = Some(batch);
+                Ok(Vec::new())
+            }
+        }),
+        // Once the good batch has landed, `prepare` of the bad one does not return until the test ends.
+        preparing: Box::new({
+            let (landed, preparing, ends) = (landed.clone(), preparing.clone(), Mutex::new(ends));
+            move || {
+                if landed.load(Ordering::Relaxed) {
+                    preparing.store(true, Ordering::Relaxed);
+                    let _ = ends.lock().recv_timeout(timeout() * 2);
+                }
+            }
+        }),
+        landed: Box::new(move || {
+            let batch = handed_again
+                .swap(false, Ordering::Relaxed)
+                .then(|| taken.lock().take())?;
+            landed.fetch_or(batch.is_some(), Ordering::Relaxed);
+            batch
+        }),
+    };
     let egress = Egress::start(
         DestId::new(0),
         "d",
-        Box::new(OneDown {
-            taken: smeltr::sync::Mutex::new(None),
-            handed_again: AtomicBool::new(false),
-            landed: landed.clone(),
-            end: smeltr::sync::Mutex::new(ends),
-            preparing: preparing.clone(),
-        }),
+        Box::new(dest),
         timeout(),
         BUDGET,
         crate::harness::account(BUDGET),
@@ -2300,35 +2234,14 @@ fn a_down_destination_gives_back_what_another_waits_for() {
     );
 }
 
-/// A destination that is down gives back the memory of every batch it has not prepared, not only of the one it failed
-/// to prepare.
+/// A destination that is down is polled between the batches it cannot prepare. It gives back the memory of all of
+/// them, not only of the one it failed to prepare.
 #[test]
-fn a_down_destination_gives_back_what_batches_not_prepared_hold() {
+fn a_down_destination_is_polled_between_the_batches_it_cannot_prepare_and_gives_back_what_they_hold() {
     const STALL_AFTER: Duration = Duration::from_millis(200);
     /// Longer than the bank makes a down destination wait before the destination gives back its memory.
     const WANTED: Duration = Duration::from_secs(11);
     const ROW: usize = 1000;
-
-    /// Fails to prepare one batch each time the test says so.
-    struct Down {
-        begun: Arc<AtomicUsize>,
-        fails: smeltr::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-    }
-
-    impl Destination for Down {
-        fn send(&self, _: u64, _: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
-            Err(smeltr::io::Unsent::Waits)
-        }
-        fn prepare(&self, _: &[OwnedRecord]) -> Result<(), IoError> {
-            self.begun.fetch_add(1, Ordering::Relaxed);
-            let _ = self.fails.lock().recv_timeout(WANTED + GIVES_BACK * 2);
-            Err(IoError::transient("the catalog is away"))
-        }
-        fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
-            Ok(Vec::new())
-        }
-    }
-
     let unit = smeltr::io::held_bytes(&[OwnedRecord::from(&OutgoingRecord::new(&[0; ROW]))]);
     let bank = MemoryBank::new(unit * 6);
     let start = |id, dest: Box<dyn Destination>| {
@@ -2342,11 +2255,25 @@ fn a_down_destination_gives_back_what_batches_not_prepared_hold() {
             metrics(),
         )
     };
-    let begun = Arc::new(AtomicUsize::new(0));
     let (fail, fails) = std::sync::mpsc::channel();
-    let down = Down {
-        begun: begun.clone(),
-        fails: smeltr::sync::Mutex::new(fails),
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let down = Away {
+        send: Box::new(|_, _| Err(Unsent::Waits)),
+        // Each `prepare` fails when the test says so.
+        preparing: Box::new({
+            let (calls, fails) = (calls.clone(), Mutex::new(fails));
+            move || {
+                calls.lock().push("prepare");
+                let _ = fails.lock().recv_timeout(WANTED + GIVES_BACK * 2);
+            }
+        }),
+        landed: Box::new({
+            let calls = calls.clone();
+            move || {
+                calls.lock().push("poll");
+                None
+            }
+        }),
     };
     let (down_stage, up_stage) = (start(0, Box::new(down)), start(1, Box::new(FakeDestination::new())));
     let mut to_down = Handle::of(&down_stage);
@@ -2358,7 +2285,7 @@ fn a_down_destination_gives_back_what_batches_not_prepared_hold() {
     let wants = [3, 2].map(|rows| vec![OwnedRecord::from(&OutgoingRecord::new(&[1; ROW])); rows]);
     let preparing = |nth| {
         wait_until("the next batch to be prepared", timeout(), || {
-            begun.load(Ordering::Relaxed) >= nth
+            calls.lock().iter().filter(|call| **call == "prepare").count() >= nth
         });
     };
     preparing(1);
@@ -2368,6 +2295,8 @@ fn a_down_destination_gives_back_what_batches_not_prepared_hold() {
     // The second failure finds the destination down.
     fail.send(()).unwrap();
     preparing(3);
+    let called = calls.lock().clone();
+    assert!(!called.windows(2).any(|pair| pair == ["prepare"; 2]), "{called:?}");
     std::thread::sleep(WANTED);
     assert!(to_up.try_take(&wants[0]).unwrap().is_none(), "the bank is lent");
 
