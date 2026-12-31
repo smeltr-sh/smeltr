@@ -228,8 +228,8 @@ count against the two commits they were chosen at. Keeping a side of a lookup
 table brings the file that side's table names. A section's order is one
 side's order of the objects all three versions share. A section merges by
 object only when every version is an array of objects with unique ids, both
-sides kept the shared objects in one order, and there are not several merge
-bases; otherwise the file is the author's choice.
+sides kept the shared objects in the same order, and there are not several
+merge bases; otherwise the file is the author's choice.
 
 A save writes only the file its section owns, so an edit to one section never
 touches another.

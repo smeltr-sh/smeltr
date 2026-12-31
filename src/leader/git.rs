@@ -2435,8 +2435,8 @@ mod tests {
         assert_eq!(asked, [(path, Some("a"))]);
     }
 
-    /// Once `main` and the branch have each merged the other, they have two merge bases. A section file that both then
-    /// change is the author's choice, even where they changed different objects.
+    /// When `main` and the branch each merge the other as it was before either merge, they have two merge bases. A
+    /// section file that both then change is the author's choice, even where they changed different objects.
     #[test]
     fn a_section_with_two_merge_bases_is_a_choice_of_the_file() {
         let data = temp_dir("two-merge-bases");
