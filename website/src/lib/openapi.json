@@ -38504,6 +38504,10 @@
             "$ref": "#/components/responses/POST_api_branches",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
+          "404": {
+            "$ref": "#/components/responses/POST_api_branches",
+            "description": "There is no commit with this id. Check the spelling of `from`."
+          },
           "409": {
             "$ref": "#/components/responses/POST_api_branches",
             "description": "A branch already has this name. Use another name.\n\nThis name clashes with another branch's name, as `fix` does with `fix/parser`. Use another name."
@@ -38533,7 +38537,7 @@
             "session": []
           }
         ],
-        "summary": "Create a work branch from main",
+        "summary": "Create a work branch",
         "x-smeltr-access": "Editor in at least one area",
         "x-smeltr-body": "{\n  \"from\"?: string,\n  \"name\": string\n}",
         "x-smeltr-query": null

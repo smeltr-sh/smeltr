@@ -45,10 +45,11 @@ pub(crate) fn routes() -> Routes<AppState> {
                     list_branches,
                 )
                 .post(
-                    "Create a work branch from main",
+                    "Create a work branch",
                     "The branch starts at `main` unless you give the full id of another commit. Send the returned \
                      `head` as the base commit of your first save.",
                     refusing! { create_branch,
+                        404 => "There is no commit with this id. Check the spelling of `from`.",
                         409 => "A branch already has this name. Use another name.",
                         409 => "This name clashes with another branch's name, as `fix` does with `fix/parser`. Use \
                             another name.",
