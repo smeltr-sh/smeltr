@@ -186,8 +186,10 @@
   async function addSource(made: SourceDto) {
     if (own === null) return;
     const all = [...own, made];
-    const res = await putSourcesAndRoutes({ sources: all }, readAt);
-    if (!res.ok) return;
+    const at = readAt;
+    const res = await putSourcesAndRoutes({ sources: all }, at);
+    // If the dialog was opened again during the save, keep the sources it read then.
+    if (!res.ok || readAt !== at) return;
     own = all;
     sources = [...sources, made.id];
     source = made.id;
