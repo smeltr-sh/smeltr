@@ -1676,7 +1676,7 @@ export function getConfig(): Promise<GetConfigResult> {
   return configRead(inArea(''));
 }
 
-/** A save landed on the branch it was aimed at. The detail of one made against a commit is a
+/** A save landed on the branch it was aimed at. The detail of one made through `configWrite` is a
  * `SavedDetail`. */
 export const SAVED_EVENT = 'smeltr:saved';
 /** The commit a save was made against, and the one it made: nothing else moved the branch between them. */
@@ -1725,7 +1725,6 @@ export async function sourcesInScope(): Promise<{
   own: SourceDto[];
   readAt: string | null;
 }> {
-  // Read as `configAt` reads, so the base commit a save is checked against stays where the page read it.
   const [mine, shared] = await Promise.all([
     configAt(currentBranch(), currentScope()),
     sharedConfig(),

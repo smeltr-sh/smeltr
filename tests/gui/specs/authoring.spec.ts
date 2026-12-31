@@ -807,6 +807,56 @@ test('W9: a schema made from a pipeline keeps one added since the page was read'
   expect(config.schemas.map((s: { id: string }) => s.id).sort()).toEqual(['made', 'theirs']);
 });
 
+// W9, a pipeline somebody saved after the list was read is not filed in the older form that the list still has.
+test('W9: a pipeline that changed since the list was read is not filed over', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const put = (steps: object[]) =>
+    api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'mine', steps });
+  await put([]);
+  await goto(admin, leader, '#/build/pipelines');
+  await expect(admin.getByRole('link', { name: 'mine', exact: true })).toBeVisible();
+  await settled(admin);
+  const theirs = { type: 'code', id: 'theirs', filter: 'true', disabled: false, body: 'a = 1' };
+  await put([theirs]);
+  await openRowMenu(admin, 'More actions for mine');
+  await admin.getByRole('button', { name: 'Folder…' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'folder for mine' });
+  await dialog.getByRole('combobox', { name: 'folder' }).click();
+  await admin.getByRole('option', { name: '+ New folder…' }).click();
+  await dialog.getByRole('textbox', { name: 'new folder' }).fill('emea');
+  await dialog.getByRole('button', { name: 'Set folder' }).click();
+  await expect(admin.locator('.error-bar')).toContainText('moved');
+  const { pipeline } = await api.get(`/api/areas/shared/pipelines/mine${ON}`);
+  expect([pipeline.steps.map((s: { id: string }) => s.id), pipeline.folder]).toEqual([
+    ['theirs'],
+    undefined,
+  ]);
+});
+
+// W9, a sample somebody saved while the author edits it keeps what they saved.
+test('W9: a sample that changed since it was opened is not saved over', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const put = (name: string) =>
+    api.put(`/api/areas/shared/samples/s1${ON}`, { id: 's1', name, ...pasted([{ a: 1 }]) });
+  await put('read');
+  await goto(admin, leader, '#/build');
+  await openRowMenu(admin, 'More actions for read');
+  await admin.getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(admin.getByRole('group', { name: 'Records' })).toBeVisible();
+  await settled(admin);
+  await put('theirs');
+  await admin.getByLabel('Name', { exact: true }).fill('mine');
+  await admin.getByRole('button', { name: /^Save/ }).click();
+  await expect(admin.locator('.error-bar')).toContainText('moved');
+  expect((await api.get(`/api/areas/shared/samples/s1${ON}`)).sample.name).toBe('theirs');
+});
+
 // A1, an author goes from a called pipeline to the pipeline that calls it. While the caller loads, the page already
 // shows its name.
 test('A1: a caller opened from the pipeline it calls shows its own name and runs', async ({
@@ -3841,6 +3891,38 @@ test('A11: a lock the branch moved under says so in its dialog, and locks once r
   await dialog.getByRole('button', { name: 'Lock' }).click();
   await expect(dialog).toHaveCount(0);
   const { tests } = await api.get(`/api/areas/shared/tests${ON}`);
+  expect(tests.map((t: { name: string }) => t.name)).toEqual(['orders keep their id']);
+});
+
+// A11, when a lock is refused because the branch moved, the dialog can save it on a new branch.
+test('A11: a lock the branch moved under is put on a new branch', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const sample = { id: 'orders-sample', name: 'orders', records: ORDERS };
+  await jsonPipeline(api, 'orders', [{ name: 'id', type: 'i64' }], sample);
+  // The new branch starts at main, so the pipeline and its sample are deployed first.
+  await api.openChange('work', 'Read orders');
+  await api.deploy('work');
+  await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
+  const lock = admin.getByRole('button', { name: 'Lock this as a test' });
+  await expect(lock).toBeEnabled({ timeout: 15_000 });
+  await api.put(`/api/areas/shared/samples/other${ON}`, {
+    id: 'other',
+    name: 'other',
+    ...pasted([{ _raw: '{"id":9}' }]),
+  });
+  await lock.click();
+  const dialog = admin.getByRole('dialog', { name: 'Lock this as a test' });
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('orders keep their id');
+  await dialog.getByRole('button', { name: 'Lock' }).click();
+  await dialog.getByRole('button', { name: 'Put my edit on a new branch' }).click();
+  await dialog.getByPlaceholder('a name for the branch').fill('fork');
+  await admin.keyboard.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  const { tests } = await api.get('/api/areas/shared/tests?branch=fork');
   expect(tests.map((t: { name: string }) => t.name)).toEqual(['orders keep their id']);
 });
 

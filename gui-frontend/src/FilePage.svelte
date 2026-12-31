@@ -15,8 +15,7 @@
 
   let text = $state('');
   const pageLoad = new Load();
-  // The commit the text was read at, where the leader says; otherwise the save goes against the
-  // base the rest of the editor holds.
+  // The commit the text was read at, which the leader checks a save against.
   let readAt: string | undefined;
 
   void pageLoad.run(async () => {

@@ -8,8 +8,7 @@
  * `scope.ts` holds the last worker-group read for the same reason.
  *
  * A record is one file's worth of unsaved work: what was typed, what the file
- * held when the typing started, and the commit that reading was at. The last
- * of those is what the leader checks a save against.
+ * held when the typing started, and the commit that reading was at.
  *
  * The module knows nothing about what a value holds. A page hands over strings
  * it already makes -- each keeps a serialized `saved` baseline for its own
@@ -47,9 +46,7 @@ export interface Held {
   /** What the file held when the typing started, in the same form as
    * `signature` -- the page's own baseline, normalized its own way. */
   baseline: string;
-  /** The commit `baseline` was read at, and what a save of `value` must be
-   * judged against. `null` where the read carried no commit, which sends no
-   * header and skips the check, the way a first write on a fresh branch does. */
+  /** The commit `baseline` was read at. `null` where the read carried no commit. */
   readAtCommit: string | null;
 }
 
