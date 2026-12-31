@@ -182,10 +182,6 @@
           {
             "text": "Parser steps that use Grok now run up to twice as fast in our tests.",
             "prs": [2184]
-          },
-          {
-            "text": "Saving a pipeline no longer replaces a change that someone else saved to it while you were editing.",
-            "prs": [2243]
           }
         ]
       },
@@ -441,6 +437,10 @@
           {
             "text": "Writing to an object with a key held in a variable, such as `$.user[key] = 1`, no longer removes the object's other fields.",
             "prs": [2196]
+          },
+          {
+            "text": "Saving a pipeline no longer replaces a change that someone else saved to it while you were editing.",
+            "prs": [2243]
           }
         ]
       },
