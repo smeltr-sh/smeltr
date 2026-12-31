@@ -9,7 +9,7 @@ use crate::expr::ir::{Ir, IrKind, Layer, key_read, rewrite};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::StdFunc;
 use crate::plan::compile::{
-    ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval, every_instr_mut, every_read,
+    Accumulator, ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval, every_instr_mut, every_read,
 };
 use crate::plan::resolve::{Origin, SlotOrigin, coerce_ir, new_slot, null_ir};
 use crate::plan::tree::{self, at_or_under};
@@ -36,16 +36,12 @@ fn forward_copies(plan: &mut Plan) {
         IrKind::Field(slot) if plan.slot_layout[slot] == plan.slot_layout[out] => _ = copies.insert(out, slot),
         _ => {}
     });
-    // A slot is one value wherever it is read, but for a slot a loop carries: the trip's value inside the loop and the
-    // row's outside it.
-    let mut placed: Vec<SlotId> = Vec::new();
-    every_instr_mut(&mut plan.instrs, &mut |instr| match &mut instr.op {
-        Op::Loop(l) => placed.extend(l.accumulators.iter().flat_map(|&(before, after)| [before, after])),
-        // A copy raises no exception, so no `Check` need come after it.
-        Op::Check { covers } => covers.retain(|slot| !copies.contains_key(slot)),
-        _ => {}
+    // A copy raises no exception, so no `Check` need come after it.
+    every_instr_mut(&mut plan.instrs, &mut |instr| {
+        if let Op::Check { covers } = &mut instr.op {
+            covers.retain(|slot| !copies.contains_key(slot));
+        }
     });
-    copies.retain(|copy, from| !placed.contains(copy) && !placed.contains(from));
     let copied = |mut slot: SlotId| {
         while let Some(&from) = copies.get(&slot) {
             slot = from;
@@ -102,9 +98,9 @@ fn fold_loop(
     // The accumulator that each place is, and the one that each slot holds a version of. A local that copies a version
     // holds it until the next write, and its entry says how many writes were before it.
     let (mut named, mut held) = (HashMap::new(), HashMap::new());
-    for (at, &(seed, out)) in l.accumulators.iter().enumerate() {
-        named.insert(provenance[out].place.clone()?, at);
-        held.insert(seed, (at, None));
+    for (at, carried) in l.accumulators.iter().enumerate() {
+        named.insert(provenance[carried.out].place.clone()?, at);
+        held.insert(carried.start, (at, None));
     }
     let mut writes = vec![Vec::new(); l.accumulators.len()];
     let mut body = Vec::new();
@@ -149,7 +145,7 @@ fn fold_loop(
     if crosses {
         return None;
     }
-    let folds = l.accumulators.iter().zip(writes).map(|(&(seed, out), writes)| {
+    let folds = l.accumulators.iter().zip(writes).map(|(&Accumulator { seed, out, .. }, writes)| {
         let &(op, ..) = writes.first()?;
         let writes = writes
             .into_iter()

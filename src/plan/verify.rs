@@ -9,7 +9,7 @@ use crate::core::id::SlotId;
 use crate::expr::ir::{Ir, IrKind};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::Arg;
-use crate::plan::compile::{Instr, Op, Plan, walk};
+use crate::plan::compile::{Instr, Op, Plan, Use, walk};
 use crate::plan::fields::SOURCE_BYTES;
 use crate::plan::resolve::{binop_result, coercible, is_condition, unop_result};
 
@@ -85,24 +85,29 @@ impl Check<'_> {
                         return Err(format!("the region of {} is not the innermost", self.slot(*mask)));
                     }
                 }
-                Op::Loop(l) => {
-                    let mut trip = written.clone();
-                    l.array
-                        .iter()
-                        .try_for_each(|&(_, element)| self.write(element, &mut trip))?;
-                    self.instrs(&l.body, &mut trip)?;
-                    for &(before, after) in &l.accumulators {
-                        let layout = &self.plan.slot_layout;
-                        if !trip.contains(&after) || layout[before] != layout[after] {
-                            let (before, after) = (self.slot(before), self.slot(after));
-                            return Err(format!("a trip starts with {before} and ends with {after}"));
-                        }
+                Op::Loop(_) | Op::ArrayFold(_) => {
+                    let (mut trip, mut fills, mut takes) = (written.clone(), Vec::new(), Vec::new());
+                    instr.uses(&mut |used, &slot| match used {
+                        Use::Fill => fills.push(slot),
+                        Use::Take => takes.push(slot),
+                        Use::Read | Use::Write => {}
+                    });
+                    fills.into_iter().try_for_each(|slot| self.write(slot, &mut trip))?;
+                    self.instrs(instr.body().expect("a loop has a body"), &mut trip)?;
+                    if let Some(slot) = takes.into_iter().find(|slot| !trip.contains(slot)) {
+                        return Err(format!("a trip ends with {}, which it does not write", self.slot(slot)));
                     }
-                }
-                Op::ArrayFold(l) => {
-                    let mut trip = written.clone();
-                    self.write(l.element_slot, &mut trip)?;
-                    self.instrs(&l.body, &mut trip)?;
+                    let layout = &self.plan.slot_layout;
+                    let carried = match &instr.op {
+                        Op::Loop(l) => &l.accumulators[..],
+                        _ => &[],
+                    };
+                    if let Some(held) = carried.iter().find(|held| {
+                        [held.start, held.end, held.out].iter().any(|&slot| layout[slot] != layout[held.seed])
+                    }) {
+                        let (seed, out) = (self.slot(held.seed), self.slot(held.out));
+                        return Err(format!("a loop starts with {seed} and ends with {out}"));
+                    }
                 }
                 Op::Unroll { clear, .. } => clear.iter().for_each(|s| _ = written.remove(s)),
                 _ => {}
@@ -341,6 +346,27 @@ mod tests {
             (slot < slots).then_some(slot)
         });
         assert_eq!(old, None, "{text}");
+    }
+
+    /// A value a loop carries has a slot for each role, and the body reads the one a trip starts with: no slot is the
+    /// row's value in the loop's batch and the trip's in the body.
+    #[test]
+    fn a_loops_body_reads_the_slot_a_trip_starts_with() {
+        let plan = plan("n = 1; for (let x of [1, 2, 3]) { if (x == 2) { break; } n = n * 2 + x; }");
+        let mut loops = 0;
+        crate::plan::compile::every_instr(&plan.instrs, &mut |instr| {
+            let Op::Loop(l) = &instr.op else { return };
+            loops += 1;
+            assert!(!l.accumulators.is_empty());
+            for held in &l.accumulators {
+                let roles = HashSet::from([held.seed, held.start, held.end, held.out]);
+                assert_eq!(roles.len(), 4, "{held:?}");
+                let mut reads = Vec::new();
+                crate::plan::compile::every_read(&l.body, &mut |slot| reads.push(slot));
+                assert!(reads.contains(&held.start) && !reads.contains(&held.seed), "{held:?} {reads:?}");
+            }
+        });
+        assert_eq!(loops, 1);
     }
 
     /// A mask is written once, so what keeps the rows a region had keeps the mask: no plan copies one.

@@ -17,7 +17,7 @@ use crate::lookup;
 use crate::metrics::MetricsHandle;
 use crate::ops::convert;
 use crate::ops::pieces::{Piece, build_from_pieces};
-use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, TryStep};
+use crate::plan::compile::{Accumulator, ArrayFold, Call, Instr, Loop, Op, Output, Plan, TryStep};
 use crate::plan::config::{ParserKind, TimeSource};
 
 /// Run every instruction, with the pipeline's mask primed all-true. `__source.offset` and `_raw` must already be in
@@ -529,7 +529,7 @@ fn run_loop(
     let mut chunks: Vec<Vec<Column>> = vec![
         spec.accumulators
             .iter()
-            .map(|&(before, _)| batch.peek(before).deep_copy(ctx.pool))
+            .map(|held| batch.peek(held.seed).deep_copy(ctx.pool))
             .collect(),
     ];
     let mut src_of_row: Vec<(u32, u32)> = (0..rows as u32).map(|r| (0, r)).collect();
@@ -537,7 +537,7 @@ fn run_loop(
     let mut cur: Vec<Column> = spec
         .accumulators
         .iter()
-        .map(|&(before, _)| batch.peek(before).gather(ctx.pool, &active))
+        .map(|held| batch.peek(held.seed).gather(ctx.pool, &active))
         .collect();
 
     if spec.budget.is_some() && ctx.loop_owner != Some(function) {
@@ -568,8 +568,8 @@ fn run_loop(
             let elems = list.child.gather(ctx.pool, &elem_idx);
             wave.put(element, elems, ctx.pool);
         }
-        for (&(before, _), c) in spec.accumulators.iter().zip(cur.drain(..)) {
-            wave.put(before, c, ctx.pool);
+        for (held, c) in spec.accumulators.iter().zip(cur.drain(..)) {
+            wave.put(held.start, c, ctx.pool);
         }
         for &s in &extra_slots {
             let v = batch.peek(s).gather(ctx.pool, &active);
@@ -583,7 +583,7 @@ fn run_loop(
 
         // Read before the accumulators are taken.
         let stayed = spread::selected(&wave, Some(spec.stay), None);
-        let results: Vec<_> = spec.accumulators.iter().map(|(_, w)| wave.take_dead(*w)).collect();
+        let results: Vec<_> = spec.accumulators.iter().map(|held| wave.take_dead(held.end)).collect();
         wave.reclaim(ctx.pool);
         cur = results.into_iter().map(|c| Column::owned(c, ctx.pool)).collect();
         trips += 1;
@@ -633,13 +633,13 @@ fn run_loop(
     }
 }
 
-/// Put each accumulator's final value, gathered from `chunks` in row order, into its `write_slot`.
+/// Put each accumulator's final value, gathered from `chunks` in row order, into its `out`.
 ///
 /// Each result takes the type its chunks carry, as `select` takes the type its branches carry. A variant or `null`
 /// accumulator's slot fixes no column type, and the pre-loop value and each wave's can differ, so the slot's type says
 /// nothing.
 fn assemble_results(
-    accumulators: &[(SlotId, SlotId)],
+    accumulators: &[Accumulator],
     chunks: &[Vec<Column>],
     src_of_row: &[(u32, u32)],
     rows: usize,
@@ -647,11 +647,11 @@ fn assemble_results(
     ctx: &mut Ctx,
 ) {
     debug_assert_eq!(src_of_row.len(), rows);
-    for (acc, (_, write_slot)) in accumulators.iter().enumerate() {
+    for (acc, held) in accumulators.iter().enumerate() {
         let sources: Vec<&Column> = chunks.iter().map(|c| &c[acc]).collect();
-        let fallback = batch.peek(*write_slot).data_type();
+        let fallback = batch.peek(held.out).data_type();
         let col = assemble(&sources, src_of_row, fallback, ctx);
-        batch.put(*write_slot, col, ctx.pool);
+        batch.put(held.out, col, ctx.pool);
     }
 }
 

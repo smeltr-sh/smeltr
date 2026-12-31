@@ -74,12 +74,10 @@ pub(crate) enum Use {
     Read,
     /// Writes it to the batch the instruction runs on.
     Write,
-    /// A loop writes it to a trip's wave before the body runs.
+    /// A loop writes it to a trip's batch before the body runs.
     Fill,
-    /// A loop reads it from a trip's wave after the body ran.
+    /// A loop reads it from a trip's batch after the body ran.
     Take,
-    /// `Take`, and a `Write` of what the last trip left there.
-    Carry,
 }
 
 /// Where an instruction holds a slot, and how it uses each. Reading the uses and changing them come from this one
@@ -114,9 +112,11 @@ macro_rules! slot_uses {
                         f(Use::Read, array);
                         f(Use::Fill, element);
                     }
-                    for (before, after) in &$($mut)? l.accumulators {
-                        f(Use::Read, before);
-                        f(Use::Carry, after);
+                    for held in &$($mut)? l.accumulators {
+                        f(Use::Read, &$($mut)? held.seed);
+                        f(Use::Fill, &$($mut)? held.start);
+                        f(Use::Take, &$($mut)? held.end);
+                        f(Use::Write, &$($mut)? held.out);
                     }
                     f(Use::Take, &$($mut)? l.stay);
                     for (_, left) in &$($mut)? l.left {
@@ -256,7 +256,7 @@ impl Instr {
     pub(super) fn writes(&self, f: &mut impl FnMut(SlotId)) {
         let mut own = true;
         self.uses(&mut |used, &slot| {
-            if matches!(used, Use::Write | Use::Carry) && (own || slot != self.out) {
+            if used == Use::Write && (own || slot != self.out) {
                 f(slot);
             }
             own = false;
@@ -269,7 +269,7 @@ impl Loop {
     pub(crate) fn wave_reads(&self) -> Vec<SlotId> {
         let own = |s: SlotId| {
             self.array.is_some_and(|(_, element)| s == element)
-                || self.accumulators.iter().any(|&(before, _)| s == before)
+                || self.accumulators.iter().any(|held| s == held.start)
         };
         reads_of(&self.body, own)
     }
@@ -380,12 +380,20 @@ pub enum Op {
     Try(TryStep),
 }
 
-/// A name that the body of a loop passes from trip to trip: its slot before the loop, which each trip reads, and its slot
-/// after a trip, which the next trip reads in place of the first and which has the row's final value.
-type Accumulator = (SlotId, SlotId);
+/// A name that the body of a loop passes from trip to trip, by the slot of each value it has there.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Accumulator {
+    /// Before the loop, in the loop's batch.
+    pub(crate) seed: SlotId,
+    /// As a trip begins, in the trip's batch: the seed, then what the trip before ended with.
+    pub(crate) start: SlotId,
+    /// As a trip ends, in the trip's batch.
+    pub(crate) end: SlotId,
+    /// After the loop, in the loop's batch: what the row's last trip ended with, the seed where it took none.
+    pub(crate) out: SlotId,
+}
 
-/// A loop's accumulators: the name of each, and, in the same order, its slot before the loop and its
-/// slot after a trip.
+/// A loop's accumulators and, in the same order, the name of each.
 type Accumulators = (Vec<String>, Vec<Accumulator>);
 
 #[derive(Clone, Debug)]
@@ -1064,7 +1072,7 @@ pub(super) fn every_read(instrs: &[Instr], f: &mut impl FnMut(SlotId)) {
     every_instr(instrs, &mut |instr| {
         instr.reads(f);
         instr.uses(&mut |used, &slot| {
-            if matches!(used, Use::Take | Use::Carry) {
+            if used == Use::Take {
                 f(slot);
             }
         });
@@ -2604,7 +2612,7 @@ impl<'p> Compiler<'p> {
     fn emit_loop(&mut self, compiled: Loop, around: Vec<usize>, here: Here) -> Result<(), CompileError> {
         let Here { guard, id } = here;
         let (out, out_ty) = match compiled.accumulators.first() {
-            Some(&(_, w)) => (w, self.syms.type_of(w).clone()),
+            Some(held) => (held.out, self.syms.type_of(held.out).clone()),
             None => (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool),
         };
         let entered = guard.filter(|_| !around.is_empty() || self.in_try());
@@ -2737,7 +2745,7 @@ impl<'p> Compiler<'p> {
     ) -> Result<(Vec<Instr>, Accumulators), CompileError> {
         let start = self.path(None);
         let mut accumulators = Accumulators::default();
-        let body = self.compile_isolated(|c| {
+        let mut body = self.compile_isolated(|c| {
             f(c)?;
             let first = *c.loop_firsts.last().expect("a loop is open");
             let mut then = start.clone();
@@ -2761,7 +2769,7 @@ impl<'p> Compiler<'p> {
                     continue;
                 };
                 // Each accumulator fills a slot of its own.
-                let taken = |s: &SlotId| *s < first || accumulators.1.iter().any(|(_, now)| now == s);
+                let taken = |s: &SlotId| *s < first || accumulators.1.iter().any(|held| held.out == *s);
                 if !matches!(now.kind, IrKind::Field(s) if now.ty == ty && !taken(&s)) {
                     c.bind_version(&place, now, &ty, free, Here { guard: None, id });
                 }
@@ -2769,11 +2777,23 @@ impl<'p> Compiler<'p> {
                 if free {
                     c.syms.free.insert(now);
                 }
+                // The body read the seed and wrote the name's slot. Both are the loop's batch's.
+                let mut own = |of: SlotId| {
+                    let origin = c.syms.origins[of].origin.clone();
+                    c.syms.alloc(place.to_string(), c.syms.type_of(of).clone(), origin)
+                };
+                let (seed, start, end, out) = (held, own(held), own(now), now);
                 accumulators.0.push(place.to_string());
-                accumulators.1.push((held, now));
+                accumulators.1.push(Accumulator { seed, start, end, out });
             }
             Ok(())
         })?;
+        let trips: HashMap<SlotId, SlotId> = (accumulators.1.iter())
+            .flat_map(|held| [(held.seed, held.start), (held.out, held.end)])
+            .collect();
+        every_instr_mut(&mut body, &mut |instr| {
+            instr.uses_mut(&mut |_, slot| *slot = *trips.get(slot).unwrap_or(slot));
+        });
         Ok((body, accumulators))
     }
 
