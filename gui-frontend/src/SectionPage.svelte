@@ -88,8 +88,11 @@
       {#if editor.conflict}
         <SaveConflictPanel
           conflict={editor.conflict}
-          onDiscard={() => location.reload()}
-          onRetry={() => save()}
+          onRetry={() => {
+            // The commit this page read is on the branch being left.
+            editor.readAtCommit = null;
+            return save();
+          }}
         />
       {/if}
       {@render children()}

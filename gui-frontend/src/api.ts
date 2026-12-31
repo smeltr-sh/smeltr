@@ -1712,7 +1712,8 @@ async function configJson<T extends { commit?: string | null }>(
   // really moved. The shell's review bar counts what is waiting on it, and
   // nothing else would tell it that number just changed.
   if (result.commit && write && typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(SAVED_EVENT));
+    const detail: SavedDetail = { base: against, commit: result.commit };
+    window.dispatchEvent(new CustomEvent(SAVED_EVENT, { detail }));
   }
   return result;
 }
@@ -1726,8 +1727,11 @@ export function getConfig(): Promise<GetConfigResult> {
   return configJson(inArea(''));
 }
 
-/** A save landed on the branch it was aimed at. */
+/** A save landed on the branch it was aimed at. The detail of one made against a commit is a
+ * `SavedDetail`. */
 export const SAVED_EVENT = 'smeltr:saved';
+/** The commit a save was made against, and the one it made: nothing else moved the branch between them. */
+export type SavedDetail = { base: string | null; commit: string };
 
 /** One branch's configuration in one scope, read without moving the branch
  * or the scope the rest of the app is pointed at. Naming a change means

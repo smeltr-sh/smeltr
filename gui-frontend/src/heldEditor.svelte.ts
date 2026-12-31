@@ -1,5 +1,5 @@
 import { onDestroy } from 'svelte';
-import type { MutationResult, SaveConflict } from './api';
+import { SAVED_EVENT, type MutationResult, type SaveConflict, type SavedDetail } from './api';
 import { Baseline } from './baseline.svelte';
 import { summarizeChanges, type ChangeRow } from './diff';
 import { hold, verdictFor, type Held } from './edits';
@@ -33,7 +33,7 @@ export class HeldEditor<T> extends Baseline<T> {
 
   saving = $state(false);
   conflict = $state<SaveConflict | null>(null);
-  /** The commit `saved` was read at. A section's save is made against it,
+  /** The commit `saved` was read at. A save is made against it,
    * not against the shared base, which another page's read can move. */
   readAtCommit: string | null = $state(null);
   /** Set when an edit held from an earlier visit was made against a different
@@ -82,7 +82,14 @@ export class HeldEditor<T> extends Baseline<T> {
       }, opts.heldAfter.ms);
       return () => clearTimeout(later);
     });
+    // Another save on this page, such as a sample's, also moves the branch. If it was made against the commit this file
+    // was read at, nobody else changed this file in between.
+    const follow = ({ detail }: CustomEventInit<SavedDetail>) => {
+      if (detail?.base && detail.base === this.readAtCommit) this.readAtCommit = detail.commit;
+    };
+    addEventListener(SAVED_EVENT, follow);
     onDestroy(() => {
+      removeEventListener(SAVED_EVENT, follow);
       this.gone = true;
       pending?.();
     });

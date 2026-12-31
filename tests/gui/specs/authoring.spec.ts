@@ -703,6 +703,73 @@ test('A1: a refused save is not shown over the next pipeline', async ({ admin, a
   await expect(refused).toHaveCount(0);
 });
 
+// W9, a pipeline somebody else saved meanwhile. Picking a sample reads the branch where they left it, and the author's
+// save is still refused. Their edit goes to a new branch.
+test('W9: a save is refused where the pipeline changed, whatever was read since, and goes to a new branch', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const put = (name: string) =>
+    api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name, steps: [] });
+  const nameOn = async (branch: string) =>
+    (await api.get(`/api/areas/shared/pipelines/mine?branch=${branch}`)).pipeline.name;
+  await api.put(`/api/areas/shared/samples/s1${ON}`, {
+    id: 's1',
+    name: 's1',
+    ...pasted([{ a: 1 }]),
+  });
+  await put('read');
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('read');
+  await settled(admin);
+  await put('theirs');
+  const read = admin.waitForResponse((r) => r.url().includes('/samples/s1'));
+  await admin
+    .locator('.columns')
+    .getByRole('button', { name: /sample/i })
+    .first()
+    .click();
+  await admin.getByText('s1', { exact: true }).last().click();
+  await read;
+  await settled(admin);
+  await name.fill('mine');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('This branch moved while you were editing.')).toBeVisible();
+  expect(await nameOn('work')).toBe('theirs');
+  await admin.getByRole('button', { name: 'Put my edit on a new branch' }).click();
+  await admin.getByPlaceholder('a name for the branch').fill('fork');
+  await admin.keyboard.press('Enter');
+  await expect.poll(() => nameOn('fork').catch(() => '')).toBe('mine');
+});
+
+// A1, an author saves a sample beside the pipeline they are editing, which moves the branch: their next save lands.
+test('A1: a pipeline saves after a sample is saved beside it', async ({ admin, api, leader }) => {
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'read', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('read');
+  await settled(admin);
+  await name.fill('mine');
+  await admin
+    .locator('.columns')
+    .getByRole('button', { name: /sample/i })
+    .first()
+    .click();
+  await admin.getByRole('button', { name: 'Add sample' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Paste' }).click();
+  await dialog.getByLabel('Name').fill('beside');
+  await dialog.getByLabel(/^Records/).fill('{"id":1}');
+  await dialog.getByRole('button', { name: 'Save sample' }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect
+    .poll(async () => (await api.get(`/api/areas/shared/pipelines/mine${ON}`)).pipeline.name)
+    .toBe('mine');
+});
+
 // A1, an author goes from a called pipeline to the pipeline that calls it. While the caller loads, the page already
 // shows its name.
 test('A1: a caller opened from the pipeline it calls shows its own name and runs', async ({

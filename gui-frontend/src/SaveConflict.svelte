@@ -17,12 +17,9 @@
 
   let {
     conflict,
-    onDiscard,
     onRetry,
   }: {
     conflict: SaveConflict;
-    /** Reload the page from the branch head, dropping the refused change. */
-    onDiscard: () => void;
     /** Save the change again, now that the branch has been switched. True
      * when it landed. */
     onRetry: (branch: string) => Promise<boolean>;
@@ -131,7 +128,7 @@
     </form>
   {:else}
     <div class="actions">
-      <button onclick={onDiscard}>
+      <button onclick={() => location.reload()}>
         Discard mine, reload {conflict.now ? shortCommit(conflict.now) : 'the branch'}
       </button>
       <button class="primary" onclick={() => (naming = true)}> Put my edit on a new branch </button>

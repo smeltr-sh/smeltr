@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import { SHARED_SCOPE, setBranch, setScope, type MutationResult } from './api';
+import { SAVED_EVENT, SHARED_SCOPE, setBranch, setScope, type MutationResult } from './api';
 import EditorProbe from './EditorProbe.svelte';
 import { dropAll, heldFor } from './edits';
 import { errors } from './errors.svelte';
@@ -179,5 +179,27 @@ describe('a save', () => {
     form.name = 'typed';
     const res = await editor.send(form, () => Promise.reject(new Error('no answer')));
     expect([res, editor.saving, editor.isDirty]).toEqual([null, false, true]);
+  });
+});
+
+describe('a save made beside the page', () => {
+  const saved = (detail?: object) => dispatchEvent(new CustomEvent(SAVED_EVENT, { detail }));
+
+  it('against the commit the file was read at moves that commit on', () => {
+    const editor = open({ name: 'saved', rows: [] });
+    saved({ base: 'c1', commit: 'c2' });
+    saved({ base: 'c2', commit: 'c3' });
+    expect(editor.readAtCommit).toBe('c3');
+  });
+
+  it('against any other commit, or none, leaves it', () => {
+    const editor = open({ name: 'saved', rows: [] });
+    saved({ base: 'c5', commit: 'c6' });
+    saved({ base: null, commit: 'c6' });
+    saved();
+    expect(editor.readAtCommit).toBe('c1');
+    editor.readAtCommit = null;
+    saved({ base: null, commit: 'c6' });
+    expect(editor.readAtCommit).toBeNull();
   });
 });

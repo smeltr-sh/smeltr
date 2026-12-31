@@ -30,8 +30,8 @@
     importers: { id: string; name: string }[];
     /** The add choice's name, read out: "Add a schema it produces". */
     adding: string;
-    /** Called with the schema New schema made and the commit its save made. */
-    onmade: (schema: SchemaDto, commit: string | null) => void;
+    /** Called with the schema that New schema made. */
+    onmade: (schema: SchemaDto) => void;
     readOnly?: boolean;
   } = $props();
 
@@ -43,7 +43,7 @@
     const schema = await schemaOf(draft, config);
     const saved = await putSchemas([...$state.snapshot(own), schema]);
     if (!saved.ok) throw new Error(saved.errors.map((e) => e.message).join(' '));
-    onmade(schema, saved.commit ?? null);
+    onmade(schema);
     ids = [...ids, schema.id];
     making = false;
   }
