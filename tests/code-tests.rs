@@ -2754,7 +2754,7 @@ fn an_object_keeps_its_type() {
         .collect();
     assert_eq!(
         refused,
-        [(1, r#""z", which could not convert to {x: i64} in o.a"#.to_string())]
+        [(1, r#""z", which could not convert to {x: i64, ...} in o.a"#.to_string())]
     );
 }
 

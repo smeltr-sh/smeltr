@@ -1101,8 +1101,8 @@ cases! {
         r#"k: str; Object.assign($, json(_raw)); t = {o: {a: 1, b: 2}, w: 2}; t[k] = $.v; $ = {t: t};"#,
         [r#"{"k": "o", "v": "z"}"#, r#"{"k": "o", "v": {"a": 3, "b": "y"}}"#, r#"{"k": "x", "v": "z"}"#],
         Rows(&[
-            (r#"{"t": {"w": 2}}"#, Some(r#""z", which could not convert to {a: i64, b: i64} in t.o"#)),
-            (r#"{"t": {"o": {"a": 3}, "w": 2}}"#, Some(r#"{"a":3,"b":"y"}, which could not convert to {a: i64, b: i64} in t.o"#)),
+            (r#"{"t": {"w": 2}}"#, Some(r#""z", which could not convert to {a: i64, b: i64, ...} in t.o"#)),
+            (r#"{"t": {"o": {"a": 3}, "w": 2}}"#, Some(r#"{"a":3,"b":"y"}, which could not convert to {a: i64, b: i64, ...} in t.o"#)),
             (r#"{"t": {"o": {"a": 1, "b": 2}, "w": 2, "x": "z"}}"#, None),
         ]);
     undeclared_is_a_value: "a: i64; Object.assign($, kv(_raw)) b = $.undeclared().b;",
