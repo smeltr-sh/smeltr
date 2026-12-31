@@ -1,7 +1,7 @@
 /**
  * What the leader refused or failed to answer, held for the error bar (`ErrorBar.svelte`).
  *
- * Every call goes through `apiJson` (`api.ts`), which reports here, so a page shows its errors by being a page.
+ * Every call goes through `apiJson` (`api/client.ts`), which reports here, so a page shows its errors by being a page.
  * Each entry is one call, by its method and URL: a call that fails again replaces its entry rather than adding
  * one, and a call that succeeds clears it. A call that keeps its error beside its own control is `quiet` and never
  * reaches here; a failure that leaves the reader believing something happened that did not is `severe`, and the

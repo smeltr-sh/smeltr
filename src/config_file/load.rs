@@ -2541,7 +2541,7 @@ mod tests {
         );
     }
 
-    /// The GUI's `LIMITS` (`gui-frontend/src/api.ts`) offers each field's bounds and default without asking the
+    /// The GUI's `LIMITS` (`gui-frontend/src/api/types.ts`) offers each field's bounds and default without asking the
     /// leader; these are the ones a save enforces, so a form never offers a value the save refuses.
     #[test]
     fn the_gui_offers_the_bounds_a_save_enforces() {
@@ -2653,7 +2653,7 @@ mod tests {
         })
         .collect();
 
-        let source = include_str!("../../gui-frontend/src/api.ts");
+        let source = include_str!("../../gui-frontend/src/api/types.ts");
         let table = &source[source.find("export const LIMITS = {").expect("LIMITS")..];
         let table = &table[..table.find("} as const;").expect("the end of LIMITS")];
         // A number as `LIMITS` writes it: `64 * 1024 * 1024` or `43_200`.

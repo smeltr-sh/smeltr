@@ -473,7 +473,7 @@ function collectRawCalledPipelines(steps: unknown[], found: Set<string>) {
   }
 }
 
-/** `api.ts`'s `PipelineDto`, restated so this module does not depend on
+/** `api/types.ts`'s `PipelineDto`, restated so this module does not depend on
  * the REST client. */
 interface RawPipelineDto {
   id: string;

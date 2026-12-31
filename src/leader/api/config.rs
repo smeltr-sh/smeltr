@@ -1719,7 +1719,7 @@ pub(crate) mod tests {
     use crate::config_file::{MetricsSourceDto, Part};
     use std::path::PathBuf;
 
-    /// The shape the GUI places a save's error by (`api.ts`, `ApiError`).
+    /// The shape the GUI places a save's error by (`api/client.ts`, `ApiError`).
     #[test]
     fn a_validation_error_reaches_the_editor_with_its_item_and_field() {
         let error = config_file::ValidationError {

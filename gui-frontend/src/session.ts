@@ -5,7 +5,7 @@
 // never in a cookie, which would ride along with the forgery it exists to
 // stop, and never in storage, which outlives the session it belongs to.
 //
-// `api.ts` reads `csrf()` on every unsafe call and reports a refusal back
+// `api/` reads `csrf()` on every unsafe call and reports a refusal back
 // through `signedOut()`, so there is one place that knows the session ended
 // and one place that says so.
 
@@ -73,7 +73,7 @@ function adopt(next: SessionDto): SessionDto {
   const wasMustChange = current.mustChangePassword;
   const wasAccess = JSON.stringify([current.access, current.agents ?? false]);
   current = next;
-  // Guarded like `api.ts`'s own storage reads: this module is imported by
+  // Guarded like `stored.ts`'s storage reads: this module is imported by
   // tests that have no DOM, and a session is a fact whether or not there is a
   // window to tell about it.
   const moved = was !== next.authenticated || wasMustChange !== next.mustChangePassword;
@@ -118,7 +118,7 @@ export async function load(): Promise<SessionDto> {
 }
 
 /** What a refused call means: the session this page was holding is over.
- * Called by `api.ts` rather than by every screen. */
+ * Called by `api/` rather than by every screen. */
 export function signedOut(): void {
   adopt(SIGNED_OUT);
   reportedAt = -Infinity;
@@ -130,7 +130,7 @@ let rechecking: Promise<SessionDto> | null = null;
  * must-change session gets for everything but its own password, and what a
  * session gets whose roles changed under it, and the difference is what the
  * session DTO says. Calls refused together share one re-ask, and the re-ask
- * goes around `api.ts`, so it cannot set off another. */
+ * goes around `api/client.ts`, so it cannot set off another. */
 export function recheck(): Promise<SessionDto> {
   rechecking ??= load().finally(() => {
     rechecking = null;

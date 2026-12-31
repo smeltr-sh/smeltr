@@ -39,7 +39,7 @@
    * name a different file under each pair -- and nothing else on screen says which pair is in
    * hand once the chips are scrolled past.
    *
-   * Read from `api.ts`, not handed down: those two are the values `branched()` puts on the
+   * Read from `api/branch.ts`, not handed down: those two are the values `branched()` puts on the
    * call this button makes, so this cannot say one thing while the write does another. Read
    * again each time the bar appears, which is the moment the question is live. */
   const writesTo = $derived(dirty ? `${currentBranch()} · ${currentScope()}` : '');
