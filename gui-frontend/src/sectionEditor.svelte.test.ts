@@ -5,11 +5,26 @@ import { flushSync, mount, unmount } from 'svelte';
 const api = vi.hoisted(() => ({ getConfig: vi.fn() }));
 vi.mock('./api', async (actual) => ({ ...(await actual()), ...api }));
 
-const { default: Probe } = await import('./SectionEditorProbe.svelte');
-type Editor = import('./sectionEditor.svelte').SectionEditor<string[]>;
-const { SectionEditors } = await import('./sectionEditor.svelte');
+const { default: Probe } = await import('./EditorProbe.svelte');
+const { SectionEditor, SectionEditors } = await import('./sectionEditor.svelte');
 
 let page: ReturnType<typeof mount> | undefined;
+
+/** A page of one editor, whose file is always `["a"]`. */
+function open(onLoaded: () => Promise<void>) {
+  let routes = $state<string[]>([]);
+  let editor: InstanceType<typeof SectionEditor<string[]>>;
+  const make = () =>
+    (editor = new SectionEditor<string[]>('routes', {
+      get: () => routes,
+      set: (value) => (routes = value),
+      pick: () => ['a'],
+      put: async () => ({ ok: true, errors: [] }),
+      onLoaded,
+    }));
+  page = mount(Probe, { target: document.body, props: { make } });
+  return editor!;
+}
 
 afterEach(() => {
   if (page) unmount(page);
@@ -21,27 +36,19 @@ describe('SectionEditor', () => {
     api.getConfig.mockResolvedValue({ ok: true, errors: [], config: {}, commit: 'c1' });
     let finish = () => {};
     const rest = new Promise<void>((resolve) => (finish = resolve));
-    let editor: Editor | undefined;
-    page = mount(Probe, {
-      target: document.body,
-      props: { onLoaded: () => rest, made: (e: Editor) => (editor = e) },
-    });
+    const editor = open(() => rest);
 
-    const loaded = editor!.load();
-    await vi.waitFor(() => expect(editor!.saved).toBe('["a"]'));
+    const loaded = editor.load();
+    await vi.waitFor(() => expect(editor.saved).toBe('["a"]'));
     flushSync();
-    expect(editor!.loading).toBe(true);
+    expect(editor.loading).toBe(true);
     finish();
     await loaded;
-    expect([editor!.loading, editor!.isDirty]).toEqual([false, false]);
+    expect([editor.loading, editor.isDirty]).toEqual([false, false]);
   });
 
   it("drops a read's problems when the next read has none", async () => {
-    let editor: Editor | undefined;
-    page = mount(Probe, {
-      target: document.body,
-      props: { onLoaded: async () => {}, made: (e: Editor) => (editor = e) },
-    });
+    const editor = open(async () => {});
     api.getConfig
       .mockResolvedValueOnce({
         ok: false,
@@ -50,10 +57,10 @@ describe('SectionEditor', () => {
         commit: 'c1',
       })
       .mockResolvedValueOnce({ ok: true, errors: [], config: {}, commit: 'c2' });
-    await editor!.adoptRead(await api.getConfig());
-    expect(editor!.bundleProblems).toEqual(['bad file']);
-    await editor!.adoptRead(await api.getConfig());
-    expect(editor!.bundleProblems).toEqual([]);
+    await editor.adoptRead(await api.getConfig());
+    expect(editor.bundleProblems).toEqual(['bad file']);
+    await editor.adoptRead(await api.getConfig());
+    expect(editor.bundleProblems).toEqual([]);
   });
 });
 

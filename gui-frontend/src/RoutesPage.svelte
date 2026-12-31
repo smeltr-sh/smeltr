@@ -453,7 +453,6 @@
     const own = [...($state.snapshot(list) as O[]), made];
     const res = await put(own, routesEditor.readAtCommit);
     if (!res.ok) return null;
-    editors.readAtCommit = res.commit ?? null;
     return own;
   }
 
@@ -563,7 +562,13 @@
   {/snippet}
 
   {#if sampling}
-    <RoutePreview config={previewConfig} dirty={editors.isDirty} sources={sourceIds} {test} />
+    <RoutePreview
+      config={previewConfig}
+      dirty={editors.isDirty}
+      sources={sourceIds}
+      readAt={editors.readAtCommit}
+      {test}
+    />
   {:else}
     <ObjectList
       items={rows}
@@ -666,13 +671,7 @@
                     ></Field
                   >
                 </div>
-                <SourceFields
-                  source={mine}
-                  {kafka}
-                  {startMoves}
-                  readAt={editors.readAtCommit}
-                  onsaved={(commit) => (editors.readAtCommit = commit)}
-                />
+                <SourceFields source={mine} {kafka} {startMoves} readAt={editors.readAtCommit} />
               {:else}
                 <EditInShared hash="#/build/routes" />
               {/if}
@@ -779,7 +778,6 @@
     unavailable={sourceIds}
     {kafka}
     readAt={editors.readAtCommit}
-    onsaved={(commit) => (editors.readAtCommit = commit)}
     onadd={addSource}
     oncancel={() => (adding = null)}
   />

@@ -17,12 +17,9 @@
 
   let {
     conflict,
-    onDiscard,
     onRetry,
   }: {
     conflict: SaveConflict;
-    /** Reload the page from the branch head, dropping the refused change. */
-    onDiscard: () => void;
     /** Save the change again, now that the branch has been switched. True
      * when it landed. */
     onRetry: (branch: string) => Promise<boolean>;
@@ -58,11 +55,11 @@
     if (!name || busy.on) return;
     forkError = '';
     await busy.run(async () => {
-      const started = await createBranch(name);
+      const started = await createBranch(name, conflict.base);
       // A refusal is the error bar's to say.
       if (!started.ok) return;
-      // From here the editor is on the new branch, so the retry is a first
-      // save onto it rather than another attempt at the one that moved.
+      // The new branch is at the commit the edit was read at, so the retry is
+      // made against the same commit and lands.
       setBranch(name);
       if (await onRetry(name)) location.reload();
       else forkError = 'the change did not save onto the new branch';
@@ -131,7 +128,7 @@
     </form>
   {:else}
     <div class="actions">
-      <button onclick={onDiscard}>
+      <button onclick={() => location.reload()}>
         Discard mine, reload {conflict.now ? shortCommit(conflict.now) : 'the branch'}
       </button>
       <button class="primary" onclick={() => (naming = true)}> Put my edit on a new branch </button>

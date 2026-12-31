@@ -15,21 +15,14 @@
 
   let text = $state('');
   const pageLoad = new Load();
-  // The commit the text was read at, where the leader says; otherwise the save goes against the
-  // base the rest of the editor holds.
+  // The commit the text was read at, which the leader checks a save against.
   let readAt: string | undefined;
 
-  async function load(of: string) {
-    await pageLoad.run(async () => {
-      const res = await getConfigFile(of);
-      if (!res.ok) return false;
-      text = res.text;
-      readAt = res.commit;
-    });
-  }
-
-  $effect(() => {
-    void load(path);
+  void pageLoad.run(async () => {
+    const res = await getConfigFile(path);
+    if (!res.ok) return false;
+    text = res.text;
+    readAt = res.commit;
   });
 
   async function save(draft: string) {

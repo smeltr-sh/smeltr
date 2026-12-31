@@ -48,12 +48,15 @@
     dirty,
     /** The sources the routes may read, the group's own and `shared/`'s. */
     sources,
+    /** The commit the routes were read at, which the leader checks a test's save against. */
+    readAt,
     /** The test to open on: its sample runs first, and Lock hands the fields and rows on screen to its lock page. */
     test,
   }: {
     config: FileConfigDto | null;
     dirty: boolean;
     sources: string[];
+    readAt: string | null;
     test?: OpenTest;
   } = $props();
 
@@ -130,12 +133,7 @@
     const cut = locking;
     if (!cut) return { ok: false, errors: [] };
     const id = relocking ? opened!.test : name;
-    const res = await putTest(id, {
-      name,
-      sample: ran,
-      fields: cut.fields,
-      rows: cut.rows,
-    });
+    const res = await putTest(id, { name, sample: ran, ...cut }, readAt);
     if (!res.ok) return res;
     await loadTests();
     judged = undefined;

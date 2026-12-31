@@ -48,6 +48,7 @@
 
   let tests: TestSummary[] = $state([]);
   let samples: SampleSummary[] = $state([]);
+  let readAt = $state<string>();
   const pageLoad = new Load();
   let runError = $state('');
   /** The result of each test's run, by test id; absent while its run is in flight. */
@@ -107,9 +108,10 @@
 
   async function load() {
     await pageLoad.run(async () => {
-      const [testsRes, samplesRes] = await Promise.all([listTests(), listSamples()]);
-      tests = testsRes.tests;
-      samples = samplesRes.samples;
+      // The samples first: the tests come without a commit, so a test saved between the two reads is newer than
+      // `readAt`, and a write made against `readAt` is refused.
+      ({ samples, commit: readAt } = await listSamples());
+      ({ tests } = await listTests());
     });
     if (!readOnly) void run();
   }
@@ -135,7 +137,7 @@
     });
     if (!ok) return;
     await deleting.run(async () => {
-      const res = await deleteTest(t.id);
+      const res = await deleteTest(t.id, readAt);
       if (res.ok) await load();
     });
   }
@@ -227,7 +229,7 @@
       </table>
     </div>
   {/if}
-  <MoveDialog bind:moving bind:areas dirty={false} onmoved={() => void load()} />
+  <MoveDialog bind:moving bind:areas dirty={false} {readAt} onmoved={() => void load()} />
 </SectionShell>
 
 <style>

@@ -74,6 +74,7 @@
     oncancel,
     onback,
     onsaved,
+    base,
   }: {
     /** The source or destination the form starts on, the scope that declares it, the group that
      * runs it, and the filter it starts with. Without it the form starts on the scope chip's first
@@ -92,6 +93,8 @@
     oncancel: () => void;
     /** A step back to what came before, in the form's header. */
     onback?: () => void;
+    /** The commit the page read, from a page with a save of its own (`saveCapture`). */
+    base?: string | null;
     /** A capture, saved: the new sample's id. Without it, saving closes the flow. */
     onsaved?: (id: string) => void;
   } = $props();
@@ -118,8 +121,6 @@
   let selected = $state(
     edited ? targetKey('source', edited.source.id) : given ? targetKey(given.kind, given.id) : '',
   );
-  /** The commit `given`'s scope was read at: a save is made against it, as one through the scope chip is. */
-  let readAt: string | null = null;
   let groups: WorkerGroupDto[] = $state([]);
   let group = $state(given?.group ?? (scope === SHARED_SCOPE ? '' : scope));
   let filter = $state(given?.filter ?? '');
@@ -160,7 +161,6 @@
   async function loadTargets() {
     try {
       const config = given ? await configAt(currentBranch(), given.scope) : await getConfig();
-      if (given) readAt = config.commit ?? null;
       if (config.config) {
         loaded = config.config;
         sources = config.config.sources;
@@ -309,9 +309,8 @@
     error = '';
     try {
       const id = mintSampleId();
-      const fromSource = sessionTarget?.kind === 'source';
       const res = await saveCapture(session, id, sampleName, {
-        base: fromSource && given ? readAt : undefined,
+        base,
         into: savedIn,
       });
       if (!res.ok) {

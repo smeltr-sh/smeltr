@@ -86,11 +86,7 @@
         {/if}
       {/each}
       {#if editor.conflict}
-        <SaveConflictPanel
-          conflict={editor.conflict}
-          onDiscard={() => location.reload()}
-          onRetry={() => save()}
-        />
+        <SaveConflictPanel conflict={editor.conflict} onRetry={() => save()} />
       {/if}
       {@render children()}
       <MoveDialog

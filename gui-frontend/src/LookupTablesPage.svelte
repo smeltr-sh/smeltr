@@ -102,7 +102,8 @@
     what: 'lookup tables',
     validation,
     // Holding the edit builds every edited file, so it is held a moment after the last edit.
-    held: { value: () => JSON.stringify(payload()), afterMs: 300, reads: () => void cellEdits },
+    held: () => ({ value: JSON.stringify(payload()) }),
+    heldAfter: { ms: 300, reads: () => void cellEdits },
     onLoaded: async (config) => {
       pipelines = config.pipelines;
       sharedTables = (await sharedConfig())?.lookupTables ?? [];
@@ -285,8 +286,6 @@
         uploadError = errorText(data.errors) || 'the upload was refused';
         return;
       }
-      // The upload is this page's own commit, made against what it read, so the next save is too.
-      editor.readAtCommit = data.commit ?? editor.readAtCommit;
       t.path = data.path;
       if (t.type === 'csv') {
         // The file replaces any edited rows, so they are read again from it.

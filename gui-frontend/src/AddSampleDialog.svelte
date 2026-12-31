@@ -12,6 +12,7 @@
 <script lang="ts">
   import { Busy } from './busy.svelte';
   import { reported } from './errors.svelte';
+  import { Latest } from './latest.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { untrack } from 'svelte';
   import Dialog from './Dialog.svelte';
@@ -54,6 +55,7 @@
     input,
     oncancel,
     onsaved,
+    base,
   }: {
     open: boolean;
     /** Opens straight at this way's form, without the catalog. */
@@ -62,6 +64,8 @@
     target?: ComponentProps<typeof CaptureFlow>['target'];
     /** A source not saved yet that the capture reads in place of `target`'s source (`CaptureFlow`). */
     editing?: ComponentProps<typeof CaptureFlow>['editing'];
+    /** The commit the page read, from a page with a save of its own (`saveCapture`). */
+    base?: string | null;
     /** What to do with a capture or a paste the leader keeps for the person after Use these records. Without it, a
      * paste is only saved. */
     onuse?: ComponentProps<typeof CaptureFlow>['onuse'];
@@ -103,10 +107,9 @@
 
   let way: SampleWay | null = $state(null);
   const busy = new Busy();
-  /** The `output` records are on their way. Loading saves nothing, so Cancel stays live. */
-  let loading = $state(false);
-  /** Bumped as the dialog opens or closes, so a load answering a closed opening is dropped. */
-  let opening = 0;
+  /** Reads the `output` records. Reading saves nothing, so Cancel stays live. */
+  const taking = new Latest();
+  const readingSources = new Latest();
 
   // Paste and upload: an uploaded file is a paste that came from disk, one
   // record per non-empty line.
@@ -134,9 +137,16 @@
 
   // Every opening starts clean, so a cancel leaves nothing for the next one.
   $effect(() => {
-    opening++;
-    if (!open) return;
+    const opened = open;
     untrack(() => {
+      // Also asks as the dialog closes, which drops any answer still on its way.
+      void readingSources.ask(async () => null);
+      void taking.ask(
+        async () => (opened && start === 'output' && output ? output() : null),
+        (answer) => (taken = answer),
+        reported,
+      );
+      if (!opened) return;
       name = '';
       source = '';
       text = '';
@@ -144,24 +154,9 @@
       own = null;
       taken = null;
       error = '';
-      loading = false;
       pick(start ?? null);
-      if (start === 'output' && output) void take(output);
     });
   });
-
-  async function take(output: () => Promise<CaptureBatchDto>) {
-    const at = opening;
-    loading = true;
-    try {
-      const answer = await output();
-      if (at === opening) taken = answer;
-    } catch (e) {
-      if (at === opening) reported(e);
-    } finally {
-      if (at === opening) loading = false;
-    }
-  }
 
   function pick(next: SampleWay | null) {
     // Records pasted are not an upload's, nor the reverse.
@@ -171,15 +166,8 @@
       (next === 'paste' || next === 'upload' || (next === 'input' && !input?.source)) &&
       sources.length === 0
     ) {
-      const at = opening;
-      sourcesInScope().then(
-        (read) => {
-          if (at !== opening) return;
-          ({ ids: sources, own, readAt } = read);
-        },
-        // If the list cannot be read, it offers no source, and the records are used or saved standing for none.
-        () => {},
-      );
+      // If the list cannot be read, it offers no source, and the records are used or saved standing for none.
+      void readingSources.ask(sourcesInScope, (read) => ({ ids: sources, own, readAt } = read));
     }
   }
 
@@ -216,12 +204,8 @@
     if (way === 'input') return saveInput();
     await busy.run(async () => {
       const id = mintSampleId();
-      const res = await putSample({
-        id,
-        name: name.trim(),
-        source: source || undefined,
-        ...table!,
-      });
+      const sample = { id, name: name.trim(), source: source || undefined, ...table! };
+      const res = await putSample(sample, base);
       // A refusal is the dialog's error bar's to say.
       if (res.ok) onsaved?.(id);
     });
@@ -236,6 +220,7 @@
       const id = mintSampleId();
       const res = await saveCapture(input.session, id, name.trim(), {
         source: source || undefined,
+        base,
       });
       if (res.ok) onsaved?.(id);
       else error = errorText(res.errors) || 'could not save';
@@ -351,9 +336,9 @@
         type={usable ? 'button' : 'submit'}
         class={usable ? '' : 'primary'}
         onclick={usable ? () => void save() : undefined}
-        disabled={busy.on || loading ? BUSY : !canSave ? INCOMPLETE : ''}
+        disabled={busy.on || taking.running ? BUSY : !canSave ? INCOMPLETE : ''}
       >
-        {loading ? 'Loading…' : busy.on ? 'Saving…' : 'Save sample'}
+        {taking.running ? 'Loading…' : busy.on ? 'Saving…' : 'Save sample'}
       </Button>
     {/if}
   {/snippet}
@@ -376,6 +361,7 @@
     {onuse}
     {oncancel}
     onback={start ? undefined : () => pick(null)}
+    {base}
     {onsaved}
   />
 {/if}

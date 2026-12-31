@@ -55,7 +55,7 @@
     /** Whether the page holds unsaved edits, which a move would leave behind a commit they never saw. */
     dirty: boolean;
     /** The commit the page read, which the move is made against, as the page's own Save is. */
-    readAt?: string | null;
+    readAt: string | null | undefined;
     onmoved: (to: string) => void;
   } = $props();
 

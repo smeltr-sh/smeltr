@@ -39,6 +39,8 @@
   const readOnly = !editable();
 
   let samples: SampleSummary[] = $state([]);
+  /** The commit `samples` was read at. */
+  let readAt = $state<string>();
   const pageLoad = new Load();
   // A file under `samples/` that did not parse; the rest still list.
   let loadWarnings = $state<string[]>([]);
@@ -76,6 +78,7 @@
     await pageLoad.run(async () => {
       const res = await listSamples();
       samples = res.samples;
+      readAt = res.commit;
       if (!res.ok) loadWarnings = res.errors.map((e) => e.message);
     });
   }
@@ -104,7 +107,7 @@
     });
     if (!ok) return;
     await saving.run(async () => {
-      const res = await deleteSample(s.id);
+      const res = await deleteSample(s.id, readAt);
       if (res.ok) await load();
     });
   }
@@ -139,6 +142,7 @@
     bind:moving
     bind:areas
     dirty={editing !== null}
+    {readAt}
     onmoved={() => {
       void load();
       void loadTests();

@@ -25,7 +25,7 @@
     kafka: KafkaFacts;
     /** The commit the caller read, for what `SourceFields` saves on its own. */
     readAt: string | null;
-    onsaved: (commit: string) => void;
+    onsaved?: (commit: string) => void;
     /** A source to copy (`NewObject`). */
     from?: SourceDto;
     /** Takes the source. The dialog stays open until its owner closes it. */
