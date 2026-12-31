@@ -2098,9 +2098,9 @@ impl<'p> Compiler<'p> {
 
     /// Gives each region from the one at `region` in a new mask, for the rows an instruction takes out of them.
     fn exits(&mut self, region: usize) -> Vec<(SlotId, SlotId)> {
-        // The pipeline's own mask, and a mask outside the loop whose body this is, lose the rows in place.
+        // A region outside the loop whose body this is loses the rows after the loop (`Loop::left`).
         let wave = self.regions.iter().rposition(|r| *r == Region::Loop).unwrap_or(0);
-        let masks: Vec<_> = (region.max(wave).max(1)..self.regions.len()).rev().collect();
+        let masks: Vec<_> = (region.max(wave)..self.regions.len()).rev().collect();
         let masks = masks.into_iter().map(|at| {
             let (before, after) = (self.masks[at], self.syms.temp(DataType::Bool, Origin::Guard));
             self.remasked.insert(before, after);
@@ -2938,7 +2938,11 @@ fn liveness(plan: &mut Plan) {
     // preview or a capture shows none on them.
     let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES);
     let runtime_filled = plan.ingest_slots;
-    for slot in (plan.tree.slots().into_iter()).chain(plan.slot_layout.ids().take(crate::core::batch::PREFIX_SLOTS)) {
+    // The pipeline's mask as the last `Leave` out of it wrote it, which every instruction is under to the end.
+    let left = plan.instrs.iter().flat_map(|instr| &instr.exits);
+    let live = left.fold(SLOT_LIVE, |live, &(before, after)| if before == live { after } else { live });
+    let held = (plan.tree.slots().into_iter()).chain(plan.slot_layout.ids().take(crate::core::batch::PREFIX_SLOTS));
+    for slot in held.chain([live]) {
         if Some(slot) != payload {
             last_read[slot] = n;
         }

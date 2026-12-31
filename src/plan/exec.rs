@@ -91,11 +91,13 @@ pub fn run_scoped<'a>(
         }
     }
 
-    let closed = ctx.regions.pop().flatten();
-    debug_assert!(
-        closed.is_some_and(|r| r.region == Region::Pipeline),
-        "the pipeline's region closes last"
-    );
+    let closed = ctx.regions.pop().flatten().expect("the pipeline's region closes last");
+    debug_assert_eq!(closed.region, Region::Pipeline);
+    // The rows still in the pipeline are the batch's live rows from here.
+    if closed.mask != SLOT_LIVE {
+        let live = batch.take_dead(closed.mask);
+        batch.put(SLOT_LIVE, live, ctx.pool);
+    }
     if let Some(m) = metrics {
         record_error_metrics(m, pipeline, ctx.errors, own_start);
     }
@@ -464,7 +466,8 @@ fn skipped(instr: &Instr, batch: &Batch) -> Option<Vec<SlotId>> {
 
 /// The pipeline's mask where `ctx` runs the pipeline's own batch. `None` in a loop's wave, whose rows are its own.
 fn pipeline_mask(ctx: &Ctx) -> Option<SlotId> {
-    ctx.regions.iter().all(Option::is_some).then_some(SLOT_LIVE)
+    let pipeline = ctx.regions.first().copied().flatten()?;
+    ctx.regions.iter().all(Option::is_some).then_some(pipeline.mask)
 }
 
 /// Whether `row` is selected by `guard` (`None` selects every row).
@@ -840,7 +843,7 @@ fn run_unroll(
     let offsets: Vec<u32> = list.as_ref().map_or(vec![0; rows + 1], |l| l.offsets.to_vec());
     let null_row = |row: usize| list.as_ref().is_some_and(|l| !l.validity.is_valid(row));
 
-    let is_live_row = |row: usize| row_is_live(batch, Some(SLOT_LIVE), row);
+    let is_live_row = |row: usize| row_is_live(batch, pipeline_mask(ctx), row);
 
     let mut survivors: Vec<u32> = Vec::new();
     let element_row: Vec<u32> = (0..rows)
