@@ -832,8 +832,8 @@ impl Snapshot {
         Ok(Some(snapshot))
     }
 
-    /// Reads the commits after this version until there are none. Err with `CommitError::Unfit` when the log has
-    /// neither this version nor a later one, because the table was deleted.
+    /// Reads the commits after this version until there are none. Errors with `CommitError::Unfit` if the log has
+    /// neither this version nor a later one because the table was deleted.
     pub(crate) fn advance(&mut self, log: &Log) -> Result<(), CommitError> {
         while self.read_next(log).map_err(CommitError::Transient)? {}
         let (mut found, mut checkpointed) = (false, false);
