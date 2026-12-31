@@ -390,9 +390,6 @@ struct DeltaCommitter {
     /// version, so a commit whose answer was lost is found in the log by it.
     tried: Vec<String>,
     txn_version: i64,
-    /// Why the files this destination writes do not fit the table as last read: every commit is refused as `Unfit`
-    /// until the table is opened again.
-    unfit: Option<String>,
     /// The table, listed for this worker's maintenance. None before it is listed.
     maintained: Option<Listed>,
 }
@@ -412,14 +409,14 @@ impl Committer for DeltaCommitter {
             self.txn_version += 1;
         }
         // Other writers may have committed since the log was last read, and a commit lands only as its next version.
-        self.advance()?;
+        self.snapshot.advance(&self.log)?;
         if self.landed() {
             tracing::debug!(name: "commit_found", target: "destinations", destination = self.log.subject(), version = self.snapshot.version, "a commit whose answer was lost had landed");
             return Ok(());
         }
-        if let Some(why) = &self.unfit {
-            return Err(CommitError::Unfit(why.clone()));
-        }
+        // Checked before every commit, not only after a new version was read: a read that failed may have read a change
+        // first.
+        self.fit().map_err(CommitError::Unfit)?;
         let now = now_millis();
         let version = self.snapshot.version + 1;
         let mut commit_info = self.snapshot.commit_info(now, "WRITE");
@@ -468,12 +465,12 @@ impl Committer for DeltaCommitter {
             // Refused or lost. A refusal may be of our own commit: after a server error, the store's client sends it
             // again, and the first may have landed.
             written => {
-                let read = self.advance();
+                let read = self.snapshot.advance(&self.log);
                 if read.is_ok() && self.landed() {
                     return Ok(());
                 }
                 match written.and(read.map_err(|e| e.to_string())) {
-                    Ok(()) => Err(CommitError::Conflict),
+                    Ok(_) => Err(CommitError::Conflict),
                     Err(why) => Err(CommitError::Unknown(format!(
                         "the commit may be in the table, so Smeltr reads the log before it commits again: {why}"
                     ))),
@@ -623,7 +620,6 @@ impl DeltaCommitter {
             partitions,
             txn_version: 0,
             tried: Vec::new(),
-            unfit: None,
             maintained: None,
         })
     }
@@ -655,8 +651,6 @@ impl DeltaCommitter {
             };
             Ok(Next::Commit(operation, Box::new(metadata)))
         });
-        // The change may have read other writers' commits.
-        self.unfit = self.fit().err();
         let commented = commented.map(|(_, committed)| committed.is_some());
         log_commented(
             self.log.subject(),
@@ -685,7 +679,8 @@ impl DeltaCommitter {
             return Ok(Asked::Had);
         }
         // Another writer may have given the table an order, or removed it, since the last commit.
-        self.advance().map_err(|e| e.to_string())?;
+        self.snapshot.advance(&self.log).map_err(|e| e.to_string())?;
+        self.fit()?;
         let paths = sort::paths(columns, &self.schema)?;
         let evolves = self.config.changes.evolve_schema;
         let changed = change(&self.log, &mut self.snapshot, "the sort order", |table| {
@@ -699,8 +694,6 @@ impl DeltaCommitter {
             (metadata.configuration).insert(sort::SORT_ORDER.into(), json!(paths).to_string());
             Ok(Next::Commit("SET TBLPROPERTIES", Box::new(metadata)))
         });
-        // The change may have read other writers' commits.
-        self.unfit = self.fit().err();
         Ok(match changed.map_err(|e| e.to_string())? {
             (_, Some(_)) => Asked::Set,
             (true, None) => Asked::Had,
@@ -719,14 +712,6 @@ impl DeltaCommitter {
         };
         let key = key(&self.log, &self.root);
         self.maintained = Some(Listed::new(key, Box::new(maintainer)));
-    }
-
-    /// Reads the commits since, and notes whether the files this destination writes still fit the table.
-    fn advance(&mut self) -> Result<(), CommitError> {
-        if self.snapshot.advance(&self.log)? {
-            self.unfit = self.fit().err();
-        }
-        Ok(())
     }
 
     /// Takes the table as last read when the files this destination writes fit it: its columns hold the record's
@@ -774,10 +759,8 @@ impl DeltaCommitter {
     /// be read yet.
     fn widen(&mut self, widened: &DataType) -> Result<parquet::Schema, Refused> {
         let arrow = written(&self.record, widened, &self.config.other_keys)?.named().clone();
-        self.advance()?;
-        if let Some(why) = &self.unfit {
-            return Err(Refused::Unfit(why.clone()));
-        }
+        self.snapshot.advance(&self.log)?;
+        self.fit().map_err(Refused::Unfit)?;
         let evolved = evolved(
             &self.log,
             &mut self.snapshot,
@@ -786,10 +769,9 @@ impl DeltaCommitter {
             &arrow,
             self.config.changes,
         );
-        // Committing the columns reads any commit another writer made first, and the files open now must fit the table as that leaves it.
-        if let Err(why) = self.fit() {
-            return Err(Refused::Unfit(self.unfit.insert(why).clone()));
-        }
+        // Committing the columns reads any commit another writer made first, and the files open now must fit the table
+        // as that leaves it.
+        self.fit().map_err(Refused::Unfit)?;
         let evolved = evolved?;
         let generating = generated(&self.identities, &self.arrow, &self.snapshot.metadata.partition_columns)?;
         if evolved.generated != generating {
@@ -2746,6 +2728,33 @@ mod tests {
             assert_eq!(refused, Err(CommitError::Unfit(why.to_string())));
             assert_eq!(table.names(), left);
         }
+    }
+
+    impl DeltaCommitter {
+        /// Reads the commits since.
+        fn advance(&mut self) -> Result<bool, CommitError> {
+            self.snapshot.advance(&self.log)
+        }
+    }
+
+    /// The first try to commit after the change reads the change and then fails to read a later version. The next try
+    /// finds nothing new to read.
+    #[test]
+    fn a_change_read_before_a_read_that_failed_refuses_files_that_do_not_fit() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        meta["partitionColumns"] = json!(["a"]);
+        table.put(1, &[json!({"metaData": meta})]);
+        table.put(2, &[json!("unreadable")]);
+        let mut commit = || {
+            let files = [file(&committer, &[], &[], None)];
+            committer.commit(&files).unwrap_err()
+        };
+        assert!(matches!(commit(), CommitError::Transient(_)));
+        table.log().delete(&commit_name(2)).unwrap();
+        assert!(matches!(commit(), CommitError::Unfit(why) if why.contains("partitioning")));
+        assert_eq!(table.names(), [commit_name(0), commit_name(1)]);
     }
 
     /// The destination opens the new table without a restart, or creates it, and writes each row once.
@@ -5045,7 +5054,7 @@ mod tests {
         let add = add(&committer, &written_batch(&table, &committer, None, &both), 0).unwrap();
         table.put(committer.snapshot.version + 2, &[json!({ "add": add })]);
         committer.advance().unwrap();
-        assert_eq!(committer.unfit, None);
+        assert_eq!(committer.fit(), Ok(()));
         checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
 
         let version = committer.snapshot.version;

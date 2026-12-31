@@ -265,9 +265,9 @@ impl Sequences {
         Ok(())
     }
 
-    /// Reserves a block when a column has no value left for `claim`, enough for a batch of `rows`. When another writer
-    /// changed the table's identity columns, `claim` refuses a row with that once no value is free. Err when no block
-    /// could be reserved within `stallAfterSecs`.
+    /// Reserves a block when a column has no value left for `claim`, enough for a batch of `rows`. When the table
+    /// is gone, or another writer changed its identity columns, `claim` refuses a row with that reason once no value is
+    /// free. Err when no block could be reserved within `stallAfterSecs`.
     fn prepare(&self, rows: u64) -> Result<(), IoError> {
         let waits = |reserve: &Reserve| reserve.free == 0 && reserve.ended.is_none();
         if !self.reserves.lock().iter().any(waits) {
