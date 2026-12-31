@@ -2703,7 +2703,6 @@ mod tests {
         assert!(table.commit(2).is_none());
     }
 
-    /// Its files would be named by a log that no reader reads from its start.
     impl DeltaCommitter {
         /// Reads the commits since.
         fn advance(&mut self) -> Result<(), CommitError> {
