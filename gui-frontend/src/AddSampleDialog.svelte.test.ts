@@ -20,7 +20,7 @@ let outputs: PromiseWithResolvers<CaptureBatchDto>[];
 let shown: ReturnType<typeof mount>;
 const props = $state({
   open: false,
-  start: 'output' as SampleWay,
+  start: 'output' as SampleWay | undefined,
   output: () => {
     outputs.push(Promise.withResolvers());
     return outputs.at(-1)!.promise;
@@ -92,4 +92,20 @@ it('offers the sources read for this opening, not ones that answer late for the 
   await landed();
   expect(document.body.innerHTML).toContain('read-second');
   expect(document.body.innerHTML).not.toContain('read-first');
+});
+
+it('reads the sources again for Paste, not taking ones asked before the dialog closed', async () => {
+  const reads = [Promise.withResolvers(), Promise.withResolvers()];
+  for (const read of reads) api.sourcesInScope.mockReturnValueOnce(read.promise);
+  props.start = 'paste';
+  open(true);
+  open(false);
+  props.start = undefined;
+  open(true);
+  api.sourcesInScope.mockClear();
+  reads[0].resolve({ ids: ['read-first'], own: [], readAt: 'c1' });
+  await landed();
+  [...document.querySelectorAll('button')].find((b) => b.textContent.includes('Paste'))!.click();
+  flushSync();
+  expect(api.sourcesInScope).toHaveBeenCalledOnce();
 });

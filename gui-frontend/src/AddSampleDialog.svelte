@@ -137,6 +137,7 @@
     const opened = open;
     untrack(() => {
       // Also asks as the dialog closes, which drops any answer still on its way.
+      void readingSources.ask(async () => null);
       void taking.ask(
         async () => (opened && start === 'output' && output ? output() : null),
         (answer) => (taken = answer),
