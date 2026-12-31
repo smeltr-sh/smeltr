@@ -20,6 +20,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::core::column::DataType;
+use crate::core::id::SlotId;
 use crate::expr::ast::{Expr, ExprKind, Span, Value};
 use crate::expr::inline::{is_reserved, reserved};
 use crate::expr::ir::{Ir, IrKind, flatten};
@@ -361,6 +362,8 @@ pub(crate) struct Calls<'p> {
     pub(crate) step: ParserStep<'p>,
     /// Where the expression is.
     pub(crate) here: Here,
+    /// The mask of the rows it is for, every row where there is none.
+    pub(crate) rows: Option<SlotId>,
     /// What runs before the expression.
     pub(crate) instrs: Vec<Instr>,
 }
@@ -399,7 +402,7 @@ impl ParseCall<'_> {
             "lookup" => self.run_lookup(&input.ty, ty, calls, syms)?,
             _ => self.run_parse(&input.ty, ty, calls, syms)?,
         };
-        let Here { guard, id } = calls.here;
+        let (guard, id) = (calls.rows, calls.here.id);
         let mut emit = |op, ty: DataType, guard, syms: &mut SymbolTable| {
             let out = syms.temp(ty.clone(), Origin::Temp);
             calls.instrs.push(Instr::new(op, out, ty, guard, id));

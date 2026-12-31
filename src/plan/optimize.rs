@@ -92,15 +92,10 @@ fn fold_loop(
                 if may_raise && open.contains(&true) {
                     return None;
                 }
-                // The mask is copied here because a row that leaves the loop later is taken off it.
-                let mask = Ir::new(DataType::Bool, ir.span, IrKind::Field(instr.guard?));
-                let [value, mask] = [(value, place), (mask, None)].map(|(ir, place)| {
-                    let ty = ir.ty.clone();
-                    let slot = new_slot(layout, provenance, place, ty.clone(), origin.clone());
-                    body.push(Instr::new(Op::Eval { ir }, slot, ty, instr.guard, instr.function));
-                    slot
-                });
-                writes[at].push((op, value, mask));
+                let (mask, ty) = (instr.guard?, value.ty.clone());
+                let slot = new_slot(layout, provenance, place, ty.clone(), origin.clone());
+                body.push(Instr::new(Op::Eval { ir: value }, slot, ty, instr.guard, instr.function));
+                writes[at].push((op, slot, mask));
                 held.insert(instr.out, (at, None));
             }
             _ => body.push(instr.clone()),

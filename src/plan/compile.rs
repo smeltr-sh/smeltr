@@ -455,11 +455,20 @@ impl Plan {
     }
 }
 
+/// Some of a batch's rows, as the compiler names them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Rows {
+    /// The rows in a region, whose mask this was when it began: fewer once a row leaves it.
+    In(SlotId),
+    /// The rows of one mask.
+    Of(SlotId),
+}
+
 /// Where the compiler is emitting: the rows what it emits runs on, as `Instr::guard`, and the function it belongs to,
 /// as `Instr::function`. A function that opens a region of its own takes the guard around it apart, as `outer`.
 #[derive(Clone, Copy)]
 pub(crate) struct Here {
-    pub(crate) guard: Option<SlotId>,
+    pub(crate) guard: Option<Rows>,
     pub(crate) id: FunctionId,
 }
 
@@ -1414,6 +1423,7 @@ impl<'p> Compiler<'p> {
             grok_patterns: self.grok_patterns,
             step: self.parser.clone(),
             here,
+            rows: here.guard.map(|rows| self.now(rows)),
             instrs: Vec::new(),
         }
     }
@@ -1427,8 +1437,7 @@ impl<'p> Compiler<'p> {
     ) -> Result<Ir, CompileError> {
         self.res.calls = Some(self.calls(here));
         let ir = f(&mut self.syms, &mut self.res);
-        for mut instr in self.res.calls.take().into_iter().flat_map(|calls| calls.instrs) {
-            instr.guard = instr.guard.map(|mask| self.now(mask));
+        for instr in self.res.calls.take().into_iter().flat_map(|calls| calls.instrs) {
             self.push(instr);
         }
         ir.map(flatten).map_err(|e| e.of(here.id))
@@ -1472,17 +1481,22 @@ impl<'p> Compiler<'p> {
 
     /// Adds an instruction for only the rows of `reach`, computed ahead of the guarded expression that reads it. It may
     /// still run on every row, and an exception it raises outside `reach` is taken back (`plan::exec::retract_masked`).
-    fn emit_under(&mut self, reach: Option<SlotId>, op: Op, out: SlotId, out_ty: DataType, f: FunctionId) {
+    fn emit_under(&mut self, reach: Option<Rows>, op: Op, out: SlotId, out_ty: DataType, f: FunctionId) {
         let reach = reach.map(|mask| self.now(mask));
         self.push(Instr::new(op, out, out_ty, reach, f));
     }
 
-    /// The mask `mask` is now: itself, or what the last `Leave` to take rows from it wrote.
-    fn now(&self, mut mask: SlotId) -> SlotId {
-        while let Some(&after) = self.remasked.get(&mask) {
-            mask = after;
+    /// The mask of `rows` now: for the rows in a region, what the last instruction to take rows from it wrote.
+    fn now(&self, rows: Rows) -> SlotId {
+        match rows {
+            Rows::In(mut mask) => {
+                while let Some(&after) = self.remasked.get(&mask) {
+                    mask = after;
+                }
+                mask
+            }
+            Rows::Of(mask) => mask,
         }
-        mask
     }
 
     /// Carries out `name: type;`, which is `name: type = name;`: the value `name` has meets the type as any assigned value
@@ -1788,16 +1802,15 @@ impl<'p> Compiler<'p> {
     /// Gives the rows of `here`'s guard a path from here to the end of the region `to`. Only what is at or under `name`
     /// differs from the path before it.
     fn exit(&mut self, to: usize, name: &str, here: Here) {
-        let rows = here.guard.map(|rows| self.copy_guard(rows, here.id));
         let path = Path {
             name: name.to_string(),
-            ..self.path(rows)
+            ..self.path(here.guard)
         };
         self.exits.push((to, path));
     }
 
     /// The path of `rows` from here.
-    fn path(&self, rows: Option<SlotId>) -> Path {
+    fn path(&self, rows: Option<Rows>) -> Path {
         Path {
             tree: self.syms.root.clone(),
             rows: rows.map(|mask| self.now(mask)),
@@ -1892,7 +1905,7 @@ impl<'p> Compiler<'p> {
         here: Here,
     ) -> Result<(), CompileError> {
         let Here { guard, id } = here;
-        let entered = guard.map(|g| self.copy_guard(g, id));
+        let entered = guard.map(|g| self.as_now(g));
         let left = self.exits.len();
         let mask = self.begin(Region::Block, guard, None, id);
         self.try_catch(body, catches, Here { guard: Some(mask), id })?;
@@ -1919,10 +1932,7 @@ impl<'p> Compiler<'p> {
         };
         let mut mask = self.begin(try_, guard, None, id);
         self.code_block(body, Here { guard: Some(mask), id })?;
-        let ended = self.reached.then(|| {
-            let rows = self.copy_guard(mask, id);
-            self.path(Some(rows))
-        });
+        let ended = self.reached.then(|| self.path(Some(mask)));
         self.reached = false;
         let throws = |catch: &[Stmt]| Stmt::any(catch, &|_| true, &mut |s| matches!(s, Stmt::Throw(_)));
         if catches.is_empty() {
@@ -1961,7 +1971,7 @@ impl<'p> Compiler<'p> {
             let taken = negate(null_test(field_ir(kind, span, &self.syms), span));
             // The rows the `Throw` gives back to, though the `catch` may clear `guard` with a `continue`, a `return` or
             // an exception.
-            let took = guard.filter(|_| typed).map(|g| self.copy_guard(g, id));
+            let took = guard.filter(|_| typed).map(|g| self.as_now(g));
             // Only a `catch` that is alone and takes every kind runs on every row that stopped.
             let stopped = (typed || catches.len() > 1).then(|| self.path(None));
             let mask = self.begin(Region::Block, guard, Some(taken), id);
@@ -1999,12 +2009,9 @@ impl<'p> Compiler<'p> {
         Ok(())
     }
 
-    /// A copy of the mask `guard` as it is now. The original loses a row when the row leaves the region.
-    fn copy_guard(&mut self, guard: SlotId, id: FunctionId) -> SlotId {
-        let copy = self.syms.temp(DataType::Bool, Origin::Guard);
-        let ir = Ir::new(DataType::Bool, Span::default(), IrKind::Field(self.now(guard)));
-        self.emit(Op::Eval { ir }, copy, DataType::Bool, id);
-        copy
+    /// The rows that `rows` are now, whatever leaves their region later.
+    fn as_now(&self, rows: Rows) -> Rows {
+        Rows::Of(self.now(rows))
     }
 
     /// Carries out `throw e`: the exceptions that the `catch` cleared go back on their rows. It is refused in a loop
@@ -2039,7 +2046,7 @@ impl<'p> Compiler<'p> {
 
     /// Opens `region`, which rows can leave early, on the rows of `outer` where `cond` is true. Gives its mask, the
     /// guard for what is compiled inside it.
-    fn begin(&mut self, region: Region, outer: Option<SlotId>, cond: Option<Ir>, id: FunctionId) -> SlotId {
+    fn begin(&mut self, region: Region, outer: Option<Rows>, cond: Option<Ir>, id: FunctionId) -> Rows {
         let field = |s| Ir::new(DataType::Bool, Span::default(), IrKind::Field(s));
         let outer = outer.map(|mask| self.now(mask));
         let tests = cond.is_some();
@@ -2056,19 +2063,19 @@ impl<'p> Compiler<'p> {
             self.check(id);
         }
         if matches!(region, Region::Try { .. } | Region::Loop) {
-            self.note_written("", Here { guard: Some(slot), id });
+            self.note_written("", Here { guard: Some(Rows::In(slot)), id });
         }
-        slot
+        Rows::In(slot)
     }
 
     /// Closes the region that `begin` opened with `mask`. The rows that left it early go on from here with those that
     /// did not.
-    fn end(&mut self, mask: SlotId, id: FunctionId) -> Result<(), CompileError> {
+    fn end(&mut self, mask: Rows, id: FunctionId) -> Result<(), CompileError> {
         self.check(id);
         let region = self.regions.len() - 1;
         let left: Vec<_> = self.exits.extract_if(.., |(to, _)| *to == region).collect();
         if !left.is_empty() {
-            let ended = self.reached.then(|| self.path(Some(self.now(mask))));
+            let ended = self.reached.then(|| self.path(Some(mask)));
             self.join(
                 left.into_iter().map(|(_, path)| path).chain(ended),
                 Here { guard: None, id },
@@ -2086,7 +2093,7 @@ impl<'p> Compiler<'p> {
     fn region(
         &mut self,
         region: Region,
-        outer: Option<SlotId>,
+        outer: Option<Rows>,
         cond: Option<Ir>,
         stmts: &[Stmt],
         id: FunctionId,
@@ -2134,7 +2141,7 @@ impl<'p> Compiler<'p> {
     }
 
     /// Emits the `Leave` of `rows` out to the region at `region`, of the kind `to`.
-    fn emit_leave(&mut self, to: Region, region: usize, rows: SlotId, id: FunctionId) {
+    fn emit_leave(&mut self, to: Region, region: usize, rows: Rows, id: FunctionId) {
         let wave = self.regions.iter().rposition(|r| *r == Region::Loop);
         if wave.is_some_and(|wave| region < wave) && !self.outward.contains(&to) {
             self.outward.push(to);
@@ -2374,7 +2381,7 @@ impl<'p> Compiler<'p> {
                     );
                 }
                 // Unguarded, every row still in the pipeline leaves it.
-                let rows = guard.unwrap_or(SLOT_LIVE);
+                let rows = guard.unwrap_or(Rows::In(SLOT_LIVE));
                 self.leave(Region::Pipeline, Here { guard: Some(rows), id })
             }
             Stmt::Unroll { field, keep, .. } => self.unroll(field, *keep, here),
@@ -2490,13 +2497,13 @@ impl<'p> Compiler<'p> {
             None => (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool),
         };
         let entered = guard.filter(|_| !around.is_empty() || self.in_try());
-        let entered = entered.map(|g| self.copy_guard(g, id));
+        let entered = entered.map(|g| self.as_now(g));
         let left = compiled.left.clone();
         self.emit_under(guard, Op::Loop(compiled), out, out_ty, id);
         self.note_written("", Here { guard: entered, id });
         for (to, rows) in left {
             let region = self.regions.iter().rposition(|region| *region == to);
-            self.emit_leave(to, region.expect("the body left to it"), rows, id);
+            self.emit_leave(to, region.expect("the body left to it"), Rows::Of(rows), id);
         }
         for to in around {
             self.exit(to, "", Here { guard: entered, id });
@@ -2663,11 +2670,11 @@ impl<'p> Compiler<'p> {
     /// that take it, and the paths are merged after. A row whose condition is null or no Bool takes the `else`.
     fn branches(
         &mut self,
-        outer: Option<SlotId>,
+        outer: Option<Rows>,
         cond: Ir,
         arms: [bool; 2],
         f: FunctionId,
-        mut block: impl FnMut(&mut Self, usize, SlotId) -> Result<(), CompileError>,
+        mut block: impl FnMut(&mut Self, usize, Rows) -> Result<(), CompileError>,
     ) -> Result<(), CompileError> {
         let mut cond = flatten(is_true(cond));
         if arms == [true, true] {
@@ -2723,7 +2730,7 @@ impl<'p> Compiler<'p> {
     }
 
     /// Compiles the steps of a pipeline or of an `If` step in order, on the rows `guard` selects.
-    fn block(&mut self, body: &[Step], guard: Option<SlotId>) -> Result<(), CompileError> {
+    fn block(&mut self, body: &[Step], guard: Option<Rows>) -> Result<(), CompileError> {
         for step in body {
             match step {
                 Step::If { id, cond, then, else_ } => {
