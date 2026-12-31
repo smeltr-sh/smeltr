@@ -168,11 +168,7 @@
     objects.
   </p>
   <ul>
-    <li>
-      Declare an element as an object, such as <code>Event.System.EventID</code> here, if some
-      records give it attributes. Its text is the field <code>#text</code>, even where the element
-      holds only text.
-    </li>
+    <li>In an object, always list <code>#text</code>. It is the element's text.</li>
     <li>
       A type such as <code>i64</code> or <code>str</code> takes the element's text. Where the element
       has attributes, the field is null, with an exception.
