@@ -48,26 +48,23 @@
   /** A draft record, keyed so a row keeps its tick and its place while others are removed. */
   type Row = { key: number; row: CapturedRowDto; changed: boolean };
 
-  /** What the page edits. Its rows are read by its columns, so the two are kept together. */
-  type Draft = {
-    name: string;
-    source: string;
+  /** The sample's records and the columns they are read by. Replace them whole on each change: Svelte does not track
+   * what is in them (`$state.raw`), so a change in place would not show. Tracking every value of a large sample would
+   * make typing lag. */
+  type Records = {
     rows: Row[];
     /** The table's columns, and those the editor shows of them. */
     table: CaptureColumnDto[];
     columns: EditColumn[];
-    pasted: string;
   };
+  /** What the page edits besides them. */
+  type Form = { name: string; source: string; pasted: string };
+  type Draft = Form & Records;
 
   let sample: SampleDto | null = $state(null);
-  let draft: Draft = $state({
-    name: '',
-    source: '',
-    rows: [],
-    table: [],
-    columns: [],
-    pasted: '',
-  });
+  let form: Form = $state({ name: '', source: '', pasted: '' });
+  let records: Records = $state.raw({ rows: [], table: [], columns: [] });
+  let draft: Draft = $derived({ ...form, ...records });
   /** The names of the tests run over this sample. */
   let tests: string[] = $state([]);
   let selected: Set<number> = $state(new Set());
@@ -80,8 +77,9 @@
 
   const editor: HeldEditor<Draft> = new HeldEditor<Draft>(() => `samples/${id}`, {
     get: () => draft,
-    set: (value) => {
-      draft = value;
+    set: ({ name, source, pasted, ...rest }) => {
+      form = { name, source, pasted };
+      records = rest;
       selected = new Set();
       editing = null;
     },
@@ -146,6 +144,8 @@
   let total = $derived(draft.rows.length + ('rows' in adding ? adding.rows.length : 0));
   let allShownTicked = $derived(shown.length > 0 && shown.every((r) => selected.has(r.key)));
 
+  const setRows = (rows: Row[]) => (records = { ...records, rows });
+
   function tick(keys: number[], on: boolean) {
     const next = new Set(selected);
     for (const key of keys) {
@@ -157,7 +157,7 @@
 
   /** Keeps the ticked records, or drops them: across the whole sample, not only the rows a search shows. */
   function keepTicked(keep: boolean) {
-    draft.rows = draft.rows.filter((r) => selected.has(r.key) === keep);
+    setRows(draft.rows.filter((r) => selected.has(r.key) === keep));
     selected = new Set();
     editing = null;
   }
@@ -173,16 +173,18 @@
   }
 
   function remove(key: number) {
-    draft.rows = draft.rows.filter((r) => r.key !== key);
+    setRows(draft.rows.filter((r) => r.key !== key));
     tick([key], false);
     if (editing === key) editing = null;
   }
 
   function setCell(key: number, column: EditColumn, text: string) {
-    draft.rows = draft.rows.map((r) =>
-      r.key === key
-        ? { ...r, row: withCell(r.row, draft.columns, column, text), changed: true }
-        : r,
+    setRows(
+      draft.rows.map((r) =>
+        r.key === key
+          ? { ...r, row: withCell(r.row, draft.columns, column, text), changed: true }
+          : r,
+      ),
     );
   }
 
@@ -191,7 +193,8 @@
     // What was pasted becomes records of the draft, so the box is empty once they are saved.
     const next = draft.rows.reduce((max, r) => Math.max(max, r.key + 1), 0);
     const added = adding.rows.map((row, i) => ({ key: next + i, row, changed: true }));
-    draft = { ...draft, rows: [...draft.rows, ...added], pasted: '' };
+    setRows([...draft.rows, ...added]);
+    form.pasted = '';
     const edited = {
       ...sample,
       name: draft.name.trim(),
@@ -199,7 +202,7 @@
       columns: draft.table,
       rows: draft.rows.map((r) => r.row),
     };
-    const res = await editor.send($state.snapshot(draft) as Draft, () => putSample(edited, editor));
+    const res = await editor.send(draft, () => putSample(edited, editor));
     if (!res?.ok) return false;
     // The leader stamps the records it was sent, so they are read again, unless that would lose an edit made since.
     const got = await getSample(id);
@@ -233,8 +236,8 @@
     {/if}
     <div class="form">
       <div class="pair">
-        <Field required label="Name"><input bind:value={draft.name} required /></Field>
-        <Field optional label="Source it stands for"><input bind:value={draft.source} /></Field>
+        <Field required label="Name"><input bind:value={form.name} required /></Field>
+        <Field optional label="Source it stands for"><input bind:value={form.source} /></Field>
       </div>
 
       <Field label="Records" group readable>
@@ -385,7 +388,7 @@
       </Field>
 
       <Field label="Add records" error={pasteError || null}>
-        <textarea rows="2" placeholder="One record per line" bind:value={draft.pasted}></textarea>
+        <textarea rows="2" placeholder="One record per line" bind:value={form.pasted}></textarea>
       </Field>
 
       {#if tests.length > 0}
