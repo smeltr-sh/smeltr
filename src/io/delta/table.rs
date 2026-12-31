@@ -470,7 +470,7 @@ impl Committer for DeltaCommitter {
                     return Ok(());
                 }
                 match written.and(read.map_err(|e| e.to_string())) {
-                    Ok(_) => Err(CommitError::Conflict),
+                    Ok(()) => Err(CommitError::Conflict),
                     Err(why) => Err(CommitError::Unknown(format!(
                         "the commit may be in the table, so Smeltr reads the log before it commits again: {why}"
                     ))),
@@ -905,14 +905,13 @@ impl Fit {
     /// Reads the commits since the last read. Err when the table no longer fits, and the run then changes nothing more.
     fn advance(&mut self, log: &Log) -> Result<(), String> {
         let shredded = shreds(&self.snapshot);
-        if self.snapshot.advance(log).map_err(|e| e.to_string())? {
-            fits(&self.snapshot)?;
-            // The run may have written shredded files, which the table no longer accepts.
-            if shredded && !shreds(&self.snapshot) {
-                return Err("another writer turned off the shredding of the table's variants".to_string());
-            }
-            self.schema = StructType::of(&self.snapshot.protocol, &self.snapshot.metadata)?;
+        self.snapshot.advance(log).map_err(|e| e.to_string())?;
+        fits(&self.snapshot)?;
+        // The run may have written shredded files, which the table no longer accepts.
+        if shredded && !shreds(&self.snapshot) {
+            return Err("another writer turned off the shredding of the table's variants".to_string());
         }
+        self.schema = StructType::of(&self.snapshot.protocol, &self.snapshot.metadata)?;
         Ok(())
     }
 }
@@ -2732,7 +2731,7 @@ mod tests {
 
     impl DeltaCommitter {
         /// Reads the commits since.
-        fn advance(&mut self) -> Result<bool, CommitError> {
+        fn advance(&mut self) -> Result<(), CommitError> {
             self.snapshot.advance(&self.log)
         }
     }
@@ -4719,6 +4718,23 @@ mod tests {
         );
         committer.reopen().unwrap();
         assert!(!committer.leaves_out_partitions);
+    }
+
+    /// As `a_change_read_before_a_read_that_failed_refuses_files_that_do_not_fit`, for maintenance.
+    #[test]
+    fn a_run_stops_at_a_change_read_before_a_read_that_failed() {
+        let table = Table::new();
+        let maintainer = maintainer(&table.open(&st(&[("a", DataType::Str)]), &[]).unwrap());
+        let mut fit = maintainer.read().unwrap();
+        let protocol = json!({"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": ["notYetMade"]});
+        table.put(1, &[json!({"protocol": protocol})]);
+        table.put(2, &[json!("unreadable")]);
+        fit.advance(&maintainer.log).unwrap_err();
+        table.log().delete(&commit_name(2)).unwrap();
+
+        let refused = fit.advance(&maintainer.log).unwrap_err();
+
+        assert!(refused.contains("notYetMade"), "{refused}");
     }
 
     #[test]

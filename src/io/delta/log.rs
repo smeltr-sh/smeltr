@@ -832,14 +832,10 @@ impl Snapshot {
         Ok(Some(snapshot))
     }
 
-    /// Reads the commits after this version until there are none. Returns whether there were any. Err with
-    /// `CommitError::Unfit` when the table was deleted and none was created again at its location. If one was, it is
-    /// read in its place.
-    pub(crate) fn advance(&mut self, log: &Log) -> Result<bool, CommitError> {
-        let mut moved = false;
-        while self.read_next(log).map_err(CommitError::Transient)? {
-            moved = true;
-        }
+    /// Reads the commits after this version until there are none. Err with `CommitError::Unfit` when the table was
+    /// deleted and none was created again at its location. If one was, it is read in its place.
+    pub(crate) fn advance(&mut self, log: &Log) -> Result<(), CommitError> {
+        while self.read_next(log).map_err(CommitError::Transient)? {}
         let (mut found, mut checkpointed) = (false, false);
         // The offset is exclusive, and it sorts before every name of this version.
         log.list(Some(&format!("{:020}", self.version)), |entry| {
@@ -856,9 +852,8 @@ impl Snapshot {
         if checkpointed || !found {
             let now = Snapshot::load(log, &self.app_id).map_err(CommitError::Transient)?;
             *self = now.ok_or_else(|| CommitError::Unfit("the table is gone".to_string()))?;
-            moved = true;
         }
-        Ok(moved)
+        Ok(())
     }
 
     /// Reads the commit after this version; false when there is none yet.
@@ -1577,7 +1572,9 @@ mod tests {
 
             let mut snapshot = load(&log);
             assert_eq!(read(&log, &snapshot), singly, "{spans:?}");
-            assert_eq!(snapshot.advance(&log), Ok(false));
+            let version = snapshot.version;
+            snapshot.advance(&log).unwrap();
+            assert_eq!(snapshot.version, version);
         }
     }
 
@@ -1764,11 +1761,12 @@ mod tests {
         let log = new_log();
         table(&log);
         let mut s = load(&log);
-        assert!(!s.advance(&log).unwrap());
+        s.advance(&log).unwrap();
+        assert_eq!(s.version, 0);
         commit(&log, 1, &[add("a")]);
         commit(&log, 2, &[metadata("later"), domain("d", false)]);
         commit(&log, 4, &[add("b")]);
-        assert!(s.advance(&log).unwrap());
+        s.advance(&log).unwrap();
         assert_eq!(s.version, 2);
         assert_eq!(s.metadata.id, "later");
         assert!(s.domains.contains_key("d"));
