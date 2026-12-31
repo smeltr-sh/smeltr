@@ -204,9 +204,12 @@
     };
     const res = await editor.send(draft, () => putSample(edited, editor));
     if (!res?.ok) return false;
-    // The leader stamps the records it was sent, so they are read again, unless that would lose an edit made since.
+    if (editor.gone) return true;
+    // The leader stamps the records it was sent, so they are read again, unless that would lose an edit
+    // or a save made since.
     const got = await getSample(id);
-    if (got.sample && !editor.gone && !editor.isDirty) adopt(got.sample, got.commit);
+    const latest = editor.readAtCommit === (res.commit ?? null);
+    if (got.sample && latest && !editor.gone && !editor.isDirty) adopt(got.sample, got.commit);
     return true;
   }
 

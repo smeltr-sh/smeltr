@@ -2,9 +2,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import SampleEditor from './SampleEditor.svelte';
-import { setBranch } from './api/branch';
+import { setBranch, setScope, SHARED_SCOPE } from './api/branch';
 import type { SampleDto } from './api/samples';
-import { dropAll, listHeld } from './edits';
+import { dropAll, hold, listHeld } from './edits';
 import { editorAnswer } from './editorAnswers';
 import { errors } from './errors.svelte';
 import { load, signedOut } from './session';
@@ -16,6 +16,8 @@ let held: SampleDto;
 let sent: SampleDto[];
 /** What a save waits for before it is answered. */
 let answered: Promise<void>;
+/** A read waits for this, and then answers with the sample as it was when the read was asked. */
+let arrived: Promise<void>;
 
 const json = (answer: unknown, status = 200) => new Response(JSON.stringify(answer), { status });
 
@@ -31,6 +33,7 @@ beforeEach(async () => {
   };
   sent = [];
   answered = Promise.resolve();
+  arrived = Promise.resolve();
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: string, init?: RequestInit) => {
@@ -44,7 +47,9 @@ beforeEach(async () => {
         held = saved;
         return json({ ok: true, errors: [], commit: `c${sent.length}` });
       }
-      return json({ ok: true, errors: [], sample: held, commit: `c${sent.length}` });
+      const read = json({ ok: true, errors: [], sample: held, commit: `c${sent.length}` });
+      await arrived;
+      return read;
     }),
   );
 });
@@ -56,6 +61,7 @@ afterEach(async () => {
   dropAll();
   errors.entries.length = 0;
   signedOut();
+  setScope(SHARED_SCOPE);
   location.hash = '';
   vi.unstubAllGlobals();
 });
@@ -121,6 +127,44 @@ describe('the sample editor', () => {
     expect(listHeld()).toHaveLength(1);
     save.resolve();
     await vi.waitFor(() => expect(listHeld()).toHaveLength(0));
+  });
+
+  it('leaves the same edit in another worker group alone', async () => {
+    const save = Promise.withResolvers<void>();
+    answered = save.promise;
+    await open();
+    type('Name', 'mine');
+    button('Save')!.click();
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    const [edit] = listHeld();
+    await unmount(shown!);
+    shown = undefined;
+    setScope('payments');
+    hold(edit.file, edit);
+    save.resolve();
+    await vi.waitFor(() => expect(held.name).toBe('mine'));
+    await new Promise((settled) => setTimeout(settled));
+    expect(listHeld().map((h) => h.scope)).toContain('payments');
+    expect(vi.mocked(fetch).mock.lastCall![1]?.method).toBe('PUT');
+  });
+
+  it('keeps a later save on screen when the read after an earlier one arrives last', async () => {
+    await open();
+    const early = Promise.withResolvers<void>();
+    arrived = early.promise;
+    type('Name', 'first');
+    button('Save')!.click();
+    await vi.waitFor(() => expect(button('Save')).toBeUndefined());
+    await vi.waitFor(() => expect(vi.mocked(fetch).mock.lastCall![1]?.method).not.toBe('PUT'));
+    arrived = Promise.resolve();
+    type('Name', 'second');
+    button('Save')!.click();
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    await vi.waitFor(() => expect(button('Save')).toBeUndefined());
+    early.resolve();
+    await new Promise((settled) => setTimeout(settled));
+    flushSync();
+    expect(input('Name').value).toBe('second');
   });
 
   it('asks before an edit goes over a column that was renamed since', async () => {
