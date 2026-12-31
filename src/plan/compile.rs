@@ -2294,10 +2294,16 @@ impl<'p> Compiler<'p> {
             self.restore(saved);
             // An object comes before its fields.
             late.sort_by_key(|(place, ..)| (!tree::is_unclaimed(place), place.len()));
+            let earlier = changed.clone();
             for (place, ty, free) in late {
-                let (ty, free) = match changed.insert(place.clone()) {
-                    true => (ty, free),
-                    false => (DataType::Variant, true),
+                // An object an earlier pass made would get an object more on every pass.
+                let grows = tree::ancestors(&place).find(|object| earlier.contains(*object));
+                let made = tree::ancestors(&place).filter(|object| self.syms.node(object).is_none());
+                changed.extend(made.map(str::to_string));
+                let (place, ty, free) = match grows {
+                    Some(object) => (object.to_string(), DataType::Variant, true),
+                    None if changed.insert(place.clone()) => (place, ty, free),
+                    None => (place, DataType::Variant, true),
                 };
                 self.start_as(&place, &ty, free, id)?;
             }
