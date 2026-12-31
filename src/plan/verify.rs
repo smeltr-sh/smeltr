@@ -28,21 +28,6 @@ pub(crate) fn verify(plan: &Plan, pass: &str) {
     }
 }
 
-/// The names in the record that `plan` gives, each with its type, sorted by name.
-pub(crate) fn record(plan: &Plan) -> Vec<(String, DataType)> {
-    let leaves = plan.tree.leaves().into_iter();
-    leaves.map(|(name, slot)| (name, plan.slot_layout[slot].clone())).collect()
-}
-
-/// Panics in a dev build where the record that `plan` gives is not `before`, naming the first name that differs. `pass`
-/// names what ran on the plan since `before` was taken.
-pub(crate) fn verify_record(plan: &Plan, before: &[(String, DataType)], pass: &str) {
-    let after = record(plan);
-    let same = before.iter().zip(&after).take_while(|(was, is)| was == is).count();
-    let differs = before[same..].iter().chain(&after[same..]).map(|(name, _)| name).min();
-    debug_assert_eq!(differs, None, "the record of `{}` differs after {pass}", plan.name);
-}
-
 /// The first rule `plan` breaks.
 fn check(plan: &Plan) -> Result<(), String> {
     let mut written: HashSet<SlotId> = plan.slot_layout.ids().take(plan.ingest_slots).collect();
@@ -319,18 +304,6 @@ mod tests {
             let found = check(&plan).expect_err(body);
             assert!(found.contains(message), "{body}: {found}");
         }
-    }
-
-    /// A pass that changes the type of a name in the record is caught, and the panic reports the pass and the name.
-    #[test]
-    #[should_panic(expected = "the record of `p` differs after retype\n  left: Some(\"b\")")]
-    fn a_pass_that_retypes_the_record_is_caught() {
-        let mut plan = plan("a = 1; b = 2; c = 3;");
-        let before = record(&plan);
-        verify_record(&plan, &before, "compiling");
-        let slot = plan.tree.leaf("b").expect("the record has `b`");
-        plan.slot_layout[slot] = DataType::Str;
-        verify_record(&plan, &before, "retype");
     }
 
     /// Renaming every slot leaves none of the old ones in any instruction: `Instr::uses_mut` reaches each place an

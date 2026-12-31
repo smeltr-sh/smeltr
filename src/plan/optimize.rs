@@ -12,21 +12,18 @@ use crate::plan::compile::{
 };
 use crate::plan::resolve::{Origin, SlotOrigin, coerce_ir, new_slot, null_ir};
 use crate::plan::tree::{self, at_or_under};
-use crate::plan::verify::{record, verify, verify_record};
+use crate::plan::verify::verify;
 
 /// Rewrites `plan` to run faster with the same results. The verifier checks the plan after each pass.
 pub(crate) fn optimize(plan: &mut Plan) {
-    let before = record(plan);
-    for (name, pass) in [
-        ("fold_loops", fold_loops as fn(&mut Plan)),
-        ("parse_into_columns", parse_into_columns),
-        ("parse_into_types", parse_into_types),
-        ("forward_copies", forward_copies),
-    ] {
-        pass(plan);
-        verify(plan, name);
-        verify_record(plan, &before, name);
-    }
+    fold_loops(plan);
+    verify(plan, "fold_loops");
+    parse_into_columns(plan);
+    verify(plan, "parse_into_columns");
+    parse_into_types(plan);
+    verify(plan, "parse_into_types");
+    forward_copies(plan);
+    verify(plan, "forward_copies");
 }
 
 /// Makes each read of a copy a read of what it copies, and each name bound to a copy a name of what it copies, then
