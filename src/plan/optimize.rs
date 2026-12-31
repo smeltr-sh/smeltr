@@ -12,7 +12,7 @@ use crate::plan::compile::{
     ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, auto_time, every_eval, every_read,
 };
 use crate::plan::resolve::{Origin, SlotOrigin, coerce_ir, new_slot, null_ir};
-use crate::plan::tree::{self, at_or_under};
+use crate::plan::tree::{self, Node, at_or_under};
 use crate::plan::verify::verify;
 
 /// Rewrites `plan` to run faster with the same results. The verifier checks the plan after each pass.
@@ -23,6 +23,89 @@ pub(crate) fn optimize(plan: &mut Plan) {
     verify(plan, "parse_into_columns");
     parse_into_types(plan);
     verify(plan, "parse_into_types");
+    forward_copies(plan);
+    verify(plan, "forward_copies");
+}
+
+/// Makes each read of a copy a read of what it copies, and each name bound to a copy a name of what it copies, then
+/// drops the copies nothing reads. A slot is written once, so a copy and what it copies are the same value on every row
+/// the copy is read on.
+fn forward_copies(plan: &mut Plan) {
+    let mut copies: HashMap<SlotId, SlotId> = HashMap::new();
+    every_eval(&plan.instrs, &mut |ir, out| match ir.kind {
+        IrKind::Field(slot) if plan.slot_layout[slot] == plan.slot_layout[out] => _ = copies.insert(out, slot),
+        _ => {}
+    });
+    // A slot is one value wherever it is read, but for these. A slot a loop carries is the trip's value inside the loop
+    // and the row's outside it. An unroll releases a slot by its name.
+    let mut placed: Vec<SlotId> = Vec::new();
+    every_body(&mut plan.instrs, &mut |instrs| {
+        for instr in instrs {
+            match &instr.op {
+                Op::Loop(l) => placed.extend(l.accumulators.iter().flat_map(|&(before, after)| [before, after])),
+                Op::Unroll { clear, .. } => placed.extend(clear),
+                _ => {}
+            }
+        }
+    });
+    copies.retain(|copy, from| !placed.contains(copy) && !placed.contains(from));
+    let copied = |mut slot: SlotId| {
+        while let Some(&from) = copies.get(&slot) {
+            slot = from;
+        }
+        slot
+    };
+    every_ir(&mut plan.instrs, &mut |ir| match ir.kind {
+        IrKind::Field(slot) => Ir {
+            kind: IrKind::Field(copied(slot)),
+            ..ir
+        },
+        _ => ir,
+    });
+    let Plan {
+        tree,
+        steps,
+        placement_slots,
+        id_out_slot,
+        table_description_slot,
+        column_list_slots,
+        ..
+    } = plan;
+    let trees = steps
+        .iter_mut()
+        .flat_map(|(_, before, after)| [&mut before.tree, after]);
+    for tree in trees.chain([tree]) {
+        for (name, slot) in tree.leaves() {
+            tree.put(&name, Node::Leaf(copied(slot)));
+        }
+    }
+    let named = placement_slots
+        .iter_mut()
+        .chain(column_list_slots)
+        .chain([id_out_slot, table_description_slot]);
+    named.flatten().for_each(|slot| *slot = copied(*slot));
+    // A copy raises no exception, so no `Check` need come after it.
+    every_body(&mut plan.instrs, &mut |instrs| {
+        for instr in instrs {
+            if let Op::Check { covers } = &mut instr.op {
+                covers.retain(|slot| !copies.contains_key(slot));
+            }
+        }
+    });
+    let reads = read_counts(plan);
+    every_body(&mut plan.instrs, &mut |instrs| {
+        instrs.retain(|i| !copies.contains_key(&i.out) || reads.contains_key(&i.out))
+    });
+}
+
+/// `f` on `instrs` and on the body of each loop in them.
+fn every_body(instrs: &mut Vec<Instr>, f: &mut impl FnMut(&mut Vec<Instr>)) {
+    f(instrs);
+    for instr in instrs {
+        if let Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) = &mut instr.op {
+            every_body(body, f);
+        }
+    }
 }
 
 /// Runs each `for` whose trips do not depend on one another as one pass over every element (`Op::ArrayFold`). `in_try`
