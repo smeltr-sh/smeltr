@@ -84,10 +84,14 @@
   let split = $derived(withoutRemoved(diffTree(before, after, keep, declared)));
   let tree = $derived(split.tree);
   let removedOpen = $state(false);
+  let nullsOpen = $state(false);
   // Opened, a page at a time like the rest of the record.
   let removedPages = $state(0);
   let removedAll = $derived(removedOpen ? leafLines(split.removed) : []);
   let removed = $derived(removedAll.slice(0, PAGE_LINES * (1 + removedPages)));
+
+  let nullLines = $derived(leafLines(split.nulls));
+  let nullsDrawn = $derived(nullsOpen ? nullLines : []);
 
   // The reader's choices, by a struct's or an array's path: open or folded,
   // and how many pages past the first it draws.
@@ -138,13 +142,18 @@
   let marks = $derived(runMarks(lines, stepOf, same));
   let removedMarks = $derived(runMarks(removed, stepOf, same));
   let nameCh = $derived(
-    Math.min(NAME_CH, Math.max(0, ...lines.map(nameWidth), ...removed.map(nameWidth))),
+    Math.min(
+      NAME_CH,
+      Math.max(0, ...lines.map(nameWidth), ...removed.map(nameWidth), ...nullsDrawn.map(nameWidth)),
+    ),
   );
   let typeCh = $derived(
     showTypes
       ? Math.max(
           0,
-          ...[...lines, ...removed].map((l) => (l.kind === 'more' ? 0 : (l.type?.length ?? 0))),
+          ...[...lines, ...removed, ...nullsDrawn].map((l) =>
+            l.kind === 'more' ? 0 : (l.type?.length ?? 0),
+          ),
         )
       : 0,
   );
@@ -460,6 +469,22 @@
         <span class="locks">the test locks: {formatDiffValue(f.locked)}</span>
       </div>
     {/each}
+    {#if split.nulls.length > 0}
+      <button
+        type="button"
+        class="line group nulls-fold"
+        aria-expanded={nullsOpen}
+        onclick={() => (nullsOpen = !nullsOpen)}
+      >
+        <span class="sign"></span><span class="chevron"><ChevronIcon open={nullsOpen} /></span>
+        <span class="removed-names ellipsis"
+          >{nullLines.length} null: {nullLines.map((l) => l.path).join(', ')}</span
+        >
+      </button>
+      {#each nullsDrawn as line (line.path)}
+        {#if line.kind === 'field'}{@render field(line, runMarks([line], stepOf, same)[0])}{/if}
+      {/each}
+    {/if}
     {#if split.removed.length > 0}
       <button
         type="button"
@@ -706,7 +731,8 @@
   }
 
   /* What the step removed, named on one line until asked for. */
-  .removed-fold {
+  .removed-fold,
+  .nulls-fold {
     font-weight: 400;
     color: var(--dim);
   }

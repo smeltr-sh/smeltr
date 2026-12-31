@@ -118,7 +118,12 @@ export function fieldAt(
   const inA = after.has(path);
   if (!inA && !inB) return undefined;
   if (!inA) return { path, state: 'removed', before: before.get(path) };
-  if (!inB) return { path, state: 'added', after: after.get(path) };
+  if (!inB)
+    return {
+      path,
+      state: after.get(path) === null ? 'unchanged' : 'added',
+      after: after.get(path),
+    };
   const bv = before.get(path);
   const av = after.get(path);
   return { path, state: sameValue(bv, av) ? 'unchanged' : 'changed', before: bv, after: av };
@@ -130,6 +135,15 @@ export function diffRecords(before: unknown, after: unknown): FieldLeaf[] {
   const b = leafMap(before);
   const a = leafMap(after);
   return pathsOf([b, a]).map((path) => fieldAt(b, a, path)!);
+}
+
+/** `record` with a null for each field `declared` names that it has no value for. */
+export function withNulls(record: unknown, declared: Declared | null): unknown {
+  if (declared?.kind !== 'struct' || !(isBranch(record) || record === undefined)) return record;
+  const out: Record<string, unknown> = { ...record };
+  for (const [key, type] of declared.fields)
+    out[key] = type.kind === 'struct' ? withNulls(out[key], type) : (out[key] ?? null);
+  return out;
 }
 
 /** A type a pipeline declares, as the data dictionary spells it
@@ -351,7 +365,9 @@ function node(
     const state: FieldState = !a.has
       ? 'removed'
       : !b.has
-        ? 'added'
+        ? a.value === null
+          ? 'unchanged'
+          : 'added'
         : sameValue(b.value, a.value)
           ? 'unchanged'
           : 'changed';
@@ -402,22 +418,35 @@ function gone(n: DiffNode): boolean {
   return n.kind === 'leaf' ? n.leaf!.state === 'removed' : n.children.every(gone);
 }
 
+/** Whether every field of `n` is null, and held no value before the step. */
+function empty(n: DiffNode): boolean {
+  return n.kind === 'leaf'
+    ? n.leaf!.after === null && (n.leaf!.before ?? null) === null
+    : n.kind === 'struct' && n.children.every(empty);
+}
+
 /** The tree with what the step removed lifted out of its structs, and what was
  * lifted, a removed struct whole. A rename reads as its new name alone, and
  * the old names wait on one line. An array keeps what it lost, since its
  * elements say where in it they were. */
-export function withoutRemoved(root: DiffNode): { tree: DiffNode; removed: DiffNode[] } {
+export function withoutRemoved(root: DiffNode): {
+  tree: DiffNode;
+  removed: DiffNode[];
+  nulls: DiffNode[];
+} {
   const removed: DiffNode[] = [];
+  const nulls: DiffNode[] = [];
   const prune = (n: DiffNode): DiffNode => {
     if (n.kind !== 'struct') return n;
     const children: DiffNode[] = [];
     for (const c of n.children) {
       if (gone(c)) removed.push(c);
+      else if (empty(c)) nulls.push(c);
       else children.push(prune(c));
     }
     return { ...n, children, ...totals(children) };
   };
-  return { tree: prune(root), removed };
+  return { tree: prune(root), removed, nulls };
 }
 
 /** Each leaf of `nodes`, by its whole path. */

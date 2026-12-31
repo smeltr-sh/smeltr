@@ -96,6 +96,7 @@
     pathsOf,
     splitPath,
     typeAt,
+    withNulls,
     type Declared,
   } from './recordDiff';
   import {
@@ -109,7 +110,8 @@
   } from './api';
 
   let {
-    rows,
+    rows: given,
+    nullsByDefault = false,
     chosen = true,
     declared = { before: null, after: null },
     remember,
@@ -130,6 +132,8 @@
   }: {
     /** The rows, or none before there is anything to show. */
     rows: GridRow[] | null;
+    /** Whether null fields show until the reader chooses. */
+    nullsByDefault?: boolean;
     /** Whether the reader has chosen a sample. Until then only the Fields menu of what the steps
      * declare is drawn. */
     chosen?: boolean;
@@ -185,6 +189,18 @@
   }
   $effect(() => store(VIEW_KEY, JSON.stringify(view)));
   let viewOpen = $state(false);
+  const nullsKey = (key: string) => `smeltr-workspace-nulls:${key}`;
+  let nullsChoice = $state(untrack(() => storedJson<boolean | null>(nullsKey(remember), null)));
+  let nulls = $derived(nullsChoice ?? nullsByDefault);
+  let rows = $derived(
+    nulls
+      ? (given?.map((row) => ({
+          ...row,
+          before: withNulls(row.before, declared.before),
+          after: withNulls(row.after, declared.after),
+        })) ?? null)
+      : given,
+  );
 
   /** Each column's type, from the side the grid's cells show: after, or before where the field was
    * removed. The head shows it as a declaration does, `status: i64`, so a field nothing declares
@@ -224,7 +240,7 @@
   let fieldCounts = $derived.by(() => {
     const counts = new Map<string, number>();
     for (const m of rowsMaps)
-      for (const p of m.after.keys()) counts.set(p, (counts.get(p) ?? 0) + 1);
+      for (const [p, v] of m.after) if (v !== null) counts.set(p, (counts.get(p) ?? 0) + 1);
     return counts;
   });
 
@@ -273,7 +289,8 @@
   // key is internal, smeltr's own and never delivered, so it starts hidden,
   // and an unfolded row shows it only while its column is shown.
   const DEFAULT_FIELDS = 50;
-  const startsHidden = isInternal;
+  const startsHidden = (path: string) =>
+    isInternal(path) || (path.startsWith('smeltr.exception.') && !fieldCounts.has(path));
   let shownByDefault = $derived(
     new Set(
       menuFields
@@ -601,7 +618,7 @@
   }
 
   function chipKeeps(c: FindChip, i: number): boolean {
-    if (c.kind === 'has') return rowsMaps[i].after.has(c.path);
+    if (c.kind === 'has') return (rowsMaps[i].after.get(c.path) ?? null) !== null;
     const row = rows![i];
     if (c.kind === 'rows') return c.keeps(row);
     if (c.kind === 'failing') return row.exceptions.length > 0;
@@ -689,6 +706,17 @@
         >
         <label class="inline-checkbox"><Toggle bind:checked={view.fullPaths} /> Full paths</label>
         <label class="inline-checkbox"><Toggle bind:checked={view.showTypes} /> Types</label>
+        {#if declared.after}<label class="inline-checkbox"
+            ><Toggle
+              bind:checked={
+                () => nulls,
+                (on) => {
+                  nullsChoice = on;
+                  store(nullsKey(remember), JSON.stringify(on));
+                }
+              }
+            /> Null fields</label
+          >{/if}
         {#if describing}<label class="inline-checkbox"
             ><Toggle bind:checked={view.descriptions} /> Descriptions</label
           >{/if}
@@ -909,7 +937,9 @@
                        that something used to be here. -->
                         <span class="state-removed">{formatDiffValue(field.before)}</span>
                       {:else}
-                        <span class="state-{field.state}">{formatDiffValue(field.after)}</span>
+                        <span class="state-{field.state}" class:dim={field.after === null}
+                          >{formatDiffValue(field.after)}</span
+                        >
                       {/if}
                     </td>
                   {/each}
