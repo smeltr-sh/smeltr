@@ -1577,8 +1577,7 @@ impl<'p> Compiler<'p> {
             Ok(laid) => laid,
             Err(e) => return fail(Some(id), e.message),
         };
-        let writes = self.split(name, laid, here);
-        self.bind_writes(name, writes, here)
+        self.bind_writes(name, laid, here)
     }
 
     /// Makes `ir` safe to read more than once: computes it into a slot, named `name` where it has a name, unless it is
@@ -1641,14 +1640,14 @@ impl<'p> Compiler<'p> {
         } else if ir.ty == DataType::Null && (retypes || self.syms.is_free(name) && !self.syms.is_local_itself(name)) {
             return self.delete(name, here);
         }
-        let writes = match declares || retypes {
+        let ir = match declares || retypes {
             true => {
                 self.syms.unbind(name);
-                self.split(name, ir, here)
+                ir
             }
-            false => self.typed_writes(target, ir, value, here)?,
+            false => self.at_type(name, ir, (name, value)).map_err(|e| e.of(here.id))?,
         };
-        self.bind_writes(name, writes, here)
+        self.bind_writes(name, ir, here)
     }
 
     /// Deletes `name`, which has no type and no value from here on, and takes its key out of the unclaimed fields it may be
@@ -1699,28 +1698,6 @@ impl<'p> Compiler<'p> {
         }
     }
 
-    /// What `target = value` writes, `ir` being the value: each leaf at the type its name has.
-    fn typed_writes(
-        &mut self,
-        target: &str,
-        ir: Ir,
-        value: &Expr,
-        here: Here,
-    ) -> Result<Vec<(Place, Ir)>, CompileError> {
-        let (name, _) = self.syms.named(target);
-        let ir = self.at_type(name, ir, (name, value)).map_err(|e| e.of(here.id))?;
-        let writes = self.split(name, ir, here);
-        if let Some((name, held)) = self.may_retype(&writes) {
-            let shown = describe_expr(value);
-            let message = format!(
-                "`{name}` is {}, and `{shown}` may have a key of that name; to replace `{target}`, write `{target} := {shown}`",
-                held.spell()
-            );
-            return fail(Some(here.id), message);
-        }
-        Ok(writes)
-    }
-
     /// The value `ir` at the type `name` has, an object's fields each at theirs, for
     /// the assignment `target = value`. A name without a type takes any value,
     /// and null leaves every type as it is. A value that does not fit is a compile error.
@@ -1734,24 +1711,6 @@ impl<'p> Compiler<'p> {
             return Ok(ir);
         }
         assign_ir(ir, &held, &assignment(name, target), value)
-    }
-
-    /// Finds a field that `writes` may change without naming it: its type is set, and the write lays keys that only the
-    /// row knows into its object. Gives the field and its type.
-    fn may_retype(&self, writes: &[(Place, Ir)]) -> Option<(String, DataType)> {
-        writes.iter().find_map(|(place, ir)| {
-            let Place::Unclaimed(at) = place else { return None };
-            if self.syms.is_always_null(ir) {
-                return None;
-            }
-            self.syms.object(at)?.fields.iter().find_map(|(key, node)| {
-                let (name, held) = (tree::child(at, key), node_type(&self.syms, node));
-                let written = || writes.iter().any(|(p, _)| tree::at_or_under(p.name(), &name));
-                let outside = tree::is_internal(key) || self.syms.is_local(&name);
-                (held != DataType::Variant && !self.syms.is_free(&name) && !outside && !written())
-                    .then_some((name, held))
-            })
-        })
     }
 
     /// Notes the names `value` lists where `name`, which it is written to, is a `ColumnList`, and refuses any value but a
@@ -1815,8 +1774,14 @@ impl<'p> Compiler<'p> {
         Ok(())
     }
 
-    /// Puts `writes` at `target` in place of everything that was at or under it.
-    fn bind_writes(&mut self, target: &str, writes: Vec<(Place, Ir)>, here: Here) -> Result<(), CompileError> {
+    /// Puts the value `ir` at `target` in place of everything that was at or under it. What is above `target` is made
+    /// an object first, so that it keeps what it has.
+    fn bind_writes(&mut self, target: &str, ir: Ir, here: Here) -> Result<(), CompileError> {
+        if let Some(e) = self.syms.write_refused(target) {
+            return fail(Some(here.id), e.message);
+        }
+        self.open_path(target, here);
+        let writes = self.split(target, ir, here);
         for (place, value) in &writes {
             // A merge writes each field it leaves alone with the slot that field already has, so there is nothing of the
             // author's to check.
@@ -1827,10 +1792,6 @@ impl<'p> Compiler<'p> {
             self.note_column_description(place.name(), value, here.id)?;
         }
         self.name_outputs(&writes);
-        if let Some(e) = self.syms.write_refused(target) {
-            return fail(Some(here.id), e.message);
-        }
-        self.open_path(target, here);
         for (place, ir) in writes {
             self.bind_resolved(&place, ir, here);
         }
@@ -2249,8 +2210,7 @@ impl<'p> Compiler<'p> {
         }
         let element = field_ir(element, Span::default(), &self.syms);
         self.syms.unbind(field);
-        let write = self.split(field, element, here);
-        self.bind_writes(field, write, here)
+        self.bind_writes(field, element, here)
     }
 
     /// Compiles a block's statements in order. A name the block `let`s is a local from its `let` to the end of the
