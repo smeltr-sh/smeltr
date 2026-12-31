@@ -2395,6 +2395,47 @@ mod tests {
         assert_eq!(asked, [(path, Some("a"))]);
     }
 
+    /// Once `main` and the branch have each merged the other, they have two merge bases. A section file that both then
+    /// change is the author's choice, even where they changed different objects.
+    #[test]
+    fn a_section_with_two_merge_bases_is_a_choice_of_the_file() {
+        let data = temp_dir("two-merge-bases");
+        let sources = "shared/sources.json";
+        save(&data, MAIN_BRANCH, &[(sources, r#"[{"id":"a","x":0}]"#)], "base");
+        let work = save(&data, "work", &[("notes.txt", "work")], "work");
+        let main = save(&data, MAIN_BRANCH, &[("other.txt", "main")], "main");
+        let repo = repo_path(&data);
+        let tree = tree_of(&repo, &main).unwrap();
+        for (branch, tip, other) in [("work", &work, &main), (MAIN_BRANCH, &main, &work)] {
+            let merge = commit_tree(
+                &repo,
+                &tree,
+                &[tip, other],
+                &["merge"],
+                &Actor::system(),
+                Ordered::Clock,
+            )
+            .unwrap();
+            swap_ref(&repo, &format!("refs/heads/{branch}"), &merge, Some(tip)).unwrap();
+        }
+        save(
+            &data,
+            MAIN_BRANCH,
+            &[(sources, r#"[{"id":"a","x":1}]"#)],
+            "main edits a",
+        );
+        save(
+            &data,
+            "work",
+            &[(sources, r#"[{"id":"a","x":0},{"id":"b"}]"#)],
+            "work adds b",
+        );
+
+        let conflicts = conflicts_of(&data).conflicts;
+        let asked: Vec<(&str, Option<&str>)> = conflicts.iter().map(|c| (c.path.as_str(), c.id.as_deref())).collect();
+        assert_eq!(asked, [(sources, None)]);
+    }
+
     /// A section of a group the branch deleted is the author's choice, never rebuilt from the other side's objects.
     #[test]
     fn a_section_a_side_deleted_is_a_choice_of_the_file() {

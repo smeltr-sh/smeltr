@@ -155,7 +155,8 @@ pub fn changed_files_at(repo_path: &Path, tip: &str) -> Result<Vec<FileChange>, 
     diff_files(repo_path, tip).map(|(_, files)| files)
 }
 
-/// The commit `branch` left `main` at: what its changes are measured against ([`changed_files`]).
+/// The commit `branch` left `main` at, or `main`'s tip where the two share no commit. Its changes are measured against
+/// it ([`changed_files`]).
 pub fn branch_base(repo_path: &Path, branch: &str) -> Result<String, GitError> {
     check_branch_name(branch)?;
     let (base, _) = since_main(&*open(repo_path)?, branch)?;
