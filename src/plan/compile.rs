@@ -1291,7 +1291,7 @@ impl Compiler<'_> {
                 continue;
             }
             let open = DataType::Struct(Vec::new(), true);
-            let object = coerce_ir(value, &open, None, Span::default()).expect("a variant converts to an object");
+            let object = coerce_ir(value, &open, Span::default()).expect("a variant converts to an object");
             // The exception names what is converted.
             let slot = self.syms.alloc(at.to_string(), open, Origin::Temp);
             let object = self.computed(object, slot, here);
@@ -1423,7 +1423,7 @@ impl Compiler<'_> {
     /// Binds `place` to `ir`, converted to `ty`, on the rows that `here`'s guard selects. `free` says that the next write
     /// may give it another type. Gives its slot.
     fn bind_version(&mut self, place: &str, ir: Ir, ty: &DataType, free: bool, here: Here) -> SlotId {
-        let ir = flatten(coerce_ir(ir, ty, None, Span::default()).expect("a type takes what meets it"));
+        let ir = flatten(coerce_ir(ir, ty, Span::default()).expect("a type takes what meets it"));
         let slot = self.bind(place, ir, Origin::Temp, here);
         if free {
             self.syms.free.insert(slot);
@@ -1670,7 +1670,7 @@ impl<'p> Compiler<'p> {
             if value.ty == DataType::Null || *ty == DataType::Null || value.ty == *ty {
                 return Ok(value.clone());
             }
-            let any = coerce_ir(value.clone(), &DataType::Variant, None, span)?;
+            let any = coerce_ir(value.clone(), &DataType::Variant, span)?;
             let field = tree::join(name, path);
             let coerced = assign_ir(any, ty, &assignment(&field, target), written)?;
             let named = select(vec![(named.clone(), coerced)], null_ir(ty.clone(), span));

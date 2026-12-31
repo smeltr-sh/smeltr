@@ -1522,8 +1522,15 @@ cases! {
         r#"x = json(_raw) as {r: array<{at: datetime("%d/%m/%Y %H:%M"), on: datetime}>, o: {at: datetime("%d/%m/%Y %H:%M")}};"#,
         [r#"{"r": [{"at": "15/03/2024 07:30", "on": 1710487800}], "o": {"at": "15/03/2024 07:30"}}"#],
         Rows(&[(r#"{"x": {"r": [{"at": "2024-03-15T07:30:00.000000Z", "on": "2024-03-15T07:30:00.000000Z"}], "o": {"at": "2024-03-15T07:30:00.000000Z"}}}"#, None)]);
-    a_format_in_a_declaration_is_refused: r#"ts: datetime("%Y") = _raw;"#,
-        ["2024"], Error(&["after `as`"]);
+    // A declaration converts its value, so it reads text in its format too, and its type is a plain `datetime`.
+    a_declaration_reads_a_datetime_in_its_format:
+        r#"a: datetime("%d/%m/%Y %H:%M") = _raw; b: str = _raw; b: datetime("%d/%m/%Y %H:%M"); let c: datetime("%d/%m/%Y %H:%M") = _raw; d = c;"#,
+        ["15/03/2024 07:30"],
+        Rows(&[(r#"{"a": "2024-03-15T07:30:00.000000Z", "b": "2024-03-15T07:30:00.000000Z", "d": "2024-03-15T07:30:00.000000Z"}"#, None)]);
+    // A format says how text becomes a datetime. A value that is a datetime already is left as it is.
+    a_format_leaves_a_datetime_as_it_is: r#"a: datetime = _raw; b = a as datetime("%Y"); c = (a as datetime("%Y")) == a; delete(a);"#,
+        ["2024-03-15T07:30:00Z"],
+        Rows(&[(r#"{"b": "2024-03-15T07:30:00.000000Z", "c": true}"#, None)]);
     a_format_is_text: r#"t = _raw as datetime(3);"#,
         ["2024"], Error(&["the format as text"]);
     a_format_closes_its_bracket: r#"t = _raw as datetime("%Y";"#,

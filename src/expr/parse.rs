@@ -5,7 +5,6 @@ use crate::core::column::DataType;
 use crate::expr::ast::{Catch, Expr, ExprKind, Function, Parameter, PatternSrc, Region, Site, Span, Stmt, Value};
 use crate::expr::lex::{Keyword, Lexer, Punct, Spanned, TemplatePart, Token};
 use crate::ops::{BinOp, UnOp};
-use crate::plan::config::TimeSource;
 use crate::plan::tree;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -253,8 +252,6 @@ struct Parser<'s> {
 }
 
 /// The one message for a `break` a `switch` case cannot take: anywhere but the last statement of the case.
-const FORMAT_AFTER_AS: &str = "a format belongs to a conversion: write it after `as`, as in `text as datetime(\"%d/%m/%Y\")`";
-const FORMAT_IS_TEXT: &str = "expected the format as text, as in `datetime(\"%d/%m/%Y\")`";
 const BREAK_ENDS_A_CASE: &str = "`break` ends a case; nothing may follow it in the same case";
 
 /// Move a span from a template hole's fragment back onto the original input.
@@ -1192,16 +1189,6 @@ impl<'s> Parser<'s> {
     /// A type exception: one of the engine's types by name, `array<T>`, or `{name: T}`. A `...` in an object type is read and means nothing: every object may
     /// hold other keys.
     fn type_expr(&mut self) -> Result<DataType, ParseError> {
-        let start = self.peek_span();
-        match self.target()? {
-            (ty, None) => Ok(ty),
-            (_, Some(_)) => Err(ParseError::new(start.join(self.last_span()), FORMAT_AFTER_AS)),
-        }
-    }
-
-    /// What `as` converts to: a type, and for each `datetime` in it written `datetime("format")`, the format its text is
-    /// read in, as a tree of the type's shape.
-    fn target(&mut self) -> Result<(DataType, Option<TimeSource>), ParseError> {
         let start = self.peek_span().start;
         self.in_type += 1;
         let r = self.deeper_by(1, Self::type_expr_inner);
@@ -1243,10 +1230,9 @@ impl<'s> Parser<'s> {
         Ok(())
     }
 
-    fn type_expr_inner(&mut self) -> Result<(DataType, Option<TimeSource>), ParseError> {
+    fn type_expr_inner(&mut self) -> Result<DataType, ParseError> {
         if self.eat_punct(Punct::LBrace) {
             let mut entries: Vec<(Span, Vec<String>, DataType)> = Vec::new();
-            let mut times = Vec::new();
             self.list(Punct::RBrace, "`}` to close the object type", |p| {
                 if p.eat_punct(Punct::Ellipsis) {
                     return Ok(());
@@ -1273,43 +1259,28 @@ impl<'s> Parser<'s> {
                 };
                 p.expect_punct(Punct::Colon, "`:` after the field name")?;
                 let keys = u32::try_from(path.len() - 1).expect("tree::segments yields at most MAX_NESTING keys");
-                let (ty, time) = p.deeper_by(keys, Self::target)?;
-                if let Some(time) = time {
-                    put_time(&mut times, &path, time);
-                }
+                let ty = p.deeper_by(keys, Self::type_expr)?;
                 entries.push((span, path, ty));
                 Ok(())
             })?;
-            let times = (!times.is_empty()).then_some(TimeSource::Fields(times));
-            return Ok((object_type(entries)?, times));
+            return object_type(entries);
         }
         let Token::Ident(name) = self.peek().clone() else {
             return Err(self.error(format!("expected a type, found {}", self.describe())));
         };
         let span = self.advance().span;
-        let mut time = None;
-        let ty = match name.as_str() {
+        Ok(match name.as_str() {
             "bool" => DataType::Bool,
             "i64" => DataType::I64,
             "f64" => DataType::F64,
-            "datetime" => {
-                if self.eat_punct(Punct::LParen) {
-                    let Token::Str(format) = self.advance().token else {
-                        return Err(ParseError::new(self.last_span(), FORMAT_IS_TEXT));
-                    };
-                    self.expect_punct(Punct::RParen, "`)` after the format")?;
-                    time = Some(TimeSource::Format(format));
-                }
-                DataType::DateTime
-            }
+            "datetime" => DataType::DateTime,
             "duration" => DataType::Duration,
             "str" => DataType::Str,
             "bytes" => DataType::Bytes,
             "array" => {
                 self.expect_punct(Punct::Lt, "`<` after `array`")?;
-                let (elem, each) = self.target()?;
+                let elem = self.type_expr()?;
                 self.close_angle()?;
-                time = each.map(|t| TimeSource::Each(Box::new(t)));
                 DataType::Array(Box::new(elem))
             }
             "variant" => DataType::Variant,
@@ -1322,8 +1293,7 @@ impl<'s> Parser<'s> {
                     ),
                 ));
             }
-        };
-        Ok((ty, time))
+        })
     }
 
     /// `else if` parses as a nested `If` in `else_`.
@@ -1436,13 +1406,12 @@ impl<'s> Parser<'s> {
             if AS_BP >= min_bp && self.peek() == &Token::Keyword(Keyword::As) {
                 self.lower(1)?;
                 self.advance();
-                let (ty, time) = self.target()?;
+                let ty = self.type_expr()?;
                 let span = lhs.span.join(self.last_span());
                 lhs = Expr::new(
                     span,
                     ExprKind::Coerce {
                         ty,
-                        time,
                         value: Box::new(lhs),
                     },
                 );
@@ -1782,25 +1751,6 @@ impl<'s> Parser<'s> {
     }
 }
 
-/// Puts `time` in `times` at `path`, the fields on the way merged as `put_field` merges object types.
-fn put_time(times: &mut Vec<(String, TimeSource)>, path: &[String], time: TimeSource) {
-    let (key, rest) = path.split_first().expect("a field has a key");
-    let time = match rest {
-        [] => time,
-        rest => {
-            let mut inner = Vec::new();
-            put_time(&mut inner, rest, time);
-            TimeSource::Fields(inner)
-        }
-    };
-    match (times.iter_mut().find(|(k, _)| k == key), time) {
-        (Some((_, TimeSource::Fields(have))), TimeSource::Fields(more)) => {
-            more.into_iter().for_each(|(k, t)| put_time(have, &[k], t));
-        }
-        (_, time) => times.push((key.clone(), time)),
-    }
-}
-
 /// The object type whose fields are `entries`, each a path and its type. A path such as `a.b` gives the object type at
 /// its first key, `a`, with the rest of the path inside it. Object types under one key merge field by field.
 fn object_type(entries: Vec<(Span, Vec<String>, DataType)>) -> Result<DataType, ParseError> {
@@ -1958,7 +1908,7 @@ mod tests {
                     f.param_names().cloned().collect::<Vec<_>>().join(", ")
                 ),
             },
-            ExprKind::Coerce { ty, value, .. } => format!("({} as {ty})", sexp(value)),
+            ExprKind::Coerce { ty, value } => format!("({} as {ty})", sexp(value)),
             ExprKind::Check { ty, value, .. } => format!("({} is {ty})", sexp(value)),
         }
     }

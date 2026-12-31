@@ -321,7 +321,7 @@ fn assign<'f>(
             Held::Free => {}
             Held::Key => {
                 let (ty, value) = (ty.clone(), Box::new(field(&name)));
-                let convert = Expr::new(Span::default(), ExprKind::Coerce { ty, time: None, value });
+                let convert = Expr::new(Span::default(), ExprKind::Coerce { ty, value });
                 lowered.after.push(Stmt::typed(name, convert));
             }
         }
@@ -332,14 +332,14 @@ fn assign<'f>(
     }
     let parse = with_option(parse, "formats", formats);
     let value = Box::new(parse);
-    let parse = Expr::new(Span::default(), ExprKind::Coerce { ty: shape, time: None, value });
+    let parse = Expr::new(Span::default(), ExprKind::Coerce { ty: shape, value });
     if let Held::Free = held(into) {
         lowered.body.push(Stmt::typed(into.to_string(), parse));
         return lowered;
     }
     if let Held::Key = held(into) {
         let (ty, value) = (DataType::Struct(Vec::new(), true), Box::new(field(into)));
-        let open = Expr::new(Span::default(), ExprKind::Coerce { ty, time: None, value });
+        let open = Expr::new(Span::default(), ExprKind::Coerce { ty, value });
         lowered.body.push(Stmt::typed(into.to_string(), open));
     }
     let merged = Expr::new(
