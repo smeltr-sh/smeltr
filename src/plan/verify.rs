@@ -76,10 +76,7 @@ impl Check<'_> {
                         return Err(format!("{made} is written to {out}, in {instr:?}"));
                     }
                 }
-                Op::Begin { mask, .. } => {
-                    mask.iter().try_for_each(|mask| self.typed(mask))?;
-                    open.push(instr.out);
-                }
+                Op::Begin { .. } => open.push(instr.out),
                 Op::End { mask } => {
                     if open.pop() != Some(*mask) {
                         return Err(format!("the region of {} is not the innermost", self.slot(*mask)));

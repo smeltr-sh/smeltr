@@ -95,7 +95,7 @@ macro_rules! slot_uses {
                 f(Use::Write, after);
             }
             match &$($mut)? self.op {
-                Op::Eval { ir } | Op::Begin { mask: Some(ir), .. } => $ir(ir, f),
+                Op::Eval { ir } => $ir(ir, f),
                 Op::Call { input, outputs, call } => {
                     f(Use::Read, input);
                     for output in outputs {
@@ -139,7 +139,9 @@ macro_rules! slot_uses {
                         f(Use::Write, left);
                     }
                 }
-                Op::Unroll { array, .. } | Op::End { mask: array } => f(Use::Read, array),
+                Op::Begin { mask: Some(slot), .. } | Op::End { mask: slot } | Op::Unroll { array: slot, .. } => {
+                    f(Use::Read, slot)
+                }
                 Op::Try(TryStep::Throw { caught, .. }) => f(Use::Read, caught),
                 Op::Check { covers } => {
                     for slot in covers {
@@ -360,7 +362,7 @@ pub enum Op {
     /// region holds, whose bits clear as rows leave it.
     Begin {
         region: Region,
-        mask: Option<Ir>,
+        mask: Option<SlotId>,
     },
     /// Closes the innermost region, `mask` its mask's slot.
     End {
@@ -370,7 +372,8 @@ pub enum Op {
     Leave {
         to: Region,
     },
-    /// The rows that have an exception since the `try` that takes it began leave out to that `try` (`Instr::exits`).
+    /// The rows that raised an exception since the `Check` before this one leave out to the `try` that takes it
+    /// (`Instr::exits`).
     /// `covers` is what the instructions since the `Check` before this one wrote: any of them may have raised it, so
     /// each comes before this.
     Check {
@@ -1884,9 +1887,6 @@ impl<'p> Compiler<'p> {
         if let Some(e) = self.syms.write_refused(target) {
             return fail(Some(here.id), e.message);
         }
-        if tree::is_unclaimed(target) {
-            return fail(Some(here.id), tree::reserved(tree::UNCLAIMED));
-        }
         self.open_path(target, here);
         let writes = self.split(target, ir, here);
         for (place, value) in &writes {
@@ -2164,12 +2164,15 @@ impl<'p> Compiler<'p> {
     /// Opens `region`, which rows can leave early, on the rows of `outer` where `cond` is true. Gives its mask, the
     /// guard for what is compiled inside it.
     fn begin(&mut self, region: Region, outer: Option<Rows>, cond: Option<Ir>, id: FunctionId) -> Rows {
-        let field = |s| Ir::new(DataType::Bool, Span::default(), IrKind::Field(s));
         let outer = outer.map(|mask| self.now(mask));
         let tests = cond.is_some();
         let mask = match cond {
-            Some(cond) => Some(guard_ir(outer, cond)),
-            None => outer.map(field),
+            Some(cond) => {
+                let slot = self.syms.temp(DataType::Bool, Origin::Temp);
+                self.computed(guard_ir(outer, cond), slot, Here { guard: None, id });
+                Some(slot)
+            }
+            None => outer,
         };
         let slot = self.syms.temp(DataType::Bool, Origin::Guard);
         self.emit(Op::Begin { region, mask }, slot, DataType::Bool, id);
@@ -2234,9 +2237,10 @@ impl<'p> Compiler<'p> {
         masks.collect()
     }
 
-    /// Adds `instr`. In a `try` it may raise an exception, which the next `check` finds.
+    /// Adds `instr`. In a `try`, one that computes may raise an exception, which the next `check` finds.
     fn push(&mut self, instr: Instr) {
-        if self.in_try() {
+        let computes = matches!(instr.op, Op::Eval { .. } | Op::Call { .. } | Op::Loop(_) | Op::Try(_));
+        if computes && self.in_try() {
             self.unchecked.push(instr.out);
         }
         self.instrs.push(instr);
@@ -2275,7 +2279,10 @@ impl<'p> Compiler<'p> {
         let Here { guard, id } = here;
         match (guard, self.regions.iter().rposition(|region| *region == to)) {
             (Some(rows), Some(region)) => {
-                self.check(id);
+                debug_assert!(
+                    self.unchecked.is_empty(),
+                    "a leave computes nothing, and the statement before it ended with a `check`"
+                );
                 // A row that a `drop()` takes comes back nowhere.
                 if self.reached && to != Region::Pipeline {
                     self.exit(region, "", here);
@@ -2399,6 +2406,7 @@ impl<'p> Compiler<'p> {
                 scopes.push(self.syms.open_scope(name));
             }
             self.statement(stmt, here)?;
+            self.check(id);
         }
         for scope in scopes.iter().rev() {
             self.syms.close_scope(scope);
@@ -2741,6 +2749,7 @@ impl<'p> Compiler<'p> {
         id: FunctionId,
         f: impl FnOnce(&mut Self) -> Result<(), CompileError>,
     ) -> Result<(Vec<Instr>, Accumulators), CompileError> {
+        self.check(id);
         let start = self.path(None);
         let mut accumulators = Accumulators::default();
         let mut body = self.compile_isolated(|c| {

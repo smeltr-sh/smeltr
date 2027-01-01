@@ -243,12 +243,15 @@ pub(crate) fn is_temporary(name: &str) -> bool {
     name.starts_with("__inl")
 }
 
-/// Rejects any name under `RESERVED_PREFIXES`, before any rewrite runs.
+/// Rejects any name under `RESERVED_PREFIXES` or with the key `tree::UNCLAIMED`, before any rewrite runs.
 fn check_reserved_names(stmts: &[Stmt]) -> Result<(), InlineError> {
     let Some((name, span)) = reserved_name(stmts) else {
         return Ok(());
     };
-    let message = reserved(&name);
+    let message = match is_reserved(&name) {
+        true => reserved(&name),
+        false => tree::reserved(tree::UNCLAIMED),
+    };
     Err(InlineError { span, message })
 }
 
@@ -267,7 +270,12 @@ pub(crate) fn reserved(name: &str) -> String {
     )
 }
 
-/// The first name under `RESERVED_PREFIXES` in `stmts`, arrows' bodies included.
+/// Whether code may not write `name`: it is under one of `RESERVED_PREFIXES`, or one of its keys is `tree::UNCLAIMED`.
+fn is_refused(name: &str) -> bool {
+    is_reserved(name) || tree::segments(name).any(|key| key == tree::UNCLAIMED)
+}
+
+/// The first name in `stmts` that code may not write (`is_refused`), arrows' bodies included.
 fn reserved_name(stmts: &[Stmt]) -> Option<(String, Span)> {
     Stmt::find_map(stmts, &|_| true, &mut |stmt| {
         let names: Vec<(&String, Span)> = match stmt {
@@ -293,13 +301,13 @@ fn reserved_name(stmts: &[Stmt]) -> Option<(String, Span)> {
                 .collect(),
             _ => Vec::new(),
         };
-        if let Some((name, span)) = names.into_iter().find(|(n, _)| is_reserved(n)) {
+        if let Some((name, span)) = names.into_iter().find(|(n, _)| is_refused(n)) {
             return Some((name.clone(), span));
         }
         stmt.exprs().into_iter().find_map(|e| {
             e.find_map(&mut |e| match &e.kind {
-                ExprKind::Field(n) | ExprKind::Call { name: n, .. } if is_reserved(n) => Some((n.clone(), e.span)),
-                ExprKind::Arrow(f) => match params(f).find(|(p, _)| is_reserved(p)) {
+                ExprKind::Field(n) | ExprKind::Call { name: n, .. } if is_refused(n) => Some((n.clone(), e.span)),
+                ExprKind::Arrow(f) => match params(f).find(|(p, _)| is_refused(p)) {
                     Some((p, span)) => Some((p.clone(), span)),
                     None => reserved_name(&f.body),
                 },
