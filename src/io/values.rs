@@ -249,11 +249,10 @@ mod json {
     }
 }
 
-/// `values` as a column of `ty`, and the rows whose value could not be `ty`, which are null. An array is built
-/// from its elements and an object from its members, each as its declared type, so `array<int>` is a list of
-/// integers, never a variant. An element that cannot be its type refuses its row's whole array, as the language's
-/// coercion does; a member that cannot be its type is null on its own, and refuses its row. Err names a type, at
-/// any depth, that no column is built as here; nothing is built then.
+/// `values` as a column of `ty`, and the rows that have a value that could not be its type. An array is built from its
+/// elements and an object from its members, each as its declared type, so `array<int>` is a list of integers, never a
+/// variant. An element or a member that cannot be its type is null on its own, and its row is one of those returned. Err
+/// names a type, at any depth, that no column is built as here; nothing is built then.
 pub(crate) fn column(
     pool: &mut crate::core::buffer::BufferPool,
     ty: &DataType,

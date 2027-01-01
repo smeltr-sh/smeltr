@@ -191,8 +191,8 @@ and the record carries an exception.
 ```
 
 If a field sometimes contains one value and sometimes a list, declare it as an
-array. For example, with `array<i64>`, the string `"7"` becomes `[7]`. Each
-item must convert to the declared type.
+array. For example, with `array<i64>`, the string `"7"` becomes `[7]`. An
+element that does not convert is null, and the record carries an exception.
 
 If a field can contain either text or an object, declare it as an object with a
 `#text` field. Declare `#text` as `str` to keep the text or as `i64` to convert
@@ -203,10 +203,10 @@ null and Smeltr records an exception.
 An `f64` into `i64` must be whole: `2.0` is `2`, and `2.5` refuses, as does a
 value out of `i64`'s range. To round one, write `round(x)`. Text into `i64`
 reads the number, `"007"`, `"+5"` and `"2.0"` alike, by the same rule. An epoch's unit is read from its magnitude; a
-duration's count is micros. Bytes and text convert through base64, and text that is not base64 refuses. One
-element that refuses refuses the record's whole array; a leaf the object lacks
-is null, and a key an open object type does not name is kept as it arrived,
-among the object's unclaimed fields. A closed object type keeps its fields and
+duration's count is micros. Bytes and text convert through base64, and text that is not base64 refuses. An
+element of an array that fails to convert is null, and the array keeps its other
+elements. A leaf the object lacks is null, and a key an open object type does
+not name is kept as it arrived, among the object's unclaimed fields. A closed object type keeps its fields and
 drops each such key, silently: the type says so.
 
 A blank value under a declared number, bool, datetime or duration is nothing:
@@ -713,15 +713,14 @@ flowchart LR
 `o[k] = v` writes the same place `o.a = v` would, on each record whose `k` is
 `a`: the field of that key, a leaf or an object, else the key in `o`'s
 unclaimed fields. `v` is coerced to the field's type by the table above. On a
-record where it does not fit, the field keeps its value, and the record carries
-an exception. A null `v` takes the
-key out; `omit(o, k)` is that write. On a closed object it is a compile
-error. An unbound name first becomes an open object with the keys the record
-has under that name, so a loop may build one:
-`for (let p of pairs) { o[p.key] = p.value; }`.
-Each trip writes the record's unclaimed fields whole, so a loop writing n keys
-costs time in n²; `fromEntries(pairs)` builds the same object in time linear
-in n.
+record where it does not fit, the field is null, and the record carries an
+exception. In a `try`, the record leaves the body before the write, so the field
+keeps its value. A null `v` takes the key out; `omit(o, k)` is that write. On a
+closed object it is a compile error. An unbound name first becomes an open
+object with the keys the record has under that name, so a loop may build one:
+`for (let p of pairs) { o[p.key] = p.value; }`. Each trip writes the record's
+unclaimed fields whole, so a loop writing n keys costs time in n²;
+`fromEntries(pairs)` builds the same object in time linear in n.
 
 Parsers that output undeclared keys (`json`, `kv`, `cef`, or `xml`) produce
 open objects, including the record itself, so `$.typo` is a variant that
