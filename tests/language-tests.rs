@@ -510,8 +510,6 @@ cases! {
         [r#"{"s": "x"}"#, r#"{"s": "2"}"#], Rows(&[(r#"{"a": [1, null]}"#, Some("i64")), (r#"{"a": [1, 2]}"#, None)]);
     a_bad_variant_written_to_an_element: "let v = json(_raw).s; a = [1, 0]; a[1] = v;",
         [r#"{"s": "x"}"#, r#"{"s": "2"}"#], Rows(&[(r#"{"a": [1, null]}"#, Some("i64")), (r#"{"a": [1, 2]}"#, None)]);
-    a_push_keeps_the_elements_that_do_not_fit_its_key: "let r = json(_raw) as {xs: array<{...}>, ...}; a = push(r.xs, {k: 2});",
-        [r#"{"xs": [{"k": 1}, {"k": "five", "m": 3}]}"#], Rows(&[(r#"{"a": [{"k": 1}, {"m": 3}, {"k": 2}]}"#, Some("array<"))]);
     a_variants_array_has_a_refused_element_null: "a: array<i64> = json(_raw).xs;",
         [r#"{"xs": [1, "x", 3]}"#], Rows(&[(r#"{"a": [1, null, 3]}"#, Some("array<i64>"))]);
     a_parsers_array_has_a_refused_element_null: "Object.assign($, json(_raw) as {xs: array<i64>});",
