@@ -577,15 +577,14 @@ pub(crate) mod tests {
     /// fields one more, and an object written with nothing in it holds whatever keys it has.
     #[test]
     fn a_written_record_is_its_leaves_and_each_open_object_s_unclaimed_fields() {
-        let written = record(&[
-            ("a", "i64"),
-            ("user", "{name: str, ...}"),
-            ("made", "{}"),
-            ("x.y", "str"),
-        ]);
-        let DataType::Struct(fields, _) = &written else {
-            unreachable!()
-        };
+        let user = DataType::Struct(vec![("name".into(), DataType::Str)], true);
+        let fields = vec![
+            ("a".into(), DataType::I64),
+            ("user".into(), user),
+            ("made".into(), DataType::Struct(Vec::new(), false)),
+            ("x.y".into(), DataType::Str),
+        ];
+        let written = DataType::Struct(fields.clone(), false);
         let names =
             |record: &DataType| -> Vec<String> { record_columns(&written_fields(record)).map(|c| c.name).collect() };
         assert_eq!(
