@@ -47,6 +47,10 @@
             "prs": [2209]
           },
           {
+            "text": "In Code steps that combine a parsed object with one you write, as in `o ?? {n: 0}`, declare the fields you write in the parsed object's type: `o: {n: i64}`. A field that is not declared there is now a variant, so the pipeline may not compile, or its table may not open.",
+            "prs": [2261]
+          },
+          {
             "text": "Check that everything that reads what Smeltr writes accepts the new default compression. This changes only destinations that set no `compression`. Kafka now uses zstd, and so do Parquet files in S3, GCS, Azure Blob and SFTP. Elasticsearch, Splunk HEC and OTLP now use gzip. To go back, set `compression` after the upgrade: `gzip` for the Parquet files, `none` for the others.",
             "prs": [1672]
           },

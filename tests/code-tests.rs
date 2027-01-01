@@ -4196,6 +4196,100 @@ fn an_element_write_keeps_a_key_another_element_has() {
     }
 }
 
+/// Where two objects meet and one is open, a key the open one does not name may still be one it has. Both keep their
+/// value, whichever way they meet.
+#[test]
+fn an_open_object_keeps_a_key_the_other_names() {
+    let o = json!({"a": "x", "z": 1});
+    for (code_, ty, out) in [
+        ("out = [r.o, {a: 2}];", "array<{a: variant, ...}>", json!([o, {"a": 2}])),
+        ("out = [{a: 2}, r.o];", "array<{a: variant, ...}>", json!([{"a": 2}, o])),
+        (
+            "out = [r.n, {a: \"t\"}];",
+            "array<{a: variant, ...}>",
+            json!([{"a": 7}, {"a": "t"}]),
+        ),
+        ("out = [r.o, {a: null}];", "array<{a: variant, ...}>", json!([o, null])),
+        (
+            "out = [r.o, {p: {a: 2}}];",
+            "array<{p: variant, ...}>",
+            json!([o, {"p": {"a": 2}}]),
+        ),
+        (
+            "out = push(r.xs, {a: true});",
+            "array<{a: variant, ...}>",
+            json!([o, {"a": true}]),
+        ),
+        (
+            "out = push(r.xs, {a: null});",
+            "array<{a: variant, ...}>",
+            json!([o, null]),
+        ),
+        (
+            "out = insert(r.xs, 0, {a: 2});",
+            "array<{a: variant, ...}>",
+            json!([{"a": 2}, o]),
+        ),
+        (
+            "out = concat(r.xs, [{a: 2}]);",
+            "array<{a: variant, ...}>",
+            json!([o, {"a": 2}]),
+        ),
+        (
+            "out = r.xs + [{a: null}];",
+            "array<{a: variant, ...}>",
+            json!([o, null]),
+        ),
+        ("out = r.c ? r.xs : [{a: 2}];", "array<{a: variant, ...}>", json!([o])),
+        (
+            "out = r.c ? [{a: null}] : r.xs;",
+            "array<{a: variant, ...}>",
+            json!([null]),
+        ),
+        (
+            "if (r.c) { out = [r.o]; } else { out = [{a: 2}]; }",
+            "array<{a: variant, ...}>",
+            json!([o]),
+        ),
+        ("out = [r.o ?? {a: 2}];", "array<{a: variant, ...}>", json!([o])),
+        ("out = [r.o ?? {a: null}];", "array<{a: variant, ...}>", json!([o])),
+        (
+            "out = entries({x: {a: 2}, y: r.o});",
+            "array<{key: str, value: {a: variant, ...}}>",
+            json!([{"key": "x", "value": {"a": 2}}, {"key": "y", "value": o}]),
+        ),
+    ] {
+        let parsed = "let r = json(_raw) as {c: bool, o: {...}, n: {...}, xs: array<{...}>, ...};";
+        let plan = ok(vec![code(0, &format!("{parsed} {code_}"))]);
+        let made = plan.provenance.iter().rfind(|o| o.name() == "out").unwrap();
+        assert_eq!(made.ty.spell(), ty, "`{code_}`");
+        let rows = run(
+            &plan,
+            &[&json!({"c": true, "o": o, "n": {"a": 7}, "xs": [o]}).to_string()],
+        );
+        assert_eq!(rows[0]["out"], out, "`{code_}`");
+    }
+}
+
+/// An array that a loop pushes to keeps its parsed elements, where the pushed ones name a key that they have with
+/// another type.
+#[test]
+fn a_push_in_a_loop_keeps_a_parsed_element() {
+    let first = json!({"a": "x", "z": 1});
+    for (body, pushed) in [
+        ("out = push(out, {a: i});", vec![json!({"a": 1}), json!({"a": 2})]),
+        ("if (i > 1) { out = push(out, {a: i}); }", vec![json!({"a": 2})]),
+    ] {
+        let code_ = format!(
+            "let r = json(_raw) as {{xs: array<{{...}}>, ...}}; out = r.xs; for (let i of [1, 2]) {{ {body} }}"
+        );
+        let plan = ok(vec![code(0, &code_)]);
+        let rows = run(&plan, &[&json!({"xs": [first]}).to_string()]);
+        let all: Vec<_> = std::iter::once(first.clone()).chain(pushed).collect();
+        assert_eq!(rows[0]["out"], json!(all), "`{body}`");
+    }
+}
+
 /// A pushed `F64` value with no valid row in this batch (`parseFloat` on unparseable text) still makes the array
 /// `array<f64>`: the type is the compiler's, not the batch's.
 #[test]
