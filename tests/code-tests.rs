@@ -898,6 +898,9 @@ fn a_single_accumulator_loop_folds_without_a_row_barrier() {
             r#"let s = ""; for (let x of xs) { s = s + x; } out = s;"#,
             json!("abc"),
         ),
+    ];
+    // `a_loop_that_gathers_with_and_or_or_folds` tests whether these fold.
+    let gathers: &[(&str, &str, Value)] = &[
         ("[true, null, false]", all, json!(false)),
         ("[true, null, true]", all, json!(false)),
         (
@@ -911,9 +914,10 @@ fn a_single_accumulator_loop_folds_without_a_row_barrier() {
             json!(true),
         ),
     ];
-    for (xs, body, want) in cases {
+    let cases = cases.iter().map(|case| (true, case));
+    for (folds, (xs, body, want)) in cases.chain(gathers.iter().map(|case| (false, case))) {
         let plan = ok(vec![code(0, &format!("xs = {xs};")), code(1, body)]);
-        assert_eq!(plan.barriers.len(), 0, "{xs} {body}: {:?}", plan.barriers);
+        assert!(!folds || plan.barriers.is_empty(), "{xs} {body}: {:?}", plan.barriers);
         for got in cols(&run(&plan, &["{}", "{}"]), &["out"]) {
             if want.is_f64() {
                 assert_eq!(got[0].as_f64(), want.as_f64(), "{xs} {body}");
@@ -922,6 +926,36 @@ fn a_single_accumulator_loop_folds_without_a_row_barrier() {
             }
         }
     }
+}
+
+/// A loop that gathers with `&&` or `||` should fold, and none does yet. This test fails on the day that one does. Then
+/// check the fold against what follows, and say in a test that the loop folds.
+///
+/// A fold runs every trip from a start that adds nothing, `true` for `&&` and `false` for `||`.
+/// - `o = o && e` runs `e` only on the trips that start with `o` true, and `o = o || e` only on those that start with
+///   it not true. The fold would run `e` on every trip. The value is the same, but what else `e` does is not. On
+///   `{"xs":["0","z"]}`, `o = o && parseInt(x) > 0;` never reads `"z"`, and the fold would raise `CoercionRefused` on
+///   it. An `e` that calls a function that writes a name would write it on too many trips.
+/// - `o = e && o` and `o = e || o` would give the same values, writes and exceptions. They do not fold because of how
+///   the plan has them. `e && o` is an `if` on `e` that gives `o` or null, and then an `&&` of `e` and that. The pass
+///   takes the `if` for an overwrite, and no kernel folds the `&&` that reads it.
+///
+/// A null `o` reads as false in a trip, and stays null where the loop runs none.
+#[test]
+#[should_panic(expected = "no loop that gathers with `&&` or `||` folds")]
+fn a_loop_that_gathers_with_and_or_or_folds() {
+    let folds = |write: &&str| {
+        let body = format!("let o = b; for (let x of xs) {{ {write} }} out = o;");
+        let plan = ok(vec![code(0, &json("xs: array<str>; b: bool;")), code(1, &body)]);
+        plan.barriers.is_empty()
+    };
+    let writes = [
+        "o = o && parseInt(x) > 0;",
+        "o = o || parseInt(x) > 0;",
+        r#"o = x == "1" && o;"#,
+        r#"o = x == "1" || o;"#,
+    ];
+    assert!(writes.iter().any(folds), "no loop that gathers with `&&` or `||` folds");
 }
 
 /// A body `fold_loops` leaves alone is `Op::Loop`: a declared row barrier that still computes across elements and rows.
@@ -4337,11 +4371,6 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
             "for (let x of xs) { if (x > 2) { p = p + x; } else { n = n + 1; } }",
             "pos = p; neg = n;",
         ),
-        (
-            "let last = -1; let s = \"\"; let any = false;",
-            "for (let x of xs) { let y = x * 2; if (y > 4) { last = y; s = s + \"y\"; } any = y > 8 || any; }",
-            "last2 = last; s2 = s; any2 = any;",
-        ),
         ("let o = [0];", "for (let x of xs) { o = o.push(x); }", "o2 = o;"),
         (
             "let t = 0;",
@@ -4396,18 +4425,24 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
         ("", "out = xs.filter(x => x > 1).map(x => x - 1);", ""),
         ("", "out = groups.map(g => g.xs.filter(x => x > 1));", ""),
     ];
-    for (before, lp, after) in cases {
+    // `a_loop_that_gathers_with_and_or_or_folds` tests whether this folds.
+    let gathers = (
+        "let last = -1; let s = \"\"; let any = false;",
+        "for (let x of xs) { let y = x * 2; if (y > 4) { last = y; s = s + \"y\"; } any = y > 8 || any; }",
+        "last2 = last; s2 = s; any2 = any;",
+    );
+    let cases = cases.into_iter().map(|case| (true, case));
+    for (folds, (before, lp, after)) in cases.chain([(false, gathers)]) {
         let steps = pipeline(vec![
             code(0, &json("xs: array<i64>; groups: array<{xs: array<i64>}>;")),
             code(1, &format!("{before} {lp} {after}")),
         ]);
-        let answers = |plan: Plan, folds: bool| {
-            assert_eq!(plan.barriers.is_empty(), folds, "{lp}");
-            run(&plan, &docs)
-        };
         let meta = smeltr::plan::fields::SourceMeta::KAFKA;
-        let general = answers(smeltr::plan::compile::compile_simple(&steps, &meta).unwrap(), false);
-        assert_eq!(answers(compile(&steps, &meta).unwrap(), true), general, "{lp}");
+        let general = smeltr::plan::compile::compile_simple(&steps, &meta).unwrap();
+        assert!(!general.barriers.is_empty(), "{lp}");
+        let plan = compile(&steps, &meta).unwrap();
+        assert!(!folds || plan.barriers.is_empty(), "{lp}");
+        assert_eq!(run(&plan, &docs), run(&general, &docs), "{lp}");
     }
 }
 
@@ -4497,6 +4532,11 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
         (true, "let o = n;", "o = x;"),
         (true, "let o = n;", "if (x > 1) { o = x; }"),
         (true, "let o = b;", "if (x > 1) { o = x > 3; }"),
+        (
+            true,
+            "let o = n;",
+            "if (x == 1) { o = x; } else if (x == 3) { o = -x; }",
+        ),
         // A trip that ends early.
         (
             true,
@@ -4505,6 +4545,7 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
         ),
         (true, "let o = a;", "if (x == 3) { continue; } o = push(o, x);"),
         (true, "let o = n;", "if (x == 3) { o = x; break; }"),
+        (true, "let o = n;", "if (x == 1) { continue; } if (x > 3) { o = x; }"),
         // A `?:` whose condition is a name: another accumulator's, or one from before the loop.
         (true, "let k = false; let o = n;", "k = x > 1; o = k ? -x : o;"),
         (true, "let k = b; let o = n;", "o = k ? x : o;"),
@@ -4519,54 +4560,107 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
         // A number added to twice in a trip, or added to and dropped.
         (false, "let o = n;", "o = o + x; o = o + 1;"),
         (false, "let o = n;", "let t = o; o = o + x; o = t + 1;"),
-        // An overwrite by two masks.
-        (
-            false,
-            "let o = n;",
-            "if (x == 1) { o = x; } else if (x == 3) { o = -x; }",
-        ),
-        // An overwrite that two merges pick.
-        (false, "let o = n;", "if (x == 1) { continue; } if (x > 3) { o = x; }"),
         // `&&` and `||`.
         (false, "let o = b;", "o = x > 1 && o;"),
         (false, "let o = b;", "if (x > 1) { o = x > 3 || o; }"),
     ];
-    // As text, because `-0.0` and `0.0` are equal as numbers. A fold's `Overflow` names its operands by value, and the
-    // general loop's by name, so an exception is its kind.
-    let answers = |plan: &Plan, batch: &[&str]| -> Vec<String> {
-        let mut rows = run(plan, batch);
-        for exceptions in rows
-            .iter_mut()
-            .filter_map(|row| row.pointer_mut("/smeltr/exception/exceptions"))
-        {
-            for exception in exceptions.as_array_mut().unwrap() {
-                exception.as_object_mut().unwrap().remove("message");
-            }
-        }
-        rows.iter().map(Value::to_string).collect()
-    };
     let mut differ = Vec::new();
+    let parse = "xs: array<i64>; s: str; n: i64; f: f64; a: array<i64>; b: bool;";
     for (folds, before, body) in cases {
         let code_ = format!("{before} for (let x of xs) {{ {body} }} out = o;");
-        let parse = json("xs: array<i64>; s: str; n: i64; f: f64; a: array<i64>; b: bool;");
-        let steps = pipeline(vec![code(0, &parse), code(1, &code_)]);
-        let meta = smeltr::plan::fields::SourceMeta::KAFKA;
-        let general = smeltr::plan::compile::compile_simple(&steps, &meta).unwrap();
-        assert!(!general.barriers.is_empty(), "{code_}");
-        let plan = compile(&steps, &meta).unwrap();
-        if plan.barriers.is_empty() != folds {
-            differ.push(format!("{code_}\n  folds: {}", !folds));
+        check_fold(folds, parse, &code_, &docs, &mut differ);
+    }
+    assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
+}
+
+/// An overwrite folds however the ways through a trip meet, in and out of a `try`, unless a trip drops what it wrote.
+/// It gives what the general loop gives. A write that raises leaves the name as it was.
+#[test]
+fn an_overwrite_folds_however_the_ways_through_a_trip_meet() {
+    let docs = [
+        r#"{"xs":["1","2","3","4","5"],"n":9}"#,
+        r#"{"xs":["5","z","3"],"n":9}"#,
+        r#"{"xs":["3","z"],"n":9}"#,
+        r#"{"xs":["2","z",null,"1"]}"#,
+        r#"{"xs":["z"],"n":9}"#,
+        r#"{"xs":[],"n":9}"#,
+        r#"{"xs":null}"#,
+    ];
+    let bodies = [
+        r#"if (x != "2") { o = parseInt(x); }"#,
+        r#"if (x != "2") { o = 7; }"#,
+        r#"if (x == "1") { continue; } if (x != "4") { o = parseInt(x); }"#,
+        r#"if (x == "1") { o = 7; } else if (x != "4") { o = parseInt(x); }"#,
+        r#"if (x == "1") { o = parseInt(x); } else if (x == "3") { o = 7; } else { q = 8; }"#,
+        r#"if (x == "1") { o = 7; } else { o = parseInt(x); }"#,
+        r#"if (x != "1") { if (x != "4") { o = parseInt(x); } }"#,
+        r#"if (x == "3") { break; } if (x != "1") { o = parseInt(x); }"#,
+        r#"if (x == "3") { o = parseInt(x); break; } if (x == "2") { o = 7; continue; } q = 8;"#,
+        r#"if (x == "4") { return -1; } if (x == "3") { break; } o = parseInt(x);"#,
+        r#"if (x == "3") { return parseInt(x); } if (x == "5") { o = 7; break; }"#,
+    ];
+    let around = [
+        (true, "for (let x of xs) { BODY }"),
+        (true, "for (let x of xs) { try { BODY } catch { r = push(r, x); } }"),
+        // The `catch` drops what the trip wrote before it raised.
+        (false, "for (let x of xs) { try { BODY } catch { o = 6; } }"),
+        (true, r#"try { for (let x of xs) { BODY } } catch { r = ["caught"]; }"#),
+    ];
+    let parse = "xs: array<str>; n: i64;";
+    let mut differ = Vec::new();
+    for body in bodies {
+        for (folds, around) in around {
+            let code_ = format!(
+                "function f(xs: array<str>, n: i64): i64 {{ let o = n; let q = 0; let r: array<str> = []; {} \
+                 seen = [q, length(r)]; return o; }} out = f(xs, n);",
+                around.replace("BODY", body)
+            );
+            check_fold(folds, parse, &code_, &docs, &mut differ);
         }
-        for batch in std::iter::once(&docs[..]).chain(docs.chunks(1)) {
-            let (got, want) = (answers(&plan, batch), answers(&general, batch));
-            for ((doc, got), want) in batch.iter().zip(&got).zip(&want) {
-                if got != want {
-                    differ.push(format!("{code_}\n  on {doc}\n  folded  {got}\n  general {want}"));
-                }
+    }
+    // A name that many nested `if`s write, each of which meets what was there before on two sides.
+    let many: Vec<String> = (0..24)
+        .map(|i| format!(r#"if (x != "{i}") {{ if (x != "5") {{ o = {i}; }} }}"#))
+        .collect();
+    let code_ = format!("let o = n; for (let x of xs) {{ {} }} out = o;", many.join(" "));
+    check_fold(true, parse, &code_, &docs, &mut differ);
+    assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
+}
+
+/// Notes in `differ` where `code_` folds and should not, or the other way, and where its answers or the kinds of its
+/// exceptions are not the general loop's.
+fn check_fold(folds: bool, parse: &str, code_: &str, docs: &[&str], differ: &mut Vec<String>) {
+    let steps = pipeline(vec![code(0, &json(parse)), code(1, code_)]);
+    let meta = smeltr::plan::fields::SourceMeta::KAFKA;
+    let general = smeltr::plan::compile::compile_simple(&steps, &meta).unwrap();
+    assert!(!general.barriers.is_empty(), "{code_}");
+    let plan = compile(&steps, &meta).unwrap();
+    if folds && !plan.barriers.is_empty() {
+        differ.push(format!("{code_}\n  does not fold"));
+    }
+    for batch in std::iter::once(docs).chain(docs.chunks(1)) {
+        let (got, want) = (run_kinds(&plan, batch), run_kinds(&general, batch));
+        for ((doc, got), want) in batch.iter().zip(&got).zip(&want) {
+            if got != want {
+                differ.push(format!("{code_}\n  on {doc}\n  folded  {got}\n  general {want}"));
             }
         }
     }
-    assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
+}
+
+/// Each row as text, because `-0.0` and `0.0` are equal as numbers. A fold's `Overflow` names its operands by value, and
+/// the general loop's by name, so an exception is its kind.
+fn run_kinds(plan: &Plan, batch: &[&str]) -> Vec<String> {
+    let mut rows = run(plan, batch);
+    for exceptions in rows
+        .iter_mut()
+        .filter_map(|row| row.pointer_mut("/smeltr/exception/exceptions"))
+    {
+        for exception in exceptions.as_array_mut().unwrap() {
+            exception.as_object_mut().unwrap().remove("message");
+        }
+    }
+    rows.iter().map(Value::to_string).collect()
 }
 
 /// `push` gives the array with the value at its end, and the array and the value it was given stay as they were.

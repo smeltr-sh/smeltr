@@ -854,7 +854,7 @@ fn run_array_fold(
             (FoldOp::Add, _) => Some(Scalar::Str(String::new())),
             (FoldOp::Mul, DataType::I64) => Some(Scalar::I64(1)),
             (FoldOp::Mul, _) => Some(Scalar::F64(1.0)),
-            (FoldOp::Push | FoldOp::Last(_), _) => None,
+            (FoldOp::Push | FoldOp::Last, _) => None,
         };
         let start = match nothing {
             Some(value) => Column::filled(ctx.pool, &value, element_row.len()),
@@ -883,9 +883,13 @@ fn run_array_fold(
         let seed_col = batch.peek(fold.held.seed);
         let result = match fold.op {
             FoldOp::Push => fold_push(seed_col, mapped, &keep, &offsets, rows, ctx),
-            FoldOp::Last(mask) => {
-                let wrote = mask.map(|(mask, on)| (selected(exploded.peek(mask)), on));
-                let keep = |i: usize| reached[i] && wrote.as_ref().is_none_or(|(mask, on)| mask[i] == *on);
+            FoldOp::Last => {
+                for (wrote, merge) in &fold.merges {
+                    let col = eval_for_slot(merge, &exploded, ctx, false);
+                    exploded.put(*wrote, col, ctx.pool);
+                }
+                let wrote = fold.merges.last().map(|(wrote, _)| selected(exploded.peek(*wrote)));
+                let keep = |i: usize| reached[i] && wrote.as_ref().is_none_or(|wrote| wrote[i]);
                 fold_last(mapped, &offsets, rows, &keep, seed_col, ctx)
             }
             FoldOp::Add | FoldOp::Mul => {

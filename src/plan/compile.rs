@@ -74,7 +74,7 @@ pub(crate) enum Use {
     Read,
     /// Writes it to the batch the instruction runs on.
     Write,
-    /// A loop writes it to a trip's batch before the body runs.
+    /// A loop writes it to a trip's batch, outside the body.
     Fill,
     /// A loop reads it from a trip's batch after the body ran.
     Take,
@@ -130,8 +130,9 @@ macro_rules! slot_uses {
                         f(Use::Fill, &$($mut)? fold.held.start);
                         f(Use::Take, &$($mut)? fold.held.end);
                         f(Use::Write, &$($mut)? fold.held.out);
-                        if let FoldOp::Last(Some((mask, _))) = &$($mut)? fold.op {
-                            f(Use::Take, mask);
+                        for (wrote, ir) in &$($mut)? fold.merges {
+                            f(Use::Fill, wrote);
+                            $ir(ir, &mut |_, slot| f(Use::Take, slot));
                         }
                     }
                     for (_, left) in &$($mut)? l.left {
@@ -441,6 +442,10 @@ impl ArrayFold {
 pub(crate) struct Fold {
     pub(crate) op: FoldOp,
     pub(crate) held: Accumulator,
+    /// For `Last`, how to find the elements that wrote a value. Each entry repeats one of the trip's merges of the
+    /// accumulator, taking for each side whether it was written in place of its value, and names the slot for the
+    /// result. The last entry is the answer. With no entry, every element wrote one.
+    pub(crate) merges: Vec<(SlotId, Ir)>,
 }
 
 /// The steps a `try` with a `catch` runs after its body, inside its region.
@@ -464,13 +469,12 @@ pub enum TryStep {
 }
 
 /// The operators `Op::ArrayFold` accepts. `Add` also joins text. `Push` appends what each element pushed, in order.
-/// `Last` overwrites: the row takes the value of the last element that wrote one. With `Some((mask, on))`, an
-/// element wrote a value where `mask` equals `on`. With `None`, every element wrote one.
+/// `Last` overwrites: the row takes the value of the last element that wrote one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FoldOp {
     Add,
     Mul,
-    Last(Option<(SlotId, bool)>),
+    Last,
     Push,
 }
 
