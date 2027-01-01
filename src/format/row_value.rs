@@ -109,11 +109,11 @@ impl<'r> Members<'r> {
         (self.0.iter().find(|(key, _)| key == name)).map(|(_, v)| *v)
     }
 
-    /// The members that no field of `fields` names, as one JSON object in their order: the `rest` of an open struct.
+    /// The members that are not `named`, as one JSON object in their order: the `rest` of an open struct.
     /// `None` when no such member has a value.
-    pub(crate) fn rest<T>(&self, fields: &[(String, T)]) -> Option<Vec<u8>> {
+    pub(crate) fn rest(&self, named: impl Fn(&str) -> bool) -> Option<Vec<u8>> {
         let mut out = vec![b'{'];
-        let rest = (self.0.iter()).filter(|(key, v)| !fields.iter().any(|(name, _)| name == key) && v.shows_in_json());
+        let rest = (self.0.iter()).filter(|(key, v)| !named(key) && v.shows_in_json());
         for (key, v) in rest {
             if out.len() > 1 {
                 out.push(b',');
@@ -382,7 +382,7 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
             .filter(|(_, value)| !value.is_null())
             .collect();
         if let Some(Value::Object(entries)) = own.map(variant::read) {
-            let claimed: Keys<&str, ()> = fields.iter().map(|(name, _)| (name.as_str(), ())).collect();
+            let claimed: Keys<&str, ()> = fields.keys().map(|name| (name.as_str(), ())).collect();
             for (key, value) in entries {
                 if claimed.find(key).is_none() && !RowValue::Variant(value).is_null() {
                     members.push((Cow::Borrowed(key), RowValue::Variant(value)));

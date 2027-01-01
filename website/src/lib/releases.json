@@ -47,6 +47,14 @@
             "prs": [2209]
           },
           {
+            "text": "In Code steps that combine a parsed object with one you write, as in `o ?? {n: 0}`, declare the fields you write in the parsed object's type: `o: {n: i64}`. A field that is not declared there is now a variant, so the pipeline may not compile, or its table may not open.",
+            "prs": [2261]
+          },
+          {
+            "text": "Read Smeltr's CSV files by column name, not position. Smeltr now writes the columns sorted by name, so `rest`, the column for an open object's other keys, is no longer last.",
+            "prs": [2263]
+          },
+          {
             "text": "Check that everything that reads what Smeltr writes accepts the new default compression. This changes only destinations that set no `compression`. Kafka now uses zstd, and so do Parquet files in S3, GCS, Azure Blob and SFTP. Elasticsearch, Splunk HEC and OTLP now use gzip. To go back, set `compression` after the upgrade: `gzip` for the Parquet files, `none` for the others.",
             "prs": [1672]
           },
@@ -63,8 +71,12 @@
             "prs": [1670]
           },
           {
-            "text": "Check your pipelines that convert to a closed object type with `as`, such as `hosts as array<{ip: str}>`. The conversion now always drops the fields the type does not name. Before, objects in an array kept them. To keep them, end the type with `...`, as in `{ip: str, ...}`.",
-            "prs": [1674]
+            "text": "`UnparsableField` and `CoercionRefused` are now one exception kind, `CoercionRefused`. Rename `UnparsableField` in your Code steps.",
+            "prs": [2265]
+          },
+          {
+            "text": "A conversion to an object type now keeps the fields the type does not name.",
+            "prs": [2266]
           },
           {
             "text": "Scripts that save a worker group's sources or routes: send `PUT /api/areas/{area}/sources-and-routes`, with any of `sources`, `routes` and `exceptions`. It replaces `/sources`, `/routes` and `/manifest`.",
@@ -164,8 +176,12 @@
             "prs": [2020]
           },
           {
-            "text": "A single value now becomes a one-item array when its field is declared as an array of that type. Text in a field declared as an object is now kept under `#text`, if the object declares `#text` or keeps undeclared fields. Before, both became null with an exception. `as` in a Code step converts the same way.",
+            "text": "A single value now becomes a one-item array when its field is declared as an array of that type. Text in a field declared as an object is now kept under `#text`, if the object declares `#text`. Before, both became null with an exception. `as` in a Code step converts the same way.",
             "prs": [1663, 1671]
+          },
+          {
+            "text": "When an item in an array does not convert to the array's declared type, only that item is now null. Before, the whole array became null.",
+            "prs": [2259]
           },
           {
             "text": "The `while` loops of a Code step can now run for 500 ms per batch before they are stopped. Before, it was 100 ms.",
@@ -445,6 +461,10 @@
           {
             "text": "An `if` or loop that writes with such a key no longer changes the records it skips.",
             "prs": [2200]
+          },
+          {
+            "text": "When `Object.assign` cannot convert a value to its field's type, the field now keeps its old value.",
+            "prs": [2268]
           }
         ]
       },

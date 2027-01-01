@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use crate::core::batch::{Batch, SLOT_LIVE};
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
-use crate::core::column::{Bits, Column, DataType, StrBuilder, VarType};
+use crate::core::column::{Column, DataType, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, Exception};
 use crate::core::id::{ById, FunctionId, PatternId, SlotId};
 use crate::core::variant;
+use crate::expr::eval::truthy_rows;
 use crate::format::record::RecordView;
 use crate::plan::compile::Plan;
 use crate::plan::config::{Answer, OnException};
@@ -21,11 +22,11 @@ pub fn run_to_json<'a>(plan: &'a Plan, batch: &mut Batch, ctx: &mut Ctx<'a>) -> 
     // `peek`, not `get`: a source's metadata field is live whether or not an instruction reads it, and the runtime
     // builds a column only for one something reads (`Plan::reads_meta`).
     let serializer = RecordView::new(&plan.tree, |slot| batch.peek(slot));
-    let live = batch.peek(SLOT_LIVE).bool().unwrap();
+    let live = truthy_rows(batch.peek(SLOT_LIVE), batch.rows());
 
     let mut out = Vec::new();
     for row in 0..batch.rows() {
-        if live.validity.is_valid(row) && bits::get_row(live.values, row) {
+        if bits::get_row(&live, row) {
             out.push(serializer.row(row));
         }
     }
@@ -46,9 +47,9 @@ pub fn run_to_payloads<'a>(
     let schemas = crate::io::RowSchemas::of(&record, std::slice::from_ref(payload));
     let view = RecordView::new(&plan.tree, |slot| batch.peek(slot));
     let mut forms = crate::io::forms::Forms::new(&view, batch.rows(), Some(&schemas), 0);
-    let live = batch.peek(SLOT_LIVE).bool().unwrap();
+    let live = truthy_rows(batch.peek(SLOT_LIVE), batch.rows());
     (0..batch.rows())
-        .filter(|&row| live.validity.is_valid(row) && bits::get_row(live.values, row))
+        .filter(|&row| bits::get_row(&live, row))
         .map(|row| forms.write(payload, row).expect("a payload a record is written as"))
         .collect()
 }
@@ -88,7 +89,7 @@ pub fn run_to_json_marked<'a>(
     // Same map `runtime` resolves `row_exceptions`' field names from.
     let slot_names = plan.slot_names();
 
-    let live = batch.peek(SLOT_LIVE).bool().unwrap();
+    let live = truthy_rows(batch.peek(SLOT_LIVE), rows).into_owned();
     let (answers, raised) = answer_rows(
         ctx.errors.entries(),
         on_exception,
@@ -100,7 +101,7 @@ pub fn run_to_json_marked<'a>(
     let shown: Vec<bool> = (0..rows)
         .map(|row| {
             let dropped = matches!(answers[row], Answer::Drop | Answer::Deliver(_));
-            live.validity.is_valid(row) && bits::get_row(live.values, row) && !dropped
+            bits::get_row(&live, row) && !dropped
         })
         .collect();
     // A pipeline previewed on its own runs under no route.
@@ -117,12 +118,7 @@ pub fn run_to_json_marked<'a>(
         let mut fctx = Ctx::at(ctx.pool, &mut errors, ctx.now);
         fctx.patterns = &f.patterns;
         let mask = crate::expr::eval::eval(&f.ir, batch, &mut fctx);
-        let kept: Vec<bool> = (0..rows)
-            .map(|row| {
-                mask.bool()
-                    .is_ok_and(|b| b.validity.is_valid(row) && bits::get_row(b.values, row))
-            })
-            .collect();
+        let kept = truthy_rows(&mask, rows).into_owned();
         mask.reclaim(ctx.pool);
         kept
     });
@@ -152,7 +148,7 @@ pub fn run_to_json_marked<'a>(
     (0..rows)
         .map(|row| PreviewRow {
             row: row as u32,
-            matched: kept.as_ref().is_none_or(|kept| shown[row] && kept[row]),
+            matched: kept.as_ref().is_none_or(|kept| shown[row] && bits::get_row(kept, row)),
             json: shown[row].then(|| tag_or_not(&tagged, &plain, &raised, row).row(row)),
             exceptions: by_row.remove(&(row as u32)).unwrap_or_default(),
         })
@@ -171,7 +167,7 @@ pub struct RowFilter {
 pub(crate) fn answer_rows(
     entries: &[Exception],
     on_exception: &OnException,
-    live: &Bits,
+    live: &[u64],
     rows: usize,
     slot_names: &HashMap<SlotId, String>,
     step_ids: &ById<FunctionId, String>,
@@ -179,10 +175,7 @@ pub(crate) fn answer_rows(
     let mut answers = vec![Answer::Ignore; rows];
     for a in entries {
         let row = a.row as usize;
-        if let Some(answer) = answers
-            .get_mut(row)
-            .filter(|_| live.validity.is_valid(row) && bits::get_row(live.values, row))
-        {
+        if let Some(answer) = answers.get_mut(row).filter(|_| bits::get_row(live, row)) {
             answer.join(on_exception.answer(&a.kind));
         }
     }
@@ -218,20 +211,22 @@ pub(crate) struct RaisedIn<'a> {
 /// The tag's type: what `tag_column` writes on a row with exceptions.
 pub(crate) fn tag_type() -> DataType {
     let exception = DataType::Struct(
-        vec![
+        [
             ("step".to_string(), DataType::Str),
             ("kind".to_string(), DataType::Str),
             ("message".to_string(), DataType::Str),
-        ],
+        ]
+        .into(),
         false,
     );
     DataType::Struct(
-        vec![
+        [
             ("route".to_string(), DataType::Str),
             ("routeName".to_string(), DataType::Str),
             ("pipeline".to_string(), DataType::Str),
             ("exceptions".to_string(), DataType::Array(Box::new(exception))),
-        ],
+        ]
+        .into(),
         false,
     )
 }

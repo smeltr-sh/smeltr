@@ -10,7 +10,7 @@ use crate::core::keys::Keys;
 use crate::core::variant;
 use crate::core::variant::Encoded;
 use crate::format::json::write_json_string;
-use crate::plan::tree::{self, Node};
+use crate::plan::tree::{self, Node, Place};
 
 /// The record's tree over one batch. `format::json` writes a row of it as one document; `io::parquet` cuts it into Arrow
 /// columns.
@@ -197,25 +197,25 @@ impl<'a> RecordView<'a> {
 
     /// A record of `fields`, each at its dotted name.
     pub fn from_named(fields: impl IntoIterator<Item = (&'a str, &'a Column)>) -> Self {
-        Self::from_places(fields.into_iter().map(|(name, col)| (name.to_string(), col)))
+        Self::from_places(fields.into_iter().map(|(name, col)| (name.into(), col)))
     }
 
     /// A record of the column at each place: a field at its dotted name, or the unclaimed fields of the object named.
-    pub(crate) fn from_places(places: impl IntoIterator<Item = (String, &'a Column)>) -> Self {
+    pub(crate) fn from_places(places: impl IntoIterator<Item = (Place, &'a Column)>) -> Self {
         let mut s = RecordView {
             root: Object::new(Unclaimed::None),
             leaves: Vec::new(),
         };
         for (place, col) in places {
-            let segs: Vec<Cow<str>> = tree::object_keys(tree::held_at(&place)).collect();
+            let segs: Vec<Cow<str>> = tree::object_keys(place.name()).collect();
             let segs: Vec<&str> = segs.iter().map(AsRef::as_ref).collect();
-            match tree::is_unclaimed(&place) {
-                true => {
+            match place {
+                Place::Unclaimed(_) => {
                     if let Ok(v) = col.variant() {
                         s.root.object_at(&segs, false).unclaimed = Unclaimed::Slot(v);
                     }
                 }
-                false => s.root.put(&segs, col, &mut s.leaves, false),
+                Place::Leaf(_) => s.root.put(&segs, col, &mut s.leaves, false),
             }
         }
         s
@@ -229,13 +229,13 @@ impl<'a> RecordView<'a> {
             leaves: &mut Vec<Leaf<'a>>,
             hide_internal: bool,
         ) -> Object<'a> {
-            let unclaimed = match o.unclaimed().map(|s| column(s).variant()) {
+            let unclaimed = match o.unclaimed.map(|s| column(s).variant()) {
                 Some(Ok(v)) => Unclaimed::Slot(v),
                 _ => Unclaimed::None,
             };
             let mut out = Object::new(unclaimed);
             out.hide_internal = hide_internal;
-            for (key, node) in o.named() {
+            for (key, node) in &o.fields {
                 if hide_internal && tree::is_internal(key) {
                     continue;
                 }

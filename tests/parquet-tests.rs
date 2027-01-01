@@ -94,7 +94,13 @@ fn nested_structs_lists_variants_and_rest_are_their_columns() {
     let b = round_trip(&schema, &c, 3, Compression::None);
     let o = b.column_by_name("o").unwrap().as_struct();
     assert_eq!(o.nulls().unwrap().iter().collect::<Vec<_>>(), [true, true, false]);
-    assert_eq!(o.column(0).as_primitive::<types::Int64Type>().values()[..2], [1, 2]);
+    assert_eq!(
+        o.column_by_name("x")
+            .unwrap()
+            .as_primitive::<types::Int64Type>()
+            .values()[..2],
+        [1, 2]
+    );
     assert_eq!(
         strs(o.column_by_name("rest").unwrap())[..2],
         [Some(r#"{"k":[1,2],"q\"":"w"}"#), None]
@@ -104,7 +110,7 @@ fn nested_structs_lists_variants_and_rest_are_their_columns() {
     assert!(l.is_null(2));
     // An element with no field set is null, as the JSON writer writes it.
     let elems = l.values().as_struct();
-    assert_eq!(strs(elems.column(0)), [Some("a"), None, None]);
+    assert_eq!(strs(elems.column_by_name("s").unwrap()), [Some("a"), None, None]);
     assert_eq!(
         strs(b.column_by_name("v").unwrap()),
         [Some("a"), Some(r#"{"a":1}"#), None]

@@ -112,9 +112,9 @@ fn a_decimal_reads_exactly() {
 /// size without spelling it.
 #[test]
 fn a_decimal_past_its_precision_is_refused() {
-    assert_eq!(text(&[0x30, 0x39], 4, 2).unwrap_err(), "123.45");
+    assert_eq!(text(&[0x30, 0x39], 4, 2).unwrap_err(), r#""123.45""#);
     assert_eq!(text(&[0x30, 0x39], 5, 2).unwrap(), "123.45");
-    assert_eq!(text(&[0xcf, 0xc7], 4, 0).unwrap_err(), "-12345");
+    assert_eq!(text(&[0xcf, 0xc7], 4, 0).unwrap_err(), r#""-12345""#);
     let long = vec![0x7f; 1 << 20];
     assert_eq!(text(&long, MAX_PRECISION, 0).unwrap_err(), "a decimal of 8388607 bits");
 }
@@ -158,7 +158,7 @@ fn a_decimal_past_its_precision_fails_its_field() {
     let price = |unscaled: [u8; 2]| frame(id, &[&[0x04][..], &unscaled, &[0x0e]].concat());
     let read = read(&reader, &meta, &[price([0x04, 0xd2]), price([0x30, 0x39])]);
     assert!(read.unread.is_empty());
-    assert_eq!(read.failed, [(1, 0, "123.45".to_string())]);
+    assert_eq!(read.failed, [(1, 0, r#""123.45""#.to_string())]);
     assert_eq!(
         rows(&meta, read),
         [
@@ -289,7 +289,7 @@ fn a_payload_that_does_not_read_is_a_row_of_nulls_with_the_reason() {
     let read = read(&reader, &meta, &payloads);
     let unread = |row: u32| read.unread.iter().find(|(r, _)| *r == row).map(|(_, why)| why.as_str());
     assert_eq!(unread(0), None);
-    assert_eq!(read.failed, [(0, 0, "seven".to_string())], "not its field's type");
+    assert_eq!(read.failed, [(0, 0, r#""seven""#.to_string())], "not its field's type");
     assert!(unread(1).unwrap().contains("0x7b"));
     assert!(unread(2).unwrap().contains("Schema not found"), "{:?}", unread(2));
     assert!(unread(3).unwrap().contains("no record"));
@@ -366,13 +366,14 @@ fn a_registry_password_signs_in_and_one_not_held_is_an_error() {
 
 /// One route's record, `{id: i64, ok: bool, who: {name: str}}`.
 fn records() -> Records {
-    let who = DataType::Struct(vec![("name".into(), DataType::Str)], false);
+    let who = DataType::Struct([("name".into(), DataType::Str)].into(), false);
     let record = DataType::Struct(
-        vec![
+        [
             ("id".into(), DataType::I64),
             ("ok".into(), DataType::Bool),
             ("who".into(), who),
-        ],
+        ]
+        .into(),
         false,
     );
     HashMap::from([(RecordOf::Route(0), record.into())])
@@ -441,7 +442,7 @@ fn a_new_key_registers_a_wider_schema_and_one_avro_cannot_name_refuses_its_row()
         other_keys: OtherKeys::Each,
         ..written_to(&url)
     };
-    let open = DataType::Struct(vec![("id".into(), DataType::I64)], true);
+    let open = DataType::Struct([("id".into(), DataType::I64)].into(), true);
     let records: Records = HashMap::from([(RecordOf::Route(0), open.into())]);
     let mut writer = AvroWriter::new(&config, None, &HeldSecrets::default(), Some(&records)).unwrap();
     let row = |json: &str| crate::format::row_value::variant_of(json).get().bytes().to_vec();
@@ -508,7 +509,7 @@ fn routes_of_one_record_share_its_schema_and_one_avro_cannot_write_refuses_its_r
     let source = RecordOf::Source(crate::core::id::SourceId::new(0));
     records.insert(
         source,
-        DataType::Struct(vec![("a b".into(), DataType::I64)], false).into(),
+        DataType::Struct([("a b".into(), DataType::I64)].into(), false).into(),
     );
     let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records)).unwrap();
     for route in [RecordOf::Route(0), RecordOf::Route(1)] {
@@ -1008,7 +1009,7 @@ fn a_read_names_the_schema_its_last_payload_that_read_was_read_with() {
 #[test]
 fn an_avro_codec_counts_once_for_each_encoder() {
     use crate::io::files::FileFormat;
-    let record = DataType::Struct(vec![("a".into(), DataType::Str)], false);
+    let record = DataType::Struct([("a".into(), DataType::Str)].into(), false);
     let format = super::container::AvroFormat::new(
         &[&record],
         &OtherKeys::default(),
@@ -1220,7 +1221,7 @@ fn decimal_fuzz() {
                 return Err(format!("{text} {spelled}: failed {failed:?}, not by its size"));
             }
         } else if digits.len() > held_to {
-            if failed != [spelled.clone()] {
+            if failed != [format!("\"{spelled}\"")] {
                 return Err(format!("{text} {spelled}: failed {failed:?}, not as its text"));
             }
         } else {

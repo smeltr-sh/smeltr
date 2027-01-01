@@ -1017,13 +1017,22 @@ fn avro_rows(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         .collect()
 }
 
-/// A CSV file's header: the leaves of `PARQUET_PIPELINE`'s record, named as CSV names them, with `o`'s other keys'
-/// columns (`o_keys`) between `o.m` and the exception's leaves, and the record's (`keys`) after them.
-fn csv_header(o_keys: &str, keys: &str) -> String {
-    format!(
-        "_raw,msg,n,o.m{o_keys},smeltr.exception.route,smeltr.exception.routeName,smeltr.exception.pipeline,\
-         smeltr.exception.exceptions{keys}"
-    )
+/// A CSV file's header: the leaves of `PARQUET_PIPELINE`'s record, named as CSV names them, and `other_keys`, the
+/// columns that hold other keys, in the order of their names.
+fn csv_header(other_keys: &[&str]) -> String {
+    let mut columns = vec![
+        "_raw",
+        "msg",
+        "n",
+        "o.m",
+        "smeltr.exception.exceptions",
+        "smeltr.exception.pipeline",
+        "smeltr.exception.route",
+        "smeltr.exception.routeName",
+    ];
+    columns.extend(other_keys);
+    columns.sort();
+    columns.join(",")
 }
 
 /// A CSV file's rows after its header, each split by smeltr's own CSV reader (`csv_scan`) and printed as Avro's are
@@ -1058,12 +1067,10 @@ fn csv_rows(text: &[u8], other_keys: &OtherKeys) -> Result<Vec<Vec<u8>>, String>
         .flatten()
         .collect();
     let expected = match other_keys {
-        OtherKeys::Column(column) => vec![csv_header(&format!(",o.{column}"), &format!(",{column}"))],
-        OtherKeys::Drop => vec![csv_header("", "")],
+        OtherKeys::Column(column) => vec![csv_header(&[&format!("o.{column}"), column])],
+        OtherKeys::Drop => vec![csv_header(&[])],
         // A file opened before a key arrived has no column for it; one opened after does.
-        OtherKeys::Each => (["", ",o.__x"].iter())
-            .flat_map(|o| ["", ",k"].map(|keys| csv_header(o, keys)))
-            .collect(),
+        OtherKeys::Each => [&[][..], &["o.__x"], &["k"], &["o.__x", "k"]].map(csv_header).to_vec(),
     };
     if !expected.contains(&header.join(",")) {
         return Err(format!("the header is {header:?}, not one of {expected:?}"));

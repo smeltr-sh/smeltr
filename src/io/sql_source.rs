@@ -2620,7 +2620,7 @@ mod tests {
             ("id".to_string(), DataType::I64),
             (
                 "owner".to_string(),
-                DataType::Struct(vec![("name".into(), DataType::Str)], true),
+                DataType::Struct([("name".into(), DataType::Str)].into(), true),
             ),
         ]);
         let meta = crate::plan::fields::SourceMeta::POSTGRES
@@ -2653,7 +2653,7 @@ mod tests {
         );
         let mut s = source(&driver, by_id(), 100);
         let owner = DataType::Struct(
-            vec![("age".into(), DataType::I64), ("name".into(), DataType::Str)],
+            [("age".into(), DataType::I64), ("name".into(), DataType::Str)].into(),
             false,
         );
         s.config.fields = Arc::from(vec![
@@ -2703,10 +2703,10 @@ mod tests {
         assert_eq!(list.offsets, [0, 3, 5]);
         assert_eq!(list.child.datetime().unwrap().values[..3], [5, 0, 7]);
         assert!(column.is_valid(0));
-        assert!(
-            !column.is_valid(1),
-            "an element that is not a time refuses its row's array"
-        );
+        assert!(column.is_valid(1));
+        let seen = list.child.datetime().unwrap();
+        assert!(seen.validity.is_valid(3));
+        assert!(!seen.validity.is_valid(4), "an element that is not a time is null");
         assert_eq!(records[0].chunk.failed().len(), 1);
     }
 

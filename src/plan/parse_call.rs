@@ -20,6 +20,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::core::column::DataType;
+use crate::core::id::SlotId;
 use crate::expr::ast::{Expr, ExprKind, Span, Value};
 use crate::expr::inline::{is_reserved, reserved};
 use crate::expr::ir::{Ir, IrKind, flatten};
@@ -34,7 +35,7 @@ use crate::plan::lower;
 use crate::plan::resolve::{
     Origin, ResourceBuilder, SymbolTable, describe_expr, object_ir, resolve, undeclared_use, variant_use,
 };
-use crate::plan::tree::{self, Node, Object};
+use crate::plan::tree::{self, Object, Place};
 
 /// The parse functions, each a call `ParseCall::of` reads.
 pub(crate) const PARSE_FNS: [&str; 7] = ["json", "kv", "cef", "xml", "csv", "grok", "lookup"];
@@ -361,6 +362,8 @@ pub(crate) struct Calls<'p> {
     pub(crate) step: ParserStep<'p>,
     /// Where the expression is.
     pub(crate) here: Here,
+    /// The mask of the rows it is for.
+    pub(crate) rows: SlotId,
     /// What runs before the expression.
     pub(crate) instrs: Vec<Instr>,
 }
@@ -399,7 +402,7 @@ impl ParseCall<'_> {
             "lookup" => self.run_lookup(&input.ty, ty, calls, syms)?,
             _ => self.run_parse(&input.ty, ty, calls, syms)?,
         };
-        let Here { guard, id } = calls.here;
+        let (guard, id) = (calls.rows, calls.here.id);
         let mut emit = |op, ty: DataType, guard, syms: &mut SymbolTable| {
             let out = syms.temp(ty.clone(), Origin::Temp);
             calls.instrs.push(Instr::new(op, out, ty, guard, id));
@@ -491,9 +494,8 @@ impl ParseCall<'_> {
             .map(|(name, closed)| {
                 let out = syms.temp(DataType::Variant, Origin::Function(id));
                 match closed {
-                    false => object.put(&tree::unclaimed(&name), Node::Leaf(out)),
-                    true if name.is_empty() => {}
-                    true => object.put(&name, Node::Object(Object::default())),
+                    false => object.put(Place::Unclaimed(name.clone()), out),
+                    true => _ = object.make_object(&name),
                 }
                 let schema = schema.clone().filter(|_| name.is_empty());
                 ParseObject {
@@ -509,7 +511,7 @@ impl ParseCall<'_> {
             .into_iter()
             .map(|DeclaredField { name, ty, time_source }| {
                 let slot = syms.temp(ty.clone(), Origin::Function(id));
-                object.put(&name, Node::Leaf(slot));
+                object.put(&name, slot);
                 Output {
                     name,
                     slot,
@@ -617,7 +619,7 @@ impl ParseCall<'_> {
                         _ => ty.clone(),
                     };
                     let slot = syms.temp(held, Origin::Function(calls.here.id));
-                    object.put(&field, Node::Leaf(slot));
+                    object.put(&field, slot);
                     Output {
                         name: source,
                         slot,
@@ -688,7 +690,7 @@ fn schema_keys(
 /// The type the object type `ty` gives the name `path` under it.
 fn type_under<'t>(ty: &'t DataType, path: &str) -> Option<&'t DataType> {
     tree::segments(path).try_fold(ty, |ty, key| match ty {
-        DataType::Struct(fields, _) => fields.iter().find(|(k, _)| *k == key).map(|(_, ty)| ty),
+        DataType::Struct(fields, _) => fields.get(key.as_ref()),
         _ => None,
     })
 }

@@ -66,7 +66,7 @@
       ],
       "notes": [
         "On a named field, a fixed string key is part of the [field name](#names): `geo[\"city\"]` reads `geo.city`.",
-        "An object type names each field by its path: `{geo.city: str, ...}` is `{geo: {city: str, ...}, ...}`.",
+        "An object type names each field by its path: `{geo.city: str}` is `{geo: {city: str}}`.",
         "An object value passed to `at` needs a declared field set and a literal key. An unknown key does not compile. For a declared array of objects, `tags[0][\"name\"]` reads a field of one element."
       ],
       "rejected": [],
@@ -127,19 +127,19 @@
             {
               "expr": "o.declared()",
               "result": "{\"a\":1}",
-              "given": ["o = {\"a\": 1, \"b\": 2} as {a: i64, ...}"]
+              "given": ["o = json(\"{\\\"a\\\": 1, \\\"b\\\": 2}\") as {a: i64}"]
             }
           ]
         },
         {
           "name": "undeclared",
           "signature": "object.undeclared()",
-          "summary": "The object's undeclared keys, without its declared fields. An object whose type allows no undeclared keys does not compile.",
+          "summary": "The object's undeclared keys, without its declared fields.",
           "examples": [
             {
               "expr": "o.undeclared()",
               "result": "{\"b\":2}",
-              "given": ["o = {\"a\": 1, \"b\": 2} as {a: i64, ...}"]
+              "given": ["o = json(\"{\\\"a\\\": 1, \\\"b\\\": 2}\") as {a: i64}"]
             }
           ]
         }
@@ -645,7 +645,7 @@
             {
               "given": ["msg = parseBytes(\"01000361626350000268693fc000007a7a\", \"hex\")"],
               "expr": "msg.unpack({version: \"u8\", len: \"u16\", host: \"str(len)\", port: \"u16 little\", tag: \"str(u8)\", temp: \"f32\", rest: \"bytes\"})",
-              "result": "{\"version\": 1, \"len\": 3, \"host\": \"abc\", \"port\": 80, \"tag\": \"hi\", \"temp\": 1.5, \"rest\": \"eno=\"}"
+              "result": "{\"host\": \"abc\", \"len\": 3, \"port\": 80, \"rest\": \"eno=\", \"tag\": \"hi\", \"temp\": 1.5, \"version\": 1}"
             },
             {
               "expr": "parseBytes(\"0100ffff\", \"hex\").unpack({a: \"u16\", b: \"i16\"}, {order: \"little\"})",
@@ -3328,7 +3328,7 @@
           "examples": [
             {
               "expr": "\"https://www.example.com:8443/files/report.pdf?x=1#top\".parseUrl()",
-              "result": "{\"domain\":\"www.example.com\",\"fragment\":\"top\",\"path\":\"/files/report.pdf\",\"extension\":\"pdf\",\"port\":8443,\"query\":\"x=1\",\"scheme\":\"https\"}"
+              "result": "{\"domain\":\"www.example.com\",\"extension\":\"pdf\",\"fragment\":\"top\",\"path\":\"/files/report.pdf\",\"port\":8443,\"query\":\"x=1\",\"scheme\":\"https\"}"
             },
             {
               "expr": "\"http://user:pw@host/a%20b\".parseUrl().path",
@@ -3337,7 +3337,7 @@
             },
             {
               "expr": "\"/search/index.html?q=x\".parseUrl()",
-              "result": "{\"path\": \"/search/index.html\", \"extension\": \"html\", \"query\": \"q=x\"}",
+              "result": "{\"extension\": \"html\", \"path\": \"/search/index.html\", \"query\": \"q=x\"}",
               "note": "a path alone"
             },
             {
@@ -3354,7 +3354,7 @@
           "examples": [
             {
               "expr": "\"www.foo.example.co.uk\".registeredDomain()",
-              "result": "{\"domain\":\"www.foo.example.co.uk\",\"registered_domain\":\"example.co.uk\",\"top_level_domain\":\"co.uk\",\"subdomain\":\"www.foo\"}"
+              "result": "{\"domain\":\"www.foo.example.co.uk\",\"registered_domain\":\"example.co.uk\",\"subdomain\":\"www.foo\",\"top_level_domain\":\"co.uk\"}"
             },
             {
               "expr": "\"co.uk\".registeredDomain()",
@@ -3376,7 +3376,7 @@
           "examples": [
             {
               "expr": "\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.109 Safari/537.36\".parseUserAgent()",
-              "result": "{\"name\":\"Chrome\",\"version\":\"120.0.6099.109\",\"os\":{\"name\":\"Windows\",\"version\":\"10\",\"full\":\"Windows 10\"},\"device\":{\"name\":\"Other\"}}"
+              "result": "{\"device\":{\"name\":\"Other\"},\"name\":\"Chrome\",\"os\":{\"full\":\"Windows 10\",\"name\":\"Windows\",\"version\":\"10\"},\"version\":\"120.0.6099.109\"}"
             },
             {
               "expr": "\"curl/8.4.0\".parseUserAgent().name",
@@ -3440,7 +3440,7 @@
     {
       "kind": "CoercionRefused",
       "category": "parse",
-      "when": "A value could not convert to the type asked for, as in `parseInt(\"many\")`. The result is null."
+      "when": "A value could not convert to the type asked for, as in `parseInt(\"many\")`. The result is null. In an array, only the item that could not convert is null."
     },
     {
       "kind": "Overflow",
@@ -3910,7 +3910,7 @@
     {
       "name": "{name: T, ...}",
       "declare": "{ip: str, port: i64}",
-      "holds": "Named fields. `{ip: str}` holds only the fields it names; `{ip: str, ...}` also keeps the others. See [Objects](#objects).",
+      "holds": "Named fields. See [Objects](#objects).",
       "example": {
         "expr": "{ip: \"10.0.0.1\", port: 443}",
         "result": "{\"ip\":\"10.0.0.1\",\"port\":443}"

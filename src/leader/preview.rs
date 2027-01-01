@@ -23,7 +23,7 @@ use crate::plan::compile::{Plan, column_misfit, column_type};
 use crate::plan::config::CompileError;
 use crate::plan::fields::{ColumnList, SourceMeta};
 use crate::plan::output::{RowFilter, run_to_json_marked};
-use crate::plan::tree;
+use crate::plan::tree::{self, Place};
 use crate::schema::Schema;
 use axum::http::StatusCode;
 
@@ -1241,7 +1241,7 @@ fn suggested_columns<'a>(
     };
     (plan.tree.without_internal().leaves().into_iter())
         .filter(|(_, slot)| matches!(plan.slot_layout[*slot], DataType::Str | DataType::I64))
-        .map(|(name, _)| name)
+        .map(|(place, _)| place.to_string())
         .filter(|name| plan::compile::column_misfit(plan, list, name).is_none() && worth_one(name))
         .collect()
 }
@@ -1302,7 +1302,7 @@ fn keep_bindings(plan: &mut Plan) {
 /// changes one field of an object changed the object. Which step dropped each row, the run noted (`Ctx::noting_drops`).
 struct Touched {
     /// Per row, each name a step changed, with the step, in the order they ran.
-    changed: Vec<Vec<(String, FunctionId)>>,
+    changed: Vec<Vec<(Place, FunctionId)>>,
     dropped_by: Vec<Option<FunctionId>>,
 }
 
@@ -1310,7 +1310,7 @@ fn touched(plan: &Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>>) -> T
     let rows = batch.rows();
     let mut changed = vec![Vec::new(); rows];
     let written = plan.steps.iter().flat_map(|(step, before, after)| {
-        let was: HashMap<String, SlotId> = before.tree.leaves().into_iter().collect();
+        let was: HashMap<Place, SlotId> = before.tree.leaves().into_iter().collect();
         let now = after.leaves().into_iter();
         now.filter_map(move |(place, slot)| {
             let was = was.get(&place).copied();
@@ -1341,9 +1341,9 @@ fn touched(plan: &Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>>) -> T
             }
             Some(was) => {
                 // Unclaimed fields serialize as an object's own keys, under no name.
-                let at = match tree::is_unclaimed(&place) {
-                    true => tree::unclaimed(""),
-                    false => "v".to_string(),
+                let at = match place {
+                    Place::Unclaimed(_) => Place::Unclaimed(String::new()),
+                    Place::Leaf(_) => "v".into(),
                 };
                 let (was, now) = (
                     RecordView::from_places([(at.clone(), was)]),
@@ -1369,7 +1369,7 @@ fn attribute(calls: &HashMap<String, String>, plan: &Plan, touched: Touched, row
         let id = plan.step_ids.get(f)?;
         Some(calls.get(id).unwrap_or(id).clone())
     };
-    let claimed: HashSet<String> = plan.tree.leaves().into_iter().map(|(name, _)| name).collect();
+    let claimed: HashSet<Place> = plan.tree.leaves().into_iter().map(|(place, _)| place).collect();
     for ((row, _), (changed, dropped)) in rows.iter_mut().zip(touched.changed.into_iter().zip(touched.dropped_by)) {
         row.dropped_by = dropped.and_then(step);
         let Some(json) = &row.json else {
@@ -1381,11 +1381,11 @@ fn attribute(calls: &HashMap<String, String>, plan: &Plan, touched: Touched, row
             let Some(id) = step(f) else {
                 continue;
             };
-            let (prefix, unclaimed) = (tree::held_at(&place), tree::is_unclaimed(&place));
+            let (prefix, unclaimed) = (place.name(), matches!(place, Place::Unclaimed(_)));
             let at = leaves
                 .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
                 .take_while(|leaf| leaf.starts_with(prefix))
-                .filter(|leaf| under(leaf, prefix) && !(unclaimed && claimed.contains(*leaf)));
+                .filter(|leaf| under(leaf, prefix) && !(unclaimed && claimed.contains(&Place::from(leaf))));
             for leaf in at {
                 let ids = steps.entry(leaf.clone()).or_default();
                 if ids.last() != Some(&id) {
@@ -1640,7 +1640,7 @@ pub fn route_run(resp: &RoutePreview) -> Result<config_file::Run, String> {
         }
     }
     // A document is sent as JSON, so its types are what its JSON says, as a destination reads it.
-    let open = DataType::Struct(Vec::new(), true);
+    let open = DataType::Struct(Default::default(), true);
     let sent = plan::dictionary::with_sample(&open, made.iter().filter_map(|m| m.document.as_ref()));
     let types = plan::dictionary::fields(&sent).into_iter().collect();
     Ok(config_file::Run { made, types })
@@ -2203,6 +2203,24 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The step that changed a field is named on a row still in the pipeline after a later step drops another.
+    #[test]
+    fn a_later_drop_leaves_the_steps_of_the_rows_it_keeps() {
+        let steps = r#"{"id":"a","type":"code","body":"x = 1;"},
+            {"id":"b","type":"code","body":"if (_raw == \"b\") { x = 2; }"},
+            {"id":"c","type":"code","body":"if (_raw == \"a\") drop();"},
+            {"id":"d","type":"code","body":"y = x;"},
+            {"id":"e","type":"code","body":"if (_raw == \"c\") drop();"}"#;
+        let rows = attributed(steps, &["a", "b", "c"]).rows;
+        assert_eq!(rows[0].dropped_by.as_deref(), Some("c"));
+        assert_eq!(rows[2].dropped_by.as_deref(), Some("e"));
+        let steps = rows[1].steps.as_ref().expect("row 1 changed");
+        assert_eq!(
+            (&steps["x"], &steps["y"]),
+            (&vec!["a".into(), "b".into()], &vec!["d".into()])
+        );
     }
 
     /// A pipeline's own `__live` is compared with what it held before, as any field is, and never with the pipeline's

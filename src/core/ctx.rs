@@ -59,6 +59,9 @@ pub struct Ctx<'a> {
     /// Rows of this batch that leave a region beyond it, under a wave's start, and where to: the loop takes them out
     /// to its own batch.
     pub(crate) leaving: Vec<(u32, crate::expr::ast::Region)>,
+    /// Whether each row of this batch has raised an exception in a `try` since the last `Check`. The next one takes
+    /// those rows out. Empty where none has.
+    pub(crate) raised: Vec<bool>,
     /// What each `catch` took, by the slot of its text, for a `throw` to give back.
     pub(crate) caught: Vec<(SlotId, Vec<crate::core::error::Exception>)>,
 }
@@ -98,6 +101,7 @@ impl<'a> Ctx<'a> {
             dropped_by: None,
             regions: Vec::new(),
             leaving: Vec::new(),
+            raised: Vec::new(),
             caught: Vec::new(),
         }
     }

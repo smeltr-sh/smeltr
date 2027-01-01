@@ -974,15 +974,16 @@ mod tests {
         let host = str_col(&mut pool, &[Some("a b"), None, Some("c")]);
         let region = str_col(&mut pool, &[Some("eu"), Some("us"), None]);
         let record = DataType::Struct(
-            vec![
+            [
                 ("ts".into(), DataType::DateTime),
                 ("host".into(), DataType::Str),
                 ("n".into(), DataType::I64),
                 (
                     "ctx".into(),
-                    DataType::Struct(vec![("region".into(), DataType::Str)], false),
+                    DataType::Struct([("region".into(), DataType::Str)].into(), false),
                 ),
-            ],
+            ]
+            .into(),
             false,
         );
         let schema = parquet::Schema::new(&record).unwrap();
@@ -1084,7 +1085,7 @@ mod tests {
             ],
             ..table_schema()
         };
-        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let route = DataType::Struct([("a".into(), DataType::Str)].into(), true);
         let by_region = (TablePartitioner::new(&spec(&[("region", Transform::Identity, 2)]), &table).unwrap())
             .reading(&route, &OtherKeys::Each);
         let schema = parquet::Schema::route(&route).unwrap();
@@ -1140,7 +1141,7 @@ mod tests {
             ..table_schema()
         };
         let record = DataType::Struct(
-            vec![("a".into(), DataType::Str), ("region".into(), DataType::Null)],
+            [("a".into(), DataType::Str), ("region".into(), DataType::Null)].into(),
             false,
         );
         let route = parquet::Schema::route(&record).unwrap();

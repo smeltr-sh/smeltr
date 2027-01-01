@@ -6,18 +6,18 @@ use std::time::{Duration, Instant};
 use crate::core::batch::{Batch, SLOT_LIVE};
 use crate::core::bits;
 use crate::core::buffer::{self, BufferPool, Scratch};
-use crate::core::column::{Column, DataType, StrBuilder, Validity, VarType};
+use crate::core::column::{Column, DataType, Scalar, StrBuilder, Validity, VarType};
 use crate::core::ctx::{Ctx, OpenRegion};
 use crate::core::error::{ExceptionKind, Read};
 use crate::core::id::{FunctionId, SlotId, Slots};
 use crate::expr::ast::Region;
-use crate::expr::eval::{eval, eval_for_slot};
+use crate::expr::eval::{eval_for_slot, truthy_rows};
 use crate::format::{csv_parse, grok_parse, json_parse, kv_parse, spread, xml_scan};
 use crate::lookup;
 use crate::metrics::MetricsHandle;
 use crate::ops::convert;
-use crate::ops::pieces::{Piece, build_from_pieces};
-use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, TryStep};
+use crate::ops::pieces::{self, Piece, build_from_pieces};
+use crate::plan::compile::{Accumulator, ArrayFold, Call, Instr, Loop, Op, Output, Plan, TryStep};
 use crate::plan::config::{ParserKind, TimeSource};
 
 /// Run every instruction, with the pipeline's mask primed all-true. `__source.offset` and `_raw` must already be in
@@ -50,8 +50,7 @@ pub fn run_scoped<'a>(
     metrics: Option<&MetricsHandle>,
 ) {
     ctx.patterns = &plan.compiled_patterns;
-    let live = clearable(initial_live, ctx.pool);
-    batch.put(SLOT_LIVE, live, ctx.pool);
+    batch.put(SLOT_LIVE, initial_live, ctx.pool);
     let pipeline_region = OpenRegion {
         region: Region::Pipeline,
         mask: SLOT_LIVE,
@@ -91,11 +90,10 @@ pub fn run_scoped<'a>(
         }
     }
 
-    let closed = ctx.regions.pop().flatten();
-    debug_assert!(
-        closed.is_some_and(|r| r.region == Region::Pipeline),
-        "the pipeline's region closes last"
-    );
+    let closed = ctx.regions.pop().flatten().expect("the pipeline's region closes last");
+    debug_assert_eq!(closed.region, Region::Pipeline);
+    // The rows still in the pipeline are the batch's live rows from here.
+    batch.put(SLOT_LIVE, batch.share(closed.mask).clone(), ctx.pool);
     if let Some(m) = metrics {
         record_error_metrics(m, pipeline, ctx.errors, own_start);
     }
@@ -108,23 +106,22 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
     if let Some(dead) = instr.reuse {
         Column::release(batch.take_dead(dead), ctx.pool);
     }
-    if let Some(written) = skipped(instr, batch) {
-        // Every reader takes the prior on every row: a null of the slot's type is all it needs.
-        for slot in written {
-            batch.put(slot, Column::empty(layout[slot].clone(), batch.rows()), ctx.pool);
-        }
-        return;
+    // Held apart from the batch, which the instruction writes.
+    let guard = batch.share(instr.guard).clone();
+    let taken = truthy_rows(&guard, batch.rows());
+    if matches!(instr.op, Op::Eval { .. } | Op::Call { .. }) && !bits::any_set(&taken, batch.rows()) {
+        // What it writes is read only on the rows its guard takes, so a null of the slot's type is all a reader needs.
+        instr.writes(&mut |slot| batch.put(slot, Column::empty(layout[slot].clone(), batch.rows()), ctx.pool));
+        return Column::release(guard, ctx.pool);
     }
     let err_start = ctx.errors.len();
-    // The region the instruction runs in, before a `Begin` opens its own.
-    let held = ctx.regions.last().copied().flatten().map(|r| r.mask);
     match &instr.op {
         Op::Eval { ir } => {
             let col = eval_for_slot(ir, batch, ctx, instr.constant_ok);
             batch.put(instr.out, col, ctx.pool);
         }
         Op::Call { input, outputs, call } => {
-            let (input, taken) = (*input, taken(instr, batch, ctx));
+            let input = *input;
             match call {
                 Call::Parse { kind, matcher, objects } => match kind {
                     ParserKind::Json { split_dots } => {
@@ -157,15 +154,19 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
                 }
             }
         }
-        Op::Loop(l) => run_loop(layout, l, batch, ctx, &taken(instr, batch, ctx), scope),
-        Op::ArrayFold(l) => run_array_fold(layout, l, batch, ctx, &taken(instr, batch, ctx), scope),
-        Op::Unroll { array, clear } => run_unroll(*array, clear, instr.out, batch, layout, ctx),
+        Op::Loop(l) => run_loop(layout, l, batch, ctx, &taken, scope),
+        Op::ArrayFold(l) => run_array_fold(layout, l, batch, ctx, &taken, scope),
+        Op::Unroll { array, clear } => {
+            run_unroll(*array, clear, instr.out, batch, layout, &taken, ctx);
+            // It raises nothing, and it numbered the rows afresh, so `taken` no longer matches the rows that the
+            // exceptions are on.
+            return Column::release(guard, ctx.pool);
+        }
         Op::Begin { region, mask } => {
-            let col = match mask {
-                Some(mask) => clearable(eval(mask, batch, ctx), ctx.pool),
-                None => all_true(ctx.pool, batch.rows()),
-            };
-            batch.put(instr.out, col, ctx.pool);
+            batch.put(instr.out, batch.share(*mask).clone(), ctx.pool);
+            if matches!(region, Region::Try { .. }) && !in_try(ctx) {
+                ctx.raised.clear();
+            }
             let mark = ctx.errors.len();
             let open = OpenRegion {
                 region: *region,
@@ -177,96 +178,93 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
         Op::End { .. } => {
             ctx.regions.pop().flatten().expect("a region is open");
         }
-        Op::Leave { to } => {
-            // A row a `drop()` took before has left already, so no `Leave` takes it again.
-            let taken = taken(instr, batch, ctx);
-            let leaving: Vec<u32> = (0..batch.rows() as u32).filter(|&r| taken[r as usize]).collect();
-            let drops = *to == Region::Pipeline;
-            if drops {
-                if let Some(m) = scope.metrics {
-                    let dropped = leaving.len() as u64;
-                    incr_per_function(m, scope.pipeline, instr.function, "smeltr_rows_dropped_total", dropped);
-                }
-                if let Some(dropped_by) = ctx.dropped_by.as_deref_mut() {
-                    for &row in &leaving {
-                        dropped_by[row as usize] = Some(instr.function);
-                    }
-                }
-            }
-            leave(batch, ctx, &leaving, Some(*to));
-        }
+        // Their rows leave below.
+        Op::Leave { .. } | Op::Check { .. } => {}
         Op::Try(TryStep::Throw { caught, handled }) => {
-            let live = taken(instr, batch, ctx);
             if let Some((_, kept)) = ctx.caught.iter_mut().find(|(s, _)| s == caught) {
                 // Taken once: a row a second `throw` reaches has nothing left to raise.
-                let (thrown, rest): (Vec<_>, _) = std::mem::take(kept).into_iter().partition(|a| live[a.row as usize]);
+                let (thrown, rest): (Vec<_>, _) = std::mem::take(kept)
+                    .into_iter()
+                    .partition(|a| bits::get_row(&taken, a.row as usize));
                 *kept = rest;
                 ctx.errors
                     .extend(thrown.into_iter().filter(|a| !handled.contains(&a.kind.index())));
             }
         }
         Op::Try(step) => {
-            let col = run_try(step, instr.out, &taken(instr, batch, ctx), batch, ctx);
+            let col = run_try(step, instr.out, &taken, batch, ctx);
             batch.put(instr.out, col, ctx.pool);
         }
     }
-    retract_masked(instr, err_start, batch, ctx);
-    leave_failures(batch, ctx, held, err_start);
-}
-
-/// `rows` leave every region from the innermost out to their target: for a `Leave`, the nearest region of its kind
-/// `to`; for an exception, the nearest `try` with a `catch`, or with none the outermost `try`. A target beyond this
-/// batch's regions, before a wave's start, takes every region this batch runs: the row is done with the loop, and a
-/// `Leave` finishes in the loop's batch (`Ctx::leaving`). An exception finishes there on its own, as one there.
-fn leave(batch: &mut Batch, ctx: &mut Ctx, rows: &[u32], to: Option<Region>) {
-    let is = |r: &Option<OpenRegion>, f: &dyn Fn(Region) -> bool| r.is_some_and(|r| f(r.region));
-    let target = match to {
-        Some(to) => ctx.regions.iter().rposition(|r| is(r, &|k| k == to)),
-        None => (ctx.regions.iter())
-            .rposition(|r| is(r, &|k| k == Region::Try { catches: true }))
-            .or_else(|| {
-                ctx.regions
-                    .iter()
-                    .position(|r| is(r, &|k| matches!(k, Region::Try { .. })))
-            }),
+    // The instruction ran on every row, and what it noted on a row its guard leaves out does not belong to the row
+    // (design doc, Columnar data model).
+    ctx.errors
+        .retract_from(err_start, |row| bits::get_row(&taken, row as usize));
+    if ctx.errors.len() > err_start && in_try(ctx) {
+        ctx.raised.resize(batch.rows(), false);
+        for a in ctx.errors.entries()[err_start..].iter().filter(|a| a.kind.caught()) {
+            ctx.raised[a.row as usize] = true;
+        }
+    }
+    let to = match instr.op {
+        Op::Leave { to } => Some(to),
+        Op::Check { .. } => None,
+        _ => return Column::release(guard, ctx.pool),
     };
-    let Some(target) = target else {
-        return;
+    let mut leaving: Vec<u32> = match to {
+        Some(_) => (0..batch.rows() as u32)
+            .filter(|&r| bits::get_row(&taken, r as usize))
+            .collect(),
+        None => (0..)
+            .zip(ctx.raised.drain(..))
+            .filter_map(|(row, raised)| raised.then_some(row))
+            .collect(),
     };
-    let from = match ctx.regions.iter().rposition(Option::is_none) {
-        Some(wave) if wave > target => {
-            if let Some(to) = to {
-                ctx.leaving.extend(rows.iter().map(|&r| (r, to)));
+    leaving.sort_unstable();
+    leaving.dedup();
+    if to == Some(Region::Pipeline) {
+        if let Some(m) = scope.metrics {
+            let dropped = leaving.len() as u64;
+            incr_per_function(m, scope.pipeline, instr.function, "smeltr_rows_dropped_total", dropped);
+        }
+        if let Some(dropped_by) = ctx.dropped_by.as_deref_mut() {
+            for &row in &leaving {
+                dropped_by[row as usize] = Some(instr.function);
             }
-            wave + 1
-        }
-        _ => target,
-    };
-    for open in ctx.regions[from..].iter().flatten() {
-        let b = batch
-            .get_mut(open.mask, ctx.pool)
-            .bool_mut()
-            .expect("a region's mask is Bool");
-        for &row in rows {
-            bits::set_row(b.values, row as usize, false);
         }
     }
+    // Each region it names goes on with a mask of its own: the one before without the rows.
+    for (open, &(before, after)) in ctx.regions.iter_mut().rev().zip(&instr.exits) {
+        let open = open.as_mut().expect("an instruction names the regions of its own batch");
+        debug_assert_eq!(open.mask, before);
+        let mut mask = all_true(ctx.pool, batch.rows());
+        let bits = mask.bool_mut().expect("allocated as Bool").values;
+        bits.copy_from_slice(&truthy_rows(batch.peek(before), batch.rows()));
+        for &row in &leaving {
+            bits::set_row(bits, row as usize, false);
+        }
+        batch.put(after, mask, ctx.pool);
+        open.mask = after;
+    }
+    if let Some(to) = to {
+        leave_wave(ctx, &leaving, to);
+    }
+    Column::release(guard, ctx.pool);
 }
 
-/// Inside a `try`, the rows an instruction failed on since `start` leave (`leave`). Only a row `held`, the mask of the
-/// region it ran in, selects ran it.
-fn leave_failures(batch: &mut Batch, ctx: &mut Ctx, held: Option<SlotId>, start: usize) {
-    let in_try = |ctx: &Ctx| (ctx.regions.iter().flatten()).any(|r| matches!(r.region, Region::Try { .. }));
-    if ctx.errors.len() <= start || !in_try(ctx) {
-        return;
+/// Whether a `try` is open, around this batch or around the loop whose wave it is.
+fn in_try(ctx: &Ctx) -> bool {
+    ctx.regions.iter().flatten().any(|r| matches!(r.region, Region::Try { .. }))
+}
+
+/// Notes the `rows` that a `Leave` takes to a region of the kind `to` outside this batch, a loop's wave, for the loop
+/// to say which they were (`Loop::left`).
+fn leave_wave(ctx: &mut Ctx, rows: &[u32], to: Region) {
+    let target = ctx.regions.iter().rposition(|r| r.is_some_and(|r| r.region == to));
+    let wave = ctx.regions.iter().rposition(Option::is_none);
+    if wave.is_some_and(|wave| target.is_some_and(|target| wave > target)) {
+        ctx.leaving.extend(rows.iter().map(|&r| (r, to)));
     }
-    let mut failed: Vec<u32> = (ctx.errors.entries()[start..].iter())
-        .filter(|a| a.kind.caught() && row_is_live(batch, held, a.row as usize))
-        .map(|a| a.row)
-        .collect();
-    failed.sort_unstable();
-    failed.dedup();
-    leave(batch, ctx, &failed, None);
 }
 
 fn incr_per_function(metrics: &MetricsHandle, pipeline: &str, function: FunctionId, name: &'static str, delta: u64) {
@@ -280,14 +278,16 @@ fn incr_per_function(metrics: &MetricsHandle, pipeline: &str, function: Function
 
 /// One step of a `try`, writing `out`. The mark is the error sink's length when the `try` began: the exceptions since it
 /// are the body's, since nothing before the mark is retracted while the body runs.
-fn run_try(step: &TryStep, out: SlotId, live: &[bool], batch: &Batch, ctx: &mut Ctx) -> Column {
+fn run_try(step: &TryStep, out: SlotId, live: &[u64], batch: &Batch, ctx: &mut Ctx) -> Column {
     let rows = batch.rows();
     // The innermost `try` this batch runs, which the step is inside.
     let mark = (ctx.regions.iter().rev().map_while(|r| *r))
         .find(|r| matches!(r.region, Region::Try { .. }))
         .expect("a `try` is open")
         .mark;
-    let entries = ctx.errors.entries()[mark..].iter().filter(|a| live[a.row as usize]);
+    let entries = ctx.errors.entries()[mark..]
+        .iter()
+        .filter(|a| bits::get_row(live, a.row as usize));
     match step {
         TryStep::Kind { kinds, .. } => {
             let mut firsts = vec![None; rows];
@@ -332,6 +332,9 @@ fn run_try(step: &TryStep, out: SlotId, live: &[bool], batch: &Batch, ctx: &mut 
                 }
             }
             ctx.errors.retract_from(mark, |row| !failed[row as usize]);
+            for (raised, caught) in ctx.raised.iter_mut().zip(&failed) {
+                *raised &= !caught;
+            }
             let mut b = StrBuilder::new(ctx.pool, VarType::Str, rows);
             for row in &texts {
                 match row.is_empty() {
@@ -409,54 +412,6 @@ fn convert_text(ctx: &mut Ctx, text: &Column, ty: &DataType, time_source: Option
     }
 }
 
-/// What an instruction under a guard noted on a masked row is not the row's: the instruction ran on every row, and
-/// the row never takes its result (design doc, Columnar data model). Retracted after the instruction, from `start`,
-/// the sink's length before it.
-fn retract_masked(instr: &Instr, start: usize, batch: &Batch, ctx: &mut Ctx) {
-    if ctx.errors.len() > start {
-        let taken = taken(instr, batch, ctx);
-        ctx.errors.retract_from(start, |row| taken[row as usize]);
-    }
-}
-
-/// Whether each row of `batch` is one `instr` is for: its guard selects the row, and the row is still in the pipeline.
-fn taken(instr: &Instr, batch: &Batch, ctx: &Ctx) -> Vec<bool> {
-    spread::selected(batch, instr.guard, pipeline_mask(ctx))
-}
-
-/// The slots `instr`, an `Eval` or a call, writes where its guard takes no row of `batch`. What either writes is read
-/// only on the rows its guard takes, by a merge that keeps the prior elsewhere, so it is not computed. `None` where it
-/// runs.
-fn skipped(instr: &Instr, batch: &Batch) -> Option<Vec<SlotId>> {
-    if !matches!(instr.op, Op::Eval { .. } | Op::Call { .. }) {
-        return None;
-    }
-    let mut written = Vec::new();
-    instr.writes(&mut |slot| written.push(slot));
-    let g = batch.peek(instr.guard?).bool().ok()?;
-    let rows = batch.rows();
-    let words = bits::words_for(rows);
-    let mut taken = vec![0u64; words];
-    bits::and_into(&mut taken, g.validity.bits(), g.values, rows);
-    (bits::popcount(&taken) == 0).then_some(written)
-}
-
-/// The pipeline's mask where `ctx` runs the pipeline's own batch. `None` in a loop's wave, whose rows are its own.
-fn pipeline_mask(ctx: &Ctx) -> Option<SlotId> {
-    ctx.regions.iter().all(Option::is_some).then_some(SLOT_LIVE)
-}
-
-/// Whether `row` is selected by `guard` (`None` selects every row).
-fn row_is_live(batch: &Batch, guard: Option<SlotId>, row: usize) -> bool {
-    guard.is_none_or(|g| is_set(batch.peek(g), row))
-}
-
-/// Whether the Bool column `col` is true at `row`.
-fn is_set(col: &Column, row: usize) -> bool {
-    let b = col.bool().unwrap();
-    b.validity.is_valid(row) && bits::get_row(b.values, row)
-}
-
 /// `smeltr_rows_errored_total{pipeline,function,kind}` over the exceptions added since `err_start`, grouped so a batch of
 /// one exception costs one write.
 fn record_error_metrics(
@@ -496,14 +451,14 @@ fn run_loop(
     spec: &Loop,
     batch: &mut Batch,
     ctx: &mut Ctx,
-    taken: &[bool],
+    taken: &[u64],
     scope: MetricsScope,
 ) {
     let rows = batch.rows();
     // `run_wave` overwrites `ctx.function` per nested instruction.
     let function = ctx.function;
 
-    let live: Vec<u32> = (0..rows as u32).filter(|&r| taken[r as usize]).collect();
+    let live: Vec<u32> = (0..rows as u32).filter(|&r| bits::get_row(taken, r as usize)).collect();
     let rows_out = live.len() as u64;
     // Each row's element count, where the loop walks an array.
     let lens: Option<Vec<u32>> = spec.array.map(|(array, _)| {
@@ -524,7 +479,7 @@ fn run_loop(
     let mut chunks: Vec<Vec<Column>> = vec![
         spec.accumulators
             .iter()
-            .map(|&(before, _)| batch.peek(before).deep_copy(ctx.pool))
+            .map(|held| batch.peek(held.seed).deep_copy(ctx.pool))
             .collect(),
     ];
     let mut src_of_row: Vec<(u32, u32)> = (0..rows as u32).map(|r| (0, r)).collect();
@@ -532,7 +487,7 @@ fn run_loop(
     let mut cur: Vec<Column> = spec
         .accumulators
         .iter()
-        .map(|&(before, _)| batch.peek(before).gather(ctx.pool, &active))
+        .map(|held| batch.peek(held.seed).gather(ctx.pool, &active))
         .collect();
 
     if spec.budget.is_some() && ctx.loop_owner != Some(function) {
@@ -563,8 +518,8 @@ fn run_loop(
             let elems = list.child.gather(ctx.pool, &elem_idx);
             wave.put(element, elems, ctx.pool);
         }
-        for (&(before, _), c) in spec.accumulators.iter().zip(cur.drain(..)) {
-            wave.put(before, c, ctx.pool);
+        for (held, c) in spec.accumulators.iter().zip(cur.drain(..)) {
+            wave.put(held.start, c, ctx.pool);
         }
         for &s in &extra_slots {
             let v = batch.peek(s).gather(ctx.pool, &active);
@@ -577,14 +532,16 @@ fn run_loop(
         leaving.extend(left.into_iter().map(|(i, to)| (active[i as usize], to)));
 
         // Read before the accumulators are taken.
-        let stayed = spread::selected(&wave, Some(spec.stay), None);
-        let results: Vec<_> = spec.accumulators.iter().map(|(_, w)| wave.take_dead(*w)).collect();
+        let stayed = wave.share(spec.stay).clone();
+        let results: Vec<_> = spec.accumulators.iter().map(|held| wave.take_dead(held.end)).collect();
         wave.reclaim(ctx.pool);
         cur = results.into_iter().map(|c| Column::owned(c, ctx.pool)).collect();
         trips += 1;
 
+        let stays = truthy_rows(&stayed, n);
         let (keep, stopping): (Vec<u32>, Vec<u32>) =
-            (0..n as u32).partition(|&i| more(active[i as usize], trips) && stayed[i as usize]);
+            (0..n as u32).partition(|&i| more(active[i as usize], trips) && bits::get_row(&stays, i as usize));
+        Column::release(stayed, ctx.pool);
         if !stopping.is_empty() {
             record_exits(&stopping, &active, &mut cur, &mut chunks, &mut src_of_row, ctx);
             let compacted: Vec<Column> = cur.iter().map(|c| c.gather(ctx.pool, &keep)).collect();
@@ -620,10 +577,7 @@ fn run_loop(
             c.reclaim(ctx.pool);
         }
     }
-    // A row that left a region around the loop leaves it here, in the loop's batch.
-    for (row, to) in leaving {
-        leave(batch, ctx, &[row], Some(to));
-    }
+    put_left(&spec.left, &leaving, batch, ctx);
 
     if let Some(m) = scope.metrics {
         incr_per_function(m, scope.pipeline, function, "smeltr_rows_in_total", rows as u64);
@@ -631,13 +585,13 @@ fn run_loop(
     }
 }
 
-/// Put each accumulator's final value, gathered from `chunks` in row order, into its `write_slot`.
+/// Put each accumulator's final value, gathered from `chunks` in row order, into its `out`.
 ///
 /// Each result takes the type its chunks carry, as `select` takes the type its branches carry. A variant or `null`
 /// accumulator's slot fixes no column type, and the pre-loop value and each wave's can differ, so the slot's type says
 /// nothing.
 fn assemble_results(
-    accumulators: &[(SlotId, SlotId)],
+    accumulators: &[Accumulator],
     chunks: &[Vec<Column>],
     src_of_row: &[(u32, u32)],
     rows: usize,
@@ -645,11 +599,11 @@ fn assemble_results(
     ctx: &mut Ctx,
 ) {
     debug_assert_eq!(src_of_row.len(), rows);
-    for (acc, (_, write_slot)) in accumulators.iter().enumerate() {
+    for (acc, held) in accumulators.iter().enumerate() {
         let sources: Vec<&Column> = chunks.iter().map(|c| &c[acc]).collect();
-        let fallback = batch.peek(*write_slot).data_type();
+        let fallback = batch.peek(held.out).data_type();
         let col = assemble(&sources, src_of_row, fallback, ctx);
-        batch.put(*write_slot, col, ctx.pool);
+        batch.put(held.out, col, ctx.pool);
     }
 }
 
@@ -727,6 +681,7 @@ fn run_wave(
     scope: MetricsScope,
 ) -> Vec<(u32, Region)> {
     let outer = std::mem::take(&mut ctx.leaving);
+    let raised = std::mem::take(&mut ctx.raised);
     ctx.regions.push(None);
     for instr in body {
         run_instr(layout, instr, wave, ctx, scope);
@@ -741,6 +696,7 @@ fn run_wave(
     }
     let begun = ctx.regions.pop();
     debug_assert!(matches!(begun, Some(None)), "a loop body closes every region it opens");
+    ctx.raised = raised;
     std::mem::replace(&mut ctx.leaving, outer)
 }
 
@@ -756,7 +712,7 @@ fn explode_array(
     array: SlotId,
     element_slot: SlotId,
     referenced: &[SlotId],
-    taken: &[bool],
+    taken: &[u64],
     ctx: &mut Ctx,
 ) -> (Batch, Vec<u32>, Vec<u32>) {
     let rows = batch.rows();
@@ -774,7 +730,7 @@ fn explode_array(
     let mut element_row: Vec<u32> = Vec::new();
     let mut element_idx: Vec<u32> = Vec::new();
     for row in 0..rows {
-        if holds(row) && taken[row] {
+        if holds(row) && bits::get_row(taken, row) {
             for i in array_offsets[row]..array_offsets[row + 1] {
                 element_row.push(row as u32);
                 element_idx.push(i);
@@ -789,7 +745,7 @@ fn explode_array(
         exploded.put(slot, col, ctx.pool);
     }
     let elem_col = match list {
-        Some(list) if !taken.contains(&false) && !list.validity.has_nulls() => list.child.deep_copy(ctx.pool),
+        Some(list) if bits::all_set(taken, rows) && !list.validity.has_nulls() => list.child.deep_copy(ctx.pool),
         Some(list) => list.child.gather(ctx.pool, &element_idx),
         None => Column::empty(element_ty, 0),
     };
@@ -799,7 +755,7 @@ fn explode_array(
 }
 
 /// `Op::Unroll`: replace the batch with one row per element of `array`, via `Batch::gather`. A row that is dropped, or
-/// whose array is empty or absent, contributes no rows. An unroll never sits under a guard.
+/// whose array is empty or absent, contributes no rows. An unroll's guard is always the pipeline's own mask.
 ///
 /// The `clear` slots, `array` among them unless a field still holds it, are released before the gather: duplicating an N-element array (or `_raw`)
 /// into each of its N output rows is quadratic in the fan-out of one record.
@@ -809,6 +765,7 @@ fn run_unroll(
     out: SlotId,
     batch: &mut Batch,
     layout: &Slots<DataType>,
+    taken: &[u64],
     ctx: &mut Ctx,
 ) {
     // The rows are numbered afresh, so a step's drops after this cannot be noted against the rows before it.
@@ -822,12 +779,10 @@ fn run_unroll(
     let offsets: Vec<u32> = list.as_ref().map_or(vec![0; rows + 1], |l| l.offsets.to_vec());
     let null_row = |row: usize| list.as_ref().is_some_and(|l| !l.validity.is_valid(row));
 
-    let is_live_row = |row: usize| row_is_live(batch, Some(SLOT_LIVE), row);
-
     let mut survivors: Vec<u32> = Vec::new();
     let element_row: Vec<u32> = (0..rows)
         .flat_map(|row| {
-            let (s, e) = if is_live_row(row) && !null_row(row) {
+            let (s, e) = if bits::get_row(taken, row) && !null_row(row) {
                 (offsets[row] as usize, offsets[row + 1] as usize)
             } else {
                 (0, 0)
@@ -875,7 +830,7 @@ fn run_array_fold(
     spec: &ArrayFold,
     batch: &mut Batch,
     ctx: &mut Ctx,
-    taken: &[bool],
+    taken: &[u64],
     scope: MetricsScope,
 ) {
     use crate::plan::compile::FoldOp;
@@ -889,6 +844,24 @@ fn run_array_fold(
         taken,
         ctx,
     );
+    for fold in &spec.folds {
+        let ty = &layout[fold.held.start];
+        // What adds nothing: `push` reads a null as an empty array, and nothing reads the start of an overwrite.
+        let nothing = match (fold.op, ty) {
+            (FoldOp::Add, DataType::I64) => Some(Scalar::I64(0)),
+            (FoldOp::Add, DataType::F64) => Some(Scalar::F64(-0.0)),
+            (FoldOp::Add, DataType::Bytes) => Some(Scalar::Bytes(Vec::new())),
+            (FoldOp::Add, _) => Some(Scalar::Str(String::new())),
+            (FoldOp::Mul, DataType::I64) => Some(Scalar::I64(1)),
+            (FoldOp::Mul, _) => Some(Scalar::F64(1.0)),
+            (FoldOp::Push | FoldOp::Last, _) => None,
+        };
+        let start = match nothing {
+            Some(value) => Column::filled(ctx.pool, &value, element_row.len()),
+            None => Column::empty(ty.clone(), element_row.len()),
+        };
+        exploded.put(fold.held.start, start, ctx.pool);
+    }
     let errors = ctx.errors.len();
     let leaving = run_wave(layout, &spec.body, &mut exploded, ctx, scope);
     // Each element ran. The row takes them up to the first on which it left the loop.
@@ -904,26 +877,21 @@ fn run_array_fold(
 
     for fold in &spec.folds {
         // What a kernel notes is the accumulator's.
-        ctx.field = Some(fold.out);
-        // Each element's writes stand one after another, as elements of their own.
-        let each = fold.writes.len();
-        let masks: Vec<_> = (fold.writes.iter())
-            .map(|&(_, mask)| selected(exploded.peek(mask)))
-            .collect();
-        let kept: Vec<bool> = (0..reached.len() * each)
-            .map(|i| reached[i / each] && masks[i % each][i / each])
-            .collect();
-        let offsets: Vec<u32> = offsets.iter().map(|&end| end * each as u32).collect();
-        let values: Vec<&Column> = fold.writes.iter().map(|&(value, _)| exploded.peek(value)).collect();
-        let written: Vec<(u32, u32)> = (0..kept.len())
-            .map(|i| ((i % each) as u32, (i / each) as u32))
-            .collect();
-        let mapped = assemble(&values, &written, values[0].data_type(), ctx);
-        let keep = |i: usize| kept[i];
-        let seed_col = batch.peek(fold.seed);
+        ctx.field = Some(fold.held.out);
+        let mapped = Column::owned(exploded.take_dead(fold.held.end), ctx.pool);
+        let keep = |i: usize| reached[i];
+        let seed_col = batch.peek(fold.held.seed);
         let result = match fold.op {
-            FoldOp::Push => fold_push(seed_col, mapped, &kept, &offsets, rows, ctx),
-            FoldOp::Last => fold_last(mapped, &offsets, rows, &keep, seed_col, ctx),
+            FoldOp::Push => fold_push(seed_col, mapped, &keep, &offsets, rows, ctx),
+            FoldOp::Last => {
+                for (wrote, merge) in &fold.merges {
+                    let col = eval_for_slot(merge, &exploded, ctx, false);
+                    exploded.put(*wrote, col, ctx.pool);
+                }
+                let wrote = fold.merges.last().map(|(wrote, _)| selected(exploded.peek(*wrote)));
+                let keep = |i: usize| reached[i] && wrote.as_ref().is_none_or(|wrote| wrote[i]);
+                fold_last(mapped, &offsets, rows, &keep, seed_col, ctx)
+            }
             FoldOp::Add | FoldOp::Mul => {
                 // The compiler holds seed and map to one type. An unbound seed is null on every row and stays null
                 // through any trip. An unbound map holds no value in any element: a row with an element folds to
@@ -944,38 +912,30 @@ fn run_array_fold(
                     (_, DataType::Str | DataType::Bytes) => {
                         fold_var(seed_col, &mapped, &offsets, rows, &keep, ctx.pool)
                     }
-                    _ => unreachable!("`optimize::folded` gives Add and Mul for numbers and text alone"),
+                    _ => unreachable!("`optimize::added_to` gives Add and Mul for numbers and text alone"),
                 };
                 mapped.reclaim(ctx.pool);
                 out
             }
-            FoldOp::And | FoldOp::Or => {
-                let folded = fold_bool(seed_col, &mapped, &offsets, rows, &keep, fold.op, ctx.pool);
-                mapped.reclaim(ctx.pool);
-                if seed_col.data_type() == DataType::Bool {
-                    folded
-                } else {
-                    // A `null` seed: a row that runs no trip keeps it, and the types meet as a general loop's do.
-                    let src_of_row: Vec<(u32, u32)> = (0..rows)
-                        .map(|row| match ran(&offsets, row, &keep) {
-                            true => (0, row as u32),
-                            false => (1, row as u32),
-                        })
-                        .collect();
-                    let out = assemble(&[&folded, seed_col], &src_of_row, DataType::Bool, ctx);
-                    folded.reclaim(ctx.pool);
-                    out
-                }
-            }
         };
-        batch.put(fold.out, result, ctx.pool);
+        batch.put(fold.held.out, result, ctx.pool);
     }
     exploded.reclaim(ctx.pool);
-    // A row that left a region around the loop leaves it here, in the loop's batch.
-    for (element, to) in leaving {
-        if reached[element as usize] {
-            leave(batch, ctx, &[element_row[element as usize]], Some(to));
+    let reached = leaving.into_iter().filter(|&(element, _)| reached[element as usize]);
+    let leaving: Vec<_> = reached.map(|(element, to)| (element_row[element as usize], to)).collect();
+    put_left(&spec.left, &leaving, batch, ctx);
+}
+
+/// Writes a loop's `left` slots: for each kind of region around the loop, the rows of `leaving` that left to it.
+fn put_left(left: &[(Region, SlotId)], leaving: &[(u32, Region)], batch: &mut Batch, ctx: &mut Ctx) {
+    for &(to, slot) in left {
+        let mut rows = all_true(ctx.pool, batch.rows());
+        let bits = rows.bool_mut().expect("allocated as Bool").values;
+        bits.fill(0);
+        for &(row, _) in leaving.iter().filter(|(_, region)| *region == to) {
+            bits::set_row(bits, row as usize, true);
         }
+        batch.put(slot, rows, ctx.pool);
     }
 }
 
@@ -996,53 +956,52 @@ fn selected(col: &Column) -> Vec<bool> {
         .collect()
 }
 
-/// `FoldOp::Push`: each row's seed, then each of its elements' values, as `push` appends them, a null as a position:
-/// only the elements `kept` selects. A row that appends nothing keeps its seed, null included. Where every seed is
-/// empty and every element is kept, the values are the elements as they stand.
-fn fold_push(seed_col: &Column, mapped: Column, kept: &[bool], offsets: &[u32], rows: usize, ctx: &mut Ctx) -> Column {
+/// `FoldOp::Push`: each row's seed, then the values pushed by each of its elements that `keep` takes, in order. A row
+/// that appends nothing keeps its seed, null included.
+fn fold_push(
+    seed_col: &Column,
+    mapped: Column,
+    keep: &impl Fn(usize) -> bool,
+    offsets: &[u32],
+    rows: usize,
+    ctx: &mut Ctx,
+) -> Column {
     let out_ty = match (seed_col.data_type(), mapped.data_type()) {
-        (DataType::Array(e), m) => e.unify(&m),
-        (_, m) => m,
+        (DataType::Array(seed), DataType::Array(pushed)) => seed.unify(&pushed),
+        (_, DataType::Array(pushed)) => *pushed,
+        _ => unreachable!("`push` gives an array"),
     };
-    let seed = seed_col.list().ok();
-    let seed_span = |row: usize| {
-        seed.as_ref()
-            .filter(|l| l.validity.is_valid(row))
-            .map(|l| (l.offsets[row] as usize, l.offsets[row + 1] as usize))
-    };
-    let appends = |i: usize| kept[i];
+    let (seed, pushed) = (seed_col.list().ok(), mapped.list().ok());
     let mut validity = Validity::alloc_null(ctx.pool, rows);
-    for row in 0..rows {
-        if ran(offsets, row, &appends) || seed_span(row).is_some() {
-            validity.set_valid(row, true);
-        }
-    }
-    let seeds_empty = (0..rows).all(|row| seed_span(row).is_none_or(|(s, e)| s == e));
-    if seeds_empty && !kept.contains(&false) && mapped.data_type() == out_ty {
-        let mut offsets_buf = ctx.pool.take((rows + 1) * 4);
-        offsets_buf.as_mut_slice::<u32>().copy_from_slice(offsets);
-        return Column::list_from_parts(offsets_buf, mapped, validity, rows);
-    }
-    // Each row's appended elements are `picked[from[row]..from[row + 1]]`.
-    let mut picked: Vec<usize> = Vec::new();
-    let mut from = vec![0usize; rows + 1];
-    let mut out_offsets = vec![0u32; rows + 1];
-    for row in 0..rows {
-        picked.extend((offsets[row] as usize..offsets[row + 1] as usize).filter(|&i| appends(i)));
-        from[row + 1] = picked.len();
-        let seeded = seed_span(row).map_or(0, |(s, e)| e - s);
-        out_offsets[row + 1] = out_offsets[row] + (seeded + from[row + 1] - from[row]) as u32;
-    }
-    let total = out_offsets[rows] as usize;
-    let child = build_from_pieces(ctx, &out_ty, rows, total, &|row, out: &mut Vec<Piece<'_>>| {
-        if let (Some((s, e)), Some(l)) = (seed_span(row), seed.as_ref()) {
-            out.push(Piece::Span(l.child, s, e));
-        }
-        out.extend(picked[from[row]..from[row + 1]].iter().map(|&i| Piece::One(&mapped, i)));
-    });
-    mapped.reclaim(ctx.pool);
     let mut offsets_buf = ctx.pool.take((rows + 1) * 4);
-    offsets_buf.as_mut_slice::<u32>().copy_from_slice(&out_offsets);
+    let out_offsets = offsets_buf.as_mut_slice::<u32>();
+    let (mut pieces, mut total) = (Vec::with_capacity(rows + mapped.len()), 0);
+    out_offsets[0] = 0;
+    for row in 0..rows {
+        // The seed, then each element. An element that pushed nothing is null.
+        let elements = (offsets[row] as usize..offsets[row + 1] as usize).filter(|&i| keep(i));
+        for (list, i) in std::iter::once((&seed, row)).chain(elements.map(|i| (&pushed, i))) {
+            if let Some(list) = list.as_ref().filter(|list| list.validity.is_valid(i)) {
+                let (start, end) = (list.offsets[i] as usize, list.offsets[i + 1] as usize);
+                pieces.push(Piece::Span(list.child, start, end));
+                validity.set_valid(row, true);
+                total += end - start;
+            }
+        }
+        out_offsets[row + 1] = total as u32;
+    }
+    // Where the seeds are empty and every pushed value is taken, the pushed values are the result's elements, in order.
+    let seeded = seed.as_ref().is_some_and(|list| !list.child.is_empty());
+    let whole = pushed
+        .as_ref()
+        .is_some_and(|list| list.child.len() == total && list.child.data_type() == out_ty);
+    let child = if whole && !seeded {
+        mapped.into_elements(ctx.pool)
+    } else {
+        let child = pieces::build(ctx.pool, &out_ty, &pieces, total);
+        mapped.reclaim(ctx.pool);
+        child
+    };
     Column::list_from_parts(offsets_buf, child, validity, rows)
 }
 
@@ -1171,53 +1130,6 @@ fn fold_f64(
     out
 }
 
-/// `And`/`Or`, as `ops::logic` reads them. A row whose loop runs no trip keeps a Bool seed, null included; a seed of
-/// another type reads as null here, and `run_array_fold` keeps it.
-fn fold_bool(
-    seed_col: &Column,
-    mapped: &Column,
-    offsets: &[u32],
-    rows: usize,
-    keep: &impl Fn(usize) -> bool,
-    op: crate::plan::compile::FoldOp,
-    pool: &mut BufferPool,
-) -> Column {
-    use crate::plan::compile::FoldOp;
-    // A `null` seed or map carries no bitmap.
-    let read = |c: &Column, i: usize| {
-        c.bool()
-            .ok()
-            .filter(|b| b.validity.is_valid(i))
-            .map(|b| bits::get_row(b.values, i))
-    };
-    let mut out = Column::alloc(pool, &DataType::Bool, rows);
-    {
-        let o = out.bool_mut().unwrap();
-        for row in 0..rows {
-            let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
-            let mut acc = read(seed_col, row);
-            for i in (start..end).filter(|&i| keep(i)) {
-                let v = read(mapped, i);
-                // `acc && v` or `acc || v`, which read null as false and yield true or false.
-                let (a, v) = (acc.unwrap_or(false), v.unwrap_or(false));
-                acc = Some(match op {
-                    FoldOp::And => a && v,
-                    FoldOp::Or => a || v,
-                    _ => unreachable!("fold_bool only runs for And/Or"),
-                });
-            }
-            match acc {
-                Some(v) => {
-                    bits::set_row(o.values, row, v);
-                    o.validity.set_valid(row, true);
-                }
-                None => o.validity.set_valid(row, false),
-            }
-        }
-    }
-    out
-}
-
 /// `Add` on Str/Bytes: concatenation. A null seed or element nulls the row.
 fn fold_var(
     seed_col: &Column,
@@ -1261,20 +1173,6 @@ fn fold_var(
         }
     }
     b.finish()
-}
-
-/// `mask` as a region's mask, whose bits `leave` clears: a Bool column with no null, false where `mask` is null.
-fn clearable(mask: Column, pool: &mut BufferPool) -> Column {
-    if mask.bool().is_ok_and(|b| !b.validity.has_nulls()) {
-        return mask;
-    }
-    let mut col = all_true(pool, mask.len());
-    let b = col.bool_mut().expect("allocated as Bool");
-    for row in 0..mask.len() {
-        bits::set_row(b.values, row, is_set(&mask, row));
-    }
-    mask.reclaim(pool);
-    col
 }
 
 fn all_true(pool: &mut crate::core::buffer::BufferPool, rows: usize) -> Column {

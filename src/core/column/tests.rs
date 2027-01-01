@@ -6,7 +6,7 @@ use super::*;
 fn null_meets_any_type_at_any_depth() {
     use DataType::*;
     let arr = |t: DataType| Array(Box::new(t));
-    let obj = |t: DataType| Struct(vec![("a".into(), t)], false);
+    let obj = |t: DataType| Struct([("a".into(), t)].into(), false);
     assert_eq!(Null.unify(&Str), Str);
     assert_eq!(arr(Null).unify(&arr(Str)), arr(Str));
     assert_eq!(arr(arr(Null)).unify(&arr(arr(Str))), arr(arr(Str)));
@@ -40,13 +40,48 @@ fn unify_reaches_inside_arrays_and_structs() {
     assert_eq!(ints.unify(&Array(Box::new(Str))), Variant);
     assert!(ints.meets(&floats) && !ints.meets(&Array(Box::new(Str))));
 
-    let s = Struct(vec![("x".into(), I64)], false);
-    let s2 = Struct(vec![("x".into(), F64), ("y".into(), Str)], false);
+    let s = Struct([("x".into(), I64)].into(), false);
+    let s2 = Struct([("x".into(), F64), ("y".into(), Str)].into(), false);
     assert_eq!(s.unify(&s), s.clone());
-    assert_eq!(s.unify(&s2), Struct(vec![("x".into(), F64), ("y".into(), Str)], false));
-    let text = Struct(vec![("x".into(), Str)], false);
+    assert_eq!(
+        s.unify(&s2),
+        Struct([("x".into(), F64), ("y".into(), Str)].into(), false)
+    );
+    let text = Struct([("x".into(), Str)].into(), false);
     assert_eq!(s.unify(&text), Variant);
     assert!(s.meets(&s2) && !s.meets(&text) && s.meets(&Variant));
+}
+
+/// A key that both structs have is met once, so the work does not double with each level of nesting.
+#[test]
+fn deeply_nested_structs_meet_in_time() {
+    use DataType::*;
+    let nested = |leaf| (0..100).fold(leaf, |t, _| Struct([("k".into(), t)].into(), false));
+    let (ints, floats) = (nested(I64), nested(F64));
+    let (met, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || met.send(ints.unify(&floats) == floats));
+    assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(10)), Ok(true));
+}
+
+/// An open struct may hold a key it does not name, as a variant. A closed one holds null there.
+#[test]
+fn a_key_an_open_struct_does_not_name_unifies_as_a_variant() {
+    use DataType::*;
+    let obj = |fields: &[(&str, DataType)], open| {
+        Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
+    };
+    let named = obj(&[("x", I64)], false);
+    for open in [obj(&[], true), obj(&[("y", Str)], true)] {
+        for met in [open.unify(&named), named.unify(&open)] {
+            let Struct(fields, true) = met else {
+                panic!("{met:?} is not open")
+            };
+            assert_eq!(fields.get("x"), Some(&Variant), "{fields:?}");
+        }
+    }
+    let both = obj(&[("x", F64)], true);
+    assert_eq!(both.unify(&named), both);
+    assert_eq!(obj(&[], false).unify(&named), named);
 }
 
 /// A constant answers what it can without rows, refuses what it cannot, and expands from the caller's pool.
@@ -341,7 +376,7 @@ fn reclaim_recurses_into_list_children() {
 #[test]
 fn reclaim_recurses_into_struct_fields() {
     let mut p = pool();
-    let ty = DataType::Struct(vec![("a".into(), DataType::I64), ("b".into(), DataType::I64)], false);
+    let ty = DataType::Struct([("a".into(), DataType::I64), ("b".into(), DataType::I64)].into(), false);
     let c = Column::alloc(&mut p, &ty, 4);
     assert!(c.field("a").is_some());
     assert!(c.field("zz").is_none());
@@ -593,7 +628,7 @@ fn gather_selects_struct_rows_field_by_field() {
     sb.push(b"y");
     sb.push(b"z");
     let b_col = sb.finish();
-    let c = Column::struct_from_parts(vec![("a".into(), a), ("b".into(), b_col)], 3);
+    let c = Column::struct_from_parts([("a".into(), a), ("b".into(), b_col)].into(), 3);
 
     let g = c.gather(&mut p, &[2, 0]);
     assert_eq!(g.field("a").unwrap().i64().unwrap().values, &[3, 1]);
@@ -645,10 +680,11 @@ fn row_sizes_count_what_each_row_holds() {
     let validity = Validity::alloc(&mut p, 2);
     let list = Column::list_from_parts(offsets, text(&mut p, &["x", "yz", "uvw"]), validity, 2);
     let object = Column::struct_from_parts(
-        vec![
+        [
             ("s".into(), text(&mut p, &["ab", ""])),
             ("n".into(), Column::alloc(&mut p, &DataType::I64, 2)),
-        ],
+        ]
+        .into(),
         2,
     );
     let mut sizes = vec![0; 2];

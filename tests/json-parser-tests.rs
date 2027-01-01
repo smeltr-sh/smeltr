@@ -300,8 +300,8 @@ fn a_declared_array_of_struct_field_coerces_nested_types() {
     );
     assert_eq!(
         rows[1],
-        parsed(br#"{"_raw":"{\"items\":[{\"id\":\"not a number\"}]}"}"#),
-        "a bad nested field nulls the whole row"
+        parsed(br#"{"_raw":"{\"items\":[{\"id\":\"not a number\"}]}","items":[null]}"#),
+        "a bad nested field is null on its own, and an object with no field is null"
     );
     assert!(
         env.errors
@@ -377,8 +377,8 @@ fn a_declared_array_i64_field_coerces_and_narrows_strictly() {
     assert_eq!(rows[0], parsed(br#"{"_raw":"{\"tags\":[1,2,3]}","tags":[1,2,3]}"#));
     assert_eq!(
         rows[1],
-        parsed(br#"{"_raw":"{\"tags\":[\"not\",\"numbers\"]}"}"#),
-        "wrongly-typed element -> null row"
+        parsed(br#"{"_raw":"{\"tags\":[\"not\",\"numbers\"]}","tags":[null,null]}"#),
+        "each wrongly-typed element is null on its own"
     );
     assert!(
         env.errors
@@ -1017,7 +1017,7 @@ fn a_parser_declaring_a_name_and_a_path_under_it_is_a_compile_error() {
     let declared = vec![
         DeclaredField {
             name: "a".into(),
-            ty: DataType::Struct(vec![("b".into(), DataType::I64), ("c".into(), DataType::I64)], false),
+            ty: DataType::Struct([("b".into(), DataType::I64), ("c".into(), DataType::I64)].into(), false),
             time_source: None,
         },
         DeclaredField {

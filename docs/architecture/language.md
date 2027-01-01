@@ -64,7 +64,7 @@ datetime | duration        an instant and a span, to the microsecond
 str                        valid UTF-8, always
 bytes                      never text; written as base64
 array<T>                   an ordered list of T
-struct                     named fields; a shape the compiler knows, and its unclaimed fields, closed or open
+struct                     named fields; a shape the compiler knows, and its unclaimed fields
 variant                    a value whose shape only the record knows
 null                       no value
 ```
@@ -183,7 +183,7 @@ and the record carries an exception.
   duration  micros                           micros  micros  ·       ·         keep      ·      ·
   bytes     base64, untrimmed                ·       ·       ·       ·         ·         keep   ·
   array<T>  one                              one     one     one     one       one       one    an array: each element to T; an object: one
-  struct    its `#text`                      ·       ·       ·       ·         ·         ·      each declared leaf; the rest kept if open, else dropped
+  struct    its `#text`                      ·       ·       ·       ·         ·         ·      each declared leaf; the rest kept
 
   ·      refused: null and an exception
   whole  the number where it is whole, else refused
@@ -191,23 +191,21 @@ and the record carries an exception.
 ```
 
 If a field sometimes contains one value and sometimes a list, declare it as an
-array. For example, with `array<i64>`, the string `"7"` becomes `[7]`. Each
-item must convert to the declared type.
+array. For example, with `array<i64>`, the string `"7"` becomes `[7]`. An
+element that does not convert is null, and the record carries an exception.
 
 If a field can contain either text or an object, declare it as an object with a
 `#text` field. Declare `#text` as `str` to keep the text or as `i64` to convert
-`"42"` to `{"#text": 42}`. If you omit `#text`, an open object still keeps the
-text under that name. A closed object rejects the text, so the field becomes
-null and Smeltr records an exception.
+`"42"` to `{"#text": 42}`.
 
 An `f64` into `i64` must be whole: `2.0` is `2`, and `2.5` refuses, as does a
 value out of `i64`'s range. To round one, write `round(x)`. Text into `i64`
 reads the number, `"007"`, `"+5"` and `"2.0"` alike, by the same rule. An epoch's unit is read from its magnitude; a
-duration's count is micros. Bytes and text convert through base64, and text that is not base64 refuses. One
-element that refuses refuses the record's whole array; a leaf the object lacks
-is null, and a key an open object type does not name is kept as it arrived,
-among the object's unclaimed fields. A closed object type keeps its fields and
-drops each such key, silently: the type says so.
+duration's count is micros. Bytes and text convert through base64, and text that is not base64 refuses. An
+element of an array that fails to convert is null, and the array keeps its other
+elements. A leaf the object lacks is null. A key the type does not name is kept
+as it arrived, among the object's unclaimed fields. A `...` in an object type
+changes nothing.
 
 A blank value under a declared number, bool, datetime or duration is nothing:
 the field is null and the record is clean. A declared `str` keeps the empty
@@ -293,8 +291,7 @@ write runs on keeps the object's other keys.
 
 `expr as type` converts the value, whatever it is, by the same table. An object
 converted to an object type takes each field from the value's field of that name,
-else from a key of its unclaimed fields; an open type keeps the value's other
-keys, and a closed one drops each.
+else from a key of its unclaimed fields, and keeps the value's other keys.
 
 A parse function that cannot read its text is an exception, as a declared field
 that refuses is.
@@ -412,8 +409,8 @@ Every record is read in one shape, whatever is declared. An element that holds
 only text is its text. Any other element is an object of its attributes, its
 `#text` and its children. Same-named siblings are an array. A declared type
 converts what is read as it converts any value (A field is declared), so an
-array type gives a single element as an array of one, and an object type gives
-an element's text as its `#text`.
+array type gives a single element as an array of one, and an object type with a
+`#text` field gives an element's text as its `#text`.
 
 A `json`, `kv`, `cef`, `xml` or `csv` record that does not parse whole keeps the
 fields read before it broke off.
@@ -493,11 +490,25 @@ function holds nothing else. An object body takes parentheses, `x => ({x})`, as
 in TypeScript. `map` and `filter` are functions of the prelude, written in the
 language as a `for...of` loop that pushes.
 
-A loop over an array vectorizes where its trips do not depend on one another:
-each name its body writes outside its own locals is written once, as an
-associative accumulator, a `push` or an overwrite, at the top level or under
-`if`s, and read nowhere else in the body, and nothing in the body leaves the
-loop. Any other loop body is a row barrier.
+A loop over an array vectorizes where its trips do not depend on one another.
+For each name that its body writes outside its own locals, a trip keeps what the
+earlier trips left, writes over it, or adds to it in one of these ways:
+
+- to a number, with `n = n + x`, `n = n * x` or `n = x * n`
+- to text, with `s = s + x`
+- to an array, with `push(a, x)`
+
+It may do so on any path through `if`, `else`, `try`, `break`, `continue` and
+`return`. Any other loop body is a row barrier. These bodies are row barriers
+too:
+
+- a body that reads the name for anything else
+- a body that adds to one name in two of these ways, or both adds to it and
+  writes over it
+- a second sum or product of one number in a trip, as in `n = n + x + 1`
+- a sum or product of a number in a `try`, where it may raise
+- a `catch` that writes over what the trip wrote
+- a name gathered with `&&` or `||`
 
 Every call is inlined; recursion is accepted only as a tail call of a declared
 function, which becomes a loop. A call standing alone is a statement, and its
@@ -544,9 +555,7 @@ inside an array or an object too. An `i64` widens to `f64`, and any value to a
 `variant`. Nothing else converts: a plain write of an `f64` to an `i64` name is a compile error, and
 `x = 2.5 as i64` is the write that converts. An object has an
 object type that names each of its fields and takes each one's type, and a
-field it lacks is null. A closed object has an open type too, and an open
-one, such as a literal that spreads a variant, has no closed type. A call has
-its function's return type, a built-in's as a written function's, an object
+field it lacks is null. A call has its function's return type, a built-in's as a written function's, an object
 included: `parseUrl(u).domain` reads a field of what `parseUrl` returns. A declaration inside a function names a field,
 never a parameter or a local.
 
@@ -651,19 +660,15 @@ with that object's keys. `{...p, ...a}` makes a new object by the same rule.
 - A variant, such as what `json` returns, writes the keys its value has on each
   record, each converted to its field's type. A key that does not convert raises
   an exception, and the field keeps its value. A value that is no object, where
-  `p` has an object, does the same. An object that is open or has a `#text`
-  field takes text as its `#text` instead. In a merged literal, such as
-  `{user: v.user}` or `{...p, ...v}`, a value that is no object, where `p` has
-  an object, writes nothing and raises no exception.
+  `p` has an object, does the same.
 - A spread of anything but an object or a variant is a compile error.
 
 A key written in a literal, `{...p, k: v}`, replaces whatever `p` has under `k`,
 even when `v` is null.
 
-`a` may also be a parse, and several sources merge in turn. A closed `p` keeps
-only its fields. `Object.assign($, {__destination: {…}})` merges into
-`__destination`. Inside an `if`, a loop or a `try`, `Object.assign` merges on
-the records it runs on, and the others keep what they had.
+`a` may also be a parse, and several sources merge in turn.
+`Object.assign($, {__destination: {…}})` merges into `__destination`. Inside an
+`if`, a loop or a `try`, `Object.assign` merges on the records it runs on, and the others keep what they had.
 
 `y = o` gives `y` the fields and
 unclaimed fields of `o`. A whole read of an object is the value its fields and
@@ -691,15 +696,15 @@ no value in it each give the text `null`.
 
 ## An object is closed or open
 
-A closed object has no unclaimed fields. An open one, `{a: i64, ...}`, may
-have them, and a read reaches them by path, by a literal key or by a key
-only the record knows. Each value there is a variant: it is given a type before
-use, `n: i64 = o.k;`, as any variant is. Member access spells a path,
-`o.a.b`; a string in brackets and a key only the record knows each apply one
-key, so `o["a.b"]` and `o[k]` with `k` holding `"a.b"` read the key named
-`a.b`, and `o[a][b]` is a path from values. `o[k]` reaches every field of
-`o` at once, and its unclaimed fields where it is open, and is a variant,
-null where the key names nothing. `$[k]` reads the record so.
+A closed object has no unclaimed fields. An open one may have them, and a read
+reaches them by path, by a literal key or by a key only the record knows. Each
+value there is a variant: it is given a type before use, `n: i64 = o.k;`, as
+any variant is. Member access spells a path, `o.a.b`; a string in brackets and
+a key only the record knows each apply one key, so `o["a.b"]` and `o[k]` with
+`k` holding `"a.b"` read the key named `a.b`, and `o[a][b]` is a path from
+values. `o[k]` reaches every field of `o` at once, and its unclaimed fields
+where it is open, and is a variant, null where the key names nothing. `$[k]`
+reads the record so.
 
 ```mermaid
 flowchart LR
@@ -713,43 +718,39 @@ flowchart LR
 `o[k] = v` writes the same place `o.a = v` would, on each record whose `k` is
 `a`: the field of that key, a leaf or an object, else the key in `o`'s
 unclaimed fields. `v` is coerced to the field's type by the table above. On a
-record where it does not fit, the field keeps its value, and the record carries
-an exception. A null `v` takes the
-key out; `omit(o, k)` is that write. On a closed object it is a compile
-error. An unbound name first becomes an open object with the keys the record
-has under that name, so a loop may build one:
-`for (let p of pairs) { o[p.key] = p.value; }`.
-Each trip writes the record's unclaimed fields whole, so a loop writing n keys
-costs time in n²; `fromEntries(pairs)` builds the same object in time linear
-in n.
+record where it does not fit, the field is null, and the record carries an
+exception. In a `try`, the record leaves the body before the write, so the field
+keeps its value. A null `v` takes the key out; `omit(o, k)` is that write. An
+unbound name first becomes an open object with the keys the record has under
+that name, so a loop may build one:
+`for (let p of pairs) { o[p.key] = p.value; }`. Each trip writes the record's
+unclaimed fields whole, so a loop writing n keys costs time in n²;
+`fromEntries(pairs)` builds the same object in time linear in n.
 
 Parsers that output undeclared keys (`json`, `kv`, `cef`, or `xml`) produce
 open objects, including the record itself, so `$.typo` is a variant that
-evaluates to null on every record. A closed object type keeps its fields and
-drops each other key, wherever it meets an object: one the parser declares, one
-in a declared array, and a variant converted to it, `q: {name: str} = q`. A
-variant converted to an open object type keeps the keys the type does not name.
+evaluates to null on every record. An object type keeps the keys it does
+not name. This applies to an object that the parser declares, an object in a
+declared array, and a variant converted to the type, as in `q: {name: str} = q`.
 `csv` and `grok` give closed objects. An object literal is closed unless it
 spreads an open object, and a copy is open as its source is.
 
 An object type names each field by its path. The fields under one key make
-one object type there, open where the type is: `{a.b: i64, a.c: str, ...}` is
-`{a: {b: i64, c: str, ...}, ...}`, and `{a.b: i64}` is `{a: {b: i64}}`. A
+one object type there: `{a.b: i64, a.c: str}` is `{a: {b: i64, c: str}}`. A
 quoted name is one key: `{"a.b": i64}` names the key `a.b`. Object types
-under one key merge field by field, open where either is open:
-`{a: {c: i64}, a.b: str, ...}` is `{a: {c: i64, b: str, ...}, ...}`.
+under one key merge field by field: `{a: {c: i64}, a.b: str}` is
+`{a: {c: i64, b: str}}`.
 
 An object a write builds without a declaration, `x = {a: 1}` or `x.a = 1`, is
 open, and the compiler knows it holds no other key: a read of one it lacks is a
 compile error, as on a closed object, and a write of one, `x[k] = v`, is
 allowed. Once a parse or a key only the record knows lays keys there, a read of
-one is a variant. A declared object type stays closed or open as it is
-declared, and a write of a new field by name adds that field to it. Two objects
-meet open where either is, so an object a guard or a loop opens on some records
-is open. `o: {...} = o` opens an object and converts nothing: each value stays
-as it arrived, and a wrong one is found where a read of it is given a type. A
-function's parameter of a closed object type given an open value is a compile
-error; a conversion to a closed type closes it.
+one is a variant. A write of a new field by name adds that field to a declared
+object type. Two objects meet open where either is, so an object a guard or a
+loop opens on some records is open. Where one object names a key and an open
+object does not, the key is a variant, because the open object may have it with
+any value. `o: {...} = o` converts nothing: each value stays as it arrived, and
+a wrong one is found where a read of it is given a type.
 
 `keys(o)` is the object's keys on each record, in the order the encoder writes
 them: each field that has a value, then, if `o` is open, any unclaimed key with

@@ -1,5 +1,7 @@
 //! The types a column holds: the storage types, the compile-time `DataType`, and how types meet.
 
+use std::collections::BTreeMap;
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -51,7 +53,7 @@ pub enum DataType {
     Array(Box<DataType>),
     /// An object: its named fields, and whether it is open, `{a: i64, ...}`: it may have unclaimed fields, and a read
     /// reaches them, each value a variant. A closed object has none.
-    Struct(Vec<(String, DataType)>, bool),
+    Struct(BTreeMap<String, DataType>, bool),
     /// A value whose shape only the row knows: the language's variant. Its column holds one encoded value per row
     /// (`core::variant`).
     Variant,
@@ -103,11 +105,11 @@ impl DataType {
         self.meet(other).is_some()
     }
 
-    /// Where two values of these types meet: equal types meet at themselves, `null` takes the other's type, and
-    /// an `I64` beside an `F64` widens to `F64`, inside an array's element and a struct's field too. Two structs
-    /// meet field by field, and a field one side lacks is null there. They meet open where either is open, since the
-    /// value may then have unclaimed fields. `Str` and `Bytes` do not meet, since `Bytes` carries no UTF-8 guarantee. A
-    /// variant meets anything as a variant: it holds any value as it is.
+    /// Where two values of these types meet: equal types meet at themselves, `null` takes the other's type, and an
+    /// `I64` beside an `F64` widens to `F64`, inside an array's element and a struct's field too. Two structs meet
+    /// field by field, each side with the type it has at that key (`key_type`). They meet open where either is open,
+    /// since the value may then have unclaimed fields. `Str` and `Bytes` do not meet, since `Bytes` carries no UTF-8
+    /// guarantee. A variant meets anything as a variant: it holds any value as it is.
     fn meet(&self, other: &DataType) -> Option<DataType> {
         if self == other {
             return Some(self.clone());
@@ -117,13 +119,9 @@ impl DataType {
             (DataType::Variant, _) | (_, DataType::Variant) => Some(DataType::Variant),
             (DataType::Array(x), DataType::Array(y)) => x.meet(y).map(|e| DataType::Array(Box::new(e))),
             (DataType::Struct(fa, oa), DataType::Struct(fb, ob)) => {
-                let mut fields = fa.clone();
-                for (name, y) in fb {
-                    match fields.iter_mut().find(|(n, _)| n == name) {
-                        Some((_, x)) => *x = x.meet(y)?,
-                        None => fields.push((name.clone(), y.clone())),
-                    }
-                }
+                let fields = (fa.keys().chain(fb.keys().filter(|key| !fa.contains_key(*key))))
+                    .map(|key| Some((key.clone(), key_type(fa, *oa, key).meet(key_type(fb, *ob, key))?)))
+                    .collect::<Option<_>>()?;
                 Some(DataType::Struct(fields, *oa || *ob))
             }
             _ if self.is_numeric() && other.is_numeric() => Some(DataType::F64),
@@ -171,6 +169,13 @@ impl DataType {
                 | (Array(_), Array(_))
         )
     }
+}
+
+/// The type of what an object with these `fields` has at `key`. A key that no field names is a variant where the object
+/// is `open`, since the object may have it among its unclaimed fields, and null where it is closed.
+pub(crate) fn key_type<'t>(fields: &'t BTreeMap<String, DataType>, open: bool, key: &str) -> &'t DataType {
+    let absent = if open { &DataType::Variant } else { &DataType::Null };
+    fields.get(key).unwrap_or(absent)
 }
 
 impl From<FixedType> for DataType {

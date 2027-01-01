@@ -26,20 +26,20 @@ pub fn source_record_type(meta: &SourceMeta) -> DataType {
     let mut layout = Slots::new();
     for (entry, ty) in meta.record().iter() {
         let slot = layout.push(ty.clone());
-        root.put(&entry.place(), Node::Leaf(slot));
+        root.put(entry.place(), slot);
     }
     object_type(&root, &layout)
 }
 
 fn object_type(o: &Object, layout: &Slots<DataType>) -> DataType {
-    let fields = o.named().map(|(key, node)| {
+    let fields = o.fields.iter().map(|(key, node)| {
         let ty = match node {
             Node::Leaf(slot) => layout[*slot].clone(),
             Node::Object(o) => object_type(o, layout),
         };
         (key.clone(), ty)
     });
-    DataType::Struct(fields.collect(), o.unclaimed().is_some())
+    DataType::Struct(fields.collect(), o.unclaimed.is_some())
 }
 
 /// The step that wrote the field at `keys` of what `plan` writes: the one that bound its leaf, or the unclaimed
@@ -55,7 +55,7 @@ pub(crate) fn writer(plan: &Plan, keys: &[String]) -> Option<FunctionId> {
                 break;
             }
             None => {
-                slot = at.unclaimed();
+                slot = at.unclaimed;
                 break;
             }
         }
@@ -74,7 +74,7 @@ pub fn with_sample<'a>(record: &DataType, rows: impl IntoIterator<Item = &'a ser
         .into_iter()
         .fold(DataType::Null, |acc, row| meet(acc, &json_type(row)));
     if let DataType::Struct(fields, _) = &mut seen {
-        fields.retain(|(key, _)| !tree::is_internal(key));
+        fields.retain(|key, _| !tree::is_internal(key));
     }
     filled(record, &seen)
 }
@@ -102,10 +102,8 @@ pub(crate) fn meet(a: DataType, b: &DataType) -> DataType {
     match (a, b) {
         (DataType::Struct(mut fa, oa), DataType::Struct(fb, ob)) => {
             for (key, y) in fb {
-                match fa.iter_mut().find(|(k, _)| k == key) {
-                    Some((_, x)) => *x = meet(std::mem::replace(x, DataType::Null), y),
-                    None => fa.push((key.clone(), y.clone())),
-                }
+                let x = fa.entry(key.clone()).or_insert(DataType::Null);
+                *x = meet(std::mem::replace(x, DataType::Null), y);
             }
             DataType::Struct(fa, oa || *ob)
         }
@@ -119,14 +117,13 @@ fn filled(ty: &DataType, seen: &DataType) -> DataType {
         (DataType::Variant | DataType::Null, _) => seen.clone(),
         (DataType::Array(t), DataType::Array(s)) => DataType::Array(Box::new(filled(t, s))),
         (DataType::Struct(fields, open), DataType::Struct(seen_fields, _)) => {
-            let find = |key: &str| seen_fields.iter().find(|(k, _)| k == key).map(|(_, t)| t);
-            let mut out: Vec<(String, DataType)> = fields
-                .iter()
-                .map(|(key, t)| (key.clone(), find(key).map_or_else(|| t.clone(), |s| filled(t, s))))
-                .collect();
-            if *open {
-                let unnamed = seen_fields.iter().filter(|(k, _)| !fields.iter().any(|(n, _)| n == k));
-                out.extend(unnamed.cloned());
+            let mut out = fields.clone();
+            for (key, seen) in seen_fields {
+                match out.get_mut(key) {
+                    Some(t) => *t = filled(t, seen),
+                    None if *open => _ = out.insert(key.clone(), seen.clone()),
+                    None => {}
+                }
             }
             DataType::Struct(out, *open)
         }
@@ -148,7 +145,7 @@ pub(crate) fn has_field(ty: &DataType, path: &str) -> bool {
     match ty {
         DataType::Array(element) => has_field(element, path),
         DataType::Struct(fields, open) => {
-            let under = |(key, t): &(String, DataType)| match path.strip_prefix(key.as_str()) {
+            let under = |(key, t): (&String, &DataType)| match path.strip_prefix(key.as_str()) {
                 Some("") => true,
                 Some(rest) => rest.strip_prefix('.').is_some_and(|rest| has_field(t, rest)),
                 None => false,
@@ -255,9 +252,9 @@ mod tests {
             fields(&record),
             vec![
                 (r#"["a.b"]"#.to_string(), "str".to_string()),
+                ("tags".to_string(), "array<str>".to_string()),
                 ("url.path".to_string(), "str".to_string()),
                 ("url.*".to_string(), "variant".to_string()),
-                ("tags".to_string(), "array<str>".to_string()),
             ]
         );
     }

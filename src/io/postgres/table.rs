@@ -183,7 +183,7 @@ fn shape(quoted: &str, record: &DataType, other_keys: &OtherKeys, columns: &[Col
     for (field, source) in named.fields().iter().zip(schema.sources()) {
         let (name, i) = (field.name(), source.expect("`each` is refused at load"));
         // A field beyond the record's own holds its other keys' JSON text.
-        let t = (fields.iter().find(|(n, _)| n == name)).map_or(DataType::Str, |(_, t)| t.clone());
+        let t = fields.get(name).cloned().unwrap_or(DataType::Str);
         let Some(column) = columns.iter().find(|c| c.name == *name) else {
             missing.push(name.clone());
             continue;
@@ -670,7 +670,7 @@ mod tests {
                 ("code", DataType::Str),
                 ("day", DataType::DateTime),
                 ("counts", DataType::Array(Box::new(DataType::I64))),
-                ("obj", DataType::Struct(vec![("a".into(), DataType::I64)], false)),
+                ("obj", DataType::Struct([("a".into(), DataType::I64)].into(), false)),
             ],
             false,
         );
@@ -689,17 +689,17 @@ mod tests {
         assert_eq!(
             written(&shape),
             [
-                ("small".to_string(), Arrow::Int16, true),
-                ("id".to_string(), Arrow::Int64, false),
                 ("code".to_string(), Arrow::FixedSizeBinary(16), true),
-                ("day".to_string(), Arrow::Date32, true),
                 ("counts".to_string(), list(Arrow::Int32), true),
+                ("day".to_string(), Arrow::Date32, true),
+                ("id".to_string(), Arrow::Int64, false),
                 ("obj".to_string(), obj, true),
+                ("small".to_string(), Arrow::Int16, true),
             ]
         );
         assert_eq!(
             shape.copy,
-            r#"COPY public.t ("small", "id", "code", "day", "counts", "obj") FROM STDIN (FORMAT binary)"#
+            r#"COPY public.t ("code", "counts", "day", "id", "obj", "small") FROM STDIN (FORMAT binary)"#
         );
     }
 

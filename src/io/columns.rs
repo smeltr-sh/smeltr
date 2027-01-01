@@ -112,7 +112,7 @@ impl SourceMeta {
             match crate::plan::tree::unclaimed_object(&c.name) {
                 Some("") => open = true,
                 // A column of an object's unclaimed fields declares that object open.
-                Some(object) => record.push((object.to_string(), DataType::Struct(Vec::new(), true))),
+                Some(object) => record.push((object.to_string(), DataType::Struct(Default::default(), true))),
                 None => {
                     let ty = crate::expr::parse::parse_type(&c.ty)
                         .map_err(|e| format!("column `{}` has type {:?}, which does not read: {e}", c.name, c.ty))?;
@@ -238,8 +238,8 @@ impl SourceMeta {
         (noted, writer)
     }
 
-    /// Notes row `row`'s payload that did not read, and why, or each value of its that is not its field's type, by
-    /// the field's index, as the payload spelled it.
+    /// Notes row `row`'s payload that could not be read, and why, or each value of its that is not its field's type, by
+    /// the field's index, as its JSON.
     pub(super) fn note_read<'v>(
         &self,
         noted: &mut Vec<Noted>,
@@ -868,7 +868,7 @@ mod tests {
         let records = listed.read_table(&marked).unwrap();
         assert_eq!(
             records[0].chunk.failed(),
-            &[(0, 0, r#"{"a":1}"#.to_string()), (0, 1, "true".to_string())]
+            &[(0, 0, r#""{\"a\":1}""#.to_string()), (0, 1, r#""true""#.to_string())]
         );
 
         let nested = SourceMeta::KAFKA
@@ -913,11 +913,12 @@ mod tests {
                 (
                     "who".into(),
                     DataType::Struct(
-                        vec![
+                        [
                             ("name".into(), DataType::Str),
                             ("at".into(), DataType::DateTime),
                             ("took".into(), DataType::Duration),
-                        ],
+                        ]
+                        .into(),
                         false,
                     ),
                 ),
@@ -938,12 +939,12 @@ mod tests {
         );
         assert_eq!(
             records[1].chunk.failed(),
-            &[(1, 0, r#"[1,"x"]"#.to_string()), (1, 2, r#""never""#.to_string())]
+            &[(1, 0, r#"[1,"x"]"#.to_string()), (1, 1, r#""never""#.to_string())]
         );
         assert_eq!(
             meta.record_object(&records[1]),
-            object(serde_json::json!({"who": {"name": "bo"}})),
-            "a refused element nulls its array, and a refused member only itself"
+            object(serde_json::json!({"tags": [1, null], "who": {"name": "bo"}})),
+            "a refused element is null on its own, as a refused member is"
         );
 
         let bytes = SourceMeta::KAFKA
