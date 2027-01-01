@@ -692,8 +692,9 @@ fn unclaimed_key(key: &Ir, taken: Vec<Ir>, span: Span) -> Ir {
     )
 }
 
-/// `select` leaf by leaf, so that each leaf of an object stays its own column. The object keeps the fields of `else_`,
-/// and null for `then` nulls each of them. `cond` runs once a leaf, so it must be cheap.
+/// `select` leaf by leaf, so that each leaf of an object stays its own column. The object has the keys of both values,
+/// and a key that only one of them has is null where the other is chosen. `cond` runs once for each leaf, so it must be
+/// cheap.
 fn choose(cond: &Ir, then: Ir, else_: Ir, span: Span) -> Ir {
     if !matches!(else_.ty, DataType::Struct(..)) {
         return Ir {
@@ -701,31 +702,14 @@ fn choose(cond: &Ir, then: Ir, else_: Ir, span: Span) -> Ir {
             ..select(vec![(cond.clone(), then)], else_)
         };
     }
-    let null = |ty: &DataType| null_ir(ty.clone(), span);
-    let (mut then_fields, then_unclaimed) = match then.kind {
-        IrKind::Literal(Value::Null) => (Vec::new(), None),
-        _ => object_parts(then),
-    };
-    let DataType::Struct(_, open) = else_.ty.clone() else {
-        unreachable!("an object, matched above")
-    };
-    let (fields, unclaimed) = object_parts(else_);
-    let fields: Vec<(String, Ir)> = fields
-        .into_iter()
-        .map(|(n, e)| {
-            let t = match then_fields.iter().position(|(m, _)| *m == n) {
-                Some(i) => then_fields.swap_remove(i).1,
-                None => null(&e.ty),
-            };
-            let c = choose(cond, t, e, span);
-            (n, c)
-        })
+    let ty = then.ty.unify(&else_.ty);
+    let met = |ir| object_parts(coerce_ir(ir, &ty, span).expect("a type takes what meets it"));
+    let ((then, then_unclaimed), (else_, else_unclaimed)) = (met(then), met(else_));
+    let pick = |then, else_| choose(cond, then, else_, span);
+    let fields = (then.into_iter().zip(else_))
+        .map(|((key, then), (_, else_))| (key, pick(then, else_)))
         .collect();
-    let unclaimed = unclaimed.map(|e| {
-        let t = then_unclaimed.unwrap_or_else(|| null(&DataType::Variant));
-        Box::new(choose(cond, t, e, span))
-    });
-    let ty = DataType::Struct(fields.iter().map(|(n, ir)| (n.clone(), ir.ty.clone())).collect(), open);
+    let unclaimed = (then_unclaimed.zip(else_unclaimed)).map(|(then, else_)| Box::new(pick(then, else_)));
     Ir::new(ty, span, IrKind::Object { fields, unclaimed })
 }
 

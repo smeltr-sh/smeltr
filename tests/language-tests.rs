@@ -1361,10 +1361,12 @@ cases! {
             (r#"{"k": "z", "t": {"z": 5, "in": {"x": 1, "z": 6}}}"#, None),
             (r#"{"k": "new", "t": {"z": 0, "new": 5, "in": {"x": 1, "new": 6}}}"#, None),
         ]);
-    #[ignore = "an object written by a computed key loses the keys that the object there does not have"]
     an_object_written_by_a_computed_key_keeps_its_new_keys: r#"Object.assign($, json(_raw) as {k: str}); o = {sub: {a: 1}}; o[k] = {a: 2, extra: "x"};"#,
         [r#"{"k": "sub"}"#, r#"{"k": "new"}"#],
         Rows(&[(r#"{"k": "sub", "o": {"sub": {"a": 2, "extra": "x"}}}"#, None), (r#"{"k": "new", "o": {"sub": {"a": 1}, "new": {"a": 2, "extra": "x"}}}"#, None)]);
+    a_parsed_object_written_by_a_computed_key_keeps_its_new_keys: r#"Object.assign($, json(_raw) as {k: str, t: str}); o = {sub: {a: 1}}; o[k] = json(t); delete(t);"#,
+        [r#"{"k": "sub", "t": "{\"a\": \"2\", \"extra\": {\"b\": 3}}"}"#, r#"{"k": "new", "t": "{\"a\": 2, \"extra\": 4}"}"#],
+        Rows(&[(r#"{"k": "sub", "o": {"sub": {"a": 2, "extra": {"b": 3}}}}"#, None), (r#"{"k": "new", "o": {"sub": {"a": 1}, "new": {"a": 2, "extra": 4}}}"#, None)]);
     a_loop_makes_the_records_unclaimed_fields_once: r#"for (let x of [1, 2]) { try { Object.assign($, json(_raw)) } catch (e) { c = 1; } }"#,
         [r#"{"b": 5}"#, "{"], Rows(&[(r#"{"b": 5}"#, None), (r#"{"c": 1}"#, None)]);
     a_guarded_write_under_a_key_keeps_a_value_on_the_rows_it_skips:
