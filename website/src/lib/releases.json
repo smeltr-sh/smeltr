@@ -63,7 +63,7 @@
             "prs": [1670]
           },
           {
-            "text": "Check your pipelines that convert to a closed object type with `as`, such as `hosts as array<{ip: str}>`. The conversion now always drops the fields the type does not name. Before, objects in an array kept them. To keep them, end the type with `...`, as in `{ip: str, ...}`.",
+            "text": "A conversion to an object type now keeps the fields the type does not name.",
             "prs": [1674]
           },
           {
@@ -164,7 +164,7 @@
             "prs": [2020]
           },
           {
-            "text": "A single value now becomes a one-item array when its field is declared as an array of that type. Text in a field declared as an object is now kept under `#text`, if the object declares `#text` or keeps undeclared fields. Before, both became null with an exception. `as` in a Code step converts the same way.",
+            "text": "A single value now becomes a one-item array when its field is declared as an array of that type. Text in a field declared as an object is now kept under `#text`, if the object declares `#text`. Before, both became null with an exception. `as` in a Code step converts the same way.",
             "prs": [1663, 1671]
           },
           {
