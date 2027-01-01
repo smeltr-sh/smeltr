@@ -190,9 +190,7 @@ impl Check<'_> {
                 let DataType::Struct(types, open) = ty else {
                     return false;
                 };
-                let same = |((key, ir), (name, ty)): (&(String, Ir), &(String, DataType))| key == name && ir.ty == *ty;
-                types.len() == fields.len()
-                    && fields.iter().zip(types).all(same)
+                fields.iter().map(|(key, ir)| (key, &ir.ty)).eq(types)
                     && (unclaimed.is_some() || !open)
                     && unclaimed.iter().all(|u| u.ty == DataType::Variant)
             }
@@ -201,7 +199,7 @@ impl Check<'_> {
                 alike(&[array]) && *ty == DataType::Array(Box::new(value.ty.clone()))
             }
             IrKind::Index { base, .. } => match &base.ty {
-                DataType::Struct(fields, _) => fields.iter().any(|(_, field)| field == ty),
+                DataType::Struct(fields, _) => fields.values().any(|field| field == ty),
                 DataType::Variant => *ty == DataType::Variant,
                 _ => false,
             },

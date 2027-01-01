@@ -2919,7 +2919,7 @@ mod tests {
 
         let table = fake.lock().table.clone().unwrap();
         assert_eq!(table.properties.get("format-version").map(String::as_str), Some("3"));
-        let doc = table.schema().unwrap().fields[1].field_type.clone();
+        let doc = table.schema().unwrap().fields[0].field_type.clone();
         assert_eq!(doc, Type::Primitive(Primitive::Other("variant".into())));
         let rows: Vec<_> = table.snapshots.iter().map(|s| (s.first_row_id, s.added_rows)).collect();
         assert_eq!(rows, [(Some(0), Some(3))]);
@@ -3518,7 +3518,7 @@ mod tests {
             assert!(e.is_rejection() && e.message.contains(why), "{e}");
         };
         fn decimal(fake: &mut Fake) -> &mut NestedField {
-            let p = &mut fake.table.as_mut().unwrap().schemas[0].fields[0];
+            let p = &mut fake.table.as_mut().unwrap().schemas[0].fields[1];
             p.field_type = Type::Primitive(Primitive::Other("decimal(9,2)".into()));
             p
         }
@@ -3650,10 +3650,13 @@ mod tests {
             },
             ..config(&url, &[])
         };
-        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let route = DataType::Struct([("a".into(), DataType::Str)].into(), true);
         let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
 
-        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let widened = DataType::Struct(
+            [("a".into(), DataType::Str), ("k".into(), DataType::Variant)].into(),
+            true,
+        );
         let why = String::from(committer.widen(&config, &route, &widened).unwrap_err());
         assert!(why.contains("has no columns for: k."), "{why}");
         assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 1);
@@ -3668,11 +3671,14 @@ mod tests {
             other_keys: OtherKeys::Each,
             ..config(&url, &[])
         };
-        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let route = DataType::Struct([("a".into(), DataType::Str)].into(), true);
         let mut committer = committer(&url, &config, &route, &store);
         assert_eq!(committer.fit.schema.fields.len(), 1, "no key has arrived");
 
-        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let widened = DataType::Struct(
+            [("a".into(), DataType::Str), ("k".into(), DataType::Variant)].into(),
+            true,
+        );
         let schema = committer.widen(&config, &route, &widened).unwrap();
         let table = fake.lock().table.clone().unwrap();
         let k = table.schema().unwrap().fields.iter().find(|f| f.name == "k").cloned();
@@ -3702,7 +3708,7 @@ mod tests {
             other_keys: OtherKeys::Each,
             ..config(&url, &[])
         };
-        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let route = DataType::Struct([("a".into(), DataType::Str)].into(), true);
         let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
         {
             let mut fake = fake.lock();
@@ -3720,7 +3726,10 @@ mod tests {
             table.partition_specs.push(spec);
         }
 
-        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let widened = DataType::Struct(
+            [("a".into(), DataType::Str), ("k".into(), DataType::Variant)].into(),
+            true,
+        );
         let refused = committer.widen(&config, &route, &widened).unwrap_err();
         assert!(
             matches!(&refused, Refused::Unfit(why) if why.contains("partition spec")),
@@ -3746,9 +3755,12 @@ mod tests {
             &st(&[("a", DataType::Str), ("k", DataType::I64)]),
             &store,
         );
-        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let route = DataType::Struct([("a".into(), DataType::Str)].into(), true);
         let mut committer = committer(&url, &config, &route, &store);
-        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let widened = DataType::Struct(
+            [("a".into(), DataType::Str), ("k".into(), DataType::Variant)].into(),
+            true,
+        );
         let why = String::from(committer.widen(&config, &route, &widened).unwrap_err());
         assert!(why.contains('k'), "{why}");
     }
@@ -4353,10 +4365,10 @@ mod tests {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let fields: Vec<(String, DataType)> = (0..SKETCHED_COLUMNS + 5)
-            .map(|n| (format!("c{n}"), DataType::I64))
+            .map(|n| (format!("c{n:03}"), DataType::I64))
             .collect();
         let mut fields: Vec<(&str, DataType)> = fields.iter().map(|(name, ty)| (name.as_str(), ty.clone())).collect();
-        fields.insert(1, ("nested", st(&[("inner", DataType::Str)])));
+        fields.insert(1, ("c000n", st(&[("inner", DataType::Str)])));
         let record = st(&fields);
         let mut config = config(&url, &[]);
         let store = Arc::new(InMemory::new());
@@ -4589,7 +4601,7 @@ mod tests {
             other_keys: OtherKeys::Each,
             ..config(&url, &[])
         };
-        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let route = DataType::Struct([("a".into(), DataType::Str)].into(), true);
         let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
         {
             let mut fake = fake.lock();
@@ -4599,7 +4611,10 @@ mod tests {
 
         let why = committer.reload().unwrap_err();
         assert!(why.contains("encrypted"), "{why}");
-        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let widened = DataType::Struct(
+            [("a".into(), DataType::Str), ("k".into(), DataType::Variant)].into(),
+            true,
+        );
         let why = String::from(committer.widen(&config, &route, &widened).unwrap_err());
         assert!(why.contains("encrypted"), "{why}");
         assert_eq!(
@@ -5554,7 +5569,7 @@ mod tests {
             let table = fake.table.as_mut().unwrap();
             let mut schema = table.schemas[0].clone();
             schema.schema_id = 1;
-            let gone = schema.fields.pop().unwrap();
+            let gone = schema.fields.remove(0);
             table.schemas.push(schema);
             table.current_schema_id = 1;
             let mut spec = table.partition_specs[0].clone();

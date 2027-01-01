@@ -785,7 +785,7 @@ pub(super) mod tests {
     fn a_field_added_to_a_struct_in_a_list_takes_its_initial_default_in_the_rewritten_file() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
-        let item = DataType::Struct(vec![("zone".into(), DataType::Str)], false);
+        let item = DataType::Struct([("zone".into(), DataType::Str)].into(), false);
         let record = st(&[
             ("id", DataType::I64),
             ("host", DataType::Str),
@@ -1395,7 +1395,7 @@ pub(super) mod tests {
                 let (schema, _) = with_field_ids(&ArrowSchema::empty(), &committer.fit.schema).unwrap();
                 let column = |at: usize| Arc::new(rows.iter().map(|row| row[at]).collect::<Int64Array>()) as ArrayRef;
                 let hosts = Arc::new(StringArray::from(vec!["a"; rows.len()]));
-                let batch = RecordBatch::try_new(schema.clone(), vec![column(0), column(1), hosts]).unwrap();
+                let batch = RecordBatch::try_new(schema.clone(), vec![hosts, column(0), column(1)]).unwrap();
                 let mut sorted = Vec::new();
                 let order = committer.fit.order.clone();
                 let sorter = crate::io::sort::Sorter::new(&order, &schema).unwrap();
@@ -1699,7 +1699,7 @@ pub(super) mod tests {
     fn a_group_with_a_nested_field_that_carries_no_field_id_is_left_as_it_is() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
-        let ctx = DataType::Struct(vec![("zone".into(), DataType::Str)], false);
+        let ctx = DataType::Struct([("zone".into(), DataType::Str)].into(), false);
         let record = st(&[("id", DataType::I64), ("host", DataType::Str), ("ctx", ctx)]);
         let store = Arc::new(InMemory::new());
         let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
@@ -1957,14 +1957,17 @@ pub(super) mod tests {
             other_keys: crate::plan::config::OtherKeys::Each,
             ..config(&url, &["host"])
         };
-        let route = DataType::Struct(vec![("id".into(), DataType::I64), ("host".into(), DataType::Str)], true);
+        let route = DataType::Struct(
+            [("id".into(), DataType::I64), ("host".into(), DataType::Str)].into(),
+            true,
+        );
         let mut committer = committer(&url, &config, &route, &store);
         commit_rows(&mut committer, &store, "a", &[1]);
         // The destination's own committer adds a column for a key that arrived.
         let mut writing = self::committer(&url, &config, &route, &store);
         let mut widened = route.clone();
         if let DataType::Struct(fields, _) = &mut widened {
-            fields.push(("extra".into(), DataType::Variant));
+            fields.insert("extra".into(), DataType::Variant);
         }
         writing.widen(&config, &route, &widened).unwrap();
         commit_rows(&mut writing, &store, "a", &[2]);

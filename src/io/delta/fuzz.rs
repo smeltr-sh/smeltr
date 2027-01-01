@@ -64,7 +64,7 @@ use crate::io::writers::{WriterId, file_id_at, started};
 use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
-const SEEDS: std::ops::Range<u64> = 1..1201;
+const SEEDS: std::ops::Range<u64> = 1..4001;
 
 /// What a run must reach over its seeds: every data type, protocol version and feature, table property, fault, other
 /// writer's change and commit outcome it draws.
@@ -382,18 +382,18 @@ fn odd_micros(rng: &mut Rng) -> i64 {
 }
 
 fn data_type(rng: &mut Rng, depth: usize) -> DataType {
-    let t = match rng.below(if depth < 2 { 15 } else { 12 }) {
+    let t = match rng.below(if depth < 2 { 16 } else { 13 }) {
         0 => DataType::Null,
         1 => DataType::Bool,
         2 | 3 => DataType::I64,
         4 => DataType::F64,
-        5 => DataType::DateTime,
-        6 => DataType::Duration,
-        7..=9 => DataType::Str,
-        10 => DataType::Bytes,
-        11 => DataType::Variant,
-        12 => DataType::Array(Box::new(data_type(rng, depth + 1))),
-        _ => DataType::Struct(fields(rng, 3, depth + 1), rng.chance(4)),
+        5 | 6 => DataType::DateTime,
+        7 => DataType::Duration,
+        8..=10 => DataType::Str,
+        11 => DataType::Bytes,
+        12 => DataType::Variant,
+        13 => DataType::Array(Box::new(data_type(rng, depth + 1))),
+        _ => DataType::Struct(fields(rng, 3, depth + 1).into_iter().collect(), rng.chance(4)),
     };
     match &t {
         DataType::Array(_) => reach("type array"),
@@ -422,15 +422,15 @@ fn record(rng: &mut Rng, other_keys: &OtherKeys) -> DataType {
     if open {
         reach("type open struct");
     }
-    DataType::Struct(fields(rng, 5, 0), open)
+    DataType::Struct(fields(rng, 5, 0).into_iter().collect(), open)
 }
 
-/// The record's top-level columns and their types, its other keys' column last when it is open and writes them.
+/// The record's top-level columns and their types, including its other keys' column when it is open and writes them.
 fn top_level(record: &DataType, other_keys: &OtherKeys) -> Vec<(String, DataType)> {
     let DataType::Struct(fields, open) = record else {
         return Vec::new();
     };
-    let mut columns = fields.clone();
+    let mut columns: Vec<_> = fields.clone().into_iter().collect();
     if let (true, OtherKeys::Column(name)) = (*open, other_keys) {
         columns.push((name.to_string(), DataType::Str));
     }
@@ -439,7 +439,7 @@ fn top_level(record: &DataType, other_keys: &OtherKeys) -> Vec<(String, DataType
 
 /// One or two columns of `record` to sort a table by, each of one value.
 fn sort_order(rng: &mut Rng, record: &DataType) -> Vec<String> {
-    fn walk(fields: &[(String, DataType)], path: &str, out: &mut Vec<String>) {
+    fn walk(fields: &std::collections::BTreeMap<String, DataType>, path: &str, out: &mut Vec<String>) {
         for (name, t) in fields {
             match t {
                 DataType::Struct(fields, _) => walk(fields, &format!("{path}{name}."), out),
@@ -843,10 +843,10 @@ fn narrow(rng: &mut Rng, apart: &mut Rng, metadata: &mut Value, record: &DataTyp
     mapped
 }
 
-/// Makes `actions` create a table that lets its columns widen, has no feature for a time without a zone, and
-/// has as a date each top-level column in which `record` has a time, partition columns aside. The writer must keep them
-/// dates.
-fn hold_times_as_dates(actions: &mut [Value], record: &DataType) {
+/// Makes `actions` create a table that lets its columns widen. Each top-level column in which `record` has a time is a
+/// date in that table, partition columns aside. With `widens`, the table has the feature for a time without a zone, so
+/// the writer must widen those columns. Without it, the writer must keep them dates.
+fn hold_times_as_dates(actions: &mut [Value], record: &DataType, widens: bool) {
     let DataType::Struct(fields, _) = record else {
         unreachable!("a record is a struct")
     };
@@ -879,6 +879,9 @@ fn hold_times_as_dates(actions: &mut [Value], record: &DataType) {
         let features = protocol[list].as_array_mut().unwrap();
         features.retain(|f| f != "timestampNtz" && f != "typeWidening");
         features.push(json!("typeWidening"));
+        if widens {
+            features.push(json!("timestampNtz"));
+        }
     }
 }
 
@@ -1403,7 +1406,7 @@ fn variants(record: &DataType, table: &[schema::StructField], written: &Fields) 
     let DataType::Struct(fields, _) = record else {
         return Ok(());
     };
-    for (name, _) in fields.iter().filter(|(_, t)| *t == DataType::Variant) {
+    for (name, _) in fields.iter().filter(|(_, t)| **t == DataType::Variant) {
         let Some(column) = table.iter().find(|c| c.name == *name) else {
             continue;
         };
@@ -1602,12 +1605,12 @@ fn earlier(rng: &mut Rng, record: &DataType) -> DataType {
     let DataType::Struct(fields, open) = record else {
         unreachable!("a record is a struct")
     };
-    let mut kept: Vec<(String, DataType)> = fields.iter().filter(|_| !rng.chance(3)).cloned().collect();
+    let mut kept: Vec<_> = fields.clone().into_iter().filter(|_| !rng.chance(3)).collect();
     if !kept.is_empty() && rng.chance(8) {
         let at = rng.below(kept.len());
         kept[at].1 = data_type(rng, 1);
     }
-    DataType::Struct(kept, *open && !rng.chance(3))
+    DataType::Struct(kept.into_iter().collect(), *open && !rng.chance(3))
 }
 
 /// Random rows' arrays of type `t`, nulls only where `nullable`.
@@ -1950,6 +1953,9 @@ fn run(seed: u64) -> Result<(), String> {
         .then(|| "Rows of one kind".to_string());
     let table = Table::new();
     let log = table.log();
+    let mut config = config(&[]);
+    // A bucket of its own, because maintenance runs on every table this process lists at a location.
+    config.table.location = format!("s3://b{seed}/tbl");
     let mut workers = Rng::seeded(seed.rotate_left(29));
     let mut run = Run {
         rng,
@@ -1972,7 +1978,7 @@ fn run(seed: u64) -> Result<(), String> {
                 ..ListedColumns::default()
             },
             comment,
-            ..config(&[])
+            ..config
         },
         committer: None,
         history: BTreeMap::new(),
@@ -2035,11 +2041,16 @@ fn run(seed: u64) -> Result<(), String> {
 }
 
 impl Run {
+    /// The table's location, as the name of each of its files starts.
+    fn root(&self) -> String {
+        format!("{}/", self.config.table.location)
+    }
+
     /// Runs maintenance on the table once, as a worker does every day, every hour and every minute.
     fn maintain(&mut self) -> Result<(), String> {
         let (before, checked, compacted) = (self.latest(), self.checked.len(), self.compacted.len());
         let maintenance = *(self.rng).pick(&[Maintenance::Daily, Maintenance::Hourly, Maintenance::EveryMinute]);
-        crate::io::table::maintain_now(maintenance, "", &crate::memory_bank::ample());
+        crate::io::table::maintain_now(maintenance, &self.config.table.location, &crate::memory_bank::ample());
         self.harvest()?;
         if self.latest() > before {
             reach("files compacted");
@@ -2114,7 +2125,11 @@ impl Run {
             .collect::<Result<_, _>>()?;
         let named_old = (named.iter()).any(|k| before.contains(k) && store.aged.lock().get(k).is_some_and(|d| *d > 7));
 
-        crate::io::table::maintain_now(Maintenance::Daily, "", &crate::memory_bank::ample());
+        crate::io::table::maintain_now(
+            Maintenance::Daily,
+            &self.config.table.location,
+            &crate::memory_bank::ample(),
+        );
         self.harvest()?;
 
         let after = keys()?;
@@ -2192,7 +2207,7 @@ impl Run {
             return Ok(());
         };
         let mut widened = fields.clone();
-        widened.push(("zz_new_key".into(), DataType::Variant));
+        widened.insert("zz_new_key".into(), DataType::Variant);
         match committer.widen(&DataType::Struct(widened, true)).map_err(String::from) {
             Ok(_)
                 if self.config.changes.evolve_schema
@@ -2285,13 +2300,17 @@ impl Run {
                 refused |= configuration(rng, m, &earlier, &self.config.other_keys, iceberg, maps);
             }
         }
-        // A table of writer features knows type widening and identity columns more often than the protocol draw alone
-        // gives, so the seeds reach both a table that widens and one that does not, and every kind of identity column.
+        // A table of writer features gets type widening, deletion vectors and identity columns more often than the
+        // protocol draw alone gives, so the seeds reach a table that widens and one that does not, a compaction of
+        // deleted rows, and every kind of identity column.
         for action in &mut actions {
             let features = action.get_mut("protocol").and_then(|p| p.get_mut("writerFeatures"));
             if let Some(features) = features.and_then(Value::as_array_mut) {
                 if !features.contains(&json!("typeWidening")) && !self.rng.chance(4) {
                     features.push(json!("typeWidening"));
+                }
+                if !features.contains(&json!("deletionVectors")) && self.apart.chance(2) {
+                    features.push(json!("deletionVectors"));
                 }
                 if !features.contains(&json!("identityColumns")) && self.rng.chance(2) {
                     features.push(json!("identityColumns"));
@@ -2415,7 +2434,7 @@ impl Run {
             reach("writePartitionColumnsToParquet");
         }
         // Every file is then full-size, and compacted only for its deleted rows.
-        if features.contains(&json!("deletionVectors")) && self.apart.chance(4) {
+        if features.contains(&json!("deletionVectors")) && self.apart.chance(2) {
             metadata["configuration"]["delta.targetFileSize"] = json!("1");
         }
         if features.contains(&json!("rowTracking")) {
@@ -2467,10 +2486,11 @@ impl Run {
         for info in actions.iter_mut().filter_map(|action| action.get_mut("commitInfo")) {
             info["engineInfo"] = json!(OTHER);
         }
-        // Too few seeds draw a table whose dates the writer must not widen. The draws are from copies, so they do not
-        // change what each seed reaches.
+        // On their own, too few seeds draw a table whose dates the writer must widen, or must keep, so this makes some.
+        // The draws are from copies, so they do not change what each seed reaches.
         if !refused && !iceberg && conforms && !Rng::seeded(self.apart.0.rotate_left(13)).chance(4) {
-            hold_times_as_dates(&mut actions, &earlier);
+            let widens = Rng::seeded(self.apart.0.rotate_left(23)).chance(2);
+            hold_times_as_dates(&mut actions, &earlier, widens);
         }
         self.put(0, &actions);
         // Another writer's commit could make a table the writer must refuse one it may write.
@@ -2855,7 +2875,7 @@ impl Run {
             built.push(("zz".into(), Column::alloc(&mut pool, &DataType::I64, rows)));
             types.push(("zz".into(), DataType::I64));
         }
-        let schema = parquet::Schema::new(&DataType::Struct(types, false)).unwrap();
+        let schema = parquet::Schema::new(&DataType::Struct(types.into_iter().collect(), false)).unwrap();
         let chunk = {
             let view = RecordView::from_named(built.iter().map(|(n, c)| (n.as_str(), c)));
             let at: Vec<u32> = (0..rows as u32).collect();
@@ -3103,7 +3123,7 @@ impl Run {
         let sorts = self.config.listed.sort_order.is_some();
         let order = sort::order(&snapshot, &schema, "t");
         match rng.below(12) {
-            _ if !self.schemas.is_empty() && self.comments.chance(8) => {
+            _ if !self.schemas.is_empty() && !schema.fields.is_empty() && self.comments.chance(8) => {
                 let field = self.comments.index(schema.fields.len()).expect("a table has columns");
                 let comments = &mut schema.fields[field].metadata;
                 match self.comments.chance(2) {
@@ -3157,7 +3177,7 @@ impl Run {
                 lines.push(json!({"metaData": metadata}));
             }
             // Drawn from a seed of its own, so the seeds reach what they reached before this move existed.
-            _ if vectors && !deletable.is_empty() && self.apart.chance(3) => {
+            _ if vectors && !deletable.is_empty() && self.apart.chance(2) => {
                 reach("other deletion vector");
                 // Deletes rows of a file by a deletion vector in a file of its own: a version, then the vector's
                 // size, its magic number and bitmap, and a checksum.
@@ -3178,7 +3198,7 @@ impl Run {
                 self.table.runtime.block_on(put).map_err(|e| e.to_string())?;
                 let add = json!({"path": path, "partitionValues": {}, "size": size, "modificationTime": 0,
                                  "dataChange": true, "stats": json!({"numRecords": records}).to_string(),
-                                 "deletionVector": {"storageType": "p", "pathOrInlineDv": format!("s3://b/tbl/{name}"),
+                                 "deletionVector": {"storageType": "p", "pathOrInlineDv": format!("{}{name}", self.root()),
                                                     "offset": 1, "sizeInBytes": vector.len(), "cardinality": deleted.len()}});
                 lines.push(json!({"remove": {"path": path, "deletionTimestamp": now_millis(), "dataChange": true}}));
                 lines.push(json!({"add": add}));
@@ -4278,7 +4298,7 @@ impl Run {
             ("through its checkpoint", &through_checkpoint),
             ("from its commits", &from_commits),
         ] {
-            let read = match delta_read_back::read(store, "s3://b/tbl/", snapshot.version) {
+            let read = match delta_read_back::read(store, &self.root(), snapshot.version) {
                 Ok(read) => read,
                 Err(why) => return self.refused_by_delta(&from_commits, snapshot.version, &why),
             };
@@ -4350,7 +4370,7 @@ impl Run {
     fn refused_by_delta(&self, commits: &BTreeMap<String, Bytes>, latest: i64, why: &str) -> Result<(), String> {
         // The versions after the last one that `delta_kernel` reads. The oldest is the commit it refuses.
         let blamed = (0..=latest).rev().map_while(|version| {
-            let refusal = delta_read_back::read(commits, "s3://b/tbl/", version).err()?;
+            let refusal = delta_read_back::read(commits, &self.root(), version).err()?;
             Some((version, refusal))
         });
         let Some((version, first)) = blamed.last() else {
@@ -4518,9 +4538,8 @@ fn key(file: &DataFile) -> String {
 
 #[test]
 fn seeded_runs_keep_the_log_whole() {
-    REACHED.with(|r| r.borrow_mut().clear());
-    fuzz::run(SEEDS, run);
+    let reached = fuzz::run_parallel(SEEDS, |seed| run(seed).map(|()| REACHED.take()));
     let mut coverage = Coverage::new(COVERED.iter().copied());
-    REACHED.with(|r| r.borrow().iter().for_each(|name| coverage.reach(name.as_str())));
+    (reached.iter().flatten()).for_each(|name| coverage.reach(name.as_str()));
     coverage.assert_complete();
 }

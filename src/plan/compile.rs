@@ -1300,7 +1300,7 @@ impl Compiler<'_> {
                 self.open_new(at);
                 continue;
             }
-            let open = DataType::Struct(Vec::new(), true);
+            let open = DataType::Struct(Default::default(), true);
             let object = coerce_ir(value, &open, Span::default()).expect("a variant converts to an object");
             // The exception names what is converted.
             let slot = self.syms.alloc(at, open, Origin::Temp);
@@ -1795,7 +1795,7 @@ impl<'p> Compiler<'p> {
             return fail(Some(here.id), tree::reserved(own));
         }
         let taken = |name: &str| self.syms.names_a_local(name) && self.syms.node(name).is_none();
-        match fields.iter().map(|(key, _)| tree::spell(key)).find(|name| taken(name)) {
+        match fields.keys().map(|key| tree::spell(key)).find(|name| taken(name)) {
             Some(local) => fail(
                 Some(here.id),
                 format!(
@@ -3589,7 +3589,7 @@ mod tests {
             };
             fields.into_iter().find(|(k, _)| k == "a").map(|(_, ty)| ty)
         };
-        let st = |key: &str, ty| DataType::Struct(vec![(key.to_string(), ty)], false);
+        let st = |key: &str, ty| DataType::Struct([(key.to_string(), ty)].into(), false);
         assert_eq!(at(r#"a["b.c"]"#), Some(st("b.c", tag.clone())));
         assert_eq!(at("a.b.c"), Some(st("b", st("c", tag))));
     }

@@ -735,7 +735,7 @@ mod tests {
             let mut buf = Vec::new();
             write_value(&out, &out.data_type(), i, &mut buf).then(|| String::from_utf8(buf).unwrap())
         };
-        assert_eq!(row(0).as_deref(), Some(r#"{"name":"a","inner":{"port":80}}"#));
+        assert_eq!(row(0).as_deref(), Some(r#"{"inner":{"port":80},"name":"a"}"#));
         assert_eq!(row(1), None);
         out.reclaim(ctx.pool);
     }

@@ -16,7 +16,7 @@ pub(crate) fn read(signal: Signal) -> Vec<SchemaFieldDto> {
         Signal::Traces => &["traceId", "spanId"],
     };
     let meta = SourceMeta::otlp(signal);
-    let object = DataType::Struct(Vec::new(), true);
+    let object = DataType::Struct(Default::default(), true);
     let mut fields: Vec<SchemaFieldDto> = Vec::new();
     for (name, ty) in meta.fields() {
         let requirement = match required.contains(&name) {
@@ -34,11 +34,12 @@ pub(crate) fn read(signal: Signal) -> Vec<SchemaFieldDto> {
         rows(&mut fields, name, ty, requirement);
     }
     let scope = DataType::Struct(
-        vec![
+        [
             ("name".to_string(), DataType::Str),
             ("version".to_string(), DataType::Str),
             ("attributes".to_string(), object.clone()),
-        ],
+        ]
+        .into(),
         false,
     );
     rows(&mut fields, "resource", &object, Requirement::Optional);
@@ -49,10 +50,10 @@ pub(crate) fn read(signal: Signal) -> Vec<SchemaFieldDto> {
 /// `ty` at `path`, and, where it is a struct or an array of them, each of its fields under it.
 fn rows(fields: &mut Vec<SchemaFieldDto>, path: &str, ty: &DataType, requirement: Requirement) {
     let (own, members) = match ty {
-        DataType::Struct(members, _) => (DataType::Struct(Vec::new(), true), Some(members)),
+        DataType::Struct(members, _) => (DataType::Struct(Default::default(), true), Some(members)),
         DataType::Array(element) => match element.as_ref() {
             DataType::Struct(members, _) => (
-                DataType::Array(Box::new(DataType::Struct(Vec::new(), true))),
+                DataType::Array(Box::new(DataType::Struct(Default::default(), true))),
                 Some(members),
             ),
             _ => (ty.clone(), None),
@@ -136,9 +137,9 @@ mod tests {
             [
                 "resource: {...}",
                 "scope: {...}",
+                "scope.attributes: {...}",
                 "scope.name: str",
-                "scope.version: str",
-                "scope.attributes: {...}"
+                "scope.version: str"
             ]
         );
     }

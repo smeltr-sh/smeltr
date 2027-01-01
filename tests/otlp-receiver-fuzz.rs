@@ -191,8 +191,8 @@ fn column_t(column: &Column, row: usize) -> T {
     match column.data_type() {
         // A struct column holds no nulls of its own: a row the record left unset is null in every field.
         DataType::Struct(fields, _) => {
-            let read: Vec<(String, T)> = (fields.iter())
-                .map(|(name, _)| (name.clone(), column_t(column.field(name).unwrap(), row)))
+            let read: Vec<(String, T)> = (fields.keys())
+                .map(|name| (name.clone(), column_t(column.field(name).unwrap(), row)))
                 .collect();
             match read.iter().all(|(_, t)| *t == T::Null) {
                 true => T::Null,

@@ -126,7 +126,7 @@ impl<'d> Reader<'d> {
         Ok(match types.as_slice() {
             ["string"] if format == Some("date-time") => leaf(DataType::DateTime),
             ["object"] => Typed {
-                ty: DataType::Struct(Vec::new(), true),
+                ty: DataType::Struct(Default::default(), true),
                 holds: Some(node),
                 entered: 0,
             },

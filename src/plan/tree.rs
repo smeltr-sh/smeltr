@@ -268,7 +268,7 @@ pub(crate) fn segments(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
 /// no keys, it is `leaf` itself.
 pub(crate) fn nested<'k>(keys: impl Iterator<Item = Cow<'k, str>>, leaf: DataType, open: bool) -> DataType {
     let keys: Vec<_> = keys.collect();
-    (keys.into_iter().rev()).fold(leaf, |ty, key| DataType::Struct(vec![(key.into_owned(), ty)], open))
+    (keys.into_iter().rev()).fold(leaf, |ty, key| DataType::Struct([(key.into_owned(), ty)].into(), open))
 }
 
 /// The keys of the object `name`, decoded; the root's name is `""`, and it has no keys.
@@ -584,7 +584,7 @@ mod tests {
     /// type itself.
     #[test]
     fn nested_puts_a_type_at_its_path() {
-        let s = |k: &str, t, open| DataType::Struct(vec![(k.to_string(), t)], open);
+        let s = |k: &str, t, open| DataType::Struct([(k.to_string(), t)].into(), open);
         assert_eq!(nested(object_keys(""), DataType::Str, true), DataType::Str);
         assert_eq!(nested(segments(""), DataType::Str, false), s("", DataType::Str, false));
         assert_eq!(

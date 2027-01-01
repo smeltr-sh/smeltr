@@ -2,6 +2,7 @@
 //! `encode`, `parseBytes`. There is no implicit `Str` <-> number coercion (design doc, Language). A row that does not
 //! parse is null, not an exception.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 
 use super::datetime;
@@ -299,15 +300,15 @@ pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -
         (T::Str, _) => (stringify(ctx, col), None),
         (T::Array(elem), _) => to_array(ctx, col, elem),
         // Text is the object's `#text`, where the type takes it.
-        (T::Struct(fields, _), T::Str) if takes_text(fields.iter().map(|(name, _)| name.as_str())) => {
-            let text = Column::struct_from_parts(vec![(TEXT.to_string(), col.deep_copy(ctx.pool))], len);
+        (T::Struct(fields, _), T::Str) if takes_text(fields.keys().map(String::as_str)) => {
+            let text = Column::struct_from_parts([(TEXT.to_string(), col.deep_copy(ctx.pool))].into(), len);
             let out = coerce_with_refusals(ctx, &text, to);
             text.reclaim(ctx.pool);
             out
         }
         (T::Struct(fields, open), T::Struct(..)) => {
             let mut refused: Option<Vec<u64>> = None;
-            let mut out = Vec::with_capacity(fields.len());
+            let mut out = BTreeMap::new();
             for (name, ty) in fields {
                 // A field the value holds only as a key of its unclaimed fields is read from there.
                 let member = match (col.field(name), col.unclaimed_fields()) {
@@ -330,7 +331,7 @@ pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -
                 if let Some(m) = member {
                     m.reclaim(ctx.pool);
                 }
-                out.push((name.clone(), leaf));
+                out.insert(name.clone(), leaf);
             }
             // What the type does not name stays, as the struct's unclaimed fields, where the type is open. A
             // closed type drops each such key.
@@ -624,8 +625,8 @@ mod tests {
         let mut pool = BufferPool::new();
         let mut errors = ErrorSink::new();
         let mut ctx = Ctx::new(&mut pool, &mut errors);
-        let object = |open| DataType::Struct(vec![("a".into(), DataType::I64)], open);
-        let nested = |outer, inner| DataType::Struct(vec![("x".into(), object(inner))], outer);
+        let object = |open| DataType::Struct([("a".into(), DataType::I64)].into(), open);
+        let nested = |outer, inner| DataType::Struct([("x".into(), object(inner))].into(), outer);
         for (ty, other) in [
             (object(true), object(false)),
             (object(false), object(true)),
@@ -712,7 +713,7 @@ mod tests {
                         fields.push((name.to_string(), any_type(r, depth - 1)));
                     }
                 }
-                DataType::Struct(fields, r.chance(2))
+                DataType::Struct(fields.into_iter().collect(), r.chance(2))
             }
         }
     }

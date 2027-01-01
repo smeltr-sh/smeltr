@@ -155,7 +155,7 @@ pub fn data_stream(record: &DataType, mapped: &Mapped) -> Result<Properties, Str
     let DataType::Struct(fields, open) = record else {
         return Ok(Properties::new());
     };
-    let timestamp = fields.iter().find(|(key, _)| key == TIMESTAMP).map(|(_, ty)| ty);
+    let timestamp = fields.get(TIMESTAMP);
     let holds_time = |ty: &DataType| types_for(ty).contains(&"date");
     if !timestamp.map_or(*open, holds_time) {
         return Err(format!("a data stream needs a time in `{TIMESTAMP}`"));
@@ -400,7 +400,7 @@ mod tests {
                 .map(|c| c[1].to_string())
                 .collect::<Vec<_>>()
         };
-        let any_struct = DataType::Struct(Vec::new(), true);
+        let any_struct = DataType::Struct(Default::default(), true);
         assert_eq!(
             listed(r"startsWith\('\{'\)\)"),
             types_for(&any_struct),

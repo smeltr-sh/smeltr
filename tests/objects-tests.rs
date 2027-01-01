@@ -692,13 +692,13 @@ fn a_parquet_object_holds_the_records_columns() {
             "_raw",
             "msg",
             "n",
-            "route",
-            "routeName",
-            "pipeline",
-            "step",
+            "rest",
             "kind",
             "message",
-            "rest"
+            "step",
+            "pipeline",
+            "route",
+            "routeName",
         ]
     );
     let rows: Vec<String> = file
@@ -709,8 +709,8 @@ fn a_parquet_object_holds_the_records_columns() {
     assert_eq!(
         rows,
         [
-            r#"{_raw: "{"n":1,"msg":"a"}", msg: "a", n: 1, smeltr: null, rest: null}"#,
-            r#"{_raw: "{"n":3}", msg: null, n: 3, smeltr: null, rest: null}"#
+            r#"{_raw: "{"n":1,"msg":"a"}", msg: "a", n: 1, rest: null, smeltr: null}"#,
+            r#"{_raw: "{"n":3}", msg: null, n: 3, rest: null, smeltr: null}"#
         ]
     );
 }
@@ -880,10 +880,9 @@ fn a_csv_object_holds_the_records_leaves() {
     assert_eq!(
         lines,
         [
-            "_raw,f,msg,n,o.a,o.rest,tags,v,smeltr.exception.route,smeltr.exception.routeName,\
-             smeltr.exception.pipeline,\
-             smeltr.exception.exceptions,rest",
-            r#""{""n"":1,""msg"":""a, \""b\"""",""f"":2,""v"":{""x"":1},""tags"":[""p"",""q""],""o"":{""a"":5,""z"":""y""},""extra"":true}",2.0,"a, ""b""",1,5,"{""z"":""y""}","[""p"",""q""]","{""x"":1}",,,,,"{""extra"":true}""#,
+            "_raw,f,msg,n,o.a,o.rest,rest,smeltr.exception.exceptions,smeltr.exception.pipeline,\
+             smeltr.exception.route,smeltr.exception.routeName,tags,v",
+            r#""{""n"":1,""msg"":""a, \""b\"""",""f"":2,""v"":{""x"":1},""tags"":[""p"",""q""],""o"":{""a"":5,""z"":""y""},""extra"":true}",2.0,"a, ""b""",1,5,"{""z"":""y""}","{""extra"":true}",,,,,"[""p"",""q""]","{""x"":1}""#,
             r#""{""n"":2,""msg"":""""}",,"",2,,,,,,,,,"#,
         ]
     );

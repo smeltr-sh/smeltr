@@ -3,6 +3,8 @@
 //! `&&`, `||` and `!` read null as false (design doc, Language), so none of them yields null. `??` takes the first non-null operand per row. None of these may use `short_circuit_empty`.
 //! Each reads a literal operand as one value.
 
+use std::collections::BTreeSet;
+
 use super::helpers::{self, One, Operand, Side, side};
 use super::pieces::{self, Piece};
 use crate::core::bits;
@@ -184,24 +186,15 @@ fn take(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: us
                 .zip(takes.iter().copied())
                 .filter(|(c, _)| !c.is_unbound())
                 .unzip();
-            let mut names: Vec<String> = Vec::new();
-            for c in &cols {
-                if let DataType::Struct(fields, _) = c.data_type() {
-                    for (name, _) in fields {
-                        if !names.contains(&name) {
-                            names.push(name);
-                        }
-                    }
-                }
-            }
+            let names: BTreeSet<&String> = cols.iter().filter_map(|c| c.fields()).flat_map(|f| f.keys()).collect();
             let out = names
                 .into_iter()
                 .map(|name| {
-                    let held = cols.iter().find_map(|c| c.field(&name)).expect("listed from a source");
+                    let held = cols.iter().find_map(|c| c.field(name)).expect("listed from a source");
                     let missing = Column::empty(held.data_type(), len);
-                    let parts: Vec<&Column> = cols.iter().map(|c| c.field(&name).unwrap_or(&missing)).collect();
+                    let parts: Vec<&Column> = cols.iter().map(|c| c.field(name).unwrap_or(&missing)).collect();
                     let field = take_met(ctx, &parts, &takes, len);
-                    (name, field)
+                    (name.clone(), field)
                 })
                 .collect();
             let unclaimed_fields = open.then(|| {
@@ -252,7 +245,7 @@ fn meet(ins: &[&Column]) -> DataType {
     let mut bound = types.iter().filter(|(unbound, _)| !unbound).map(|(_, t)| t);
     if bound.clone().next().is_some() && bound.all(|t| matches!(t, DataType::Struct(..))) {
         let open = types.iter().any(|(_, t)| matches!(t, DataType::Struct(_, true)));
-        return DataType::Struct(Vec::new(), open);
+        return DataType::Struct(Default::default(), open);
     }
     if types.iter().any(|(_, t)| *t == DataType::Variant) {
         return DataType::Variant;

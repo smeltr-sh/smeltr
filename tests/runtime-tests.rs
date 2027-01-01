@@ -5004,7 +5004,7 @@ fn an_unmatched_row_reaches_a_parquet_destination_as_its_raw_text() {
     let mut on_exception = OnException::default();
     on_exception.answers[ExceptionKind::Unmatched.index()] = deliver(&[DestId::new(0)]);
     let mut topology = compile_topology_with(&routes, &pipelines, on_exception, &metas).expect("topology compiles");
-    let raw = DataType::Struct(vec![("_raw".into(), DataType::Str)], false);
+    let raw = DataType::Struct([("_raw".into(), DataType::Str)].into(), false);
     topology.records.insert(
         DestId::new(0),
         [(smeltr::io::RecordOf::Source(SourceId::new(0)), raw.into())].into(),

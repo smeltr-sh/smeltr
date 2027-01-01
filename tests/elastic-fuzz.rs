@@ -1794,7 +1794,7 @@ fn check_properties(ty: &DataType, m: Option<&Value>, path: &str, cov: &mut Cove
         };
         check_mapping(t, properties.get(name), &at, cov)?;
     }
-    let known: BTreeSet<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+    let known: BTreeSet<&str> = fields.keys().map(String::as_str).collect();
     if let Some(extra) = properties.keys().find(|k| !known.contains(k.as_str())) {
         return Err(format!("{path}: maps {extra:?}, which is no field of it"));
     }
@@ -2041,8 +2041,7 @@ fn live_seed(seed: u64, url: &str, reached: &mut Reached, pki: &Pki) -> Result<(
     };
     let creates = elastic(&config).creates.is_some();
     if creates {
-        fields.retain(|(name, _)| name != "@timestamp");
-        fields.push(("@timestamp".to_string(), DataType::DateTime));
+        fields.insert("@timestamp".to_string(), DataType::DateTime);
     }
     fields.extend([("n".to_string(), DataType::I64), ("num".to_string(), DataType::I64)]);
     let record = DataType::Struct(fields, open);
