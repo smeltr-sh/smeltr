@@ -109,8 +109,8 @@ pub struct Scope {
 }
 
 impl SymbolTable {
-    /// Whether the next write may give `name` any type: no write gave it one, or the paths that reach here brought more
-    /// than one.
+    /// Whether the next write may give `name` any type: no write gave it one, or the types that the paths brought here met
+    /// as a variant.
     pub(crate) fn is_free(&self, name: &str) -> bool {
         match self.named(name).1 {
             Some(Node::Leaf(slot)) => *self.type_of(slot) == DataType::Null || self.free.contains(&slot),
@@ -703,7 +703,7 @@ fn choose(cond: &Ir, then: Ir, else_: Ir, span: Span) -> Ir {
             ..select(vec![(cond.clone(), then)], else_)
         };
     }
-    let ty = then.ty.unify(&else_.ty);
+    let ty = then.ty.clone().unify(&else_.ty);
     let met = |ir| object_parts(coerce_ir(ir, &ty, span).expect("a type takes what meets it"));
     let ((then, then_unclaimed), (else_, else_unclaimed)) = (met(then), met(else_));
     let pick = |then, else_| choose(cond, then, else_, span);
@@ -1301,8 +1301,8 @@ fn put_key(object: Ir, above: &str, keys: &[Cow<str>], value: Ir, syms: &SymbolT
 
 /// `over` merged over `under`, the value at `key`: each key of `over` that is not null is written there, and where both
 /// are objects their keys are merged the same way. A variant may be an object on some rows, so its keys reach the
-/// fields too. Any other value takes the place of one that is no object. Two known types that have no type in common do
-/// not merge, which is a compile error.
+/// fields too. Any other value takes the place of one that is no object. Two types, neither of which fits
+/// the other, do not merge, which is a compile error.
 fn lay(key: &str, under: Ir, mut over: Ir, syms: &SymbolTable) -> Result<Ir, CompileError> {
     let built = |ir: &Ir| matches!(ir.kind, IrKind::Object { .. });
     if over.ty == DataType::Null {
@@ -1311,9 +1311,9 @@ fn lay(key: &str, under: Ir, mut over: Ir, syms: &SymbolTable) -> Result<Ir, Com
     if under.ty == DataType::Null {
         return Ok(over);
     }
-    let known = |ir: &Ir| ir.ty != DataType::Variant;
     let objects = built(&under) && built(&over);
-    if known(&under) && known(&over) && !objects && under.ty.unify(&over.ty) == DataType::Variant {
+    let fits = |from: &DataType, to: &DataType| misfit(from, to).is_none();
+    if !objects && !fits(&over.ty, &under.ty) && !fits(&under.ty, &over.ty) {
         let of = |ir: &Ir| {
             if built(ir) {
                 "an object".to_string()
@@ -1805,17 +1805,12 @@ pub(crate) fn variant_use(hint: Option<&str>) -> String {
 }
 
 /// The types an operator takes its operands as, `a` and `b` their own: the one type they meet at, so an `i64` beside an
-/// `f64` is an `f64` and null takes the other's type. Where they meet at none, an array is taken as an array of variants
-/// and any other value as it is.
+/// `f64` is an `f64` and null takes the other's type. Where they meet at none, each is taken as it is.
 fn operand_types(a: &DataType, b: &DataType) -> (DataType, DataType) {
-    let alone = |ty: &DataType| match ty {
-        DataType::Array(_) => DataType::Array(Box::new(DataType::Variant)),
-        ty => ty.clone(),
-    };
     if !a.meets(b) {
-        return (alone(a), alone(b));
+        return (a.clone(), b.clone());
     }
-    let met = a.unify(b);
+    let met = a.clone().unify(b);
     (met.clone(), met)
 }
 
@@ -1824,7 +1819,7 @@ pub fn binop_result(op: BinOp, a: &DataType, b: &DataType) -> Result<DataType, S
     // `??` treats a null operand as the subject of the test, not a hole, and reads a variant's presence. Its sides
     // meet as a ternary's branches do, and a pair that does not meet is a variant.
     if op == BinOp::Coalesce {
-        return Ok(a.unify(b));
+        return Ok(a.clone().unify(b));
     }
     if *a == DataType::Variant || *b == DataType::Variant {
         return Err(variant_use(None));
@@ -1885,7 +1880,7 @@ pub(crate) fn select(arms: Vec<(Ir, Ir)>, else_: Ir) -> Ir {
 
 /// `value ?? beneath`, at the type the two meet at, as `select`'s is.
 fn coalesce(value: Ir, beneath: Ir) -> Ir {
-    let (ty, span) = (value.ty.unify(&beneath.ty), value.span);
+    let (ty, span) = (value.ty.clone().unify(&beneath.ty), value.span);
     // What is beneath a value that is null on no row is never read.
     if value.ty == ty && is_written_out(&value) {
         return value;
@@ -2179,7 +2174,7 @@ mod tests {
         assert_eq!(lower("[[1], [2.5]]", &mut t).unwrap().ty, arr(arr(DataType::F64)));
         let s = DataType::Struct([("a".into(), arr(DataType::I64))].into(), false);
         assert_eq!(lower("[{a: [1]}]", &mut t).unwrap().ty, arr(s));
-        assert_eq!(lower("[[1], [\"x\"]]", &mut t).unwrap().ty, arr(DataType::Variant));
+        assert_eq!(lower("[[1], [\"x\"]]", &mut t).unwrap().ty, arr(arr(DataType::Variant)));
     }
 
     // ------------------------------------------------------------------

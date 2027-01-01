@@ -787,6 +787,59 @@ fn values_that_meet_as_a_variant_stay_as_they_are() {
     }
 }
 
+/// Where two types meet and disagree, the disagreement is a variant at that field or element alone. Each other field keeps
+/// its type, so code may calculate with it, and each value stays as it was.
+#[test]
+fn a_disagreement_is_a_variant_at_its_place_alone() {
+    let both = json!([{"a": 1, "b": 2}, {"a": "s", "b": 3}]);
+    let objects = "array<{a: variant, b: i64}>";
+    let cases = [
+        (r#"x = [{a: 1, b: 2}, {a: "s", b: 3}];"#, objects, both.clone()),
+        (r#"x = push([{a: 1, b: 2}], {a: "s", b: 3});"#, objects, both.clone()),
+        (
+            r#"x = concat([{a: 1, b: 2}], [{a: "s", b: 3}]);"#,
+            objects,
+            both.clone(),
+        ),
+        (r#"x = [{a: 1, b: 2}] + [{a: "s", b: 3}];"#, objects, both),
+        (r#"x = [[1], ["a"]];"#, "array<array<variant>>", json!([[1], ["a"]])),
+        (r#"x = [1] ?? ["a"];"#, "array<variant>", json!([1])),
+    ];
+    for (body, ty, x) in cases {
+        let plan = ok(vec![code(0, body)]);
+        let DataType::Struct(fields, _) = smeltr::plan::dictionary::record_type(&plan, "tag") else {
+            panic!("a record is an object")
+        };
+        assert_eq!(fields["x"].spell(), ty, "{body}");
+        assert_eq!(run(&plan, &["r"])[0]["x"], x, "{body}");
+    }
+    // The name keeps the type that the two sides meet at, so a later write of text does not fit it.
+    for (one, other, ty) in [
+        ("[1]", r#"["a"]"#, "array<variant>"),
+        ("{a: 1}", r#"{a: "s"}"#, "{a: variant}"),
+    ] {
+        for body in [
+            format!(r#"x = _raw == "r" ? {one} : {other};"#),
+            format!(r#"if (_raw == "r") {{ x = {one}; }} else {{ x = {other}; }}"#),
+        ] {
+            let rows = run(&ok(vec![code(0, &body)]), &["r", "s"]);
+            for (row, value) in rows.iter().zip([one, other]) {
+                assert_eq!(
+                    row["x"],
+                    run(&ok(vec![code(0, &format!("x = {value};"))]), &["r"])[0]["x"],
+                    "{body}"
+                );
+            }
+            let refused = err(vec![code(0, &format!(r#"{body} x = "none";"#))]);
+            assert!(refused.contains(&format!("`x` is {ty}")), "{refused}");
+        }
+    }
+    let sum = r#"let r = [{a: 1, b: 2}, {a: "s", b: 3}]; x = r[1].b + 1;"#;
+    assert_eq!(run(&ok(vec![code(0, sum)]), &["r"])[0]["x"], json!(4));
+    let lacking = r#"let r = [{a: 1, b: 2}, {a: "s", b: 3}]; x = r[0].c;"#;
+    assert!(err(vec![code(0, lacking)]).contains("is not a field"));
+}
+
 /// Each record gives what it gives alone, in a batch whose masks are more than two words long.
 #[test]
 fn a_record_gives_in_a_batch_what_it_gives_alone() {

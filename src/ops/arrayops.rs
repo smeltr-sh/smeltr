@@ -228,7 +228,7 @@ fn insert_at<'a>(
         for v in values {
             if !v.is_unbound() {
                 let vt = v.data_type();
-                ty = Some(match &ty {
+                ty = Some(match ty {
                     Some(t) => t.unify(&vt),
                     None => vt,
                 });

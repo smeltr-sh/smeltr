@@ -1290,6 +1290,29 @@ mod tests {
                 .unwrap_err()
                 .starts_with("http is struct in the table")
         );
+        // A variant's column, as format versions 2 and 3 have it, takes no array or object, so a pipeline whose field
+        // was a variant and is now one of those is refused.
+        let array = |of| DataType::Array(Box::new(of));
+        let object = st(&[("a", DataType::Variant)], false);
+        for (was, is) in [
+            (DataType::Variant, array(DataType::Variant)),
+            (array(DataType::Variant), array(object)),
+        ] {
+            for version in [2, 3] {
+                let held = table_schema(
+                    &st(&[("v", was.clone())], false),
+                    &OtherKeys::default(),
+                    None,
+                    0,
+                    version,
+                )
+                .unwrap()
+                .schema;
+                let record = st(&[("v", is.clone())], false);
+                let why = table_schema(&record, &OtherKeys::default(), Some(&held), 12, version).unwrap_err();
+                assert!(why.starts_with('v') && why.contains(" in the table"), "{why}");
+            }
+        }
     }
 
     /// An `unknown` field holds no column, so the fields after it in a struct the record lacks take their own defaults.

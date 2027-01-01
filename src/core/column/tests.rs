@@ -35,21 +35,22 @@ fn unify_reaches_inside_arrays_and_structs() {
     use DataType::*;
     let ints = Array(Box::new(I64));
     let floats = Array(Box::new(F64));
-    assert_eq!(ints.unify(&ints), ints.clone());
-    assert_eq!(ints.unify(&floats), Array(Box::new(F64)));
-    assert_eq!(ints.unify(&Array(Box::new(Str))), Variant);
-    assert!(ints.meets(&floats) && !ints.meets(&Array(Box::new(Str))));
+    assert_eq!(ints.clone().unify(&ints), ints.clone());
+    assert_eq!(ints.clone().unify(&floats), Array(Box::new(F64)));
+    let mixed = Array(Box::new(Variant));
+    assert_eq!(ints.clone().unify(&Array(Box::new(Str))), mixed);
+    assert!(ints.meets(&floats) && ints.meets(&Array(Box::new(Str))) && !ints.meets(&Str));
 
     let s = Struct([("x".into(), I64)].into(), false);
     let s2 = Struct([("x".into(), F64), ("y".into(), Str)].into(), false);
-    assert_eq!(s.unify(&s), s.clone());
+    assert_eq!(s.clone().unify(&s), s.clone());
     assert_eq!(
-        s.unify(&s2),
+        s.clone().unify(&s2),
         Struct([("x".into(), F64), ("y".into(), Str)].into(), false)
     );
     let text = Struct([("x".into(), Str)].into(), false);
-    assert_eq!(s.unify(&text), Variant);
-    assert!(s.meets(&s2) && !s.meets(&text) && s.meets(&Variant));
+    assert_eq!(s.clone().unify(&text), Struct([("x".into(), Variant)].into(), false));
+    assert!(s.meets(&s2) && s.meets(&text) && s.meets(&Variant) && !s.meets(&ints));
 }
 
 /// A key that both structs have is met once, so the work does not double with each level of nesting.
@@ -59,8 +60,24 @@ fn deeply_nested_structs_meet_in_time() {
     let nested = |leaf| (0..100).fold(leaf, |t, _| Struct([("k".into(), t)].into(), false));
     let (ints, floats) = (nested(I64), nested(F64));
     let (met, answer) = std::sync::mpsc::channel();
-    std::thread::spawn(move || met.send(ints.unify(&floats) == floats));
+    std::thread::spawn(move || met.send(ints.clone().unify(&floats) == floats));
     assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(10)), Ok(true));
+}
+
+/// A struct that meets many others takes in their keys without copying itself, so a sample in which every record has its
+/// own keys gets its type in time.
+#[test]
+fn many_structs_of_different_keys_meet_in_time() {
+    use DataType::*;
+    let record = |row| Struct((0..100).map(|key| (format!("{row}.{key}"), I64)).collect(), false);
+    let (met, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Struct(fields, _) = (0..1000).map(record).fold(Null, |ty, record| ty.unify(&record)) else {
+            panic!("structs meet as a struct")
+        };
+        met.send(fields.len())
+    });
+    assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(10)), Ok(100_000));
 }
 
 /// An open struct may hold a key it does not name, as a variant. A closed one holds null there.
@@ -72,7 +89,7 @@ fn a_key_an_open_struct_does_not_name_unifies_as_a_variant() {
     };
     let named = obj(&[("x", I64)], false);
     for open in [obj(&[], true), obj(&[("y", Str)], true)] {
-        for met in [open.unify(&named), named.unify(&open)] {
+        for met in [open.clone().unify(&named), named.clone().unify(&open)] {
             let Struct(fields, true) = met else {
                 panic!("{met:?} is not open")
             };
@@ -80,7 +97,7 @@ fn a_key_an_open_struct_does_not_name_unifies_as_a_variant() {
         }
     }
     let both = obj(&[("x", F64)], true);
-    assert_eq!(both.unify(&named), both);
+    assert_eq!(both.clone().unify(&named), both);
     assert_eq!(obj(&[], false).unify(&named), named);
 }
 

@@ -713,7 +713,7 @@ fn completions_in(
                 .filter_map(|meta| {
                     plan::compile::type_at(p, meta, step, expr.as_ref()?, plan::dot::cut_at(&asked.text, asked.dot))
                 })
-                .reduce(|a, b| plan::dictionary::meet(a, &b))
+                .reduce(|a, b| a.unify(&b))
         }
         DotAt::Source(id) => {
             let source = (system.topology.sources.iter())
@@ -734,7 +734,7 @@ fn completions_in(
             let (compiled, dest) = at_destination(system, id)?;
             (compiled.delivering(dest))
                 .filter_map(|(_, r)| type_in(expr.as_ref()?, &compiled.output_of(r)))
-                .reduce(|a, b| plan::dictionary::meet(a, &b))
+                .reduce(|a, b| a.unify(&b))
         }
     };
     Ok(Completions {

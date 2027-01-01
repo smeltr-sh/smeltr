@@ -16,7 +16,22 @@ pub fn record_type(plan: &Plan, tag_field: &str) -> DataType {
     // A row with an exception not ignored holds the tag there, and any other row what the pipeline left, so the field
     // takes either.
     let tag = tree::nested(tree::segments(tag_field), crate::plan::output::tag_type(), false);
-    meet(object_type(&root, &layout), &tag)
+    let mut record = object_type(&root, &layout);
+    lay(&mut record, &tag);
+    record
+}
+
+/// Lays `tag` over `ty`. A key that `ty` does not name gets the tag's type. A key that it does name gets a type that
+/// takes values of both.
+fn lay(ty: &mut DataType, tag: &DataType) {
+    match (ty, tag) {
+        (DataType::Struct(fields, _), DataType::Struct(more, _)) => {
+            for (key, tag) in more {
+                lay(fields.entry(key.clone()).or_insert(DataType::Null), tag);
+            }
+        }
+        (ty, tag) => *ty = ty.clone().unify(tag),
+    }
 }
 
 /// The record `meta`'s source gives, as one type: what a record no pipeline ran on is written as. An object is open
@@ -72,7 +87,7 @@ pub(crate) fn writer(plan: &Plan, keys: &[String]) -> Option<FunctionId> {
 pub fn with_sample<'a>(record: &DataType, rows: impl IntoIterator<Item = &'a serde_json::Value>) -> DataType {
     let mut seen = rows
         .into_iter()
-        .fold(DataType::Null, |acc, row| meet(acc, &json_type(row)));
+        .fold(DataType::Null, |acc, row| acc.unify(&json_type(row)));
     if let DataType::Struct(fields, _) = &mut seen {
         fields.retain(|key, _| !tree::is_internal(key));
     }
@@ -88,27 +103,11 @@ fn json_type(v: &serde_json::Value) -> DataType {
         Value::Number(_) => DataType::F64,
         Value::String(_) => DataType::Str,
         Value::Array(items) => DataType::Array(Box::new(
-            items.iter().fold(DataType::Null, |acc, e| meet(acc, &json_type(e))),
+            items.iter().fold(DataType::Null, |acc, e| acc.unify(&json_type(e))),
         )),
         Value::Object(fields) => {
             DataType::Struct(fields.iter().map(|(k, v)| (k.clone(), json_type(v))).collect(), false)
         }
-    }
-}
-
-/// Where two types meet as the type of a value that is either: `DataType::unify`, except that a disagreement is a
-/// variant at that field alone, so one field's mixed kinds do not take its object's other fields with it.
-pub(crate) fn meet(a: DataType, b: &DataType) -> DataType {
-    match (a, b) {
-        (DataType::Struct(mut fa, oa), DataType::Struct(fb, ob)) => {
-            for (key, y) in fb {
-                let x = fa.entry(key.clone()).or_insert(DataType::Null);
-                *x = meet(std::mem::replace(x, DataType::Null), y);
-            }
-            DataType::Struct(fa, oa || *ob)
-        }
-        (DataType::Array(x), DataType::Array(y)) => DataType::Array(Box::new(meet(*x, y))),
-        (a, b) => a.unify(b),
     }
 }
 
