@@ -852,6 +852,8 @@ cases! {
         [r#"{}"#], Error(&["`throw s`", "`catch`"]);
     a_typed_catch_names_a_kind: r#"s: str; Object.assign($, json(_raw)) try { n: i64 = parseInt(s); } catch (e: Nope) { }"#,
         [r#"{}"#], Error(&["`Nope`", "`NaN`"]);
+    a_typed_catch_does_not_name_a_kind_1_5_0_had: r#"s: str; Object.assign($, json(_raw)) try { n: i64 = parseInt(s); } catch (e: UnparsableField) { }"#,
+        [r#"{}"#], Error(&["`UnparsableField` is no exception kind", "`CoercionRefused`"]);
     a_typed_catch_does_not_name_an_encoding_kind: r#"s: str; Object.assign($, json(_raw)) try { n: i64 = parseInt(s); } catch (e: NaN | InvalidUtf8) { }"#,
         [r#"{}"#], Error(&["`InvalidUtf8`", "encoding"]);
     a_throw_inside_a_loop_in_its_catch_is_refused: r#"Object.assign($, json(_raw) as {lines: array<str>}); try { $.v = parseInt(lines[0]); } catch (e) { for (let s of lines) { throw e; } }"#,
