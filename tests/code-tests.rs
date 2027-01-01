@@ -4201,6 +4201,66 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
     }
 }
 
+/// A loop in a `try` gives the record and the exceptions that the general loop gives, whichever element raises, and
+/// folds unless its adding may itself raise.
+#[test]
+fn a_loop_in_a_try_folds_and_answers_as_the_general_loop_does() {
+    let docs = [
+        r#"{"xs":["1","b","2"]}"#,
+        r#"{"xs":["b","1","2"]}"#,
+        r#"{"xs":["1","2","b"]}"#,
+        r#"{"xs":["1","2","3"]}"#,
+        r#"{"xs":["b","1","c"]}"#,
+        r#"{"xs":null}"#,
+        r#"{"xs":[]}"#,
+    ];
+    let cases = [
+        (r#"o = ["0"];"#, "o = push(o, x);", true),
+        ("o = [0];", "o = push(o, parseInt(x));", true),
+        ("o = [0];", "o = push(o, 7, parseInt(x));", true),
+        ("o = [0];", "o = push(o, 7); o = push(o, parseInt(x));", true),
+        ("o = [0];", "let n = parseInt(x); o = push(o, n);", true),
+        (r#"o = "";"#, r#"o = o + (parseInt(x) as str);"#, true),
+        ("o = 0;", "o = parseInt(x);", true),
+        (r#"o = [0]; p = "";"#, "p = p + x; o = push(o, parseInt(x));", true),
+        (r#"o = [0]; p = "";"#, "o = push(o, parseInt(x)); p = p + x;", true),
+        ("o = [0];", r#"if (x != "1") { o = push(o, parseInt(x)); }"#, true),
+        ("o = [0];", r#"if (x == "2") { break; } o = push(o, parseInt(x));"#, true),
+        ("o = [0];", r#"if (x == "1") { continue; } o = push(o, parseInt(x)); o = push(o, 7);"#, true),
+        ("o = [0];", "try { o = push(o, parseInt(x)); } catch { o = push(o, 9); }", true),
+        ("o = [0];", "try { o = push(o, parseInt(x)); } finally { o = push(o, 9); }", true),
+        ("o = 0;", "o = o + parseInt(x);", false),
+    ];
+    let ends = [
+        "catch (e) { why = e.message; }",
+        "catch (e) { why = e.message; } finally { done = true; }",
+        "finally { done = true; }",
+    ];
+    let mut differ = Vec::new();
+    for (before, body, folds) in cases {
+        for end in ends {
+            let code_ = format!("{before} try {{ for (let x of xs) {{ {body} }} }} {end}");
+            let steps = pipeline(vec![code(0, &json("xs: array<str>;")), code(1, &code_)]);
+            let meta = smeltr::plan::fields::SourceMeta::KAFKA;
+            let general = smeltr::plan::compile::compile_simple(&steps, &meta).unwrap();
+            assert!(!general.barriers.is_empty(), "{code_}");
+            let plan = compile(&steps, &meta).unwrap();
+            assert_eq!(plan.barriers.is_empty(), folds, "{code_}");
+            // One batch of every row, then each row alone.
+            let batches = std::iter::once(&docs[..]).chain(docs.chunks(1));
+            for batch in batches {
+                let (got, want) = (run(&plan, batch), run(&general, batch));
+                for ((doc, got), want) in batch.iter().zip(&got).zip(&want) {
+                    if got != want {
+                        differ.push(format!("{code_}\n  on {doc} of {} rows\n  folded  {got}\n  general {want}", batch.len()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
+}
+
 /// A `finally`'s local ends with it, in a loop too.
 #[test]
 fn a_finally_may_have_a_local_in_a_loop() {

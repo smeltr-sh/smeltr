@@ -105,6 +105,7 @@ fn fold_loop(
     }
     let mut writes = vec![Vec::new(); l.accumulators.len()];
     let mut body = Vec::new();
+    let mut added = Vec::new();
     for instr in &l.body {
         let SlotOrigin { place, origin, .. } = provenance[instr.out].clone();
         let at = place.as_ref().and_then(|place| named.get(place).copied());
@@ -133,8 +134,22 @@ fn fold_loop(
                     let eval = Op::Eval { ir: value };
                     body.push(Instr::new(eval, slot, ty, instr.guard, instr.function));
                     writes[at].push((op, slot, mask));
+                    added.push(slot);
                 }
                 held.insert(instr.out, (at, None));
+            }
+            (Op::Check { covers }, _) => {
+                // A row whose value raised leaves here, before its write.
+                let covered = |(_, value, _): &&mut (_, SlotId, _)| added.contains(value);
+                for (.., mask) in writes.iter_mut().flatten().filter(covered) {
+                    *mask = instr.exits.iter().find(|(before, _)| before == mask)?.1;
+                }
+                let kept = covers.iter().copied().filter(|slot| !held.contains_key(slot));
+                let covers = kept.chain(added.drain(..)).collect();
+                body.push(Instr {
+                    op: Op::Check { covers },
+                    ..instr.clone()
+                });
             }
             _ => body.push(instr.clone()),
         }
