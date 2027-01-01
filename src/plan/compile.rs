@@ -74,7 +74,7 @@ pub(crate) enum Use {
     Read,
     /// Writes it to the batch the instruction runs on.
     Write,
-    /// A loop writes it to a trip's batch before the body runs.
+    /// A loop writes it to a trip's batch, outside the body.
     Fill,
     /// A loop reads it from a trip's batch after the body ran.
     Take,
@@ -126,12 +126,14 @@ macro_rules! slot_uses {
                     f(Use::Fill, &$($mut)? l.element_slot);
                     f(Use::Take, &$($mut)? l.stay);
                     for fold in &$($mut)? l.folds {
-                        f(Use::Read, &$($mut)? fold.seed);
-                        for (value, ran) in &$($mut)? fold.writes {
-                            f(Use::Take, value);
-                            f(Use::Take, ran);
+                        f(Use::Read, &$($mut)? fold.held.seed);
+                        f(Use::Fill, &$($mut)? fold.held.start);
+                        f(Use::Take, &$($mut)? fold.held.end);
+                        f(Use::Write, &$($mut)? fold.held.out);
+                        for (wrote, ir) in &$($mut)? fold.merges {
+                            f(Use::Fill, wrote);
+                            $ir(ir, &mut |_, slot| f(Use::Take, slot));
                         }
-                        f(Use::Write, &$($mut)? fold.out);
                     }
                     for (_, left) in &$($mut)? l.left {
                         f(Use::Write, left);
@@ -427,21 +429,23 @@ pub struct ArrayFold {
 }
 
 impl ArrayFold {
-    /// What the elements' batch takes from the loop's besides the element.
+    /// What the elements' batch takes from the loop's besides the element and the accumulators.
     pub(crate) fn element_reads(&self) -> Vec<SlotId> {
-        reads_of(&self.body, |s| s == self.element_slot)
+        let own = |s: SlotId| s == self.element_slot || self.folds.iter().any(|fold| s == fold.held.start);
+        reads_of(&self.body, own)
     }
 }
 
-/// One accumulator `Op::ArrayFold` writes: what each of `writes` adds, element by element, folded with `op` onto `seed`,
-/// its slot before the loop, into `out`.
+/// One accumulator that `Op::ArrayFold` writes. Every element starts from a value that adds nothing under `op`, so it
+/// ends with only what its own trip adds. `op` folds those values onto the seed, in element order.
 #[derive(Clone, Debug)]
 pub(crate) struct Fold {
     pub(crate) op: FoldOp,
-    pub(crate) seed: SlotId,
-    /// The writes of one trip, in order: the slot of the value each adds, and the mask of the elements that run it.
-    pub(crate) writes: Vec<(SlotId, SlotId)>,
-    pub(crate) out: SlotId,
+    pub(crate) held: Accumulator,
+    /// For `Last`, how to find the elements that wrote a value. Each entry repeats one of the trip's merges of the
+    /// accumulator, taking for each side whether it was written in place of its value, and names the slot for the
+    /// result. The last entry is the answer. With no entry, every element wrote one.
+    pub(crate) merges: Vec<(SlotId, Ir)>,
 }
 
 /// The steps a `try` with a `catch` runs after its body, inside its region.
@@ -464,14 +468,12 @@ pub enum TryStep {
     Throw { caught: SlotId, handled: Vec<usize> },
 }
 
-/// The operators `Op::ArrayFold` accepts: associative and commutative, so the fold order is free. `Last` is a plain
-/// overwrite, and `Push` appends each element's value, in order.
+/// The operators `Op::ArrayFold` accepts. `Add` also joins text. `Push` appends what each element pushed, in order.
+/// `Last` overwrites: the row takes the value of the last element that wrote one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FoldOp {
     Add,
     Mul,
-    And,
-    Or,
     Last,
     Push,
 }
@@ -3700,6 +3702,11 @@ mod tests {
         assert_eq!(
             warnings("a = 1; move(a, b); b = 2"),
             ["`b` is written again before anything reads it"]
+        );
+        // A merge writes a key that the code names, converted to its field's type.
+        assert_eq!(
+            warnings("n: i64 = 1; let v = json(_raw); Object.assign($, {n: v.n}); n = 2"),
+            ["`n` is written again before anything reads it"]
         );
         // A record assigned over a field writes it, null where the record has no such key.
         assert_eq!(
