@@ -176,6 +176,10 @@
             "prs": [1663, 1671]
           },
           {
+            "text": "When an item in an array does not convert to the array's declared type, only that item is now null. Before, the whole array became null.",
+            "prs": [2259]
+          },
+          {
             "text": "The `while` loops of a Code step can now run for 500 ms per batch before they are stopped. Before, it was 100 ms.",
             "prs": [2040]
           },

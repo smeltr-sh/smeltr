@@ -268,7 +268,7 @@ pub fn parse_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 
 /// The coercion table (design doc, Language) applied at run time: every row of `col` becomes `to`, or
 /// null with a `CoercionRefused` exception. A blank text under a number, bool or time is null and clean. A refused
-/// element refuses the row's whole array; a refused leaf of a struct is null on its own.
+/// element of an array is null on its own, and so is a refused leaf of a struct. Its row gets the exception.
 pub(crate) fn coerce(ctx: &mut Ctx, col: &Column, to: &DataType) -> Column {
     let (out, refused) = coerce_with_refusals(ctx, col, to);
     if let Some(refused) = refused {
@@ -345,8 +345,8 @@ pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -
     }
 }
 
-/// `col` as an array of `elem`: each array's elements converted, or any other value as its array's one element. An
-/// element that is refused refuses its row.
+/// `col` as an array of `elem`: each array's elements converted, or any other value as the one element of an array. A
+/// refused element is null, and its row is returned as refused.
 fn to_array(ctx: &mut Ctx, col: &Column, elem: &DataType) -> (Column, Option<Vec<u64>>) {
     let len = col.len();
     let mut validity = Validity::alloc_null(ctx.pool, len);
@@ -366,7 +366,6 @@ fn to_array(ctx: &mut Ctx, col: &Column, elem: &DataType) -> (Column, Option<Vec
             let (lo, hi) = (starts[r] as usize, starts[r + 1] as usize);
             if validity.is_valid(r) && (lo..hi).any(|i| bits::get_row(&child_refused, i)) {
                 bits::set_row(&mut refused, r, true);
-                validity.set_valid(r, false);
             }
         }
         refused

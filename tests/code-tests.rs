@@ -8573,10 +8573,7 @@ fn a_null_array_has_no_elements_to_loop_over() {
              w = 0; for (let l of n) { if (l > 5) { break; } w = w + 1; }",
         ),
     ]);
-    let docs = [
-        r#"{"bo":false,"xs":[1],"ys":["a","b"]}"#,
-        r#"{"bo":true,"xs":[1,2,3],"ys":["c"]}"#,
-    ];
+    let docs = [r#"{"bo":false,"xs":[1]}"#, r#"{"bo":true,"xs":[1,2,3],"ys":["4"]}"#];
     assert_eq!(
         cols(&run(&plan, &docs), &["c", "p", "w"]),
         rows![[0, [], 0], [3, [1, 2, 3], 3]]
@@ -8590,6 +8587,14 @@ fn a_null_array_has_no_elements_to_loop_over() {
         code(1, "a = bo ? xs : (ys as array<i64>); unroll(a, true);"),
     ]);
     assert_eq!(cols(&run(&plan, &docs), &["a"]), rows![[1], [2], [3]]);
+
+    // `as` gives a value that is no array one element, a null one included, so the null array here has an element under
+    // it.
+    let plan = ok(vec![
+        code(0, &json("y: str;")),
+        code(1, "c = 0; for (let l of y as array<i64>) { c = c + 1; }"),
+    ]);
+    assert_eq!(cols(&run(&plan, &[r#"{}"#, r#"{"y":"4"}"#]), &["c"]), rows![[0], [1]]);
 }
 
 /// A write whose value fails in a `try` never happens: the name keeps what it held, as when the value goes through a

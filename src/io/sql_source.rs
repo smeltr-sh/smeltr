@@ -2703,10 +2703,10 @@ mod tests {
         assert_eq!(list.offsets, [0, 3, 5]);
         assert_eq!(list.child.datetime().unwrap().values[..3], [5, 0, 7]);
         assert!(column.is_valid(0));
-        assert!(
-            !column.is_valid(1),
-            "an element that is not a time refuses its row's array"
-        );
+        assert!(column.is_valid(1));
+        let seen = list.child.datetime().unwrap();
+        assert!(seen.validity.is_valid(3));
+        assert!(!seen.validity.is_valid(4), "an element that is not a time is null");
         assert_eq!(records[0].chunk.failed().len(), 1);
     }
 

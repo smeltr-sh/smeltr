@@ -943,8 +943,8 @@ mod tests {
         );
         assert_eq!(
             meta.record_object(&records[1]),
-            object(serde_json::json!({"who": {"name": "bo"}})),
-            "a refused element nulls its array, and a refused member only itself"
+            object(serde_json::json!({"tags": [1, null], "who": {"name": "bo"}})),
+            "a refused element is null on its own, as a refused member is"
         );
 
         let bytes = SourceMeta::KAFKA

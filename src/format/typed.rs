@@ -94,7 +94,7 @@ enum Store {
     /// Nothing is made bytes but bytes.
     Bytes(StrBuilder),
     /// `offsets` has one entry more than the rows written: row `r`'s elements are the child's rows
-    /// `offsets[r]..offsets[r + 1]`. A row that failed is null, its elements kept in the child.
+    /// `offsets[r]..offsets[r + 1]`. An element that did not fit is null in the child.
     List {
         offsets: Vec<u32>,
         valid: Vec<bool>,
@@ -859,13 +859,13 @@ fn bump(counts: &mut TagCounts, kind: Kind, up: bool) {
     }
 }
 
-/// Ends a list's row. `before` is the length of the child's failures when the row's elements began. Every element
-/// must fit, or the row fails whole. Returns whether the row fits.
+/// Ends a list's row. `before` is the length of the child's failures when the row's elements began. Returns whether
+/// every element fit. One that did not is null, and the list keeps the others.
 fn end_list(offsets: &mut Vec<u32>, valid: &mut Vec<bool>, child: &mut TypedBuilder, before: usize) -> bool {
     let fits = child.failed.len() == before;
     child.failed.truncate(before);
     offsets.push(child.filled as u32);
-    valid.push(fits);
+    valid.push(true);
     fits
 }
 
@@ -1326,7 +1326,7 @@ mod tests {
     }
 
     /// An array of open objects keeps each element's keys its declaration does not name, and a row written twice
-    /// keeps only the later array: one failing element fails that row whole.
+    /// keeps only the later array: a field that does not fit is null on its own, and refuses the row.
     #[test]
     fn an_array_of_objects_written_twice_keeps_the_later_one() {
         let ty = DataType::Array(Box::new(DataType::Struct([("a".into(), DataType::I64)].into(), true)));
@@ -1346,7 +1346,8 @@ mod tests {
         assert_eq!(failed, vec![(0, None)]);
         let v = tag::to_variant(&c, &mut pool);
         let rows = v.variant().unwrap();
-        assert!(!rows.validity.is_valid(0));
+        let kept = Tag::Array(vec![Some(object_tag(vec![("a", Tag::I64(2))])), None, None]);
+        assert_eq!(tag::decode(rows.get(0)), Some(kept));
         assert_eq!(tag::decode(rows.get(1)), Some(first));
         assert!(!rows.validity.is_valid(2));
         v.reclaim(&mut pool);
