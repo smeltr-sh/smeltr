@@ -2625,7 +2625,7 @@ fn a_guarded_loop_writing_by_key_leaves_the_name_null_on_the_rows_it_skips() {
 
 /// A loop writing by key adds its keys to what an open target held, whether a step or a JSON parser declared it open.
 /// A key naming the field `z` writes the field. A row the loop does not run, masked or with an empty array, keeps the
-/// target whole. A closed target, an object literal's or one a parser declared closed, is a compile error.
+/// target whole. A target known to hold no other key, such as an object literal, takes the keys too.
 #[test]
 fn a_loop_writing_by_key_adds_to_what_its_target_held() {
     let docs = [
@@ -2665,7 +2665,7 @@ fn a_loop_writing_by_key_adds_to_what_its_target_held() {
 
 /// A loop writing by key into a field of an object a JSON parser declared adds its keys to that field, which it
 /// declared open, and a field the object lacks is declared open first.
-/// A closed field, a declared one's, is a compile error.
+/// A field of an object literal, which is known to hold no other key, takes the keys too.
 #[test]
 fn a_loop_writing_by_key_adds_to_an_open_field_of_a_declared_object() {
     let steps = |decl: &str, target: &str| {
@@ -2721,7 +2721,7 @@ fn a_loop_writing_by_key_adds_to_an_open_field_of_a_declared_object() {
 }
 
 /// A keyed write in a loop inside another loop carries its keys from trip to trip, on a variant declared open as on a
-/// name declared open. A variant not declared open, or a closed object, is a compile error.
+/// name declared open, a variant not declared, and an object known to hold no other key.
 #[test]
 fn a_keyed_write_in_a_nested_loop_carries_its_keys_from_trip_to_trip() {
     let body = r#"let rows = ["a,b", "c"]; for (let r of rows) { for (let v of split(r, ",")) { t[v] = 1; } }"#;
@@ -2766,8 +2766,7 @@ fn a_read_after_a_keyed_write_finds_what_the_row_holds() {
 }
 
 /// A key only the row knows may name any field of the target, so the value meets each field's type by the table: a
-/// row whose key names a field no value of its type fits writes null there, with an exception. A declared closed target
-/// is a compile error.
+/// row whose key names a field no value of its type fits writes null there, with an exception.
 #[test]
 fn a_keyed_write_refuses_a_row_whose_field_the_value_does_not_fit() {
     let write = "for (let p of pairs) { m[p.key] = 5; }";
