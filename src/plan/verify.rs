@@ -197,7 +197,9 @@ impl Check<'_> {
                     && unclaimed.iter().all(|u| u.ty == DataType::Variant)
             }
             IrKind::Coerce { to, value, .. } => to == ty && coercible(&value.ty, to),
-            IrKind::SetElement { array, .. } => alike(&[array]),
+            IrKind::SetElement { array, value, .. } => {
+                alike(&[array]) && *ty == DataType::Array(Box::new(value.ty.clone()))
+            }
             IrKind::Index { base, .. } => match &base.ty {
                 DataType::Struct(fields, _) => fields.iter().any(|(_, field)| field == ty),
                 DataType::Variant => *ty == DataType::Variant,
@@ -233,6 +235,7 @@ impl Check<'_> {
 mod tests {
     use super::*;
     use crate::core::id::FunctionId;
+    use crate::expr::ast::Value as Literal;
     use crate::plan::compile::compile;
     use crate::plan::config::{FunctionConfig, FunctionKind, PipelineConfig, Step};
     use crate::plan::fields::SourceMeta;
@@ -260,7 +263,7 @@ mod tests {
     #[test]
     fn a_broken_plan_is_caught() {
         type Break = fn(&mut Plan);
-        let cases: [(&str, Break, &str); 7] = [
+        let cases: [(&str, Break, &str); 8] = [
             (
                 "a = 1; b = a + 1;",
                 |p| p.instrs.swap(0, 1),
@@ -292,6 +295,23 @@ mod tests {
                     p.instrs.swap(check - 1, check);
                 },
                 "is read where it has no value",
+            ),
+            // The value an element write writes has the element type.
+            (
+                "a = [1]; a[0] = length(_raw);",
+                |p| {
+                    let value = (p.instrs.iter_mut())
+                        .find_map(|i| match &mut i.op {
+                            Op::Eval { ir } => match &mut ir.kind {
+                                IrKind::SetElement { value, .. } => Some(value),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .expect("the plan writes an element");
+                    **value = Ir::new(DataType::Str, value.span, IrKind::Literal(Literal::Str("x".into())));
+                },
+                "is not array<i64>",
             ),
         ];
         for (body, broken, message) in cases {
