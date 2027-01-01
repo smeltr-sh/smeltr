@@ -814,14 +814,25 @@ fn a_disagreement_is_a_variant_at_its_place_alone() {
         assert_eq!(run(&plan, &["r"])[0]["x"], x, "{body}");
     }
     // The name keeps the type that the two sides meet at, so a later write of text does not fit it.
-    for body in [
-        r#"x = _raw == "r" ? [1] : ["a"];"#,
-        r#"if (_raw == "r") { x = [1]; } else { x = ["a"]; }"#,
+    for (one, other, ty) in [
+        ("[1]", r#"["a"]"#, "array<variant>"),
+        ("{a: 1}", r#"{a: "s"}"#, "{a: variant}"),
     ] {
-        let rows = run(&ok(vec![code(0, body)]), &["r", "s"]);
-        assert_eq!((&rows[0]["x"], &rows[1]["x"]), (&json!([1]), &json!(["a"])), "{body}");
-        let refused = err(vec![code(0, &format!(r#"{body} x = "none";"#))]);
-        assert!(refused.contains("`x` is array<variant>"), "{refused}");
+        for body in [
+            format!(r#"x = _raw == "r" ? {one} : {other};"#),
+            format!(r#"if (_raw == "r") {{ x = {one}; }} else {{ x = {other}; }}"#),
+        ] {
+            let rows = run(&ok(vec![code(0, &body)]), &["r", "s"]);
+            for (row, value) in rows.iter().zip([one, other]) {
+                assert_eq!(
+                    row["x"],
+                    run(&ok(vec![code(0, &format!("x = {value};"))]), &["r"])[0]["x"],
+                    "{body}"
+                );
+            }
+            let refused = err(vec![code(0, &format!(r#"{body} x = "none";"#))]);
+            assert!(refused.contains(&format!("`x` is {ty}")), "{refused}");
+        }
     }
     let sum = r#"let r = [{a: 1, b: 2}, {a: "s", b: 3}]; x = r[1].b + 1;"#;
     assert_eq!(run(&ok(vec![code(0, sum)]), &["r"])[0]["x"], json!(4));
