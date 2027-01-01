@@ -873,8 +873,8 @@ fn a_dropped_row_is_delivered_nowhere_and_counted_under_its_function() {
 }
 
 /// What the destination and the exceptions' destination each get from `raw` run through `steps` on a route taking
-/// `cond`'s records.
-fn delivered_and_excepted(cond: Option<&str>, steps: &[Step], raw: &[&str]) -> [Vec<serde_json::Value>; 2] {
+/// `cond`'s records, and how many exceptions were raised, those of rows delivered nowhere included.
+fn delivered_and_excepted(cond: Option<&str>, steps: &[Step], raw: &[&str]) -> ([Vec<serde_json::Value>; 2], u64) {
     let routes = answering(
         OnException::every(deliver(&[DestId::new(1)])),
         vec![route_cfg(cond, 0, deliver_to(&[DestId::new(0)]))],
@@ -886,7 +886,10 @@ fn delivered_and_excepted(cond: Option<&str>, steps: &[Step], raw: &[&str]) -> [
         w.add_destination(target(DestId::new(i), d.clone()));
     }
     tick(&mut w).unwrap();
-    dests.map(|d| d.sent().iter().map(|r| body(&r.value)).collect())
+    (
+        dests.map(|d| d.sent().iter().map(|r| body(&r.value)).collect()),
+        counter_total(&w, "smeltr_rows_errored_total"),
+    )
 }
 
 /// A row dropped in a `try` or its `catch` is delivered nowhere, and nor are its exceptions, though its `finally`
@@ -909,8 +912,8 @@ fn a_row_dropped_in_a_try_is_delivered_nowhere_whatever_its_finally_raises() {
             vec![code(0, &format!("if (length(_raw) < 99) {{ {body} }}"))],
             vec![if_(0, "length(_raw) < 99", vec![code(1, body)])],
         ] {
-            let with = delivered_and_excepted(None, &steps, &[r#"{"b": 1}"#, dropped, kept, r#"{"b": 2}"#]);
-            let without = delivered_and_excepted(None, &steps, &[r#"{"b": 1}"#, kept, r#"{"b": 2}"#]);
+            let (with, _) = delivered_and_excepted(None, &steps, &[r#"{"b": 1}"#, dropped, kept, r#"{"b": 2}"#]);
+            let (without, _) = delivered_and_excepted(None, &steps, &[r#"{"b": 1}"#, kept, r#"{"b": 2}"#]);
             assert_eq!(with, without, "{body}");
             assert_eq!([with[0].len(), with[1].len()], [2, 1], "{body}");
         }
@@ -930,15 +933,17 @@ fn a_loop_in_a_finally_runs_its_body_on_no_dropped_row() {
             0,
             &format!("try {{ if (_raw == \"x\") {{ drop(); }} }} finally {{ {body} }}"),
         )];
-        let [sent, excepted] = delivered_and_excepted(None, &steps, &["22", "x", "33"]);
-        assert_eq!(excepted.len(), 0, "{body}");
+        let ([sent, _], raised) = delivered_and_excepted(None, &steps, &["22", "x", "33"]);
+        assert_eq!(raised, 0, "{body}");
         assert_eq!(
             sent.iter().map(|row| row["n"].clone()).collect::<Vec<_>>(),
             [n, n],
             "{body}"
         );
-        let alone = delivered_and_excepted(None, &steps, &["x"]);
-        assert_eq!(alone.map(|rows| rows.len()), [0, 0], "{body}");
+        let (alone, raised) = delivered_and_excepted(None, &steps, &["x"]);
+        assert_eq!((alone.map(|rows| rows.len()), raised), ([0, 0], 0), "{body}");
+        let (_, raised) = delivered_and_excepted(None, &[code(0, body)], &["x"]);
+        assert!(raised > 0, "without the drop: {body}");
     }
 }
 
@@ -954,12 +959,12 @@ fn a_row_outside_the_pipeline_raises_nothing_in_a_later_block() {
     for block in blocks {
         let later = [code(1, block)];
         let dropped = [code(0, r#"if (_raw == "x") drop();"#), code(1, block)];
-        let [sent, excepted] = delivered_and_excepted(None, &dropped, &["22", "x", "33"]);
-        assert_eq!((sent.len(), excepted.len()), (2, 0), "dropped: {block}");
-        let [sent, excepted] = delivered_and_excepted(Some("_raw != \"x\""), &later, &["22", "x", "33"]);
-        assert_eq!((sent.len(), excepted.len()), (2, 0), "not taken: {block}");
-        let [_, excepted] = delivered_and_excepted(None, &later, &["22", "x", "33"]);
-        assert_eq!(excepted.len(), 1, "in the pipeline: {block}");
+        let ([sent, _], raised) = delivered_and_excepted(None, &dropped, &["22", "x", "33"]);
+        assert_eq!((sent.len(), raised), (2, 0), "dropped: {block}");
+        let ([sent, _], raised) = delivered_and_excepted(Some("_raw != \"x\""), &later, &["22", "x", "33"]);
+        assert_eq!((sent.len(), raised), (2, 0), "not taken: {block}");
+        let (_, raised) = delivered_and_excepted(None, &later, &["22", "x", "33"]);
+        assert_eq!(raised, 1, "in the pipeline: {block}");
     }
 }
 
@@ -979,8 +984,8 @@ fn a_batch_dropped_whole_is_delivered_nowhere() {
         ),
     ];
     let none: [Vec<serde_json::Value>; 2] = Default::default();
-    assert_eq!(delivered_and_excepted(None, &steps, &["x", "y"]), none);
-    let [_, excepted] = delivered_and_excepted(None, &steps[1..], &["x", "y"]);
+    assert_eq!(delivered_and_excepted(None, &steps, &["x", "y"]), (none, 0));
+    let ([_, excepted], _) = delivered_and_excepted(None, &steps[1..], &["x", "y"]);
     assert_eq!(excepted.len(), 2, "without the drop");
 }
 
