@@ -1287,9 +1287,7 @@ fn find_long_text(
 /// Clear every `reuse` that would hand away what `touched` reads after the run: a binding of a name, and the rows that
 /// reach a step. Other temporaries are still reused.
 fn keep_bindings(plan: &mut Plan) {
-    let named = (plan.provenance.iter()).filter(|o| o.place.is_some()).map(|o| o.slot);
-    let reached = plan.steps.iter().filter_map(|(_, before, _)| before.rows);
-    let kept: HashSet<SlotId> = named.chain(reached).collect();
+    let kept = plan.held();
     for instr in &mut plan.instrs {
         if instr.reuse.is_some_and(|s| kept.contains(&s)) {
             instr.reuse = None;
