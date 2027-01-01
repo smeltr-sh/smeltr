@@ -96,12 +96,12 @@
     pathsOf,
     splitPath,
     typeAt,
-    withNulls,
     type Declared,
   } from './recordDiff';
   import {
     getTest,
     isInternal,
+    isTagField,
     type DictionaryOut,
     type MissingField,
     type PreviewResult,
@@ -110,7 +110,7 @@
   } from './api';
 
   let {
-    rows: given,
+    rows,
     nullsByDefault = false,
     chosen = true,
     declared = { before: null, after: null },
@@ -189,16 +189,12 @@
   }
   $effect(() => store(VIEW_KEY, JSON.stringify(view)));
   let viewOpen = $state(false);
-  const nullsKey = (key: string) => `smeltr-workspace-nulls:${key}`;
-  let nullsChoice = $state(untrack(() => storedJson<boolean | null>(nullsKey(remember), null)));
-  let nulls = $derived(nullsChoice ?? nullsByDefault);
-  let rows = $derived(
-    given?.map((row) => ({
-      ...row,
-      before: withNulls(row.before, declared.before),
-      after: withNulls(row.after, declared.after),
-    })) ?? null,
-  );
+  let nullsKey = $derived(`smeltr-workspace-nulls:${remember}`);
+  let nulls = $derived(storedJson(nullsKey, nullsByDefault));
+  function showNulls(show: boolean) {
+    nulls = show;
+    store(nullsKey, JSON.stringify(show));
+  }
 
   /** Each column's type, from the side the grid's cells show: after, or before where the field was
    * removed. The head shows it as a declaration does, `status: i64`, so a field nothing declares
@@ -227,22 +223,29 @@
   let rowsMaps: RowMaps[] = $derived(
     (rows ?? []).map((row) => ({ before: leavesOf(row.before), after: leavesOf(row.after) })),
   );
-  let allColumns = $derived.by(() => {
-    const maps = rowsMaps.flatMap((m) => [m.before, m.after]);
-    const paths = pathsOf(maps);
-    return nulls ? paths : paths.filter((p) => maps.some((m) => (m.get(p) ?? null) !== null));
-  });
+  /** The fields the rows have, but for a null one that a schema requires: that one is a `missingColumns`. */
+  let allColumns = $derived(
+    pathsOf(rowsMaps.flatMap((m) => [m.before, m.after])).filter(
+      (path) => fieldCounts.has(path) || !missing.has(path),
+    ),
+  );
 
   /** What a cell shows: what the field became, or what it was if it was taken away. */
   function cellValue(m: RowMaps, path: string): unknown {
     return m.after.has(path) ? m.after.get(path) : m.before.get(path);
   }
 
-  // How many records hold each field, after.
+  // How many records have a value in each field, after. A field with values only before is here with a count of 0,
+  // and a field that is null on every row is not here.
   let fieldCounts = $derived.by(() => {
     const counts = new Map<string, number>();
-    for (const m of rowsMaps)
-      for (const [p, v] of m.after) if (v !== null) counts.set(p, (counts.get(p) ?? 0) + 1);
+    const count = (side: Map<string, unknown>, by: number) => {
+      for (const [p, v] of side) if (v !== null) counts.set(p, (counts.get(p) ?? 0) + by);
+    };
+    for (const m of rowsMaps) {
+      count(m.before, 0);
+      count(m.after, 1);
+    }
     return counts;
   });
 
@@ -289,10 +292,13 @@
   // the fields most records hold, up to a grid's worth, so it moves with the
   // records shown; a choice does not. A field under a `__`
   // key is internal, smeltr's own and never delivered, so it starts hidden,
-  // and an unfolded row shows it only while its column is shown.
+  // and an unfolded row shows it only while its column is shown. So do the
+  // fields that are null on every row while null fields are off, and the
+  // exception's always.
   const DEFAULT_FIELDS = 50;
   const startsHidden = (path: string) =>
-    isInternal(path) || (path.startsWith('smeltr.exception.') && !fieldCounts.has(path));
+    isInternal(path) ||
+    (rowsMaps.length > 0 && !fieldCounts.has(path) && (!nulls || isTagField(path)));
   let shownByDefault = $derived(
     new Set(
       menuFields
@@ -689,10 +695,8 @@
     for (const lead of leads) by[leadKey(lead)] = (i) => leadText(lead.cell(all[i]));
     for (const path of columns)
       by[path] = (i) => {
-        const m = rowsMaps[i];
-        if (!m.after.has(path) && !m.before.has(path)) return undefined;
-        const v = cellValue(m, path);
-        return typeof v === 'number' ? v : formatDiffValue(v);
+        const v = cellValue(rowsMaps[i], path) ?? undefined;
+        return v === undefined || typeof v === 'number' ? v : formatDiffValue(v);
       };
     return gridSort.apply(all.map((_, i) => i).filter(matches), by);
   });
@@ -709,15 +713,7 @@
         <label class="inline-checkbox"><Toggle bind:checked={view.fullPaths} /> Full paths</label>
         <label class="inline-checkbox"><Toggle bind:checked={view.showTypes} /> Types</label>
         {#if declared.after}<label class="inline-checkbox"
-            ><Toggle
-              bind:checked={
-                () => nulls,
-                (on) => {
-                  nullsChoice = on;
-                  store(nullsKey(remember), JSON.stringify(on));
-                }
-              }
-            /> Null fields</label
+            ><Toggle bind:checked={() => nulls, showNulls} /> Null fields</label
           >{/if}
         {#if describing}<label class="inline-checkbox"
             ><Toggle bind:checked={view.descriptions} /> Descriptions</label
@@ -1001,7 +997,7 @@
                           changedOnly={view.changedOnly}
                           fullPaths={view.fullPaths}
                           showTypes={view.showTypes}
-                          {nulls}
+                          nulls={nulls && !view.changedOnly}
                           touched={touched?.(row.key)}
                           locked={differs?.fields}
                           {onjump}

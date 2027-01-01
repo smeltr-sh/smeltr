@@ -114,19 +114,21 @@ export function fieldAt(
   after: Map<string, unknown>,
   path: string,
 ): FieldLeaf | undefined {
-  const inB = before.has(path);
-  const inA = after.has(path);
-  if (!inA && !inB) return undefined;
-  if (!inA) return { path, state: 'removed', before: before.get(path) };
-  if (!inB)
-    return {
-      path,
-      state: after.get(path) === null ? 'unchanged' : 'added',
-      after: after.get(path),
-    };
-  const bv = before.get(path);
-  const av = after.get(path);
-  return { path, state: sameValue(bv, av) ? 'unchanged' : 'changed', before: bv, after: av };
+  const side = (of: Map<string, unknown>) => ({ has: of.has(path), value: of.get(path) });
+  const [b, a] = [side(before), side(after)];
+  return b.has || a.has ? leafOf(path, b, a) : undefined;
+}
+
+/** The field at `path`, before and after a step. A field whose only change is that it is now there as a null is
+ * untouched, since the step gave it no value. */
+function leafOf(path: string, b: Omit<Side, 'declared'>, a: Omit<Side, 'declared'>): FieldLeaf {
+  const leaf: FieldLeaf = { path, state: 'changed' };
+  if (!a.has) leaf.state = 'removed';
+  else if (sameValue(b.value ?? null, a.value)) leaf.state = 'unchanged';
+  else if (!b.has) leaf.state = 'added';
+  if (b.has) leaf.before = b.value;
+  if (a.has) leaf.after = a.value;
+  return leaf;
 }
 
 /** Every leaf path either side has, in path order, each said to be added,
@@ -362,19 +364,8 @@ function node(
   const type = typeLabel(a.has ? a.declared : b.declared);
   const marks = { added: 0, changed: 0, removed: 0 };
   if (kind === 'leaf') {
-    const state: FieldState = !a.has
-      ? 'removed'
-      : !b.has
-        ? a.value === null
-          ? 'unchanged'
-          : 'added'
-        : sameValue(b.value, a.value)
-          ? 'unchanged'
-          : 'changed';
-    if (state !== 'unchanged') marks[state]++;
-    const leaf: FieldLeaf = { path, state };
-    if (b.has) leaf.before = b.value;
-    if (a.has) leaf.after = a.value;
+    const leaf = leafOf(path, b, a);
+    if (leaf.state !== 'unchanged') marks[leaf.state]++;
     return { key, path, kind, type, leaf, children: [], marks, lines: 1, leaves: 1 };
   }
   const children: DiffNode[] = [];
@@ -413,6 +404,9 @@ function totals(children: DiffNode[]): Pick<DiffNode, 'marks' | 'lines' | 'leave
   return { marks, lines, leaves };
 }
 
+/** What `liftOut` takes out of a record. */
+type Lifted = 'null' | 'removed';
+
 /** Whether nothing of `n` is left after the step. */
 function gone(n: DiffNode): boolean {
   return n.kind === 'leaf' ? n.leaf!.state === 'removed' : n.children.every(gone);
@@ -421,32 +415,27 @@ function gone(n: DiffNode): boolean {
 /** Whether every field of `n` is null, and held no value before the step. */
 function empty(n: DiffNode): boolean {
   return n.kind === 'leaf'
-    ? n.leaf!.after === null && (n.leaf!.before ?? null) === null
+    ? n.leaf!.after === null && n.leaf!.state === 'unchanged'
     : n.kind === 'struct' && n.children.every(empty);
 }
 
-/** The tree with what the step removed lifted out of its structs, and what was
- * lifted, a removed struct whole. A rename reads as its new name alone, and
- * the old names wait on one line. An array keeps what it lost, since its
- * elements say where in it they were. */
-export function withoutRemoved(root: DiffNode): {
-  tree: DiffNode;
-  removed: DiffNode[];
-  nulls: DiffNode[];
-} {
-  const removed: DiffNode[] = [];
-  const nulls: DiffNode[] = [];
+/** The tree with what the step removed and what is null lifted out of its structs, and what was
+ * lifted, a struct whole where all of it was. A rename reads as its new name alone, and the old
+ * names wait on one line. An array keeps what it lost, since its elements say where in it they
+ * were. */
+export function liftOut(root: DiffNode): { tree: DiffNode; lifted: Record<Lifted, DiffNode[]> } {
+  const lifted: Record<Lifted, DiffNode[]> = { null: [], removed: [] };
   const prune = (n: DiffNode): DiffNode => {
     if (n.kind !== 'struct') return n;
     const children: DiffNode[] = [];
     for (const c of n.children) {
-      if (gone(c)) removed.push(c);
-      else if (empty(c)) nulls.push(c);
+      if (gone(c)) lifted.removed.push(c);
+      else if (empty(c)) lifted.null.push(c);
       else children.push(prune(c));
     }
     return { ...n, children, ...totals(children) };
   };
-  return { tree: prune(root), removed, nulls };
+  return { tree: prune(root), lifted };
 }
 
 /** Each leaf of `nodes`, by its whole path. */
@@ -683,7 +672,7 @@ export function runMarks<S>(
     } else if (line.kind === 'group') {
       const { added, changed, removed } = line.marks;
       // Removed is never whole here: a struct with nothing left is in the removed fold
-      // (`withoutRemoved`), so a group with removals is an array that kept some elements.
+      // (`liftOut`), so a group with removals is an array that kept some elements.
       if (added === line.leaves) state = 'added';
       else if (changed === line.leaves) state = 'changed';
       else if (!line.open && added + changed + removed > 0) state = 'changed';

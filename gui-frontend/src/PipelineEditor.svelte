@@ -80,13 +80,13 @@
     type ConnectionsResponse,
     proposeOnboard,
     SHARED_SCOPE,
+    isTagField,
     previewFailure,
     previewPipeline,
     completions,
     type AskAt,
     type DictionaryOut,
     type Dictionary,
-    TAG_FIELD,
     errorText,
     type ApiError,
     errorMessage,
@@ -1006,7 +1006,7 @@
     // editor previews under no group's answers, so that field is `TAG_FIELD`.
     const own = (d: Dictionary): Dictionary => ({
       ...d,
-      fields: d.fields.filter(([path]) => path !== TAG_FIELD && !path.startsWith(`${TAG_FIELD}.`)),
+      fields: d.fields.filter(([path]) => !isTagField(path)),
     });
     return { compiled: own(d.compiled), sampled: d.sampled && own(d.sampled) };
   }
@@ -1463,6 +1463,11 @@
 
   let runDeclared = $derived(declaredOf(lastGoodResult));
 
+  /** Null fields show unless every destination the pipeline reaches leaves them out. */
+  let nullsByDefault = $derived(
+    !connections?.downstream.some((o) => o.kind === 'destination') || connections.writesColumns,
+  );
+
   /** The records pane, which the step list's counts add a find chip to. */
   let records = $state<RecordsPane | undefined>();
 
@@ -1763,6 +1768,7 @@
           {pause}
           {pauseRun}
           declared={{ before: sampleDeclared, after: runDeclared }}
+          {nullsByDefault}
           {lockBlocked}
           onlock={readOnly ? undefined : goLockTest}
           {relocking}

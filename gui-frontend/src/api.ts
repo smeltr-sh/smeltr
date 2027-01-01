@@ -1207,6 +1207,11 @@ export interface RouteDto {
 /** The tag field's default, which the config omits. */
 export const TAG_FIELD = 'smeltr.exception';
 
+/** Whether `path` is the default tag field or within it. */
+export function isTagField(path: string): boolean {
+  return path === TAG_FIELD || path.startsWith(`${TAG_FIELD}.`);
+}
+
 /** `steps` stays raw `StepDto[]` JSON; `pipeline.ts`'s `stepsFromDto`
  * converts it on demand, so the pipelines list never pays for that. */
 export interface PipelineDto extends Filed {
@@ -5218,6 +5223,8 @@ export type ConnectionsResponse = {
   partitionedBy: Record<string, string[]>;
   /** Whether any destination in `downstream` creates Elasticsearch data streams. */
   dataStreams: boolean;
+  /** Whether any destination in `downstream` writes each field as a column, so a null field keeps its column. */
+  writesColumns: boolean;
 };
 
 /** The section of an area's path that holds each kind of object. */

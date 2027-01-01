@@ -674,7 +674,8 @@
         "id": "events",
         "kind": "source"
       }
-    ]
+    ],
+    "writesColumns": false
   },
   "GET /api/auth/oidc": {
     "errors": [],

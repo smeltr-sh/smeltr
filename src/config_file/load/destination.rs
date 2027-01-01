@@ -72,6 +72,25 @@ pub(super) trait DestinationSpec {
 }
 
 impl DestinationKindDto {
+    /// Whether this destination writes each field as a column, so a null field keeps its column.
+    pub(crate) fn writes_columns(&self) -> bool {
+        match self {
+            DestinationKindDto::Kafka(k) => k.format == FormatDto::Avro,
+            DestinationKindDto::EventHubs(k) => k.format == FormatDto::Avro,
+            DestinationKindDto::S3(k) => k.objects.format.writes_columns(),
+            DestinationKindDto::Gcs(k) => k.objects.format.writes_columns(),
+            DestinationKindDto::AzureBlob(k) => k.objects.format.writes_columns(),
+            DestinationKindDto::Sftp(k) => k.objects.format.writes_columns(),
+            DestinationKindDto::Iceberg(_) | DestinationKindDto::Delta(_) | DestinationKindDto::Postgres(_) => true,
+            DestinationKindDto::Elasticsearch(_)
+            | DestinationKindDto::SplunkHec(_)
+            | DestinationKindDto::Http(_)
+            | DestinationKindDto::Prometheus(_)
+            | DestinationKindDto::Otlp(_)
+            | DestinationKindDto::LogAnalytics(_) => false,
+        }
+    }
+
     pub(super) fn spec(&self) -> &dyn DestinationSpec {
         match self {
             DestinationKindDto::Kafka(k) => k,
