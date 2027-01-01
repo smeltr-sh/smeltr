@@ -2177,7 +2177,7 @@ mod tests {
         assert_eq!(lower("[[1], [2.5]]", &mut t).unwrap().ty, arr(arr(DataType::F64)));
         let s = DataType::Struct([("a".into(), arr(DataType::I64))].into(), false);
         assert_eq!(lower("[{a: [1]}]", &mut t).unwrap().ty, arr(s));
-        assert_eq!(lower("[[1], [\"x\"]]", &mut t).unwrap().ty, arr(DataType::Variant));
+        assert_eq!(lower("[[1], [\"x\"]]", &mut t).unwrap().ty, arr(arr(DataType::Variant)));
     }
 
     // ------------------------------------------------------------------

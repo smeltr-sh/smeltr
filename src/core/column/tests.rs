@@ -37,8 +37,9 @@ fn unify_reaches_inside_arrays_and_structs() {
     let floats = Array(Box::new(F64));
     assert_eq!(ints.unify(&ints), ints.clone());
     assert_eq!(ints.unify(&floats), Array(Box::new(F64)));
-    assert_eq!(ints.unify(&Array(Box::new(Str))), Variant);
-    assert!(ints.meets(&floats) && !ints.meets(&Array(Box::new(Str))));
+    let mixed = Array(Box::new(Variant));
+    assert_eq!(ints.unify(&Array(Box::new(Str))), mixed);
+    assert!(ints.meets(&floats) && ints.meets(&Array(Box::new(Str))) && !ints.meets(&Str));
 
     let s = Struct([("x".into(), I64)].into(), false);
     let s2 = Struct([("x".into(), F64), ("y".into(), Str)].into(), false);
@@ -48,8 +49,8 @@ fn unify_reaches_inside_arrays_and_structs() {
         Struct([("x".into(), F64), ("y".into(), Str)].into(), false)
     );
     let text = Struct([("x".into(), Str)].into(), false);
-    assert_eq!(s.unify(&text), Variant);
-    assert!(s.meets(&s2) && !s.meets(&text) && s.meets(&Variant));
+    assert_eq!(s.unify(&text), Struct([("x".into(), Variant)].into(), false));
+    assert!(s.meets(&s2) && s.meets(&text) && s.meets(&Variant) && !s.meets(&ints));
 }
 
 /// A key that both structs have is met once, so the work does not double with each level of nesting.

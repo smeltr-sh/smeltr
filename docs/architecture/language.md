@@ -466,7 +466,10 @@ binds is a compile error before the deployment starts, wherever it appears.
 
 Where two values of types that do not meet blend, as a variant and a number
 do in `flag ? o : 0`, the result is a variant: each record keeps the value of the
-branch it took, as that branch had it.
+branch it took, as that branch had it. Two arrays meet at their elements, and two
+objects at each key, so a disagreement is a variant at that place alone:
+`[{a: 1, b: 2}, {a: "x", b: 3}]` is `array<{a: variant, b: i64}>`, and `b` is
+still a number.
 
 ## The expression language
 

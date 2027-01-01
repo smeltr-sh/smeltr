@@ -94,39 +94,31 @@ impl DataType {
         matches!(self, DataType::I64 | DataType::F64)
     }
 
-    /// The one type that takes values of both types: the type they meet at, else a variant, which takes any value as it
-    /// is.
+    /// The one type that takes values of both types: equal types meet at themselves, `null` takes the other's type, and
+    /// an `I64` beside an `F64` widens to `F64`. Two arrays meet at their elements, and two structs field by field, each
+    /// side with the type it has at that key (`key_type`), so a disagreement is a variant at that field alone. Structs
+    /// meet open where either is open, since the value may then have unclaimed fields. Any other two types meet at a
+    /// variant, which takes any value as it is: `Str` and `Bytes` too, since `Bytes` carries no UTF-8 guarantee.
     pub fn unify(&self, other: &DataType) -> DataType {
-        self.meet(other).unwrap_or(DataType::Variant)
+        if self == other {
+            return self.clone();
+        }
+        match (self, other) {
+            (DataType::Null, t) | (t, DataType::Null) => t.clone(),
+            (DataType::Array(x), DataType::Array(y)) => DataType::Array(Box::new(x.unify(y))),
+            (DataType::Struct(fa, oa), DataType::Struct(fb, ob)) => {
+                let fields = (fa.keys().chain(fb.keys().filter(|key| !fa.contains_key(*key))))
+                    .map(|key| (key.clone(), key_type(fa, *oa, key).unify(key_type(fb, *ob, key))));
+                DataType::Struct(fields.collect(), *oa || *ob)
+            }
+            _ if self.is_numeric() && other.is_numeric() => DataType::F64,
+            _ => DataType::Variant,
+        }
     }
 
     /// Whether `unify` gives the type these two meet at, not a variant because they meet at none.
     pub(crate) fn meets(&self, other: &DataType) -> bool {
-        self.meet(other).is_some()
-    }
-
-    /// Where two values of these types meet: equal types meet at themselves, `null` takes the other's type, and an
-    /// `I64` beside an `F64` widens to `F64`, inside an array's element and a struct's field too. Two structs meet
-    /// field by field, each side with the type it has at that key (`key_type`). They meet open where either is open,
-    /// since the value may then have unclaimed fields. `Str` and `Bytes` do not meet, since `Bytes` carries no UTF-8
-    /// guarantee. A variant meets anything as a variant: it holds any value as it is.
-    fn meet(&self, other: &DataType) -> Option<DataType> {
-        if self == other {
-            return Some(self.clone());
-        }
-        match (self, other) {
-            (DataType::Null, t) | (t, DataType::Null) => Some(t.clone()),
-            (DataType::Variant, _) | (_, DataType::Variant) => Some(DataType::Variant),
-            (DataType::Array(x), DataType::Array(y)) => x.meet(y).map(|e| DataType::Array(Box::new(e))),
-            (DataType::Struct(fa, oa), DataType::Struct(fb, ob)) => {
-                let fields = (fa.keys().chain(fb.keys().filter(|key| !fa.contains_key(*key))))
-                    .map(|key| Some((key.clone(), key_type(fa, *oa, key).meet(key_type(fb, *ob, key))?)))
-                    .collect::<Option<_>>()?;
-                Some(DataType::Struct(fields, *oa || *ob))
-            }
-            _ if self.is_numeric() && other.is_numeric() => Some(DataType::F64),
-            _ => None,
-        }
+        *self == DataType::Variant || *other == DataType::Variant || self.unify(other) != DataType::Variant
     }
 
     /// The type as a declaration spells it: `array<i64>`, `{ip: str, port: i64}`, `{ip: str, ...}`. For an
