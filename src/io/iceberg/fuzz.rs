@@ -1353,7 +1353,14 @@ fn comments_given(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
             committer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
         let (had, table_had) = (comments()?, table_comment());
         if opening < 4 && rng.chance(2) {
-            let faults = [Fault::Lost, Fault::Late, Fault::Dropped, Fault::Refused, Fault::Denied];
+            let faults = [
+                Fault::Lost,
+                Fault::Late,
+                Fault::Dropped,
+                Fault::Refused,
+                Fault::Denied,
+                Fault::Down,
+            ];
             fake.lock().faults.push(*rng.pick(&faults));
         }
         let said = crate::logs::said(|| committer.describe(&schemas));
@@ -4308,7 +4315,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
 
     let faults: Vec<Fault> = (0..rng.below(4))
-        .map(|_| *rng.pick(&[Fault::Lost, Fault::Late, Fault::Dropped, Fault::Refused]))
+        .map(|_| *rng.pick(&[Fault::Lost, Fault::Late, Fault::Dropped, Fault::Refused, Fault::Down]))
         .collect();
     fake.lock().faults = faults.clone();
 

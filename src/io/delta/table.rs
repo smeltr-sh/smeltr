@@ -592,10 +592,9 @@ impl DeltaCommitter {
                 Ok(false) => CommitError::Conflict,
                 Err(why) => CommitError::Unknown(why),
             };
-            let Some(wait) = retry.next(&error, Instant::now()) else {
-                return Err(IoError::transient(format!("the table could not be created: {error}")));
-            };
-            std::thread::sleep(wait);
+            retry
+                .again(error)
+                .map_err(|e| e.prefixed("the table could not be created"))?;
         };
         let Evolved {
             schema,
@@ -791,7 +790,7 @@ impl DeltaCommitter {
     /// holds a column for each key. Err when the table no longer fits the files, or cannot take a key's column.
     fn widen(&mut self, widened: &DataType) -> Result<parquet::Schema, Refused> {
         let arrow = written(&self.record, widened, &self.config.other_keys)?.named().clone();
-        self.advance()?;
+        self.advance().map_err(Refused::Unfit)?;
         if let Some(why) = &self.unfit {
             return Err(Refused::Unfit(why.clone()));
         }
@@ -807,7 +806,7 @@ impl DeltaCommitter {
         if let Err(why) = self.fit() {
             return Err(Refused::Unfit(self.unfit.insert(why).clone()));
         }
-        let evolved = evolved.map_err(|e| e.to_string())?;
+        let evolved = evolved?;
         let generating = generated(&self.identities, &self.arrow, &self.snapshot.metadata.partition_columns)?;
         if evolved.generated != generating {
             return Err(
@@ -1165,10 +1164,9 @@ fn change<T>(
             }
             taken_or_lost => {
                 let error = taken_or_lost.map_or_else(CommitError::Unknown, |_| CommitError::Conflict);
-                let Some(wait) = retry.next(&error, Instant::now()) else {
-                    return Err(IoError::transient(format!("{what} could not be committed: {error}")));
-                };
-                std::thread::sleep(wait);
+                retry
+                    .again(error)
+                    .map_err(|e| e.prefixed(&format!("{what} could not be committed")))?;
                 snapshot.advance(log).map_err(IoError::transient)?;
             }
         }
@@ -2249,8 +2247,11 @@ mod tests {
         let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
         let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
-        let why = String::from(committer.widen(&widened).unwrap_err());
-        assert!(why.contains('k'), "{why}");
+        let refused = committer.widen(&widened).unwrap_err();
+        assert!(
+            matches!(&refused, Refused::Row(why) if why.contains('k')),
+            "{refused:?}"
+        );
         assert!(table.commit(1).is_none());
     }
 
@@ -3089,6 +3090,47 @@ mod tests {
 
         assert!(started.elapsed() >= stall_after, "{:?}", started.elapsed());
         assert!(!e.is_rejection(), "{e}");
+    }
+
+    /// The record is not at fault, so it waits, and its key gets a column once the log takes the commit.
+    #[test]
+    fn a_key_whose_column_the_log_does_not_take_waits() {
+        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let table = Table::new();
+        let log = Log::new(
+            objects::Objects {
+                stall_after: Duration::from_millis(100),
+                ..table.log().objects().clone()
+            },
+            "tbl",
+        );
+        let config = DeltaDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&[])
+        };
+        let root = Location::parse("s3://b/tbl").unwrap();
+        let mut committer = DeltaCommitter::open(log, root, &route, &config).unwrap();
+        let widened = DataType::Struct(
+            vec![("host".into(), DataType::Str), ("k".into(), DataType::Variant)],
+            true,
+        );
+
+        for _ in 0..10_000 {
+            table.arm(Fault::Dropped);
+        }
+        let refused = committer.widen(&widened).unwrap_err();
+        assert!(
+            matches!(&refused, Refused::Unfit(why) if why.contains("could not be committed")),
+            "{refused:?}"
+        );
+
+        table.store.faults.lock().clear();
+        committer.widen(&widened).unwrap();
+        assert!(
+            action(&table.commit(1).unwrap(), "metaData")["schemaString"]
+                .to_string()
+                .contains("k")
+        );
     }
 
     #[test]
