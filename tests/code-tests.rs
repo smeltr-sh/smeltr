@@ -776,7 +776,7 @@ fn values_that_meet_as_a_variant_stay_as_they_are() {
             format!("let y = {b}; for (let v of [1, 2]) {{ if (_raw == \"a\") {{ y := {a}; }} }} x = y;"),
             format!("let y = {b}; let i = 0; while (i < 2) {{ if (_raw == \"a\") {{ y := {a}; }} i = i + 1; }} x = y;"),
         ];
-        // A write that the same trip writes over leaves nothing, whatever its type.
+        // A write that a later write in the same trip replaces leaves nothing, whatever its type.
         let overwritten = format!("let y = {a}; for (let v of [1, 2]) {{ y := {b}; y := {a}; }} x = y;");
         let rows = run(&ok(vec![code(0, &overwritten)]), &["r"]);
         assert_eq!(rows[0]["x"], alone(a), "{overwritten}");
