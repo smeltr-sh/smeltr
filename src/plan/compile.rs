@@ -2472,10 +2472,10 @@ impl<'p> Compiler<'p> {
                 target, value, retypes, ..
             } => self.assign(target, value, false, *retypes, here),
             Stmt::Declare { name, ty, name_span } => self.declare(name, ty, *name_span, here),
-            // Checked, then discarded: there are no side effects.
+            // Computed even though nothing reads the value: an exception in it is raised.
             Stmt::Expr(e) => {
                 self.answer_cut(e, id);
-                self.expr_ast(e, here).map(|_| ())
+                self.expr_ast(e, here).map(|value| _ = self.once(value, None, here))
             }
             // A computed key writes a position of an array, or a key of an open object. A literal key is a name the
             // parser folds into the target.
