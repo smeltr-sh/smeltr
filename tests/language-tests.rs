@@ -542,12 +542,12 @@ cases! {
         [r#"{"v": "big"}"#], Rows(&[("{}", Some(r#"v is "big", which could not convert to i64 in x"#))]);
     a_closed_object_has_only_its_fields: "o = {a: 1}; y = o.b;",
         ["{}"], Error(&["`o.b`"]);
-    #[ignore = "a null written over an object opens it, so a read of a key it cannot have compiles"]
     an_object_set_to_null_has_only_its_fields: "o = {a: 1}; o = null; y = o.b;",
         ["{}"], Error(&["`o.b`"]);
-    #[ignore = "a closed object declared with no value is open, so a read of a key it cannot have compiles"]
     a_closed_object_declared_with_no_value_has_only_its_fields: "o: {a: i64}; y = o.b;",
         ["{}"], Error(&["`o.b`"]);
+    a_null_over_an_open_object_leaves_none_of_its_other_keys: r#"o = json(_raw) as {a: i64}; o = null; o.b = 1;"#,
+        [r#"{"a": 1, "z": 9}"#], Rows(&[(r#"{"o": {"b": 1}}"#, None)]);
     an_open_root_reads_an_undeclared_key: "Object.assign($, json(_raw)) y: str = $.k as str;",
         [r#"{"k": "z"}"#], Rows(&[(r#"{"k": "z", "y": "z"}"#, None)]);
 

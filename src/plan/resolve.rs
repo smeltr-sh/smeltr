@@ -1567,7 +1567,7 @@ pub(crate) fn object_parts(ir: Ir) -> (Vec<(String, Ir)>, Option<Ir>) {
     let (span, open) = (ir.span, *open);
     if matches!(ir.kind, IrKind::Literal(Value::Null)) {
         let fields = types.iter().map(|(key, ty)| (key.clone(), null_ir(ty.clone(), span)));
-        return (fields.collect(), Some(null_ir(DataType::Variant, span)));
+        return (fields.collect(), open.then(|| null_ir(DataType::Variant, span)));
     }
     let fields = types
         .iter()
