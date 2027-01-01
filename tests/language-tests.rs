@@ -489,9 +489,32 @@ cases! {
         ["{}"], Rows(&[(r#"{"o": {"b": "x"}}"#, None)]);
     as_makes_one_value_an_array: r#"a = 7 as array<i64>; b = "7" as array<i64>; c = {x: "1"} as array<{x: i64}>; d = [1, 2] as array<array<i64>>;"#,
         ["{}"], Rows(&[(r#"{"a": [7], "b": [7], "c": [{"x": 1}], "d": [[1], [2]]}"#, None)]);
-    as_refuses_an_array_whose_one_element_does_not_fit: "s: str; Object.assign($, json(_raw)) a = s as array<i64>;",
+    as_makes_one_value_that_does_not_fit_an_array_of_null: "s: str; Object.assign($, json(_raw)) a = s as array<i64>;",
         [r#"{"s": "x"}"#, r#"{"s": "7"}"#, "{}"],
-        Rows(&[(r#"{"s": "x"}"#, Some(r#"s is "x", which could not convert to array<i64> in a"#)), (r#"{"s": "7", "a": [7]}"#, None), ("{}", None)]);
+        Rows(&[(r#"{"s": "x", "a": [null]}"#, Some(r#"s is "x", which could not convert to array<i64> in a"#)), (r#"{"s": "7", "a": [7]}"#, None), ("{}", None)]);
+
+    // -- a refused element of an array is null on its own
+    a_push_that_does_not_fit_is_null: r#"a = [1]; a = push(a, "x");"#,
+        ["{}"], Rows(&[(r#"{"a": [1, null]}"#, Some("array<i64>"))]);
+    as_makes_a_refused_element_null: r#"a = [1, "x", 3] as array<i64>;"#,
+        ["{}"], Rows(&[(r#"{"a": [1, null, 3]}"#, Some("array<i64>"))]);
+    a_declared_array_has_a_refused_element_null: r#"a: array<i64> = [1, "x"];"#,
+        ["{}"], Rows(&[(r#"{"a": [1, null]}"#, Some("array<i64>"))]);
+    an_objects_array_has_a_refused_element_null: r#"o = {a: [1, "x"], b: 2} as {a: array<i64>, b: i64};"#,
+        ["{}"], Rows(&[(r#"{"o": {"a": [1, null], "b": 2}}"#, Some("array<i64>"))]);
+    an_inner_array_has_a_refused_element_null: r#"a = [[1, "x"], [2]] as array<array<i64>>;"#,
+        ["{}"], Rows(&[(r#"{"a": [[1, null], [2]]}"#, Some("array<array<i64>>"))]);
+    an_object_in_an_array_has_a_refused_key_null: r#"a = [{k: 1}, {k: "x", m: 3}] as array<{k: i64, m: i64}>;"#,
+        ["{}"], Rows(&[(r#"{"a": [{"k": 1}, {"m": 3}]}"#, Some("array<"))]);
+    a_bad_variant_pushed: "let v = json(_raw).s; a = [1]; a = push(a, v);",
+        [r#"{"s": "x"}"#, r#"{"s": "2"}"#], Rows(&[(r#"{"a": [1, null]}"#, Some("i64")), (r#"{"a": [1, 2]}"#, None)]);
+    a_bad_variant_written_to_an_element: "let v = json(_raw).s; a = [1, 0]; a[1] = v;",
+        [r#"{"s": "x"}"#, r#"{"s": "2"}"#], Rows(&[(r#"{"a": [1, null]}"#, Some("i64")), (r#"{"a": [1, 2]}"#, None)]);
+    a_variants_array_has_a_refused_element_null: "a: array<i64> = json(_raw).xs;",
+        [r#"{"xs": [1, "x", 3]}"#], Rows(&[(r#"{"a": [1, null, 3]}"#, Some("array<i64>"))]);
+    a_parsers_array_has_a_refused_element_null: "Object.assign($, json(_raw) as {xs: array<i64>});",
+        [r#"{"xs": [1, "x", 3]}"#], Rows(&[(r#"{"xs": [1, null, 3]}"#, Some("array<i64>"))]);
+
     as_makes_text_an_objects_text: r##"a = "42" as {"#text": i64};"##,
         ["{}"], Rows(&[(r##"{"a": {"#text": 42}}"##, None)]);
     as_refuses_text_an_object_does_not_name: r#"a = "42" as {x: i64};"#,

@@ -3440,7 +3440,7 @@
     {
       "kind": "CoercionRefused",
       "category": "parse",
-      "when": "A value could not convert to the type asked for, as in `parseInt(\"many\")`. The result is null."
+      "when": "A value could not convert to the type asked for, as in `parseInt(\"many\")`. The result is null. In an array, only the item that could not convert is null."
     },
     {
       "kind": "Overflow",
