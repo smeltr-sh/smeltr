@@ -143,12 +143,7 @@ macro_rules! slot_uses {
                     f(Use::Read, slot)
                 }
                 Op::Try(TryStep::Throw { caught, .. }) => f(Use::Read, caught),
-                Op::Check { covers } => {
-                    for slot in covers {
-                        f(Use::Read, slot);
-                    }
-                }
-                Op::Leave { .. } | Op::Try(_) => {}
+                Op::Check | Op::Leave { .. } | Op::Try(_) => {}
             }
         }
     };
@@ -217,6 +212,8 @@ pub struct Instr {
     /// unexpanded constant, so this is what keeps one out of a reader that would be refused. It rests on the same
     /// reader set `reuse` rests on; a slot liveness did not see read is already a slot it would hand away.
     pub constant_ok: bool,
+    /// Whether it computes in a `try`. The next `Check` takes the rows that it raised an exception on out of the `try`.
+    pub(crate) in_try: bool,
     pub function: FunctionId,
 }
 
@@ -231,6 +228,7 @@ impl Instr {
             exits: Vec::new(),
             reuse: None,
             constant_ok: false,
+            in_try: false,
             function,
         }
     }
@@ -373,11 +371,7 @@ pub enum Op {
     },
     /// The rows that raised an exception since the `Check` before this one leave out to the `try` that takes it
     /// (`Instr::exits`).
-    /// `covers` is what the instructions since the `Check` before this one wrote: any of them may have raised it, so
-    /// each comes before this.
-    Check {
-        covers: Vec<SlotId>,
-    },
+    Check,
     /// One step of a `try`, before its region ends.
     Try(TryStep),
 }
@@ -658,8 +652,8 @@ struct Compiler<'p> {
     masks: Vec<SlotId>,
     /// Each mask a `Leave` took rows from, to the mask it wrote.
     remasked: HashMap<SlotId, SlotId>,
-    /// What the instructions of the list being compiled wrote in a `try` since its last `check`.
-    unchecked: Vec<SlotId>,
+    /// Whether an instruction of the list being compiled computed in a `try` since that list's last `Check`.
+    unchecked: bool,
     /// The kinds of region outside the loop being compiled that a `Leave` in its body is to.
     outward: Vec<Region>,
     /// What `type_at` asks: the type of an expression where a step begins.
@@ -739,7 +733,7 @@ impl<'p> Compiler<'p> {
             regions: vec![Region::Pipeline],
             masks: vec![SLOT_LIVE],
             remasked: HashMap::new(),
-            unchecked: Vec::new(),
+            unchecked: false,
             outward: Vec::new(),
             syms: SymbolTable::new(ingest),
             res: ResourceBuilder::default(),
@@ -1054,10 +1048,10 @@ fn unread_writes(
         matches!(place, Place::Leaf(_)) && !name.starts_with('#') && !tree::is_internal(&name)
     };
     let mut written = Vec::new();
-    every_eval(&plan.instrs, &mut |ir, slot| {
+    every_instr(&plan.instrs, &mut |instr| {
         // The compiler gives what the author did not write, such as a key that a spread may bring, no place in the code.
-        if ir.span != Span::default() {
-            written.push(slot);
+        if matches!(&instr.op, Op::Eval { ir } if ir.span != Span::default()) && !instr.in_try {
+            written.push(instr.out);
         }
     });
     let mut out: Vec<CompileError> = Vec::new();
@@ -2248,11 +2242,10 @@ impl<'p> Compiler<'p> {
     }
 
     /// Adds `instr`. In a `try`, one that computes may raise an exception, which the next `check` finds.
-    fn push(&mut self, instr: Instr) {
+    fn push(&mut self, mut instr: Instr) {
         let computes = matches!(instr.op, Op::Eval { .. } | Op::Call { .. } | Op::Loop(_) | Op::Try(_));
-        if computes && self.in_try() {
-            self.unchecked.push(instr.out);
-        }
+        instr.in_try = computes && self.in_try();
+        self.unchecked |= instr.in_try;
         self.instrs.push(instr);
     }
 
@@ -2262,10 +2255,10 @@ impl<'p> Compiler<'p> {
         let catches = |region: &Region| *region == Region::Try { catches: true };
         let tries = |region: &Region| matches!(region, Region::Try { .. });
         let to = (self.regions.iter().rposition(catches)).or_else(|| self.regions.iter().position(tries));
-        if let (Some(to), false) = (to, self.unchecked.is_empty()) {
-            let covers = std::mem::take(&mut self.unchecked);
+        if let (Some(to), true) = (to, self.unchecked) {
+            self.unchecked = false;
             let out = self.syms.temp(DataType::Bool, Origin::Temp);
-            let mut check = Instr::new(Op::Check { covers }, out, DataType::Bool, self.now(LIVE), id);
+            let mut check = Instr::new(Op::Check, out, DataType::Bool, self.now(LIVE), id);
             check.exits = self.exits(to);
             self.instrs.push(check);
         }
@@ -2290,7 +2283,7 @@ impl<'p> Compiler<'p> {
         match self.regions.iter().rposition(|region| *region == to) {
             Some(region) => {
                 debug_assert!(
-                    self.unchecked.is_empty(),
+                    !self.unchecked,
                     "a leave computes nothing, and the statement before it ended with a `check`"
                 );
                 // A row that a `drop()` takes comes back nowhere.
