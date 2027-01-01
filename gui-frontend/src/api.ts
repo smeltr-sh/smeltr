@@ -5224,7 +5224,7 @@ export type ConnectionsResponse = {
   /** Whether any destination in `downstream` creates Elasticsearch data streams. */
   dataStreams: boolean;
   /** Whether any destination in `downstream` writes each field as a column, so a null field keeps its column. */
-  writesColumns: boolean;
+  keepsNulls: boolean;
 };
 
 /** The section of an area's path that holds each kind of object. */

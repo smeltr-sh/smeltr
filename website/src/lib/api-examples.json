@@ -675,7 +675,7 @@
         "kind": "source"
       }
     ],
-    "writesColumns": false
+    "keepsNulls": false
   },
   "GET /api/auth/oidc": {
     "errors": [],

@@ -21,7 +21,7 @@ function answer(over: Partial<ConnectionsResponse>): ConnectionsResponse {
     unsortedTable: false,
     partitionedBy: {},
     dataStreams: false,
-    writesColumns: false,
+    keepsNulls: false,
     ...over,
   };
 }

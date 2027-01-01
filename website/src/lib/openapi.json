@@ -854,7 +854,7 @@
                   },
                   "type": "array"
                 },
-                "writesColumns": {
+                "keepsNulls": {
                   "type": "boolean"
                 }
               },
@@ -37681,7 +37681,7 @@
                       },
                       "type": "array"
                     },
-                    "writesColumns": {
+                    "keepsNulls": {
                       "type": "boolean"
                     }
                   },
@@ -37697,7 +37697,7 @@
                     "unsortedTable",
                     "partitionedBy",
                     "dataStreams",
-                    "writesColumns"
+                    "keepsNulls"
                   ],
                   "type": "object"
                 }

@@ -73,7 +73,7 @@ pub(super) trait DestinationSpec {
 
 impl DestinationKindDto {
     /// Whether this destination writes each field as a column, so a null field keeps its column.
-    pub(crate) fn writes_columns(&self) -> bool {
+    pub(crate) fn keeps_nulls(&self) -> bool {
         match self {
             DestinationKindDto::Kafka(k) => k.format == FormatDto::Avro,
             DestinationKindDto::EventHubs(k) => k.format == FormatDto::Avro,

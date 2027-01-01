@@ -52,7 +52,7 @@ pub struct ObjectConnections {
     /// Whether any destination in `downstream` creates Elasticsearch data streams.
     data_streams: bool,
     /// Whether any destination in `downstream` writes each field as a column, so a null field keeps its column.
-    writes_columns: bool,
+    keeps_nulls: bool,
     /// The columns that a capture of each source in `upstream` has. Sources that give the same columns share one entry.
     #[serde(skip)]
     pub(crate) source_columns: Vec<Vec<CaptureColumn>>,
@@ -89,7 +89,7 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
                     answer.partitioned_by.entry(column).or_default().insert(d.id.clone());
                 }
                 answer.data_streams |= matches!(&d.kind, DestinationKindDto::Elasticsearch(e) if e.auto_create);
-                answer.writes_columns |= d.kind.writes_columns();
+                answer.keeps_nulls |= d.kind.keeps_nulls();
             }
         }
         for s in &file.sources {
@@ -275,14 +275,14 @@ mod tests {
     }
 
     #[test]
-    fn a_pipeline_reaches_a_destination_that_writes_columns_by_its_type_and_format() {
+    fn a_pipeline_reaches_a_destination_that_keeps_nulls_by_its_type_and_format() {
         let normalize = Object::new(Kind::Pipeline, "normalize");
         let s3 =
             |format: &str| json!({"id": "a", "type": "s3", "bucket": "b", "region": "us-east-1", "format": format});
         let sftp = |format: &str| json!({"id": "a", "type": "sftp", "host": "h", "hostKey": "ssh-ed25519 AAAA", "username": "u", "format": format});
         let mut avro_topic = kafka_dest("a");
         avro_topic["format"] = json!("avro");
-        for (destination, columns) in [
+        for (destination, keeps) in [
             (s3("parquet"), true),
             (s3("avro"), true),
             (sftp("csv"), true),
@@ -304,7 +304,7 @@ mod tests {
                 "routes": [{"id": "r", "source": "fw", "pipeline": "normalize", "deliver": [{"to": ["a", "b"]}]}]}),
             ));
             let found = of(&shared, &groups, &normalize);
-            assert_eq!(found.writes_columns, columns, "{destination}");
+            assert_eq!(found.keeps_nulls, keeps, "{destination}");
         }
     }
 

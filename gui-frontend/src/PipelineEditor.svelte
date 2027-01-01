@@ -1465,7 +1465,7 @@
 
   /** Null fields show unless every destination the pipeline reaches leaves them out. */
   let nullsByDefault = $derived(
-    !connections?.downstream.some((o) => o.kind === 'destination') || connections.writesColumns,
+    !connections?.downstream.some((o) => o.kind === 'destination') || connections.keepsNulls,
   );
 
   /** The records pane, which the step list's counts add a find chip to. */
