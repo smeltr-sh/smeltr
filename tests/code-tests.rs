@@ -4375,6 +4375,155 @@ fn a_loop_in_a_try_answers_as_the_general_loop_does() {
     assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
 }
 
+/// A `for` over an array folds where each accumulator is left, written over or added to in one way, and read nowhere
+/// else. Folded or not, it gives what the general loop gives. A body folds where its first field is true.
+#[test]
+fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
+    let docs = [
+        r#"{"xs":[],"s":"t","n":5,"f":0.5,"a":[9],"b":true}"#,
+        r#"{"xs":[1,3,null,5],"s":"t","n":5,"f":-0.5,"a":[9],"b":true}"#,
+        r#"{"xs":[1,3,null,5]}"#,
+        r#"{"xs":[3,1]}"#,
+        r#"{"xs":[1],"s":"t","n":9223372036854775807,"f":1.7e308,"a":[],"b":false}"#,
+        r#"{"xs":[9223372036854775807,2,3],"n":1,"f":1.7e308}"#,
+        r#"{"xs":null,"n":1}"#,
+    ];
+    let cases = [
+        // Each operation, on a seed that is null on some rows, with elements that add nothing among the others.
+        (true, "let o = a;", "if (x > 1) { o = push(o, x); }"),
+        (true, "let o = a;", "o = push(o, x, 7); if (x == 3) { o = push(o, 8); }"),
+        (true, "let o = s;", r#"if (x != 3) { o = o + "y"; }"#),
+        (true, "let o = s;", "o = o + (x as str);"),
+        (true, "let o = n;", "if (x > 1) { o = o + x; }"),
+        (true, "let o = n;", "if (x > 1) { o = o + 1; } else { o = o + 2; }"),
+        (true, "let o = n;", "if (x > 1) { o = x * o; }"),
+        (true, "let o = f;", "if (x > 1) { o = o + 1.7e308; }"),
+        (true, "let o = -0.0;", "if (x > 1) { o = o + -0.0; }"),
+        (true, "let o = f;", "if (x > 1) { o = o * 2.5; }"),
+        (true, "let o = n;", "o = x;"),
+        (true, "let o = n;", "if (x > 1) { o = x; }"),
+        (true, "let o = b;", "if (x > 1) { o = x > 3; }"),
+        // A trip that ends early.
+        (true, "let o = a; let k = n;", "k = x; if (x == 3) { break; } o = push(o, x);"),
+        (true, "let o = a;", "if (x == 3) { continue; } o = push(o, x);"),
+        (true, "let o = n;", "if (x == 3) { o = x; break; }"),
+        // A later trip uses what an earlier one left.
+        (false, "let o = n;", "if (o == null || x > o) { o = x; }"),
+        (false, "let o = a; let k = 0;", "k = k + 1; o = push(o, k);"),
+        (false, "let o = a; let k = a;", "k = push(k, x); o = k;"),
+        (false, "let o = s;", r#"o = "y" + o;"#),
+        // An accumulator changed in two ways.
+        (false, "let o = a;", "o = push(o, x); if (x == 3) { o = [0]; }"),
+        (false, "let o = n;", "o = o + 1; o = o * 2;"),
+        // A number added to twice in a trip, or added to and dropped.
+        (false, "let o = n;", "o = o + x; o = o + 1;"),
+        (false, "let o = n;", "let t = o; o = o + x; o = t + 1;"),
+        // An overwrite by two masks.
+        (false, "let o = n;", "if (x == 1) { o = x; } else if (x == 3) { o = -x; }"),
+        // An overwrite that two merges pick.
+        (false, "let o = n;", "if (x == 1) { continue; } if (x > 3) { o = x; }"),
+        // `&&` and `||`.
+        (false, "let o = b;", "o = x > 1 && o;"),
+        (false, "let o = b;", "if (x > 1) { o = x > 3 || o; }"),
+    ];
+    // As text, because `-0.0` and `0.0` are equal as numbers. A fold's `Overflow` names its operands by value, and the
+    // general loop's by name, so an exception is its kind.
+    let answers = |plan: &Plan, batch: &[&str]| -> Vec<String> {
+        let mut rows = run(plan, batch);
+        for exceptions in rows.iter_mut().filter_map(|row| row.pointer_mut("/smeltr/exception/exceptions")) {
+            for exception in exceptions.as_array_mut().unwrap() {
+                exception.as_object_mut().unwrap().remove("message");
+            }
+        }
+        rows.iter().map(Value::to_string).collect()
+    };
+    let mut differ = Vec::new();
+    for (folds, before, body) in cases {
+        let code_ = format!("{before} for (let x of xs) {{ {body} }} out = o;");
+        let parse = json("xs: array<i64>; s: str; n: i64; f: f64; a: array<i64>; b: bool;");
+        let steps = pipeline(vec![code(0, &parse), code(1, &code_)]);
+        let meta = smeltr::plan::fields::SourceMeta::KAFKA;
+        let general = smeltr::plan::compile::compile_simple(&steps, &meta).unwrap();
+        assert!(!general.barriers.is_empty(), "{code_}");
+        let plan = compile(&steps, &meta).unwrap();
+        if plan.barriers.is_empty() != folds {
+            differ.push(format!("{code_}\n  folds: {}", !folds));
+        }
+        for batch in std::iter::once(&docs[..]).chain(docs.chunks(1)) {
+            let (got, want) = (answers(&plan, batch), answers(&general, batch));
+            for ((doc, got), want) in batch.iter().zip(&got).zip(&want) {
+                if got != want {
+                    differ.push(format!("{code_}\n  on {doc}\n  folded  {got}\n  general {want}"));
+                }
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
+}
+
+/// `push` gives the array with the value at its end, and the array and the value it was given stay as they were.
+#[test]
+fn a_push_leaves_its_array_and_its_value_as_they_were() {
+    // Three values of each type: two that differ, and a null.
+    let types = [
+        ("i64", "1", "2"),
+        ("str", r#""one""#, r#""""#),
+        ("bool", "true", "false"),
+        ("array<i64>", "[1,2]", "[]"),
+        ("{k: str, n: i64}", r#"{"k":"a","n":1}"#, r#"{"k":"b","n":2}"#),
+    ];
+    for (ty, x, y) in types {
+        let value = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let (one, two) = (value(x), value(y));
+        let parse = json(&format!("a: array<{ty}>; v: {ty}; xs: array<{ty}>;"));
+        let plan = |body: &str| ok(vec![code(0, &parse), code(1, body)]);
+
+        // No row has an array, then one row has.
+        let body = "let once = push(a, v); let twice = push(once, v); o1 = once; o2 = twice; o3 = v; o4 = length(a);";
+        let none = [format!(r#"{{"v":{x}}}"#), format!(r#"{{"v":{y}}}"#), "{}".to_string()];
+        let some = [&none[..], &[format!(r#"{{"v":{y},"a":[{x}]}}"#)]].concat();
+        for docs in [&none[..], &some[..]] {
+            let rows = run(&plan(body), &docs.iter().map(String::as_str).collect::<Vec<_>>());
+            for (row, v) in rows.iter().zip([&one, &two]) {
+                assert_eq!(row["o1"], json!([v]), "{ty}");
+                assert_eq!(row["o2"], json!([v, v]), "{ty}");
+                assert_eq!(&row["o3"], v, "{ty}");
+            }
+            assert_eq!(rows[2]["o1"], json!([null]), "{ty}");
+            if let Some(row) = rows.get(3) {
+                assert_eq!(row["o1"], json!([one, two]), "{ty}");
+                assert_eq!(row["o2"], json!([one, two, two]), "{ty}");
+                assert_eq!(row["o4"], json!(1), "{ty}");
+            }
+        }
+
+        // A loop pushes each element on two arrays, with no array before it, then one. The last loop leaves early.
+        let docs = [
+            format!(r#"{{"xs":[{x},{y}]}}"#),
+            r#"{"xs":[]}"#.to_string(),
+            format!(r#"{{"xs":[{y},null,{x}]}}"#),
+        ];
+        let docs: Vec<&str> = docs.iter().map(String::as_str).collect();
+        let full = [json!([one, two]), json!([]), json!([two, null, one])];
+        let body = format!(
+            "let p: array<{ty}> = []; let q: array<{ty}> = []; for (let x of xs) {{ p = push(p, x); q = push(q, x); }} \
+             let r = p; for (let x of xs) {{ r = push(r, x); }} \
+             let s: array<{ty}> = []; for (let x of xs) {{ s = push(s, x); if (length(xs) == 3) {{ break; }} }} \
+             o1 = p; o2 = q; o3 = r; o4 = s; o5 = xs;"
+        );
+        let plan = plan(&body);
+        for (row, full) in run(&plan, &docs).iter().zip(&full) {
+            let elements = full.as_array().unwrap();
+            let left = if elements.len() == 3 { 1 } else { elements.len() };
+            assert_eq!(&row["o1"], full, "{ty}");
+            assert_eq!(&row["o2"], full, "{ty}");
+            assert_eq!(row["o3"], json!([&elements[..], &elements[..]].concat()), "{ty}");
+            assert_eq!(row["o4"], json!(elements[..left]), "{ty}");
+            assert_eq!(&row["o5"], full, "{ty}");
+        }
+    }
+}
+
 /// A `finally`'s local ends with it, in a loop too.
 #[test]
 fn a_finally_may_have_a_local_in_a_loop() {

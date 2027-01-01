@@ -10,7 +10,7 @@ use crate::ops::stdfuncs::StdFunc;
 use crate::plan::compile::{
     Accumulator, ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval, every_instr, every_instr_mut, every_read,
 };
-use crate::plan::resolve::{Origin, SlotOrigin, coerce_ir, new_slot, null_ir};
+use crate::plan::resolve::{Origin, new_slot, null_ir};
 use crate::plan::tree::{self, Place, at_or_under};
 use crate::plan::verify::verify;
 
@@ -77,152 +77,114 @@ fn checked(instrs: &[Instr]) -> HashSet<SlotId> {
 /// Runs each `for` whose trips do not depend on one another as one pass over every element (`Op::ArrayFold`).
 fn fold_loops(plan: &mut Plan) {
     let checked = checked(&plan.instrs);
+    let layout = &plan.slot_layout;
     every_instr_mut(&mut plan.instrs, &mut |instr| {
-        if let Op::Loop(l) = &instr.op
-            && let Some(fold) = fold_loop(l, &checked, &mut plan.slot_layout, &mut plan.provenance)
+        if let Op::Loop(l) = &mut instr.op
+            && let Some((array, element_slot)) = l.array
+            && let Some(folds) = (l.accumulators.iter())
+                .map(|&held| fold_op(l, held, &checked, layout).map(|op| Fold { op, held }))
+                .collect()
         {
-            instr.op = Op::ArrayFold(fold);
+            instr.op = Op::ArrayFold(ArrayFold {
+                array,
+                element_slot,
+                folds,
+                stay: l.stay,
+                body: std::mem::take(&mut l.body),
+                left: std::mem::take(&mut l.left),
+            });
         }
     });
 }
 
-/// `l` as one pass: each write to an accumulator, with its mask, in order. `None` where a trip uses what the trips before
-/// it left other than to add to it, or where adding may raise an exception in a `try`, which ends the trips after it.
-/// `checked` is every slot a `Check` covers.
-fn fold_loop(
-    l: &Loop,
-    checked: &HashSet<SlotId>,
-    layout: &mut Slots<DataType>,
-    provenance: &mut Slots<SlotOrigin>,
-) -> Option<ArrayFold> {
-    let (array, element_slot) = l.array?;
-    // The accumulator that each place is, and the one that each slot holds a version of. A local that copies a version
-    // holds it until the next write, and its entry says how many writes were before it.
-    let (mut named, mut held) = (HashMap::new(), HashMap::new());
-    for (at, carried) in l.accumulators.iter().enumerate() {
-        named.insert(provenance[carried.out].place.clone()?, at);
-        held.insert(carried.start, (at, None));
-    }
-    let mut writes = vec![Vec::new(); l.accumulators.len()];
-    let mut body = Vec::new();
+/// How the trips of `l` fold into `held`. `checked` is every slot a `Check` covers. `None` where the loop must run trip
+/// by trip:
+/// - a trip uses what the earlier trips left, other than to keep it, write over it or add to it in one way;
+/// - a trip writes over it on some elements, and no single mask says which;
+/// - a trip adds to a number twice, or drops a value it made from the accumulator;
+/// - another accumulator ends with a value taken from this one;
+/// - the accumulator is an object that a trip writes over;
+/// - adding may raise an exception in a `try`, which ends the later trips.
+fn fold_op(l: &Loop, held: Accumulator, checked: &HashSet<SlotId>, layout: &Slots<DataType>) -> Option<FoldOp> {
+    // Each slot that has what the earlier trips left, and how this trip has changed it in that slot.
+    let mut versions: HashMap<SlotId, Option<FoldOp>> = HashMap::from([(held.start, None)]);
+    let (mut unused, mut changed) = (HashSet::from([held.start]), None);
     for instr in &l.body {
-        let SlotOrigin { place, origin, .. } = provenance[instr.out].clone();
-        let at = place.as_ref().and_then(|place| named.get(place).copied());
-        let version = |ir: &Ir| match ir.kind {
-            IrKind::Field(slot) => held.get(&slot).copied(),
-            _ => None,
-        };
-        let current = |ir: &Ir| version(ir).filter(|&(at, before)| before.is_none_or(|n| n == writes[at].len()));
-        let is_held = |ir: &Ir| at.is_some() && current(ir).map(|(at, _)| at) == at;
-        match (&instr.op, at) {
-            (Op::Eval { ir }, None) if let Some((of, _)) = current(ir) => {
-                held.insert(instr.out, (of, Some(writes[of].len())));
-            }
-            // Paths meet, and the masks already tell which writes each element took.
-            (Op::Eval { ir }, Some(at)) if picks(ir, &is_held) => _ = held.insert(instr.out, (at, None)),
-            (Op::Eval { ir }, Some(at)) if matches!(origin, Origin::Function(_)) => {
-                let (op, values) = added_to(&is_held, ir)?;
-                let may_raise = values[0].ty.is_numeric() && matches!(op, FoldOp::Add | FoldOp::Mul);
-                if may_raise && checked.contains(&instr.out) {
-                    return None;
-                }
-                let mask = instr.guard;
-                for value in values {
-                    let ty = value.ty.clone();
-                    let slot = new_slot(layout, provenance, place.clone(), ty.clone(), origin.clone());
-                    let eval = Op::Eval { ir: value };
-                    body.push(Instr::new(eval, slot, ty, instr.guard, instr.function));
-                    writes[at].push((op, slot, mask));
-                }
-                held.insert(instr.out, (at, None));
-            }
-            _ => body.push(instr.clone()),
+        let mut reads = Vec::new();
+        instr.reads(&mut |slot| reads.extend(versions.get(&slot).map(|op| (slot, *op))));
+        if reads.is_empty() || matches!(instr.op, Op::Check { .. }) {
+            continue;
         }
+        reads.iter().for_each(|(slot, _)| _ = unused.remove(slot));
+        let Op::Eval { ir } = &instr.op else { return None };
+        let is_version = |ir: &Ir| matches!(ir.kind, IrKind::Field(slot) if versions.contains_key(&slot));
+        let before = reads.iter().find_map(|&(_, op)| op);
+        let op = match &ir.kind {
+            IrKind::Field(_) => before,
+            IrKind::Select { arms, else_ }
+                if reads.len() == arms.len() + 1
+                    && is_version(else_)
+                    && arms.iter().all(|(_, value)| is_version(value)) =>
+            {
+                before
+            }
+            // The trip writes over the accumulator or keeps it, as one mask says. Only the merge at the end of the trip
+            // may do this, because the fold reads that mask to find the elements that wrote.
+            IrKind::Select { arms, else_ }
+                if let [(mask, value)] = &arms[..]
+                    && let IrKind::Field(mask) = mask.kind
+                    && reads == [(held.start, None)]
+                    && is_version(value) != is_version(else_)
+                    && instr.out == held.end =>
+            {
+                Some(FoldOp::Last(Some((mask, is_version(else_)))))
+            }
+            _ if reads.len() == 1 => Some(added_to(&is_version, ir)?),
+            _ => return None,
+        };
+        // A trip adds to a number once. A second sum would be computed without what the earlier trips left, so its
+        // exception could differ from the loop's.
+        let sums = ir.ty.is_numeric() && matches!(ir.kind, IrKind::Binary { .. });
+        if sums && (before.is_some() || checked.contains(&instr.out)) || changed.is_some_and(|was| op != Some(was)) {
+            return None;
+        }
+        changed = op;
+        versions.insert(instr.out, op);
+        unused.insert(instr.out);
     }
-    let mut crosses = false;
-    every_read(&body, &mut |s| crosses |= held.contains_key(&s));
-    if crosses {
-        return None;
-    }
-    let folds = l.accumulators.iter().zip(writes).map(|(&Accumulator { seed, out, .. }, writes)| {
-        let &(op, ..) = writes.first()?;
-        let writes = writes
-            .into_iter()
-            .map(|(other, value, mask)| (other == op).then_some((value, mask)));
-        let writes = writes.collect::<Option<_>>()?;
-        Some(Fold { op, seed, writes, out })
-    });
-    Some(ArrayFold {
-        array,
-        element_slot,
-        folds: folds.collect::<Option<_>>()?,
-        stay: l.stay,
-        body,
-        left: l.left.clone(),
-    })
-}
-
-/// Whether every value that `ir` may give is one that `is_held` takes, whatever it picks by.
-fn picks(ir: &Ir, is_held: &impl Fn(&Ir) -> bool) -> bool {
-    match &ir.kind {
-        IrKind::Select { arms, else_ } => is_held(else_) && arms.iter().all(|(_, value)| is_held(value)),
-        _ => is_held(ir),
-    }
-}
-
-/// How `ir` adds to an accumulator, and the values it adds, in order. A `push` may add several. `is_held` says which
-/// values are versions of the accumulator. `None` where no kernel folds `ir`. A value that reads the accumulator again is
-/// given as it is, for the caller to refuse.
-fn added_to(is_held: &impl Fn(&Ir) -> bool, ir: &Ir) -> Option<(FoldOp, Vec<Ir>)> {
-    let joined = |parts: &[Ir], join: fn(Vec<Ir>) -> IrKind| match parts {
-        [part] => part.clone(),
-        parts => Ir::new(ir.ty.clone(), ir.span, join(parts.to_vec())),
+    let (last, op) = match versions.get(&held.end) {
+        Some(op) => (held.end, *op),
+        None => (held.start, Some(FoldOp::Last(None))),
     };
+    let escapes = (l.accumulators.iter()).any(|other| other.end != held.end && versions.contains_key(&other.end));
+    let over_object = matches!(op, Some(FoldOp::Last(_))) && matches!(layout[held.start], DataType::Struct(..));
+    // A sum that the trip then drops could raise an exception. The fold would compute it without what the earlier trips
+    // left, and could miss that exception.
+    op.filter(|_| unused == HashSet::from([last]) && !escapes && !over_object)
+}
+
+/// How `ir` adds to the accumulator version it reads. It reads only one, which `is_version` selects. `None` where no
+/// kernel folds `ir`.
+fn added_to(is_version: &impl Fn(&Ir) -> bool, ir: &Ir) -> Option<FoldOp> {
     let text = matches!(ir.ty, DataType::Str | DataType::Bytes);
     let number = ir.ty.is_numeric();
-    let (op, value) = match &ir.kind {
+    match &ir.kind {
         // Text does not commute: `s = x + s` prepends.
         IrKind::Binary {
-            op: BinOp::Add,
-            lhs,
-            rhs,
-        } if is_held(lhs) && (number || text) => (FoldOp::Add, (**rhs).clone()),
-        IrKind::ConcatN(parts) if text && is_held(&parts[0]) => (FoldOp::Add, joined(&parts[1..], IrKind::ConcatN)),
+            op: BinOp::Add, lhs, ..
+        } if is_version(lhs) && (number || text) => Some(FoldOp::Add),
+        IrKind::ConcatN(parts) if text && is_version(&parts[0]) => Some(FoldOp::Add),
         IrKind::Binary {
             op: BinOp::Mul,
             lhs,
             rhs,
-        } if number && is_held(lhs) => (FoldOp::Mul, (**rhs).clone()),
-        IrKind::Binary {
-            op: BinOp::Mul,
-            lhs,
-            rhs,
-        } if number && is_held(rhs) => (FoldOp::Mul, (**lhs).clone()),
-        // `held && e` runs `e` only while `held` is true, which a fold cannot know.
-        IrKind::AndN(parts)
-            if let [rest @ .., last] = &parts[..]
-                && is_held(last) =>
-        {
-            (FoldOp::And, joined(rest, IrKind::AndN))
-        }
-        IrKind::OrN(parts)
-            if let [rest @ .., last] = &parts[..]
-                && is_held(last) =>
-        {
-            (FoldOp::Or, joined(rest, IrKind::OrN))
-        }
+        } if number && (is_version(lhs) || is_version(rhs)) => Some(FoldOp::Mul),
         IrKind::Call {
             func: StdFunc::Push,
             args,
-        } if is_held(&args[0]) => {
-            let DataType::Array(element) = &ir.ty else { return None };
-            let values = args[1..].iter().map(|value| coerce_ir(value.clone(), element, ir.span).ok());
-            return Some((FoldOp::Push, values.collect::<Option<_>>()?));
-        }
-        _ if matches!(ir.ty, DataType::Struct(..)) => return None,
-        _ => (FoldOp::Last, ir.clone()),
-    };
-    Some((op, vec![value]))
+        } if is_version(&args[0]) => Some(FoldOp::Push),
+        _ => None,
+    }
 }
 
 /// How many times each slot is read, the record's own reads included.

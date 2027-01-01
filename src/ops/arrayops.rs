@@ -278,6 +278,20 @@ fn insert_at<'a>(
 /// `push(array, value, ..)`: every value at the end. Every output row is a valid array, so a null array is an empty
 /// one rather than a null result.
 pub(crate) fn array_push(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+    // No row has an array, so each row's new array has only its value. The value column is then the column of
+    // elements. It is copied because the caller keeps the value.
+    if let [array, value] = ins
+        && array.is_unbound()
+        && !value.is_unbound()
+    {
+        let len = array.len();
+        let mut offsets = ctx.pool.take((len + 1) * 4);
+        for (row, offset) in offsets.as_mut_slice::<u32>()[..=len].iter_mut().enumerate() {
+            *offset = row as u32;
+        }
+        let (child, validity) = (value.deep_copy(ctx.pool), Validity::alloc(ctx.pool, len));
+        return Column::list_from_parts(offsets, child, validity, len);
+    }
     insert_at(ctx, ins[0], &ins[1..], |_, n| Some(n))
 }
 

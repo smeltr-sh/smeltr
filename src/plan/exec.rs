@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::core::batch::{Batch, SLOT_LIVE};
 use crate::core::bits;
 use crate::core::buffer::{self, BufferPool, Scratch};
-use crate::core::column::{Column, DataType, StrBuilder, Validity, VarType};
+use crate::core::column::{Column, DataType, Scalar, StrBuilder, Validity, VarType};
 use crate::core::ctx::{Ctx, OpenRegion};
 use crate::core::error::{ExceptionKind, Read};
 use crate::core::id::{FunctionId, SlotId, Slots};
@@ -16,7 +16,7 @@ use crate::format::{csv_parse, grok_parse, json_parse, kv_parse, spread, xml_sca
 use crate::lookup;
 use crate::metrics::MetricsHandle;
 use crate::ops::convert;
-use crate::ops::pieces::{Piece, build_from_pieces};
+use crate::ops::pieces::{self, Piece, build_from_pieces};
 use crate::plan::compile::{Accumulator, ArrayFold, Call, Instr, Loop, Op, Output, Plan, TryStep};
 use crate::plan::config::{ParserKind, TimeSource};
 
@@ -844,6 +844,24 @@ fn run_array_fold(
         taken,
         ctx,
     );
+    for fold in &spec.folds {
+        let ty = &layout[fold.held.start];
+        // What adds nothing: `push` reads a null as an empty array, and nothing reads the start of an overwrite.
+        let nothing = match (fold.op, ty) {
+            (FoldOp::Add, DataType::I64) => Some(Scalar::I64(0)),
+            (FoldOp::Add, DataType::F64) => Some(Scalar::F64(-0.0)),
+            (FoldOp::Add, DataType::Bytes) => Some(Scalar::Bytes(Vec::new())),
+            (FoldOp::Add, _) => Some(Scalar::Str(String::new())),
+            (FoldOp::Mul, DataType::I64) => Some(Scalar::I64(1)),
+            (FoldOp::Mul, _) => Some(Scalar::F64(1.0)),
+            (FoldOp::Push | FoldOp::Last(_), _) => None,
+        };
+        let start = match nothing {
+            Some(value) => Column::filled(ctx.pool, &value, element_row.len()),
+            None => Column::empty(ty.clone(), element_row.len()),
+        };
+        exploded.put(fold.held.start, start, ctx.pool);
+    }
     let errors = ctx.errors.len();
     let leaving = run_wave(layout, &spec.body, &mut exploded, ctx, scope);
     // Each element ran. The row takes them up to the first on which it left the loop.
@@ -859,26 +877,17 @@ fn run_array_fold(
 
     for fold in &spec.folds {
         // What a kernel notes is the accumulator's.
-        ctx.field = Some(fold.out);
-        // Each element's writes stand one after another, as elements of their own.
-        let each = fold.writes.len();
-        let masks: Vec<_> = (fold.writes.iter())
-            .map(|&(_, mask)| selected(exploded.peek(mask)))
-            .collect();
-        let kept: Vec<bool> = (0..reached.len() * each)
-            .map(|i| reached[i / each] && masks[i % each][i / each])
-            .collect();
-        let offsets: Vec<u32> = offsets.iter().map(|&end| end * each as u32).collect();
-        let values: Vec<&Column> = fold.writes.iter().map(|&(value, _)| exploded.peek(value)).collect();
-        let written: Vec<(u32, u32)> = (0..kept.len())
-            .map(|i| ((i % each) as u32, (i / each) as u32))
-            .collect();
-        let mapped = assemble(&values, &written, values[0].data_type(), ctx);
-        let keep = |i: usize| kept[i];
-        let seed_col = batch.peek(fold.seed);
+        ctx.field = Some(fold.held.out);
+        let mapped = Column::owned(exploded.take_dead(fold.held.end), ctx.pool);
+        let keep = |i: usize| reached[i];
+        let seed_col = batch.peek(fold.held.seed);
         let result = match fold.op {
-            FoldOp::Push => fold_push(seed_col, mapped, &kept, &offsets, rows, ctx),
-            FoldOp::Last => fold_last(mapped, &offsets, rows, &keep, seed_col, ctx),
+            FoldOp::Push => fold_push(seed_col, mapped, &keep, &offsets, rows, ctx),
+            FoldOp::Last(mask) => {
+                let wrote = mask.map(|(mask, on)| (selected(exploded.peek(mask)), on));
+                let keep = |i: usize| reached[i] && wrote.as_ref().is_none_or(|(mask, on)| mask[i] == *on);
+                fold_last(mapped, &offsets, rows, &keep, seed_col, ctx)
+            }
             FoldOp::Add | FoldOp::Mul => {
                 // The compiler holds seed and map to one type. An unbound seed is null on every row and stays null
                 // through any trip. An unbound map holds no value in any element: a row with an element folds to
@@ -899,31 +908,13 @@ fn run_array_fold(
                     (_, DataType::Str | DataType::Bytes) => {
                         fold_var(seed_col, &mapped, &offsets, rows, &keep, ctx.pool)
                     }
-                    _ => unreachable!("`optimize::folded` gives Add and Mul for numbers and text alone"),
+                    _ => unreachable!("`optimize::added_to` gives Add and Mul for numbers and text alone"),
                 };
                 mapped.reclaim(ctx.pool);
                 out
             }
-            FoldOp::And | FoldOp::Or => {
-                let folded = fold_bool(seed_col, &mapped, &offsets, rows, &keep, fold.op, ctx.pool);
-                mapped.reclaim(ctx.pool);
-                if seed_col.data_type() == DataType::Bool {
-                    folded
-                } else {
-                    // A `null` seed: a row that runs no trip keeps it, and the types meet as a general loop's do.
-                    let src_of_row: Vec<(u32, u32)> = (0..rows)
-                        .map(|row| match ran(&offsets, row, &keep) {
-                            true => (0, row as u32),
-                            false => (1, row as u32),
-                        })
-                        .collect();
-                    let out = assemble(&[&folded, seed_col], &src_of_row, DataType::Bool, ctx);
-                    folded.reclaim(ctx.pool);
-                    out
-                }
-            }
         };
-        batch.put(fold.out, result, ctx.pool);
+        batch.put(fold.held.out, result, ctx.pool);
     }
     exploded.reclaim(ctx.pool);
     let reached = leaving.into_iter().filter(|&(element, _)| reached[element as usize]);
@@ -961,53 +952,52 @@ fn selected(col: &Column) -> Vec<bool> {
         .collect()
 }
 
-/// `FoldOp::Push`: each row's seed, then each of its elements' values, as `push` appends them, a null as a position:
-/// only the elements `kept` selects. A row that appends nothing keeps its seed, null included. Where every seed is
-/// empty and every element is kept, the values are the elements as they stand.
-fn fold_push(seed_col: &Column, mapped: Column, kept: &[bool], offsets: &[u32], rows: usize, ctx: &mut Ctx) -> Column {
+/// `FoldOp::Push`: each row's seed, then the values pushed by each of its elements that `keep` takes, in order. A row
+/// that appends nothing keeps its seed, null included.
+fn fold_push(
+    seed_col: &Column,
+    mapped: Column,
+    keep: &impl Fn(usize) -> bool,
+    offsets: &[u32],
+    rows: usize,
+    ctx: &mut Ctx,
+) -> Column {
     let out_ty = match (seed_col.data_type(), mapped.data_type()) {
-        (DataType::Array(e), m) => e.unify(&m),
-        (_, m) => m,
+        (DataType::Array(seed), DataType::Array(pushed)) => seed.unify(&pushed),
+        (_, DataType::Array(pushed)) => *pushed,
+        _ => unreachable!("`push` gives an array"),
     };
-    let seed = seed_col.list().ok();
-    let seed_span = |row: usize| {
-        seed.as_ref()
-            .filter(|l| l.validity.is_valid(row))
-            .map(|l| (l.offsets[row] as usize, l.offsets[row + 1] as usize))
-    };
-    let appends = |i: usize| kept[i];
+    let (seed, pushed) = (seed_col.list().ok(), mapped.list().ok());
     let mut validity = Validity::alloc_null(ctx.pool, rows);
-    for row in 0..rows {
-        if ran(offsets, row, &appends) || seed_span(row).is_some() {
-            validity.set_valid(row, true);
-        }
-    }
-    let seeds_empty = (0..rows).all(|row| seed_span(row).is_none_or(|(s, e)| s == e));
-    if seeds_empty && !kept.contains(&false) && mapped.data_type() == out_ty {
-        let mut offsets_buf = ctx.pool.take((rows + 1) * 4);
-        offsets_buf.as_mut_slice::<u32>().copy_from_slice(offsets);
-        return Column::list_from_parts(offsets_buf, mapped, validity, rows);
-    }
-    // Each row's appended elements are `picked[from[row]..from[row + 1]]`.
-    let mut picked: Vec<usize> = Vec::new();
-    let mut from = vec![0usize; rows + 1];
-    let mut out_offsets = vec![0u32; rows + 1];
-    for row in 0..rows {
-        picked.extend((offsets[row] as usize..offsets[row + 1] as usize).filter(|&i| appends(i)));
-        from[row + 1] = picked.len();
-        let seeded = seed_span(row).map_or(0, |(s, e)| e - s);
-        out_offsets[row + 1] = out_offsets[row] + (seeded + from[row + 1] - from[row]) as u32;
-    }
-    let total = out_offsets[rows] as usize;
-    let child = build_from_pieces(ctx, &out_ty, rows, total, &|row, out: &mut Vec<Piece<'_>>| {
-        if let (Some((s, e)), Some(l)) = (seed_span(row), seed.as_ref()) {
-            out.push(Piece::Span(l.child, s, e));
-        }
-        out.extend(picked[from[row]..from[row + 1]].iter().map(|&i| Piece::One(&mapped, i)));
-    });
-    mapped.reclaim(ctx.pool);
     let mut offsets_buf = ctx.pool.take((rows + 1) * 4);
-    offsets_buf.as_mut_slice::<u32>().copy_from_slice(&out_offsets);
+    let out_offsets = offsets_buf.as_mut_slice::<u32>();
+    let (mut pieces, mut total) = (Vec::with_capacity(rows + mapped.len()), 0);
+    out_offsets[0] = 0;
+    for row in 0..rows {
+        // The seed, then each element. An element that pushed nothing is null.
+        let elements = (offsets[row] as usize..offsets[row + 1] as usize).filter(|&i| keep(i));
+        for (list, i) in std::iter::once((&seed, row)).chain(elements.map(|i| (&pushed, i))) {
+            if let Some(list) = list.as_ref().filter(|list| list.validity.is_valid(i)) {
+                let (start, end) = (list.offsets[i] as usize, list.offsets[i + 1] as usize);
+                pieces.push(Piece::Span(list.child, start, end));
+                validity.set_valid(row, true);
+                total += end - start;
+            }
+        }
+        out_offsets[row + 1] = total as u32;
+    }
+    // Where the seeds are empty and every pushed value is taken, the pushed values are the result's elements, in order.
+    let seeded = seed.as_ref().is_some_and(|list| !list.child.is_empty());
+    let whole = pushed
+        .as_ref()
+        .is_some_and(|list| list.child.len() == total && list.child.data_type() == out_ty);
+    let child = if whole && !seeded {
+        mapped.into_elements(ctx.pool)
+    } else {
+        let child = pieces::build(ctx.pool, &out_ty, &pieces, total);
+        mapped.reclaim(ctx.pool);
+        child
+    };
     Column::list_from_parts(offsets_buf, child, validity, rows)
 }
 
@@ -1131,53 +1121,6 @@ fn fold_f64(
             }
             o.values[row] = acc;
             o.validity.set_valid(row, acc_valid);
-        }
-    }
-    out
-}
-
-/// `And`/`Or`, as `ops::logic` reads them. A row whose loop runs no trip keeps a Bool seed, null included; a seed of
-/// another type reads as null here, and `run_array_fold` keeps it.
-fn fold_bool(
-    seed_col: &Column,
-    mapped: &Column,
-    offsets: &[u32],
-    rows: usize,
-    keep: &impl Fn(usize) -> bool,
-    op: crate::plan::compile::FoldOp,
-    pool: &mut BufferPool,
-) -> Column {
-    use crate::plan::compile::FoldOp;
-    // A `null` seed or map carries no bitmap.
-    let read = |c: &Column, i: usize| {
-        c.bool()
-            .ok()
-            .filter(|b| b.validity.is_valid(i))
-            .map(|b| bits::get_row(b.values, i))
-    };
-    let mut out = Column::alloc(pool, &DataType::Bool, rows);
-    {
-        let o = out.bool_mut().unwrap();
-        for row in 0..rows {
-            let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
-            let mut acc = read(seed_col, row);
-            for i in (start..end).filter(|&i| keep(i)) {
-                let v = read(mapped, i);
-                // `acc && v` or `acc || v`, which read null as false and yield true or false.
-                let (a, v) = (acc.unwrap_or(false), v.unwrap_or(false));
-                acc = Some(match op {
-                    FoldOp::And => a && v,
-                    FoldOp::Or => a || v,
-                    _ => unreachable!("fold_bool only runs for And/Or"),
-                });
-            }
-            match acc {
-                Some(v) => {
-                    bits::set_row(o.values, row, v);
-                    o.validity.set_valid(row, true);
-                }
-                None => o.validity.set_valid(row, false),
-            }
         }
     }
     out
