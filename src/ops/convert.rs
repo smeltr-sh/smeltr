@@ -641,8 +641,8 @@ mod tests {
             let made = [
                 coerce(&mut ctx, &variant, &ty),
                 converted.gather(ctx.pool, &[1]),
-                coalesce_n(&mut ctx, &[&converted, &converted]),
-                coalesce_n(&mut ctx, &[&Column::empty(ty.clone(), 2), &converted]),
+                coalesce_n(&mut ctx, &[&converted, &converted], &ty),
+                coalesce_n(&mut ctx, &[&Column::empty(ty.clone(), 2), &converted], &ty),
                 build(ctx.pool, &ty, &[Piece::Null(1), Piece::Span(&converted, 0, 2)], 3),
                 build(ctx.pool, &ty, &[Piece::Null(2)], 2),
                 converted,

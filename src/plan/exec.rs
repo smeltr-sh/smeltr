@@ -586,10 +586,6 @@ fn run_loop(
 }
 
 /// Put each accumulator's final value, gathered from `chunks` in row order, into its `out`.
-///
-/// Each result takes the type its chunks carry, as `select` takes the type its branches carry. A variant or `null`
-/// accumulator's slot fixes no column type, and the pre-loop value and each wave's can differ, so the slot's type says
-/// nothing.
 fn assemble_results(
     accumulators: &[Accumulator],
     chunks: &[Vec<Column>],
@@ -601,45 +597,25 @@ fn assemble_results(
     debug_assert_eq!(src_of_row.len(), rows);
     for (acc, held) in accumulators.iter().enumerate() {
         let sources: Vec<&Column> = chunks.iter().map(|c| &c[acc]).collect();
-        let fallback = batch.peek(held.out).data_type();
-        let col = assemble(&sources, src_of_row, fallback, ctx);
+        let ty = batch.peek(held.out).data_type();
+        let col = assemble(&sources, src_of_row, &ty, ctx);
         batch.put(held.out, col, ctx.pool);
     }
 }
 
-/// Row `r` is row `src_of_row[r].1` of source `src_of_row[r].0`. The result takes the type the sources rows are read
-/// from carry, `fallback` where none is bound. The compiler holds an accumulator to one type
-/// (`loop_body`), so sources differ only where one is a variant, and then each value is held as one.
-fn assemble(sources: &[&Column], src_of_row: &[(u32, u32)], fallback: DataType, ctx: &mut Ctx) -> Column {
-    // A source no row takes its value from, the pre-loop values where every row ran, says nothing about the result.
-    let mut used = vec![false; sources.len()];
-    for &(source, _) in src_of_row {
-        used[source as usize] = true;
-    }
-    let bound = sources
-        .iter()
-        .zip(&used)
-        .filter(|&(c, &u)| u && !c.is_unbound())
-        .map(|(c, _)| c.data_type());
-    let ty = crate::ops::helpers::blend_types(bound).unwrap_or(fallback);
-    // Sources meeting as a variant are held as one first, each value as it is.
-    let held: Vec<Option<Column>> = sources
-        .iter()
-        .zip(&used)
-        .map(|(c, &u)| {
-            (u && ty == DataType::Variant && !c.is_unbound() && c.data_type() != DataType::Variant)
-                .then(|| crate::format::tag::to_variant(c, ctx.pool))
-        })
-        .collect();
+/// Row `r` is row `src_of_row[r].1` of source `src_of_row[r].0`. The compiler keeps an accumulator to one type
+/// (`loop_body`), so a source is a column of `ty` or unbound.
+fn assemble(sources: &[&Column], src_of_row: &[(u32, u32)], ty: &DataType, ctx: &mut Ctx) -> Column {
+    debug_assert!(
+        sources.iter().all(|c| c.is_unbound() || c.data_type() == *ty),
+        "{sources:?} are not all {}",
+        ty.spell()
+    );
     let rows = src_of_row.len();
-    let col = build_from_pieces(ctx, &ty, rows, rows, &|row, out| {
+    build_from_pieces(ctx, ty, rows, rows, &|row, out| {
         let (source, idx) = (src_of_row[row].0 as usize, src_of_row[row].1 as usize);
-        out.push(Piece::One(held[source].as_ref().unwrap_or(sources[source]), idx));
-    });
-    for h in held.into_iter().flatten() {
-        h.reclaim(ctx.pool);
-    }
-    col
+        out.push(Piece::One(sources[source], idx));
+    })
 }
 
 /// How long one `Code` block may spend inside `while` loops per pipeline run. Checked between trips: a vectorized
@@ -873,7 +849,7 @@ fn run_array_fold(
         let written: Vec<(u32, u32)> = (0..kept.len())
             .map(|i| ((i % each) as u32, (i / each) as u32))
             .collect();
-        let mapped = assemble(&values, &written, values[0].data_type(), ctx);
+        let mapped = assemble(&values, &written, &values[0].data_type(), ctx);
         let keep = |i: usize| kept[i];
         let seed_col = batch.peek(fold.seed);
         let result = match fold.op {
@@ -892,7 +868,7 @@ fn run_array_fold(
                                 false => (1, row as u32),
                             })
                             .collect();
-                        assemble(&[&mapped, seed_col], &src_of_row, seed_col.data_type(), ctx)
+                        assemble(&[&mapped, seed_col], &src_of_row, &seed_col.data_type(), ctx)
                     }
                     (DataType::I64, DataType::I64) => fold_i64(seed_col, &mapped, &offsets, rows, &keep, fold.op, ctx),
                     (DataType::F64, DataType::F64) => fold_f64(seed_col, &mapped, &offsets, rows, &keep, fold.op, ctx),
@@ -910,14 +886,14 @@ fn run_array_fold(
                 if seed_col.data_type() == DataType::Bool {
                     folded
                 } else {
-                    // A `null` seed: a row that runs no trip keeps it, and the types meet as a general loop's do.
+                    // A `null` seed: a row that runs no trip keeps it.
                     let src_of_row: Vec<(u32, u32)> = (0..rows)
                         .map(|row| match ran(&offsets, row, &keep) {
                             true => (0, row as u32),
                             false => (1, row as u32),
                         })
                         .collect();
-                    let out = assemble(&[&folded, seed_col], &src_of_row, DataType::Bool, ctx);
+                    let out = assemble(&[&folded, seed_col], &src_of_row, &DataType::Bool, ctx);
                     folded.reclaim(ctx.pool);
                     out
                 }
@@ -927,7 +903,9 @@ fn run_array_fold(
     }
     exploded.reclaim(ctx.pool);
     let reached = leaving.into_iter().filter(|&(element, _)| reached[element as usize]);
-    let leaving: Vec<_> = reached.map(|(element, to)| (element_row[element as usize], to)).collect();
+    let leaving: Vec<_> = reached
+        .map(|(element, to)| (element_row[element as usize], to))
+        .collect();
     put_left(&spec.left, &leaving, batch, ctx);
 }
 
@@ -1020,9 +998,7 @@ fn fold_last(
     seed_col: &Column,
     ctx: &mut Ctx,
 ) -> Column {
-    // A row that ran takes its last element; the rest keep the seed. The result takes the type those rows carry, as a
-    // general loop's does: the compiler holds a typed value to the seed's type, but a `null` or a variant is untyped
-    // and meets the seed here.
+    // A row that ran takes its last element; the rest keep the seed.
     let src_of_row: Vec<(u32, u32)> = (0..rows)
         .map(
             |row| match (offsets[row] as usize..offsets[row + 1] as usize).rfind(|&i| keep(i)) {
@@ -1031,7 +1007,7 @@ fn fold_last(
             },
         )
         .collect();
-    let out = assemble(&[&mapped, seed_col], &src_of_row, mapped.data_type(), ctx);
+    let out = assemble(&[&mapped, seed_col], &src_of_row, &mapped.data_type(), ctx);
     mapped.reclaim(ctx.pool);
     out
 }
@@ -1244,6 +1220,17 @@ mod tests {
         let mut c = Column::alloc(p, &DataType::I64, values.len());
         c.i64_mut().unwrap().values.copy_from_slice(values);
         c
+    }
+
+    /// A value of another type than the accumulator's is a mistake of the compiler's, and a dev build stops on it.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "are not all str")]
+    fn a_value_of_another_type_stops_a_loop() {
+        let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
+        let (seed, left) = (i64s(&mut pool, &[1]), i64s(&mut pool, &[2]));
+        let mut ctx = Ctx::new(&mut pool, &mut errors);
+        assemble(&[&seed, &left], &[(0, 0), (1, 0)], &DataType::Str, &mut ctx);
     }
 
     /// An exception raised while decoding, before any step runs, is counted under the function label `decode`.

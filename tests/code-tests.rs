@@ -758,7 +758,7 @@ fn an_object_type_is_one_type_in_any_key_order() {
     assert_eq!(cols(&run(&plan, &["r"]), &["b"]), rows![[[[]]]]);
 }
 
-/// Values of two types that meet as a variant each stay as they are, wherever the paths that give them meet.
+/// Where values of two types meet as a variant, each stays as it is, whichever paths give them.
 #[test]
 fn values_that_meet_as_a_variant_stay_as_they_are() {
     let values = [
