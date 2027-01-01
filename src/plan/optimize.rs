@@ -164,7 +164,8 @@ fn fold_op(
         merges.clear();
     }
     // A sum that nothing uses could still raise an exception. The fold would compute it without what the earlier trips
-    // left, and could miss that exception. It can also miss the exception of a sum that only some elements use.
+    // left, and could miss that exception. It can also miss the exception of a sum that only some elements use. That is
+    // accepted, because the elements where it is missed do not use the sum.
     (unused == HashSet::from([last]) && !escapes).then_some(Fold { op, held, merges })
 }
 
