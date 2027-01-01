@@ -252,7 +252,7 @@ fn read_counts(plan: &Plan) -> HashMap<SlotId, usize> {
 /// `f` applied to every expression in `instrs`, inside loops too.
 fn every_ir(instrs: &mut [Instr], f: &mut impl FnMut(Ir) -> Ir) {
     every_instr_mut(instrs, &mut |instr| {
-        if let Op::Eval { ir } | Op::Begin { mask: Some(ir), .. } = &mut instr.op {
+        if let Op::Eval { ir } = &mut instr.op {
             let null = null_ir(DataType::Null, ir.span);
             *ir = rewrite(std::mem::replace(ir, null), f);
         }

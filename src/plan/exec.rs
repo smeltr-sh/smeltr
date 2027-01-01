@@ -11,7 +11,7 @@ use crate::core::ctx::{Ctx, OpenRegion};
 use crate::core::error::{ExceptionKind, Read};
 use crate::core::id::{FunctionId, SlotId, Slots};
 use crate::expr::ast::Region;
-use crate::expr::eval::{eval, eval_for_slot};
+use crate::expr::eval::eval_for_slot;
 use crate::format::{csv_parse, grok_parse, json_parse, kv_parse, spread, xml_scan};
 use crate::lookup;
 use crate::metrics::MetricsHandle;
@@ -161,8 +161,8 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
         Op::Unroll { array, clear } => run_unroll(*array, clear, instr.out, batch, layout, ctx),
         Op::Begin { region, mask } => {
             let col = match mask {
-                Some(mask) => eval(mask, batch, ctx),
-                None => all_true(ctx.pool, batch.rows()),
+                Some(mask) => batch.share(*mask).clone(),
+                None => all_true(ctx.pool, batch.rows()).into(),
             };
             batch.put(instr.out, col, ctx.pool);
             if matches!(region, Region::Try { .. }) && !in_try(ctx) {

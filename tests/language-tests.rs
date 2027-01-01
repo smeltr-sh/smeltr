@@ -1567,6 +1567,24 @@ cases! {
     a_failure_stops_a_finally_after_its_try_failed: r#"Object.assign($, json(_raw) as {s: str, t: str}); try { try { a = parseInt(s); } finally { b = parseInt(t); c = 1; } } catch { m = true; }"#,
         [r#"{"s": "x", "t": "y"}"#, r#"{"s": "x", "t": "2"}"#, r#"{"s": "1", "t": "y"}"#],
         Rows(&[(r#"{"s": "x", "t": "y", "m": true}"#, None), (r#"{"s": "x", "t": "2", "b": 2, "c": 1, "m": true}"#, None), (r#"{"s": "1", "t": "y", "a": 1, "m": true}"#, None)]);
+    a_continue_first_in_a_loop_in_a_try_skips_the_rest: r#"Object.assign($, json(_raw) as {xs: array<i64>, skip: bool}); n = 0; try { for (let x of xs) { continue; n = n + x; } } catch { m = true; }"#,
+        [r#"{"xs": [1, 2], "skip": true}"#, r#"{"xs": [1, 2], "skip": false}"#],
+        Rows(&[(r#"{"xs": [1, 2], "skip": true, "n": 0}"#, None), (r#"{"xs": [1, 2], "skip": false, "n": 0}"#, None)]);
+    a_continue_under_an_if_first_in_a_loop_in_a_try_skips_the_rest: r#"Object.assign($, json(_raw) as {xs: array<i64>, skip: bool}); n = 0; try { for (let x of xs) { if (skip) { continue; n = 100; } n = n + x; } } catch { m = true; }"#,
+        [r#"{"xs": [1, 2], "skip": true}"#, r#"{"xs": [1, 2], "skip": false}"#],
+        Rows(&[(r#"{"xs": [1, 2], "skip": true, "n": 0}"#, None), (r#"{"xs": [1, 2], "skip": false, "n": 3}"#, None)]);
+    a_break_first_in_a_loop_in_a_try_skips_the_rest: r#"Object.assign($, json(_raw) as {xs: array<i64>, skip: bool}); n = 0; try { for (let x of xs) { break; n = n + x; } } catch { m = true; }"#,
+        [r#"{"xs": [1, 2], "skip": true}"#, r#"{"xs": [1, 2], "skip": false}"#],
+        Rows(&[(r#"{"xs": [1, 2], "skip": true, "n": 0}"#, None), (r#"{"xs": [1, 2], "skip": false, "n": 0}"#, None)]);
+    a_break_under_an_if_first_in_a_loop_in_a_try_skips_the_rest: r#"Object.assign($, json(_raw) as {xs: array<i64>, skip: bool}); n = 0; try { for (let x of xs) { if (skip) { break; n = 100; } n = n + x; } } catch { m = true; }"#,
+        [r#"{"xs": [1, 2], "skip": true}"#, r#"{"xs": [1, 2], "skip": false}"#],
+        Rows(&[(r#"{"xs": [1, 2], "skip": true, "n": 0}"#, None), (r#"{"xs": [1, 2], "skip": false, "n": 3}"#, None)]);
+    a_return_first_in_a_function_in_a_try_skips_the_rest: r#"function f(skip: bool): i64 { return 0; let y = 5; return y; } Object.assign($, json(_raw) as {xs: array<i64>, skip: bool}); n = 0; try { n = f(skip); } catch { m = true; }"#,
+        [r#"{"xs": [1, 2], "skip": true}"#, r#"{"xs": [1, 2], "skip": false}"#],
+        Rows(&[(r#"{"xs": [1, 2], "skip": true, "n": 0}"#, None), (r#"{"xs": [1, 2], "skip": false, "n": 0}"#, None)]);
+    a_return_under_an_if_first_in_a_function_in_a_try_skips_the_rest: r#"function f(skip: bool): i64 { if (skip) { return 0; let y = 100; return y; } return 5; } Object.assign($, json(_raw) as {xs: array<i64>, skip: bool}); n = 0; try { n = f(skip); } catch { m = true; }"#,
+        [r#"{"xs": [1, 2], "skip": true}"#, r#"{"xs": [1, 2], "skip": false}"#],
+        Rows(&[(r#"{"xs": [1, 2], "skip": true, "n": 0}"#, None), (r#"{"xs": [1, 2], "skip": false, "n": 5}"#, None)]);
     a_throw_stops_its_row_before_the_next_statement: r#"Object.assign($, json(_raw) as {s: str, t: str}); try { try { a = parseInt(s); } catch (e) { throw e; n = parseInt(t); } } catch (f) { m = f.message; }"#,
         [r#"{"s": "x", "t": "y"}"#],
         Rows(&[(r#"{"s": "x", "t": "y", "m": "s is \"x\", which could not convert to i64 in a"}"#, None)]);
