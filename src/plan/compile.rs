@@ -839,6 +839,8 @@ pub(crate) fn compile_steps(
     let leaves = tree.leaves();
     let compiled_patterns = compile_patterns(&c.res.patterns)?;
 
+    let mut read = HashSet::new();
+    every_read(&c.instrs, &mut |slot| _ = read.insert(slot));
     // A copy shares the source's slot, so a field the serializer writes can be one of these under another name.
     let reads_meta = meta
         .source_fields()
@@ -846,7 +848,7 @@ pub(crate) fn compile_steps(
         .enumerate()
         .map(|(i, (own, _))| {
             let slot = meta.source_slot(i);
-            any_instr_reads(&c.instrs, slot) || leaves.iter().any(|(place, s)| *s == slot && *place != own.into())
+            read.contains(&slot) || leaves.iter().any(|(place, s)| *s == slot && *place != own.into())
         })
         .collect();
     let mut plan = Plan {
@@ -882,7 +884,7 @@ pub(crate) fn compile_steps(
     if !stops_early {
         check_final_record(&mut plan)?;
     }
-    let unread = unread_writes(&plan, &c.syms.local_slots, &c.syms.nulls, &c.syms.deleted);
+    let unread = unread_writes(&plan, &read, &c.syms.local_slots, &c.syms.nulls, &c.syms.deleted);
     plan.warnings.extend(unread);
     // A function's code is compiled at each call, which repeats a warning about it.
     let mut seen = HashSet::new();
@@ -1041,14 +1043,11 @@ fn same(a: &Ir, b: &Ir) -> bool {
 /// engine's own slots are never named. Null written where nothing was, as a declaration writes it, loses no value.
 fn unread_writes(
     plan: &Plan,
+    read: &HashSet<SlotId>,
     locals: &HashSet<SlotId>,
     nulls: &HashSet<SlotId>,
     deleted: &[(String, usize)],
 ) -> Vec<CompileError> {
-    let mut read = HashSet::new();
-    every_read(&plan.instrs, &mut |s| {
-        read.insert(s);
-    });
     let held: HashSet<SlotId> = plan.tree.slots().into_iter().collect();
     let spelled = |place: &Place| {
         let name = crate::expr::inline::user_names(place.name());
@@ -3127,15 +3126,6 @@ fn liveness(plan: &mut Plan) {
         }
         available.extend(last);
     }
-}
-
-/// Does any instruction read `slot`? A loop's body reads outer slots through its wave.
-fn any_instr_reads(instrs: &[Instr], slot: SlotId) -> bool {
-    instrs.iter().any(|i| {
-        let mut found = false;
-        i.reads(&mut |s| found |= s == slot);
-        found
-    })
 }
 
 /// Calls `f` with each slot that `ir` reads, once for each read.
