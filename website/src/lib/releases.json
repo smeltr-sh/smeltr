@@ -469,6 +469,10 @@
           {
             "text": "When `Object.assign` cannot convert a value to its field's type, the field now keeps its old value.",
             "prs": [2268]
+          },
+          {
+            "text": "Keys such as `src.ip` are no longer lost when a parser splits keys at dots and `src` is a declared field.",
+            "prs": [2273]
           }
         ]
       },
