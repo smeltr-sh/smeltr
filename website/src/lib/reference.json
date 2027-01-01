@@ -3337,7 +3337,7 @@
             },
             {
               "expr": "\"/search/index.html?q=x\".parseUrl()",
-              "result": "{\"path\": \"/search/index.html\", \"extension\": \"html\", \"query\": \"q=x\"}",
+              "result": "{\"extension\": \"html\", \"path\": \"/search/index.html\", \"query\": \"q=x\"}",
               "note": "a path alone"
             },
             {
