@@ -414,7 +414,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
             if matches!(ty, DataType::Struct(..))
                 && let Some(call) = ParseCall::of(value) =>
         {
-            call.resolve(&with_other_keys(&DataType::Variant, ty), syms, res)?
+            call.resolve(&assigned_type(&DataType::Variant, ty), syms, res)?
         }
 
         ExprKind::Call { .. } if let Some(call) = ParseCall::of(e) => {
@@ -931,7 +931,7 @@ pub(crate) fn describe_expr(e: &Expr) -> String {
 /// convert is null, with an exception. Two types with no conversion between them are a compile error. The keys that
 /// `to` does not name are kept.
 pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
-    let to = &with_other_keys(&ir.ty, to);
+    let to = &assigned_type(&ir.ty, to);
     if ir.ty == *to {
         return Ok(ir);
     }
@@ -978,25 +978,28 @@ fn reads_parts(ir: &Ir) -> bool {
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
 /// refuses a value that does not fit (`fits`). `value` is what the code assigns.
 pub(crate) fn assign_ir(ir: Ir, to: &DataType, site: &Site, value: &Expr) -> Result<Ir, CompileError> {
+    let to = &assigned_type(&ir.ty, to);
     if let Some((path, from, to)) = misfit(&ir.ty, to) {
         return Err(CompileError::new(None, wrong_type(site, &path, value, from, to)));
     }
     coerce_ir(ir, to, value.span)
 }
 
-/// The type of a value of type `from` once it is assigned where the type is `to`: each key that `to` names has the type
-/// `to` gives it, and each other key that the value has, or may have, is kept.
-fn with_other_keys(from: &DataType, to: &DataType) -> DataType {
+/// The type of a value of type `from` once it is assigned where the type is `to`. Each key that `to` names has the type
+/// `to` gives it, and each other key that the value has, or may have, is kept. Where `to` is null, as the elements of
+/// `[]` are, the type is the one that the value has there.
+fn assigned_type(from: &DataType, to: &DataType) -> DataType {
     use DataType::*;
     match (from, to) {
-        (Array(from), Array(to)) => Array(Box::new(with_other_keys(from, to))),
-        (Variant, Array(to)) => Array(Box::new(with_other_keys(from, to))),
-        (Variant, Struct(..)) => with_other_keys(&Struct(Vec::new(), true), to),
+        (_, Null) => from.clone(),
+        (Array(from), Array(to)) => Array(Box::new(assigned_type(from, to))),
+        (Variant, Array(to)) => Array(Box::new(assigned_type(from, to))),
+        (Variant, Struct(..)) => assigned_type(&Struct(Vec::new(), true), to),
         (Struct(from, from_open), Struct(to, to_open)) => {
             // A key the value does not name is one of its unclaimed fields, a variant, or is not there at all.
             let absent = if *from_open { Variant } else { Null };
             let held = |key: &String| from.iter().find(|(name, _)| name == key).map_or(&absent, |(_, ty)| ty);
-            let named = to.iter().map(|(key, to)| (key.clone(), with_other_keys(held(key), to)));
+            let named = to.iter().map(|(key, to)| (key.clone(), assigned_type(held(key), to)));
             let others = from.iter().filter(|(key, _)| to.iter().all(|(name, _)| name != key));
             // Sorted by key, as the name tree and an object literal are, so one type has one spelling.
             let fields: BTreeMap<_, _> = named.chain(others.cloned()).collect();

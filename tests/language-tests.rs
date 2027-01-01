@@ -473,12 +473,14 @@ cases! {
         [r#"{"v": "5"}"#], Rows(&[(r#"{"v": "5", "x": 5}"#, None)]);
     l1d_a_plain_write_of_a_variant_converts_at_a_field: "Object.assign($, json(_raw)) o = {a: 1}; o.a = $.v; u = {a: 1}; u = {a: $.v};",
         [r#"{"v": "5"}"#], Rows(&[(r#"{"v": "5", "o": {"a": 5}, "u": {"a": 5}}"#, None)]);
-    #[ignore = "a plain write over an object that holds an empty array changes the types of its other fields"]
     a_write_over_an_object_with_an_empty_array_keeps_its_other_types: r#"o = {a: 1, b: []}; o = {a: 1.5, b: ["x"]};"#,
         ["{}"], Error(&["`o.a` is i64"]);
-    #[ignore = "a plain write over an object that holds an empty array converts no variant to a field's type"]
     a_variant_converts_beside_an_empty_array: r#"Object.assign($, json(_raw)) o = {a: 1, b: []}; o = {a: $.v, b: ["x"]};"#,
         [r#"{"v": "5"}"#], Rows(&[(r#"{"v": "5", "o": {"a": 5, "b": ["x"]}}"#, None)]);
+    a_null_key_takes_the_type_of_its_first_value: r#"o = {a: 1, c: null}; o = {a: 2, c: "x"}; t = [typeOf(o.a), typeOf(o.c)];"#,
+        ["{}"], Rows(&[(r#"{"o": {"a": 2, "c": "x"}, "t": ["i64", "str"]}"#, None)]);
+    a_key_beside_a_null_key_keeps_its_type: r#"o = {a: 1, c: null}; o = {a: 1.5, c: "x"};"#,
+        ["{}"], Error(&["`o.a` is i64"]);
     o5_an_open_object_replaces_a_closed_one: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o := fromEntries(pairs);"#,
         ["{}"], Rows(&[(r#"{"o": {"a": "5", "z": "y"}}"#, None)]);
     o6_as_converts_the_value: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o = fromEntries(pairs) as {a: i64};"#,
