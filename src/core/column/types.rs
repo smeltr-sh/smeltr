@@ -99,26 +99,36 @@ impl DataType {
     /// side with the type it has at that key (`key_type`), so a disagreement is a variant at that field alone. Structs
     /// meet open where either is open, since the value may then have unclaimed fields. Any other two types meet at a
     /// variant, which takes any value as it is: `Str` and `Bytes` too, since `Bytes` carries no UTF-8 guarantee.
-    pub fn unify(&self, other: &DataType) -> DataType {
-        if self == other {
-            return self.clone();
+    pub fn unify(self, other: &DataType) -> DataType {
+        if self == *other {
+            return self;
         }
         match (self, other) {
-            (DataType::Null, t) | (t, DataType::Null) => t.clone(),
+            (DataType::Null, t) => t.clone(),
+            (t, DataType::Null) => t,
             (DataType::Array(x), DataType::Array(y)) => DataType::Array(Box::new(x.unify(y))),
-            (DataType::Struct(fa, oa), DataType::Struct(fb, ob)) => {
-                let fields = (fa.keys().chain(fb.keys().filter(|key| !fa.contains_key(*key))))
-                    .map(|key| (key.clone(), key_type(fa, *oa, key).unify(key_type(fb, *ob, key))));
-                DataType::Struct(fields.collect(), *oa || *ob)
+            (DataType::Struct(mut fields, open), DataType::Struct(more, more_open)) => {
+                // A closed struct has null at a key it does not name, and null changes no type.
+                let lacking: Vec<_> = match more_open {
+                    true => fields.keys().filter(|key| !more.contains_key(*key)).cloned().collect(),
+                    false => Vec::new(),
+                };
+                for key in more.keys().chain(&lacking) {
+                    let ours = fields
+                        .remove(key)
+                        .unwrap_or_else(|| key_type(&fields, open, key).clone());
+                    fields.insert(key.clone(), ours.unify(key_type(more, *more_open, key)));
+                }
+                DataType::Struct(fields, open || *more_open)
             }
-            _ if self.is_numeric() && other.is_numeric() => DataType::F64,
+            (a, b) if a.is_numeric() && b.is_numeric() => DataType::F64,
             _ => DataType::Variant,
         }
     }
 
     /// Whether `unify` gives the type these two meet at, not a variant because they meet at none.
     pub(crate) fn meets(&self, other: &DataType) -> bool {
-        *self == DataType::Variant || *other == DataType::Variant || self.unify(other) != DataType::Variant
+        *self == DataType::Variant || *other == DataType::Variant || self.clone().unify(other) != DataType::Variant
     }
 
     /// The type as a declaration spells it: `array<i64>`, `{ip: str, port: i64}`, `{ip: str, ...}`. For an

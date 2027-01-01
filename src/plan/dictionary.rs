@@ -30,7 +30,7 @@ fn lay(ty: &mut DataType, tag: &DataType) {
                 lay(fields.entry(key.clone()).or_insert(DataType::Null), tag);
             }
         }
-        (ty, tag) => *ty = ty.unify(tag),
+        (ty, tag) => *ty = ty.clone().unify(tag),
     }
 }
 

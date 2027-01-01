@@ -1824,7 +1824,7 @@ impl<'p> Compiler<'p> {
             return Ok(());
         };
         let texts = DataType::Array(Box::new(DataType::Str));
-        let mut kind = (value.ty.unify(&texts) == texts).then_some(&value.kind);
+        let mut kind = (value.ty.clone().unify(&texts) == texts).then_some(&value.kind);
         // A declaration converts its value to the type it names.
         while let Some(IrKind::Coerce { value, .. }) = kind {
             kind = Some(&value.kind);
@@ -2553,7 +2553,7 @@ impl<'p> Compiler<'p> {
             Place::Leaf(_) => {
                 let (ir, held_free) = self.version(place);
                 self.open_path(place, here);
-                let met = ir.ty.unify(ty);
+                let met = ir.ty.clone().unify(ty);
                 self.bind_version(place, ir, &met, free || held_free, here);
             }
         }

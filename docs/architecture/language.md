@@ -271,6 +271,8 @@ that a `try` catches each make a path of their own. Where paths meet, so do the
 versions they bring:
 
 - Versions of one type keep it, and `i64` with `f64` is `f64`.
+- Versions that are arrays meet at their elements, so `[1]` and `["a"]` make an
+  `array<variant>`, and the name keeps that type.
 - Versions of any other two types make a variant, and so does a typed version with
   what the record arrived with. No type is kept then, so the next write may give
   any type.

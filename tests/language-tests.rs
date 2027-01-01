@@ -2002,6 +2002,8 @@ fn a_merge_writes_a_field_as_an_assignment_does() {
         ("1", "{b: 1}"),
         ("{b: 1}", "5"),
         ("{b: 1}", "length(s)"),
+        ("[1]", "[\"a\"]"),
+        ("[{a: 1}]", "[{a: \"x\"}]"),
     ] {
         for write in [format!("n = {value};"), format!("Object.assign($, {{n: {value}}});")] {
             case(&format!("s: str; n = {held}; {write}"), &[], Error(&["`n`"]));
