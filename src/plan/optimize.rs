@@ -10,7 +10,8 @@ use crate::expr::ir::{Ir, IrKind, Layer, key_read, rewrite};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::StdFunc;
 use crate::plan::compile::{
-    Accumulator, ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval, every_instr, every_instr_mut, every_read,
+    Accumulator, ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval, every_instr,
+    every_instr_mut, every_read,
 };
 use crate::plan::resolve::{Origin, SlotOrigin, new_slot, null_ir, select};
 use crate::plan::tree::{self, Place, at_or_under};
