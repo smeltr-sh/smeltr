@@ -27,9 +27,9 @@ use crate::plan::lower;
 use crate::plan::optimize;
 use crate::plan::parse_call::Calls;
 use crate::plan::resolve::{
-    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, coerce_ir, describe_expr, field_ir, holds_null,
-    is_builtin, is_condition, lay_key, null_ir, null_test, object_key, object_parts, reads_slot, refuse_variant,
-    resolve, select, value_ir, variant_use, without_key,
+    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, coerce_ir, describe_expr, field_ir, is_builtin,
+    is_condition, lay_key, null_ir, null_test, object_key, object_parts, reads_slot, refuse_variant, resolve, select,
+    value_ir, variant_use, without_key,
 };
 use crate::plan::tree::{self, Node, Object};
 use crate::plan::verify::verify;
@@ -1817,10 +1817,6 @@ impl<'p> Compiler<'p> {
             return Ok(ir);
         };
         let held = node_type(&self.syms, &node);
-        // `[]` is an array of any type until a write says which.
-        if holds_null(&held) && held.meets(&ir.ty) && held.unify(&ir.ty) != DataType::Variant {
-            return Ok(ir);
-        }
         assign_ir(ir, &held, &assignment(name, target), value)
     }
 
