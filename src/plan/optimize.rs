@@ -204,12 +204,20 @@ fn fold_op(
         op = does.or(op);
         versions.insert(instr.out, now);
     }
-    let kept = versions.contains_key(&held.end);
-    let op = if kept { op? } else { FoldOp::Last };
+    let (op, merges) = match versions.get(&held.end) {
+        None => (FoldOp::Last, Vec::new()),
+        // The fold takes its last merge to be the one that the trip ends with. In a `try`, a merge that nothing uses may
+        // come after that one.
+        Some((_, written)) if op? == FoldOp::Last => {
+            let end = merges
+                .iter()
+                .position(|(slot, _)| matches!(written.kind, IrKind::Field(at) if at == *slot))?;
+            merges.truncate(end + 1);
+            (FoldOp::Last, merges)
+        }
+        Some(_) => (op?, Vec::new()),
+    };
     let escapes = (l.accumulators.iter()).any(|other| other.end != held.end && versions.contains_key(&other.end));
-    if !kept || op != FoldOp::Last {
-        merges.clear();
-    }
     // The fold can miss the exception of a sum that only some elements use. That is accepted, because the elements where
     // it is missed do not use the sum.
     (!escapes).then_some(Fold { op, held, merges })

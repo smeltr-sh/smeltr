@@ -4628,6 +4628,23 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
             "let o = n;",
             "let t = o; if (x > 1) { o = x; } let u = t; if (x > 3) { u = x; }",
         ),
+        // In a `try`, a merge that nothing uses, after the one that the trip ends with. It stays where a way through the
+        // trip has no value for it.
+        (
+            true,
+            "let k = s == null; let o = n;",
+            "if (x > 1) { o = x; } try { let p = {}; p.a = o; if (k) { delete(p.a); } } catch { }",
+        ),
+        (
+            true,
+            "let k = s == null; let o = n;",
+            "if (x > 1) { o = x; } try { let p = {b: 7}; if (k) { p = {a: o}; } } catch { }",
+        ),
+        (
+            true,
+            "let k = s == null; let o = n;",
+            "if (x > 1) { o = x; } try { let u = k ? 7 : o; } catch { }",
+        ),
         // A later trip uses what an earlier one left.
         (false, "let o = n;", "if (o == null || x > o) { o = x; }"),
         (false, "let o = a; let k = 0;", "k = k + 1; o = push(o, k);"),

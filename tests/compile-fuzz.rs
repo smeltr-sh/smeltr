@@ -9,7 +9,7 @@
 //!    as a method, each step written as the code it lowers to, each open object declared with its type, each write under
 //!    a record key by a computed key -- gives the same records. A name resolved to the wrong slot breaks this, where no
 //!    assertion on the resolution path can see it.
-//! 4. The program compiled without the optimizer gives the same records and exceptions.
+//! 4. The program compiled without the optimizer gives the same records.
 //! 5. The program broken in one place -- a write of another type, an operator on an operand it does not take, a
 //!    condition that is not `bool`, a local declared twice in its block -- is refused.
 //!
