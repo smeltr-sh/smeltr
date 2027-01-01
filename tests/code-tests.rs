@@ -4253,6 +4253,11 @@ fn an_open_object_keeps_a_key_the_other_names() {
         ),
         ("out = [r.o ?? {a: 2}];", "array<{a: variant, ...}>", json!([o])),
         ("out = [r.o ?? {a: null}];", "array<{a: variant, ...}>", json!([o])),
+        (
+            "out = entries({x: {a: 2}, y: r.o});",
+            "array<{key: str, value: {a: variant, ...}}>",
+            json!([{"key": "x", "value": {"a": 2}}, {"key": "y", "value": o}]),
+        ),
     ] {
         let parsed = "let r = json(_raw) as {c: bool, o: {...}, n: {...}, xs: array<{...}>, ...};";
         let plan = ok(vec![code(0, &format!("{parsed} {code_}"))]);
@@ -4263,6 +4268,25 @@ fn an_open_object_keeps_a_key_the_other_names() {
             &[&json!({"c": true, "o": o, "n": {"a": 7}, "xs": [o]}).to_string()],
         );
         assert_eq!(rows[0]["out"], out, "`{code_}`");
+    }
+}
+
+/// An array that a loop pushes to keeps its parsed elements, where the pushed ones name a key that they have with
+/// another type.
+#[test]
+fn a_push_in_a_loop_keeps_a_parsed_element() {
+    let first = json!({"a": "x", "z": 1});
+    for (body, pushed) in [
+        ("out = push(out, {a: i});", vec![json!({"a": 1}), json!({"a": 2})]),
+        ("if (i > 1) { out = push(out, {a: i}); }", vec![json!({"a": 2})]),
+    ] {
+        let code_ = format!(
+            "let r = json(_raw) as {{xs: array<{{...}}>, ...}}; out = r.xs; for (let i of [1, 2]) {{ {body} }}"
+        );
+        let plan = ok(vec![code(0, &code_)]);
+        let rows = run(&plan, &[&json!({"xs": [first]}).to_string()]);
+        let all: Vec<_> = std::iter::once(first.clone()).chain(pushed).collect();
+        assert_eq!(rows[0]["out"], json!(all), "`{body}`");
     }
 }
 

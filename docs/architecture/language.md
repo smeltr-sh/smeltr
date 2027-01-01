@@ -746,10 +746,12 @@ allowed. Once a parse or a key only the record knows lays keys there, a read of
 one is a variant. A declared object type stays closed or open as it is
 declared, and a write of a new field by name adds that field to it. Two objects
 meet open where either is, so an object a guard or a loop opens on some records
-is open. `o: {...} = o` opens an object and converts nothing: each value stays
-as it arrived, and a wrong one is found where a read of it is given a type. A
-function's parameter of a closed object type given an open value is a compile
-error; a conversion to a closed type closes it.
+is open. Where one object names a key and an open object does not, the key is a
+variant, because the open object may have it with any value. `o: {...} = o`
+opens an object and converts nothing: each value stays as it arrived, and a
+wrong one is found where a read of it is given a type. A function's parameter
+of a closed object type given an open value is a compile error; a conversion to
+a closed type closes it.
 
 `keys(o)` is the object's keys on each record, in the order the encoder writes
 them: each field that has a value, then, if `o` is open, any unclaimed key with
