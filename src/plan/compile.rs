@@ -270,8 +270,7 @@ impl Loop {
     /// What a trip's wave takes from the loop's batch besides the element and the accumulators.
     pub(crate) fn wave_reads(&self) -> Vec<SlotId> {
         let own = |s: SlotId| {
-            self.array.is_some_and(|(_, element)| s == element)
-                || self.accumulators.iter().any(|held| s == held.start)
+            self.array.is_some_and(|(_, element)| s == element) || self.accumulators.iter().any(|held| s == held.start)
         };
         reads_of(&self.body, own)
     }
@@ -546,7 +545,9 @@ impl Plan {
     /// Gives `f` each slot the plan holds, an instruction's by how it uses it and a name's as a read, and holds what
     /// `f` gives back in its place.
     pub(crate) fn rename(&mut self, f: &mut impl FnMut(Use, SlotId) -> SlotId) {
-        every_instr_mut(&mut self.instrs, &mut |instr| instr.uses_mut(&mut |used, slot| *slot = f(used, *slot)));
+        every_instr_mut(&mut self.instrs, &mut |instr| {
+            instr.uses_mut(&mut |used, slot| *slot = f(used, *slot))
+        });
         let mut trees = vec![&mut self.tree];
         for (_, before, after) in &mut self.steps {
             if let Some(rows) = &mut before.rows {
@@ -1113,7 +1114,11 @@ pub(super) fn every_eval(instrs: &[Instr], f: &mut impl FnMut(&Ir, SlotId)) {
 /// The table of each lookup in `instrs`, inside loops too.
 pub(crate) fn every_lookup<'i>(instrs: &'i [Instr], f: &mut impl FnMut(&'i crate::lookup::Table)) {
     every_instr(instrs, &mut |instr| {
-        if let Op::Call { call: Call::Lookup(lookup), .. } = &instr.op {
+        if let Op::Call {
+            call: Call::Lookup(lookup),
+            ..
+        } = &instr.op
+        {
             f(&lookup.table);
         }
     });
@@ -3081,7 +3086,10 @@ fn liveness(plan: &mut Plan) {
     let runtime_filled = plan.ingest_slots;
     // The pipeline's mask as the last `Leave` out of it wrote it, which every instruction is under to the end.
     let left = plan.instrs.iter().flat_map(|instr| &instr.exits);
-    let live = left.fold(SLOT_LIVE, |live, &(before, after)| if before == live { after } else { live });
+    let live = left.fold(
+        SLOT_LIVE,
+        |live, &(before, after)| if before == live { after } else { live },
+    );
     let held = (plan.tree.slots().into_iter()).chain(plan.slot_layout.ids().take(crate::core::batch::PREFIX_SLOTS));
     for slot in held.chain([live]) {
         if Some(slot) != payload {

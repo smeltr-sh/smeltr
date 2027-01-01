@@ -29,7 +29,9 @@ fn drop_step(id: u32, cond: &str) -> Step {
 
 /// The slot the name tree binds `name` to when the pipeline ends.
 fn slot_named(plan: &Plan, name: &str) -> SlotId {
-    plan.tree.leaf(name).unwrap_or_else(|| panic!("no slot named `{name}` in {:?}", plan.tree))
+    plan.tree
+        .leaf(name)
+        .unwrap_or_else(|| panic!("no slot named `{name}` in {:?}", plan.tree))
 }
 
 /// `body` compiled, and run over a batch of `rows` rows with no field seeded.
@@ -122,7 +124,11 @@ fn unroll_fans_out_rows_and_drops_parent_fields_by_default() {
     assert_eq!(b.rows(), 6, "2 source rows x 3 elements each");
     let tags = slot_named(&plan, "tags");
     assert_eq!(b.get(tags).i64().unwrap().values, &[10, 20, 30, 10, 20, 30]);
-    assert_eq!(plan.tree.leaf("region"), None, "by default the rows keep none of the parent's fields");
+    assert_eq!(
+        plan.tree.leaf("region"),
+        None,
+        "by default the rows keep none of the parent's fields"
+    );
     b.reclaim(&mut env.pool);
 }
 
@@ -208,11 +214,16 @@ fn unroll_releases_the_source_array_instead_of_copying_it_into_every_output_row(
 
     // The unroll says which slots it releases: the array it consumed and the parent's fields.
     let released = plan.instrs.iter().find_map(|instr| match &instr.op {
-        smeltr::plan::compile::Op::Unroll { array, clear } => Some(clear.iter().chain([array]).copied().collect::<Vec<_>>()),
+        smeltr::plan::compile::Op::Unroll { array, clear } => {
+            Some(clear.iter().chain([array]).copied().collect::<Vec<_>>())
+        }
         _ => None,
     });
     for slot in released.expect("the plan has an unroll") {
-        assert!(b.get(slot).is_unbound(), "{slot:?} is still bound, so `gather` copied it into every output row");
+        assert!(
+            b.get(slot).is_unbound(),
+            "{slot:?} is still bound, so `gather` copied it into every output row"
+        );
     }
 
     // ...and the fan-out itself is still exactly right.

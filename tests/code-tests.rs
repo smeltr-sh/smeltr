@@ -4592,9 +4592,18 @@ fn a_loop_in_a_try_answers_as_the_general_loop_does() {
         (r#"o = [0]; p = "";"#, "o = push(o, parseInt(x)); p = p + x;"),
         ("o = [0];", r#"if (x != "1") { o = push(o, parseInt(x)); }"#),
         ("o = [0];", r#"if (x == "2") { break; } o = push(o, parseInt(x));"#),
-        ("o = [0];", r#"if (x == "1") { continue; } o = push(o, parseInt(x)); o = push(o, 7);"#),
-        ("o = [0];", "try { o = push(o, parseInt(x)); } catch { o = push(o, 9); }"),
-        ("o = [0];", "try { o = push(o, parseInt(x)); } finally { o = push(o, 9); }"),
+        (
+            "o = [0];",
+            r#"if (x == "1") { continue; } o = push(o, parseInt(x)); o = push(o, 7);"#,
+        ),
+        (
+            "o = [0];",
+            "try { o = push(o, parseInt(x)); } catch { o = push(o, 9); }",
+        ),
+        (
+            "o = [0];",
+            "try { o = push(o, parseInt(x)); } finally { o = push(o, 9); }",
+        ),
         ("o = 0;", "o = o + parseInt(x);"),
     ];
     let ends = [
@@ -4617,7 +4626,10 @@ fn a_loop_in_a_try_answers_as_the_general_loop_does() {
                 let (got, want) = (run(&plan, batch), run(&general, batch));
                 for ((doc, got), want) in batch.iter().zip(&got).zip(&want) {
                     if got != want {
-                        differ.push(format!("{code_}\n  on {doc} of {} rows\n  optimized {got}\n  general   {want}", batch.len()));
+                        differ.push(format!(
+                            "{code_}\n  on {doc} of {} rows\n  optimized {got}\n  general   {want}",
+                            batch.len()
+                        ));
                     }
                 }
             }
