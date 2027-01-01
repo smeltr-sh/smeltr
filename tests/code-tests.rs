@@ -4605,7 +4605,11 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
         // A field taken out by a key that only the record has: one from before the loop, another accumulator's, and one
         // that raises.
         (false, "let k = s; let o = {t: 1, u: 2};", "o = omit(o, k);"),
-        (false, r#"let k = ""; let o = {"1": 1, u: 2};"#, "k = x as str; o = omit(o, k);"),
+        (
+            false,
+            r#"let k = ""; let o = {"1": 1, u: 2};"#,
+            "k = x as str; o = omit(o, k);",
+        ),
         (false, r#"let o = {"5": 1, u: 2};"#, "o = omit(o, (x * n) as str);"),
         // `&&` and `||`.
         (false, "let o = b;", "o = x > 1 && o;"),
