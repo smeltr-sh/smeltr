@@ -23,6 +23,7 @@ mod validity;
 mod tests;
 
 pub use str_builder::StrBuilder;
+pub(crate) use types::key_type;
 pub use types::{DataType, FixedType, TypeError, VarType};
 pub use validity::Validity;
 

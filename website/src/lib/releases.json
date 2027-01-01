@@ -47,6 +47,10 @@
             "prs": [2209]
           },
           {
+            "text": "In Code steps that combine a parsed object with one you write, as in `o ?? {n: 0}`, declare the fields you write in the parsed object's type: `o: {n: i64}`. A field that is not declared there is now a variant, so the pipeline may not compile, or its table may not open.",
+            "prs": [2261]
+          },
+          {
             "text": "Check that everything that reads what Smeltr writes accepts the new default compression. This changes only destinations that set no `compression`. Kafka now uses zstd, and so do Parquet files in S3, GCS, Azure Blob and SFTP. Elasticsearch, Splunk HEC and OTLP now use gzip. To go back, set `compression` after the upgrade: `gzip` for the Parquet files, `none` for the others.",
             "prs": [1672]
           },
@@ -166,6 +170,10 @@
           {
             "text": "A single value now becomes a one-item array when its field is declared as an array of that type. Text in a field declared as an object is now kept under `#text`, if the object declares `#text` or keeps undeclared fields. Before, both became null with an exception. `as` in a Code step converts the same way.",
             "prs": [1663, 1671]
+          },
+          {
+            "text": "When an item in an array does not convert to the array's declared type, only that item is now null. Before, the whole array became null.",
+            "prs": [2259]
           },
           {
             "text": "The `while` loops of a Code step can now run for 500 ms per batch before they are stopped. Before, it was 100 ms.",

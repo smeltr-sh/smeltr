@@ -263,8 +263,9 @@ pub fn decode(v: Encoded<'_>) -> Option<Tag<'_>> {
     })
 }
 
-/// A column converted to `ty` by the declared-type table (`typed::TypedBuilder`): each row that does not fit is null,
-/// and its row number is returned. A datetime read with no year takes its year from `now`.
+/// A column converted to `ty` by the declared-type table (`typed::TypedBuilder`). A value that does not fit is null,
+/// and so is an array's element that does not fit. Returns the number of each row that had such a value or element. A
+/// datetime read with no year takes its year from `now`.
 pub(crate) fn decode_column(col: &Column, ty: &DataType, now: i64, pool: &mut BufferPool) -> (Column, Vec<Failed>) {
     use crate::core::column::Scalar;
     use crate::format::typed::Cell;
