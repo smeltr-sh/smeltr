@@ -47,7 +47,7 @@
             "prs": [2209]
           },
           {
-            "text": "Objects and arrays now combine field by field, and fields or elements with differing types become variants. As a result, the pipeline may fail to compile or its table may not open. In `o ?? {n: 0}`, where `o` is a parsed object, declare `n`: `o: {n: i64}`. After `x = c ? [1] : [\"a\"]`, write `x := \"none\"` once you have upgraded to give `x` another type.",
+            "text": "Objects and arrays now combine field by field, and fields or elements with different types become variants. As a result, the pipeline may fail to compile or its table may not open. In `o ?? {n: 0}`, where `o` is a parsed object, declare `n`: `o: {n: i64}`. After `x = c ? [1] : [\"a\"]`, write `x := \"none\"` once you have upgraded to give `x` another type.",
             "prs": [2261, 2269]
           },
           {
