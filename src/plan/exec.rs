@@ -235,7 +235,9 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
     }
     // Each region it names goes on with a mask of its own: the one before without the rows.
     for (open, &(before, after)) in ctx.regions.iter_mut().rev().zip(&instr.exits) {
-        let open = open.as_mut().expect("an instruction names the regions of its own batch");
+        let open = open
+            .as_mut()
+            .expect("an instruction names the regions of its own batch");
         debug_assert_eq!(open.mask, before);
         let mut mask = all_true(ctx.pool, batch.rows());
         let bits = mask.bool_mut().expect("allocated as Bool").values;
@@ -254,7 +256,10 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
 
 /// Whether a `try` is open, around this batch or around the loop whose wave it is.
 fn in_try(ctx: &Ctx) -> bool {
-    ctx.regions.iter().flatten().any(|r| matches!(r.region, Region::Try { .. }))
+    ctx.regions
+        .iter()
+        .flatten()
+        .any(|r| matches!(r.region, Region::Try { .. }))
 }
 
 /// Notes the `rows` that a `Leave` takes to a region of the kind `to` outside this batch, a loop's wave, for the loop
