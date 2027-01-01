@@ -7082,7 +7082,7 @@ fn an_other_keys_column_a_declared_field_takes_does_not_compile() {
         .compile_topology()
         .expect_err("must not compile");
     assert!(
-        format!("{errors:?}").contains("extra is a field of an open struct, whose other keys the column extra holds"),
+        format!("{errors:?}").contains("conflicts with the column designated for other keys"),
         "{errors:?}"
     );
 }

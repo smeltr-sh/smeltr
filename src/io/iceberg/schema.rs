@@ -839,7 +839,7 @@ mod tests {
         assert!(
             table_schema(&named, &OtherKeys::Column("extra".into()), None, 0, 2)
                 .unwrap_err()
-                .contains("whose other keys the column extra holds")
+                .contains("conflicts with the column designated for other keys")
         );
     }
 

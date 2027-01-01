@@ -351,7 +351,7 @@ mod tests {
         let named = of(vec![("a", DataType::Str), ("extra", DataType::Str)], true);
         assert_eq!(
             RowSchema::of(&named, &OtherKeys::Column("extra".into())).unwrap_err(),
-            "extra is a field of an open struct, whose other keys the column extra holds"
+            "field \"extra\" conflicts with the column designated for other keys"
         );
         // With the column named `rest`, the declared field `extra` does not share its name, so the record is written.
         RowSchema::of(&named, &OtherKeys::Column("rest".into())).unwrap();

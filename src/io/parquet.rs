@@ -2321,7 +2321,7 @@ pub(crate) fn written_type(record: &DataType, other_keys: &OtherKeys) -> Result<
                     OtherKeys::Column(column) if *open => {
                         if fields.contains_key(&**column) {
                             return Err(format!(
-                                "{} is a field of an open struct, whose other keys the column {column} holds",
+                                "field \"{}\" conflicts with the column designated for other keys",
                                 at(path, column)
                             ));
                         }
@@ -2892,7 +2892,7 @@ pub(crate) mod tests {
             (DataType::I64, "the record is of type i64, and Parquet writes a struct"),
             (
                 clash,
-                "o.rest is a field of an open struct, whose other keys the column rest holds",
+                "field \"o.rest\" conflicts with the column designated for other keys",
             ),
             (
                 st(&[], false),
@@ -4192,7 +4192,7 @@ pub(crate) mod tests {
                 .clone()
                 .with_other_keys(&OtherKeys::Column("extra".into()))
                 .unwrap_err(),
-            "extra is a field of an open struct, whose other keys the column extra holds"
+            "field \"extra\" conflicts with the column designated for other keys"
         );
         // With the column named `rest`, no field has that name and `o` writes its other keys there, so the record
         // is written.
