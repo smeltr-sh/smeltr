@@ -2127,6 +2127,63 @@ fn topics(code: &str, input: &[&str]) -> Vec<Option<&'static str>> {
     topics
 }
 
+/// A merge keeps the old value where the new one does not convert, whether the code names the key or a variant has it,
+/// wherever the merge stands and whatever it writes into.
+#[test]
+fn a_merge_keeps_the_old_value_where_the_new_one_is_refused() {
+    let places = ["#", "if (f) { # }", "for (let i of [1]) { # }"];
+    let sources = [
+        "{n: t, b: t, o: {p: t}}",
+        "{n: v.t, b: v.t, o: {p: v.t}}",
+        "{n: 5}, {n: t, b: t, o: {p: t}}",
+        "w",
+    ];
+    let declared = "{n: i64, b: bool, o: {p: i64}} = {n: 1, b: true, o: {p: 2}}";
+    let fields = "n: i64 = 1; b: bool = true; o: {p: i64} = {p: 2};";
+    for (place, source) in places.iter().flat_map(|p| sources.map(|s| (p, s))) {
+        for (target, made) in [("$", fields.to_string()), ("l", format!("l: {declared};"))] {
+            let merge = place.replace('#', &format!("Object.assign({target}, {source});"));
+            let result = if target == "$" { "{n: n, b: b, o: o}" } else { "l" };
+            let n = if source.starts_with("{n: 5}") { 5 } else { 1 };
+            let code = format!(
+                "let v = json(_raw); let t = v.t; let f = true; let w = {{}}; w.n = t; w.b = t; w.o = {{p: t}}; \
+                 {made} {merge} $ = {{r: {result}}};"
+            );
+            case(
+                &code,
+                &[
+                    r#"{"t": "bad"}"#,
+                    r#"{"t": null}"#,
+                    r#"{"t": {"k": 1}}"#,
+                    r#"{"t": "1"}"#,
+                ],
+                Rows(&[
+                    (
+                        &format!(r#"{{"r": {{"n": {n}, "b": true, "o": {{"p": 2}}}}}}"#),
+                        Some("could not convert to i64"),
+                    ),
+                    (&format!(r#"{{"r": {{"n": {n}, "b": true, "o": {{"p": 2}}}}}}"#), None),
+                    (
+                        &format!(r#"{{"r": {{"n": {n}, "b": true, "o": {{"p": 2}}}}}}"#),
+                        Some("could not convert to bool"),
+                    ),
+                    (
+                        r#"{"r": {"n": 1, "b": true, "o": {"p": 1}}}"#,
+                        Some("could not convert to bool"),
+                    ),
+                ]),
+            );
+        }
+    }
+    // A `try` still undoes the whole write.
+    case(
+        "n: i64 = 1; m: i64 = 1; let t = json(_raw).t; try { Object.assign($, {m: 2, n: t}); } catch { c = 1; } \
+         $ = {n: n, m: m, c: $.c};",
+        &[r#"{"t": "bad"}"#],
+        Rows(&[(r#"{"n": 1, "m": 1, "c": 1}"#, None)]),
+    );
+}
+
 /// An exception names what the author wrote to: a key of the record, or the object merged into.
 #[test]
 fn an_exception_in_a_literal_names_its_key() {
