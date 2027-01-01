@@ -443,6 +443,23 @@ impl Column {
         }
     }
 
+    /// Takes the column of elements out of a list column. The list's other buffers go back to `pool`.
+    pub(crate) fn into_elements(mut self, pool: &mut BufferPool) -> Column {
+        // `mem::replace`, because a field cannot be moved out of a `Drop` type.
+        match std::mem::replace(&mut self.storage, Storage::Empty(DataType::Null)) {
+            Storage::List {
+                offsets,
+                child,
+                validity,
+            } => {
+                pool.give(offsets);
+                validity.reclaim(pool);
+                *child
+            }
+            _ => unreachable!("only a list has elements"),
+        }
+    }
+
     /// Build a struct column from its field columns, each `len` rows.
     pub fn struct_from_parts(fields: BTreeMap<String, Column>, len: usize) -> Column {
         Column {

@@ -493,11 +493,25 @@ function holds nothing else. An object body takes parentheses, `x => ({x})`, as
 in TypeScript. `map` and `filter` are functions of the prelude, written in the
 language as a `for...of` loop that pushes.
 
-A loop over an array vectorizes where its trips do not depend on one another:
-each name its body writes outside its own locals is written once, as an
-associative accumulator, a `push` or an overwrite, at the top level or under
-`if`s, and read nowhere else in the body, and nothing in the body leaves the
-loop. Any other loop body is a row barrier.
+A loop over an array vectorizes where its trips do not depend on one another.
+For each name that its body writes outside its own locals, a trip keeps what the
+earlier trips left, writes over it, or adds to it in one of these ways:
+
+- to a number, with `n = n + x`, `n = n * x` or `n = x * n`
+- to text, with `s = s + x`
+- to an array, with `push(a, x)`
+
+It may do so on any path through `if`, `else`, `try`, `break`, `continue` and
+`return`. Any other loop body is a row barrier. These bodies are row barriers
+too:
+
+- a body that reads the name for anything else
+- a body that adds to one name in two of these ways, or both adds to it and
+  writes over it
+- a second sum or product of one number in a trip, as in `n = n + x + 1`
+- a sum or product of a number in a `try`, where it may raise
+- a `catch` that writes over what the trip wrote
+- a name gathered with `&&` or `||`
 
 Every call is inlined; recursion is accepted only as a tail call of a declared
 function, which becomes a loop. A call standing alone is a statement, and its
@@ -649,9 +663,7 @@ with that object's keys. `{...p, ...a}` makes a new object by the same rule.
 - A variant, such as what `json` returns, writes the keys its value has on each
   record, each converted to its field's type. A key that does not convert raises
   an exception, and the field keeps its value. A value that is no object, where
-  `p` has an object, does the same. In a merged literal, such as
-  `{user: v.user}` or `{...p, ...v}`, a value that is no object, where `p` has
-  an object, writes nothing and raises no exception.
+  `p` has an object, does the same.
 - A spread of anything but an object or a variant is a compile error.
 
 A key written in a literal, `{...p, k: v}`, replaces whatever `p` has under `k`,
