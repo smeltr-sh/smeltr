@@ -1301,8 +1301,8 @@ fn put_key(object: Ir, above: &str, keys: &[Cow<str>], value: Ir, syms: &SymbolT
 
 /// `over` merged over `under`, the value at `key`: each key of `over` that is not null is written there, and where both
 /// are objects their keys are merged the same way. A variant may be an object on some rows, so its keys reach the
-/// fields too. Any other value takes the place of one that is no object. Two types, neither of which fits
-/// the other, do not merge, which is a compile error.
+/// fields too. Any other value takes the place of one that is no object. Two types that disagree
+/// (`DataType::meets`) do not merge, which is a compile error.
 fn lay(key: &str, under: Ir, mut over: Ir, syms: &SymbolTable) -> Result<Ir, CompileError> {
     let built = |ir: &Ir| matches!(ir.kind, IrKind::Object { .. });
     if over.ty == DataType::Null {
@@ -1312,8 +1312,7 @@ fn lay(key: &str, under: Ir, mut over: Ir, syms: &SymbolTable) -> Result<Ir, Com
         return Ok(over);
     }
     let objects = built(&under) && built(&over);
-    let fits = |from: &DataType, to: &DataType| misfit(from, to).is_none();
-    if !objects && !fits(&over.ty, &under.ty) && !fits(&under.ty, &over.ty) {
+    if !objects && !under.ty.meets(&over.ty) {
         let of = |ir: &Ir| {
             if built(ir) {
                 "an object".to_string()
@@ -1804,14 +1803,14 @@ pub(crate) fn variant_use(hint: Option<&str>) -> String {
     format!("is a variant: give it a type first -- {hint}")
 }
 
-/// The types an operator takes its operands as, `a` and `b` their own: the one type they meet at, so an `i64` beside an
-/// `f64` is an `f64` and null takes the other's type. Where they meet at none, each is taken as it is.
+/// The types an operator takes its operands as, where `a` and `b` are the operands' own types: the one type they meet at,
+/// so an `i64` beside an `f64` is an `f64` and null takes the other's type. Where that is a variant, each is taken as it
+/// is.
 fn operand_types(a: &DataType, b: &DataType) -> (DataType, DataType) {
-    if !a.meets(b) {
-        return (a.clone(), b.clone());
+    match a.clone().unify(b) {
+        DataType::Variant => (a.clone(), b.clone()),
+        met => (met.clone(), met),
     }
-    let met = a.clone().unify(b);
-    (met.clone(), met)
 }
 
 /// The type of `a op b`, or the message that refuses it.

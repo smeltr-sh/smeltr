@@ -126,9 +126,17 @@ impl DataType {
         }
     }
 
-    /// Whether `unify` gives the type these two meet at, not a variant because they meet at none.
+    /// Whether these two types meet with no disagreement: `unify` gives a variant only where one of the two types at that
+    /// place is already a variant. This applies inside arrays and structs too.
     pub(crate) fn meets(&self, other: &DataType) -> bool {
-        *self == DataType::Variant || *other == DataType::Variant || self.clone().unify(other) != DataType::Variant
+        match (self, other) {
+            (DataType::Variant, _) | (_, DataType::Variant) => true,
+            (DataType::Array(x), DataType::Array(y)) => x.meets(y),
+            (DataType::Struct(a, _), DataType::Struct(b, _)) => {
+                a.iter().all(|(key, x)| b.get(key).is_none_or(|y| x.meets(y)))
+            }
+            _ => self.clone().unify(other) != DataType::Variant,
+        }
     }
 
     /// The type as a declaration spells it: `array<i64>`, `{ip: str, port: i64}`, `{ip: str, ...}`. For an
