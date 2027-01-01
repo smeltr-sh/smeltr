@@ -665,6 +665,7 @@
       "east"
     ],
     "iceberg": false,
+    "keepsNulls": false,
     "ok": true,
     "partitionedBy": {},
     "unsortedTable": false,

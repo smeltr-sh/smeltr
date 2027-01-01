@@ -14,6 +14,7 @@ export const NO_CONNECTIONS: ConnectionsResponse = {
   unsortedTable: false,
   partitionedBy: {},
   dataStreams: false,
+  keepsNulls: false,
 };
 
 /** What a stand-in leader answers a request for `path`, where the pipeline editor's tests need no answer of their own:

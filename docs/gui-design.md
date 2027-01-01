@@ -407,6 +407,14 @@ bracketed group broken only where it cannot fit on a line of its own, three
 lines at most. Written in, it grows with its text. An `if`'s condition takes a
 row of its own under the step's head, as another step's fields do.
 
+The preview shows null fields if any destination the pipeline reaches writes
+each field as a column: Avro, Parquet, CSV or a table. It leaves them out if
+every destination leaves nulls out, as JSON does. A pipeline that reaches no
+destination yet shows them. Null fields in the View menu turns them on or off,
+and the browser remembers the choice for each pipeline. A field that a step
+empties shows either way. The fields of the exception tag show only once a
+record has an exception.
+
 Every step has an id, an `if` included. A compile error pinned to a step
 names it by that id and lands on that step, in the preview as on save. An
 error in an `if`'s condition lands on the `if`.

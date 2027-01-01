@@ -28,7 +28,7 @@
   import ChipPicker from './ChipPicker.svelte';
   import { count } from './time';
   import { downloadRecords } from './download';
-  import { type Declared } from './recordDiff';
+  import { withNulls, type Declared } from './recordDiff';
   import {
     sampleSource,
     type ShownCut,
@@ -56,6 +56,7 @@
     pause,
     pauseRun,
     declared,
+    nullsByDefault,
     lockBlocked,
     onlock,
     relocking = false,
@@ -93,6 +94,8 @@
     pauseRun: PauseRun | null;
     /** The whole pipeline's types, each side. */
     declared: { before: Declared | null; after: Declared | null };
+    /** Whether null fields show while the reader has not chosen. */
+    nullsByDefault: boolean;
     /** Why Lock this as a test is off, or empty while it is on. */
     lockBlocked: string;
     /** Locks the fields and rows on screen as a test, by `PreviewRow.row`; absent where the pipeline is read
@@ -169,13 +172,10 @@
     };
   }
 
-  // The pause's runs by row, so a row finds its sides without a search.
-  let pausedByRow = $derived.by(() => {
-    const d = pause ? pauseRun : null;
-    if (!d) return null;
-    const byRow = (rows: PreviewRow[]) => new Map(rows.map((r) => [r.row, r]));
-    return { before: byRow(d.before), after: byRow(d.after) };
-  });
+  // The pause's records before its step by row, so a row finds its own without a search. `gridRows` holds those after.
+  let pausedBefore = $derived(
+    pause && pauseRun ? new Map(pauseRun.before.map((r) => [r.row, r.json])) : null,
+  );
 
   /** The types each side of the step shown: the pause's, or the whole pipeline's. */
   let shownDeclared = $derived(pause && pauseRun ? pauseRun.declared : declared);
@@ -186,12 +186,10 @@
     gridRows?.map((row): GridRow => ({
       key: row.row,
       label: String(row.row),
-      before: pausedByRow
-        ? withSource(pausedByRow.before.get(row.row)?.json ?? null, row.row)
+      before: pausedBefore
+        ? withSource(pausedBefore.get(row.row) ?? null, row.row)
         : (samples[row.row] ?? withSource({}, row.row)),
-      after: pausedByRow
-        ? withSource(pausedByRow.after.get(row.row)?.json ?? null, row.row)
-        : withSource(row.json, row.row),
+      after: withSource(withNulls(row.json, shownDeclared.after), row.row),
       dropped: row.json === null,
       exceptions: row.exceptions.map((a) => {
         const by = a.step ? stepNumbers.get(a.step) : undefined;
@@ -277,6 +275,7 @@
     {rows}
     chosen={selectedSample !== ''}
     declared={shownDeclared}
+    {nullsByDefault}
     remember={pipelineId}
     {test}
     openOn={lastSample || undefined}

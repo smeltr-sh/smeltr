@@ -18,7 +18,8 @@ import {
   recordLines,
   fromRecord,
   splitPath,
-  withoutRemoved,
+  liftOut,
+  withNulls,
   type FieldLeaf,
   type RecordLine,
 } from './recordDiff';
@@ -427,6 +428,23 @@ describe('fieldAt', () => {
     expect(fieldAt(before, after, 'e')).toEqual({ path: 'e', state: 'added', after: true });
     expect(fieldAt(before, after, 'missing')).toBeUndefined();
   });
+
+  it('reads a field that is only now there as a null as untouched, and an emptied one as changed', () => {
+    const before = leafMap({ user: 'u0', was: null });
+    const after = leafMap({ user: null, region: null, was: null });
+    expect(fieldAt(before, after, 'region')).toEqual({
+      path: 'region',
+      state: 'unchanged',
+      after: null,
+    });
+    expect(fieldAt(before, after, 'was')?.state).toBe('unchanged');
+    expect(fieldAt(before, after, 'user')).toEqual({
+      path: 'user',
+      state: 'changed',
+      before: 'u0',
+      after: null,
+    });
+  });
 });
 
 describe('pathsOf', () => {
@@ -441,16 +459,16 @@ describe('pathsOf', () => {
   });
 });
 
-describe('withoutRemoved', () => {
+describe('liftOut', () => {
   it('lifts what a step removed out of its structs, a removed struct whole', () => {
-    const { tree, removed } = withoutRemoved(
+    const { tree, lifted } = liftOut(
       diffTree(
         { _raw: 'x', srcip: '1', old: { a: 1, b: 2 }, keep: { gone: 1, here: 2 }, list: [1, 2] },
         { source: { ip: '1' }, keep: { here: 2 }, list: [1] },
       ),
     );
-    expect(removed.map((n) => n.path)).toEqual(['_raw', 'keep.gone', 'old', 'srcip']);
-    expect(leafLines(removed).map((l) => l.kind === 'field' && l.label)).toEqual([
+    expect(lifted.removed.map((n) => n.path)).toEqual(['_raw', 'keep.gone', 'old', 'srcip']);
+    expect(leafLines(lifted.removed).map((l) => l.kind === 'field' && l.label)).toEqual([
       '_raw',
       'keep.gone',
       'old.a',
@@ -465,6 +483,77 @@ describe('withoutRemoved', () => {
       'source.ip added',
     ]);
     expect(tree.marks).toEqual({ added: 1, changed: 0, removed: 1 });
+  });
+
+  it('lifts out what is null, a struct of nulls whole, and leaves a field the step emptied', () => {
+    const { tree, lifted } = liftOut(
+      diffTree(
+        { user: 'u0', http: { code: 200 } },
+        {
+          user: null,
+          region: null,
+          http: { code: 200, method: null },
+          src: { ip: null, port: null },
+        },
+      ),
+    );
+    expect(lifted.null.map((n) => n.path)).toEqual(['http.method', 'region', 'src']);
+    expect(lifted.removed).toEqual([]);
+    expect(leafLines([tree]).map((l) => l.kind === 'field' && `${l.label} ${l.state}`)).toEqual([
+      'http.code unchanged',
+      'user changed',
+    ]);
+    expect(tree.marks).toEqual({ added: 0, changed: 1, removed: 0 });
+  });
+});
+
+describe('a null that is only now there', () => {
+  it('is no change as a field, and is one as an element of an array', () => {
+    expect(diffTree({ a: 1 }, { a: 1, b: null }).marks.added).toBe(0);
+    expect(diffTree(undefined, { b: null }).marks.added).toBe(0);
+    expect(diffTree({ a: [1] }, { a: [1, null] }).marks.added).toBe(1);
+  });
+});
+
+describe('withNulls', () => {
+  const declared = declaredRecord([
+    ['host', 'str'],
+    ['http.code', 'i64'],
+    ['http.method', 'str'],
+    ['tags', 'array<str>'],
+  ]);
+
+  it('gives each declared field without a value a null, in a struct the record lacks too', () => {
+    expect(withNulls({ host: 'a', extra: 1 }, declared)).toEqual({
+      host: 'a',
+      extra: 1,
+      http: { code: null, method: null },
+      tags: null,
+    });
+    expect(withNulls({ http: { code: 200 }, tags: [] }, declared)).toEqual({
+      host: null,
+      http: { code: 200, method: null },
+      tags: [],
+    });
+  });
+
+  it('gives an object that declares no field a null, unless the record has it', () => {
+    const open = declaredRecord([['event.*', 'variant']]);
+    expect(withNulls({}, open)).toEqual({ event: null });
+    expect(withNulls({ event: { a: 1 } }, open)).toEqual({ event: { a: 1 } });
+  });
+
+  it('gives a null to a field named as what every object inherits', () => {
+    const inherited = declaredRecord([['constructor', 'str']]);
+    expect(Object.entries(withNulls({}, inherited) as object)).toEqual([['constructor', null]]);
+    expect(diffTree({}, withNulls({}, inherited)).marks.changed).toBe(0);
+    expect(diffTree({ a: 1 }, { a: 1, constructor: null }).marks.changed).toBe(0);
+  });
+
+  it('leaves a record that did not come out, and one whose type is not known, as they are', () => {
+    expect(withNulls(null, declared)).toBeNull();
+    const record = { a: 1 };
+    expect(withNulls(record, null)).toBe(record);
   });
 });
 

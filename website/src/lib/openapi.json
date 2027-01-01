@@ -832,6 +832,9 @@
                 "iceberg": {
                   "type": "boolean"
                 },
+                "keepsNulls": {
+                  "type": "boolean"
+                },
                 "ok": {
                   "const": false
                 },
@@ -9184,9 +9187,6 @@
                   "$ref": "#/components/schemas/AnswerFieldDto"
                 },
                 "type": "array"
-              },
-              "open": {
-                "type": "boolean"
               },
               "type": {
                 "const": "struct",
@@ -21372,9 +21372,6 @@
                   "$ref": "#/components/schemas/FieldDto"
                 },
                 "type": "array"
-              },
-              "open": {
-                "type": "boolean"
               },
               "type": {
                 "const": "struct",
@@ -37662,6 +37659,9 @@
                     "iceberg": {
                       "type": "boolean"
                     },
+                    "keepsNulls": {
+                      "type": "boolean"
+                    },
                     "ok": {
                       "const": true
                     },
@@ -37696,7 +37696,8 @@
                     "delta",
                     "unsortedTable",
                     "partitionedBy",
-                    "dataStreams"
+                    "dataStreams",
+                    "keepsNulls"
                   ],
                   "type": "object"
                 }
@@ -50371,7 +50372,7 @@
     "Choices": "{\n  \"main\": string,\n  \"picks\": Pick[],\n  \"work\": string\n}",
     "Column": "{\n  \"name\": string,\n  \"type\": string,\n  \"value\"?: any\n}",
     "Columns": "{\n  \"description\"?: integer,\n  \"elasticsearch\"?: integer,\n  \"example\"?: integer,\n  \"field\"?: integer,\n  \"requirement\"?: integer,\n  \"type\"?: integer\n}",
-    "CompoundType": "{\n  \"type\": \"array\",\n  \"of\": string|CompoundType\n}\nor\n{\n  \"type\": \"struct\",\n  \"fields\": Field[],\n  \"open\"?: boolean\n}\nor\n{\n  \"type\": \"datetime\",\n  \"format\": string\n}",
+    "CompoundType": "{\n  \"type\": \"array\",\n  \"of\": string|CompoundType\n}\nor\n{\n  \"type\": \"struct\",\n  \"fields\": Field[]\n}\nor\n{\n  \"type\": \"datetime\",\n  \"format\": string\n}",
     "CustomPattern": "{\n  \"name\": string,\n  \"pattern\": string\n}",
     "Cut": "{\n  \"depth\"?: integer = 2,\n  \"levels\"?: \"optional\"|\"required\"|\"recommended\"[] = [\"required\",\"recommended\"],\n  \"profiles\"?: string[] = []\n}",
     "DeliverRule": "{\n  \"to\": string[],\n  \"when\"?: string\n}",

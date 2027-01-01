@@ -101,6 +101,7 @@
   import {
     getTest,
     isInternal,
+    isTagField,
     type DictionaryOut,
     type MissingField,
     type PreviewResult,
@@ -110,6 +111,7 @@
 
   let {
     rows,
+    nullsByDefault = false,
     chosen = true,
     declared = { before: null, after: null },
     remember,
@@ -130,6 +132,8 @@
   }: {
     /** The rows, or none before there is anything to show. */
     rows: GridRow[] | null;
+    /** Whether null fields show while the reader has not chosen. */
+    nullsByDefault?: boolean;
     /** Whether the reader has chosen a sample. Until then only the Fields menu of what the steps
      * declare is drawn. */
     chosen?: boolean;
@@ -185,6 +189,12 @@
   }
   $effect(() => store(VIEW_KEY, JSON.stringify(view)));
   let viewOpen = $state(false);
+  let nullsKey = $derived(`smeltr-workspace-nulls:${remember}`);
+  let nulls = $derived(storedJson(nullsKey, nullsByDefault));
+  function showNulls(show: boolean) {
+    nulls = show;
+    store(nullsKey, JSON.stringify(show));
+  }
 
   /** Each column's type, from the side the grid's cells show: after, or before where the field was
    * removed. The head shows it as a declaration does, `status: i64`, so a field nothing declares
@@ -213,18 +223,29 @@
   let rowsMaps: RowMaps[] = $derived(
     (rows ?? []).map((row) => ({ before: leavesOf(row.before), after: leavesOf(row.after) })),
   );
-  let allColumns = $derived(pathsOf(rowsMaps.flatMap((m) => [m.before, m.after])));
+  /** The fields the rows have, but for a null one that a schema requires: that one is a `missingColumns`. */
+  let allColumns = $derived(
+    pathsOf(rowsMaps.flatMap((m) => [m.before, m.after])).filter(
+      (path) => fieldCounts.has(path) || !missing.has(path),
+    ),
+  );
 
   /** What a cell shows: what the field became, or what it was if it was taken away. */
   function cellValue(m: RowMaps, path: string): unknown {
     return m.after.has(path) ? m.after.get(path) : m.before.get(path);
   }
 
-  // How many records hold each field, after.
+  // How many records have a value in each field after the step. A field with values only before is here with a count of 0,
+  // and a field that is null on every row is not here.
   let fieldCounts = $derived.by(() => {
     const counts = new Map<string, number>();
-    for (const m of rowsMaps)
-      for (const p of m.after.keys()) counts.set(p, (counts.get(p) ?? 0) + 1);
+    const count = (side: Map<string, unknown>, by: number) => {
+      for (const [p, v] of side) if (v !== null) counts.set(p, (counts.get(p) ?? 0) + by);
+    };
+    for (const m of rowsMaps) {
+      count(m.before, 0);
+      count(m.after, 1);
+    }
     return counts;
   });
 
@@ -271,9 +292,14 @@
   // the fields most records hold, up to a grid's worth, so it moves with the
   // records shown; a choice does not. A field under a `__`
   // key is internal, smeltr's own and never delivered, so it starts hidden,
-  // and an unfolded row shows it only while its column is shown.
+  // and an unfolded row shows it only while its column is shown. So do the
+  // fields that are null on every row, while null fields are off. The
+  // exception tag's fields that are null on every row start hidden even when
+  // null fields are on.
   const DEFAULT_FIELDS = 50;
-  const startsHidden = isInternal;
+  const startsHidden = (path: string) =>
+    isInternal(path) ||
+    (rowsMaps.length > 0 && !fieldCounts.has(path) && (!nulls || isTagField(path)));
   let shownByDefault = $derived(
     new Set(
       menuFields
@@ -601,7 +627,7 @@
   }
 
   function chipKeeps(c: FindChip, i: number): boolean {
-    if (c.kind === 'has') return rowsMaps[i].after.has(c.path);
+    if (c.kind === 'has') return (rowsMaps[i].after.get(c.path) ?? null) !== null;
     const row = rows![i];
     if (c.kind === 'rows') return c.keeps(row);
     if (c.kind === 'failing') return row.exceptions.length > 0;
@@ -670,10 +696,8 @@
     for (const lead of leads) by[leadKey(lead)] = (i) => leadText(lead.cell(all[i]));
     for (const path of columns)
       by[path] = (i) => {
-        const m = rowsMaps[i];
-        if (!m.after.has(path) && !m.before.has(path)) return undefined;
-        const v = cellValue(m, path);
-        return typeof v === 'number' ? v : formatDiffValue(v);
+        const v = cellValue(rowsMaps[i], path) ?? undefined;
+        return v === undefined || typeof v === 'number' ? v : formatDiffValue(v);
       };
     return gridSort.apply(all.map((_, i) => i).filter(matches), by);
   });
@@ -689,6 +713,9 @@
         >
         <label class="inline-checkbox"><Toggle bind:checked={view.fullPaths} /> Full paths</label>
         <label class="inline-checkbox"><Toggle bind:checked={view.showTypes} /> Types</label>
+        {#if declared.after}<label class="inline-checkbox"
+            ><Toggle bind:checked={() => nulls, showNulls} /> Null fields</label
+          >{/if}
         {#if describing}<label class="inline-checkbox"
             ><Toggle bind:checked={view.descriptions} /> Descriptions</label
           >{/if}
@@ -909,7 +936,9 @@
                        that something used to be here. -->
                         <span class="state-removed">{formatDiffValue(field.before)}</span>
                       {:else}
-                        <span class="state-{field.state}">{formatDiffValue(field.after)}</span>
+                        <span class="state-{field.state}" class:dim={field.after === null}
+                          >{formatDiffValue(field.after)}</span
+                        >
                       {/if}
                     </td>
                   {/each}
@@ -969,6 +998,7 @@
                           changedOnly={view.changedOnly}
                           fullPaths={view.fullPaths}
                           showTypes={view.showTypes}
+                          nulls={nulls && !view.changedOnly}
                           touched={touched?.(row.key)}
                           locked={differs?.fields}
                           {onjump}

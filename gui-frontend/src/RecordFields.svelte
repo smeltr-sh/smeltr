@@ -42,7 +42,7 @@
     recordLines,
     runMarks,
     splitPath,
-    withoutRemoved,
+    liftOut,
     type Declared,
     type RecordLine,
     type RunMark,
@@ -56,6 +56,7 @@
     changedOnly = false,
     fullPaths = false,
     showTypes = true,
+    nulls = false,
     touched,
     locked,
     onjump,
@@ -71,6 +72,8 @@
     /** Each field by its whole path, rather than nested. */
     fullPaths?: boolean;
     showTypes?: boolean;
+    /** Whether the fields that are null and had no value before are listed. */
+    nulls?: boolean;
     /** The steps that touched a field on this record, in the order they ran,
      * each with its number in the step list. Without it no step is shown. */
     touched?: (path: string) => NumberedStep[];
@@ -81,13 +84,21 @@
     describing?: Describing;
   } = $props();
 
-  let split = $derived(withoutRemoved(diffTree(before, after, keep, declared)));
+  let split = $derived(liftOut(diffTree(before, after, keep, declared)));
   let tree = $derived(split.tree);
-  let removedOpen = $state(false);
-  // Opened, a page at a time like the rest of the record.
-  let removedPages = $state(0);
-  let removedAll = $derived(removedOpen ? leafLines(split.removed) : []);
-  let removed = $derived(removedAll.slice(0, PAGE_LINES * (1 + removedPages)));
+  // Each kind of field lifted out is named on one line until opened, then drawn a page at a time like the rest of
+  // the record. This is how many pages of each are drawn.
+  let liftedPages = $state({ null: 0, removed: 0 });
+  let lifted = $derived(
+    (['null', 'removed'] as const)
+      .filter((kind) => split.lifted[kind].length > 0 && (nulls || kind !== 'null'))
+      .map((kind) => {
+        const fields = split.lifted[kind];
+        const all = liftedPages[kind] > 0 ? leafLines(fields) : [];
+        const lines = all.slice(0, PAGE_LINES * liftedPages[kind]);
+        return { kind, fields, lines, marks: runMarks(lines, stepOf, same), total: all.length };
+      }),
+  );
 
   // The reader's choices, by a struct's or an array's path: open or folded,
   // and how many pages past the first it draws.
@@ -136,16 +147,11 @@
   const stepOf = (path: string) => touched?.(path).at(-1) ?? null;
   const same = (a: Touched | null, b: Touched | null) => a?.step.id === b?.step.id;
   let marks = $derived(runMarks(lines, stepOf, same));
-  let removedMarks = $derived(runMarks(removed, stepOf, same));
-  let nameCh = $derived(
-    Math.min(NAME_CH, Math.max(0, ...lines.map(nameWidth), ...removed.map(nameWidth))),
-  );
+  let drawn = $derived([...lines, ...lifted.flatMap((l) => l.lines)]);
+  let nameCh = $derived(Math.min(NAME_CH, Math.max(0, ...drawn.map(nameWidth))));
   let typeCh = $derived(
     showTypes
-      ? Math.max(
-          0,
-          ...[...lines, ...removed].map((l) => (l.kind === 'more' ? 0 : (l.type?.length ?? 0))),
-        )
+      ? Math.max(0, ...drawn.map((l) => (l.kind === 'more' ? 0 : (l.type?.length ?? 0))))
       : 0,
   );
 
@@ -398,7 +404,7 @@
   {/if}
 {/snippet}
 
-{#if lines.length === 0 && split.removed.length === 0}
+{#if lines.length === 0 && lifted.length === 0}
   <span class="dim">no change at this step</span>
 {:else}
   <!-- A character's slack, so a name that just fits does not wrap on a rounding. -->
@@ -460,36 +466,37 @@
         <span class="locks">the test locks: {formatDiffValue(f.locked)}</span>
       </div>
     {/each}
-    {#if split.removed.length > 0}
+    {#each lifted as l (l.kind)}
+      {@const open = liftedPages[l.kind] > 0}
       <button
         type="button"
-        class="line group removed-fold"
-        aria-expanded={removedOpen}
-        onclick={() => (removedOpen = !removedOpen)}
+        class={['line group lifted', l.kind]}
+        aria-expanded={open}
+        onclick={() => (liftedPages[l.kind] = open ? 0 : 1)}
       >
-        <span class="sign"></span><span class="chevron"><ChevronIcon open={removedOpen} /></span>
-        <span class="removed-names ellipsis"
-          >{split.removed.length} removed: {split.removed.map((n) => n.path).join(', ')}</span
+        <span class="sign"></span><span class="chevron"><ChevronIcon {open} /></span>
+        <span class="ellipsis"
+          >{l.fields.length} {l.kind}: {l.fields.map((n) => n.path).join(', ')}</span
         >
       </button>
-      {#each removed as line, i (line.kind + line.path)}
-        {#if line.kind === 'field'}{@render field(line, removedMarks[i])}{/if}
+      {#each l.lines as line, i (line.kind + line.path)}
+        {#if line.kind === 'field'}{@render field(line, l.marks[i])}{/if}
       {/each}
-      {#if removed.length < removedAll.length}
+      {#if l.lines.length < l.total}
         {@render more(
           {
             kind: 'more',
             path: '',
             depth: 0,
             side: 'after',
-            shown: removed.length,
-            total: removedAll.length,
+            shown: l.lines.length,
+            total: l.total,
             indexed: false,
           },
-          () => removedPages++,
+          () => liftedPages[l.kind]++,
         )}
       {/if}
-    {/if}
+    {/each}
   </div>
 {/if}
 
@@ -705,18 +712,14 @@
     opacity: 0.7;
   }
 
-  /* What the step removed, named on one line until asked for. */
-  .removed-fold {
+  /* What was lifted out of the record, named on one line until opened. */
+  .lifted {
     font-weight: 400;
     color: var(--dim);
   }
 
-  .removed-fold .chevron {
+  .lifted.removed .chevron {
     color: var(--removed);
-  }
-
-  .removed-names {
-    min-width: 0;
   }
 
   /* Sits under the value it belongs to, and is as wide as the line so the

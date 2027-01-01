@@ -1623,6 +1623,14 @@ pub(crate) enum ObjectFormatDto {
 }
 
 impl ObjectFormatDto {
+    /// Whether this format writes each field as a column.
+    pub(crate) fn writes_columns(self) -> bool {
+        matches!(
+            self,
+            ObjectFormatDto::Parquet | ObjectFormatDto::Avro | ObjectFormatDto::Csv
+        )
+    }
+
     /// Who compresses a file of this format.
     pub(crate) fn compressor(self) -> Compressor {
         match self {

@@ -51,6 +51,8 @@ pub struct ObjectConnections {
     partitioned_by: BTreeMap<String, BTreeSet<String>>,
     /// Whether any destination in `downstream` creates Elasticsearch data streams.
     data_streams: bool,
+    /// Whether any destination in `downstream` writes each field as a column, so a null field keeps its column.
+    keeps_nulls: bool,
     /// The columns that a capture of each source in `upstream` has. Sources that give the same columns share one entry.
     #[serde(skip)]
     pub(crate) source_columns: Vec<Vec<CaptureColumn>>,
@@ -60,10 +62,7 @@ pub struct ObjectConnections {
 /// caller may see for one `shared/` declares; each group's bundle is its own, unmerged.
 pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Object) -> ObjectConnections {
     let (mut upstream, mut downstream) = (BTreeSet::new(), BTreeSet::new());
-    let (mut running, mut drawn_in) = (Vec::new(), Vec::new());
-    let (mut iceberg, mut delta, mut unsorted_table, mut data_streams) = (false, false, false, false);
-    let mut partitioned_by: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-    let mut source_columns = Vec::new();
+    let mut answer = ObjectConnections::default();
     for group in groups {
         let file = merged_file(shared, &group.raw, &group.id);
         let links = Links::of(&file);
@@ -79,49 +78,41 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
         };
         for d in &file.destinations {
             if found.downstream.contains(&Object::new(Kind::Destination, &d.id)) {
-                iceberg |= matches!(d.kind, DestinationKindDto::Iceberg(_));
-                delta |= matches!(d.kind, DestinationKindDto::Delta(_));
-                unsorted_table |= match &d.kind {
+                answer.iceberg |= matches!(d.kind, DestinationKindDto::Iceberg(_));
+                answer.delta |= matches!(d.kind, DestinationKindDto::Delta(_));
+                answer.unsorted_table |= match &d.kind {
                     DestinationKindDto::Iceberg(table) => table.sort_order.is_empty(),
                     DestinationKindDto::Delta(table) => table.sort_order.is_empty(),
                     _ => false,
                 };
                 for column in partition_columns(&d.kind) {
-                    partitioned_by.entry(column).or_default().insert(d.id.clone());
+                    answer.partitioned_by.entry(column).or_default().insert(d.id.clone());
                 }
-                data_streams |= matches!(&d.kind, DestinationKindDto::Elasticsearch(e) if e.auto_create);
+                answer.data_streams |= matches!(&d.kind, DestinationKindDto::Elasticsearch(e) if e.auto_create);
+                answer.keeps_nulls |= d.kind.keeps_nulls();
             }
         }
         for s in &file.sources {
             let columns = rows::source_columns(&s.kind.meta());
-            if found.upstream.contains(&Object::new(Kind::Source, &s.id)) && !source_columns.contains(&columns) {
-                source_columns.push(columns);
+            if found.upstream.contains(&Object::new(Kind::Source, &s.id)) && !answer.source_columns.contains(&columns) {
+                answer.source_columns.push(columns);
             }
         }
         upstream.extend(found.upstream.into_iter().map(named));
         downstream.extend(found.downstream.into_iter().map(named));
-        running.push(group.id.clone());
+        answer.groups.push(group.id.clone());
         let drawn = match object.kind {
             Kind::Source | Kind::Destination => true,
             Kind::Pipeline => links.routes.iter().any(|r| r.pipeline == object.id),
             _ => false,
         };
         if drawn {
-            drawn_in.push(group.id.clone());
+            answer.drawn_in.push(group.id.clone());
         }
     }
-    ObjectConnections {
-        upstream: upstream.into_iter().collect(),
-        downstream: downstream.into_iter().collect(),
-        groups: running,
-        drawn_in,
-        iceberg,
-        delta,
-        unsorted_table,
-        partitioned_by,
-        data_streams,
-        source_columns,
-    }
+    answer.upstream = upstream.into_iter().collect();
+    answer.downstream = downstream.into_iter().collect();
+    answer
 }
 
 /// The columns whose own values partition a table that a destination of `kind` creates. An Iceberg term with a
@@ -280,6 +271,40 @@ mod tests {
             ));
             let found = of(&shared, &groups, &normalize);
             assert_eq!(found.unsorted_table, unsorted, "{destinations:?}");
+        }
+    }
+
+    #[test]
+    fn a_pipeline_reaches_a_destination_that_keeps_nulls_by_its_type_and_format() {
+        let normalize = Object::new(Kind::Pipeline, "normalize");
+        let s3 =
+            |format: &str| json!({"id": "a", "type": "s3", "bucket": "b", "region": "us-east-1", "format": format});
+        let sftp = |format: &str| json!({"id": "a", "type": "sftp", "host": "h", "hostKey": "ssh-ed25519 AAAA", "username": "u", "format": format});
+        let mut avro_topic = kafka_dest("a");
+        avro_topic["format"] = json!("avro");
+        for (destination, keeps) in [
+            (s3("parquet"), true),
+            (s3("avro"), true),
+            (sftp("csv"), true),
+            (avro_topic, true),
+            (
+                json!({"id": "a", "type": "delta", "location": "s3://lake/a", "region": "us-east-1"}),
+                true,
+            ),
+            (s3("ndjson"), false),
+            (sftp("json"), false),
+            (s3("text"), false),
+            (kafka_dest("a"), false),
+        ] {
+            let (shared, mut groups) = fleet();
+            groups.push(group(
+                "lab",
+                json!({"version": 1, "destinations": [destination, kafka_dest("b")],
+                "sources": [{"id": "fw", "type": "kafka", "brokers": "b:9092", "topics": ["fw"], "groupId": "g"}],
+                "routes": [{"id": "r", "source": "fw", "pipeline": "normalize", "deliver": [{"to": ["a", "b"]}]}]}),
+            ));
+            let found = of(&shared, &groups, &normalize);
+            assert_eq!(found.keeps_nulls, keeps, "{destination}");
         }
     }
 

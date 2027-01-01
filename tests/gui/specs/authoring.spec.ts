@@ -3319,6 +3319,123 @@ test('A3: a field names the steps that touched it, a step card counts what it dr
   await expect(head).not.toContainText('i64');
 });
 
+// A destination that writes columns keeps a null field's column, and JSON leaves the field out. So the preview shows
+// null fields by where the pipeline's records go, until the reader chooses. A field that a step empties shows either
+// way.
+test('null fields show by default where a destination writes columns, and the choice is kept', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const reach = async (format: string) => {
+    await api.put(`/api/areas/shared/destinations${ON}`, [
+      { id: 'lake', type: 's3', bucket: 'lake', region: 'us-east-1', format },
+    ]);
+    await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+      sources: [{ id: 'in', type: 'logs' }],
+      routes: [{ id: 'r', source: 'in', pipeline: 'orders', deliver: [{ to: ['lake'] }] }],
+    });
+  };
+  await api.put(`/api/areas/shared/pipelines/orders${ON}`, {
+    id: 'orders',
+    name: 'orders',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [
+          { name: 'user', type: 'str' },
+          { name: 'region', type: 'str' },
+          { name: 'n', type: 'i64' },
+        ],
+      },
+      { type: 'code', id: 'empty', filter: 'true', disabled: false, body: 'user = null;' },
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/orders-sample${ON}`, {
+    id: 'orders-sample',
+    name: 'orders',
+    ...pasted([{ _raw: '{"user":"u0","n":1}' }, { _raw: '{"user":"u1","n":2}' }]),
+  });
+  await api.put(`/api/areas/shared/samples/failing-sample${ON}`, {
+    id: 'failing-sample',
+    name: 'failing',
+    ...pasted([{ _raw: '{"user":"u0","n":"many"}' }]),
+  });
+
+  const grid = admin.getByRole('table');
+  const column = (name: string) => grid.getByRole('button', { name: new RegExp(`^${name}\\b`) });
+  const record = admin.locator('.fields').first();
+  const nulls = admin.getByRole('switch', { name: 'Null fields' });
+  const open = async (sample = 'orders-sample') => {
+    await goto(admin, leader, `#/build/pipelines/orders/for/${sample}`);
+    await admin.reload();
+    await expect(column('n')).toBeVisible();
+    // Whether null fields show depends on the destinations only once the leader has said what the pipeline reaches.
+    await expect(admin.getByRole('button', { name: /^Connections/ })).toBeVisible();
+  };
+
+  // A pipeline that reaches no destination yet shows them too.
+  await open();
+  await expect(column('region')).toBeVisible();
+
+  await reach('parquet');
+  await open('failing-sample');
+  await expect(column('smeltr.exception.pipeline')).toBeVisible();
+  await open();
+  await expect(column('region')).toBeVisible();
+  // The tag of a record's exceptions waits for a record that has one.
+  await expect(column('smeltr')).toHaveCount(0);
+  await expect(record.getByRole('button', { name: /^2 null: region, user$/ })).toBeVisible();
+
+  // Across the step that empties `user` alone, the record shows it emptied rather than removed.
+  const pause = admin.getByRole('button', { name: 'Pause the records after this step' }).last();
+  await pause
+    .locator('xpath=ancestor::div[contains(@class, "card-head")][1]')
+    .hover({ position: { x: 4, y: 4 } });
+  await pause.click();
+  const emptied = record.locator('[data-path="user"]');
+  await expect(emptied).toContainText('u0');
+  await expect(emptied).toContainText('null');
+  const listed = record.getByRole('button', { name: '1 null: region' });
+  await listed.click();
+  await expect(record.locator('[data-path="region"]')).toContainText('null');
+
+  // Written as JSON, only the field that was emptied is left.
+  await reach('ndjson');
+  await open();
+  await expect(column('region')).toHaveCount(0);
+  await expect(record.getByText(/null: /)).toHaveCount(0);
+
+  // What the reader chooses outlasts a reload.
+  await admin.getByRole('button', { name: 'View', exact: true }).click();
+  await expect(nulls).not.toBeChecked();
+  await nulls.check();
+  await expect(column('region')).toBeVisible();
+  await open();
+  await expect(column('region')).toBeVisible();
+
+  // The null columns on screen are locked with the rest, and the test passes over the same steps.
+  await admin.getByRole('button', { name: 'Lock this as a test' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'Lock this as a test' });
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('orders with nulls');
+  await dialog.getByRole('button', { name: 'Lock' }).click();
+  await expect(dialog).toHaveCount(0);
+
+  // With null fields off again, the test still finds the null fields it checks.
+  await admin.getByRole('button', { name: 'View', exact: true }).click();
+  await nulls.uncheck();
+  await admin.reload();
+  await expect(column('region')).toBeVisible();
+  await expect(admin.getByText(/no longer/)).toHaveCount(0);
+  await goto(admin, leader, '#/build/tests');
+  const testRow = admin.getByRole('row', { name: /orders with nulls/ });
+  await expect(testRow).toContainText('_raw, n, region, user on 2 rows');
+  await expect(testRow).toContainText('Passing', { timeout: 15_000 });
+});
+
 // A4, the whole trip. A refused save's errors stay on the steps until the next save; a preview error after it is
 // still written somewhere, in the error chip above the records.
 test('A4: after a refused save, a new compile error is still shown', async ({

@@ -206,6 +206,10 @@
           {
             "text": "Parser steps that use Grok now run up to twice as fast in our tests.",
             "prs": [2184]
+          },
+          {
+            "text": "The pipeline preview now shows null fields when a destination of the pipeline writes Avro, Parquet, CSV or a table. To show or hide them, use Null fields in the View menu above the records.",
+            "prs": [2271]
           }
         ]
       },

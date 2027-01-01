@@ -281,11 +281,13 @@ pub(in super::super) fn check_objects(
             "destination {id:?} names `variant`, which only the \"parquet\" format reads"
         ));
     }
-    let writes_record = matches!(
-        o.format,
-        ObjectFormatDto::Parquet | ObjectFormatDto::Avro | ObjectFormatDto::Csv
+    check_other_keys(
+        id,
+        o.format.writes_columns(),
+        o.other_keys,
+        &o.other_keys_column,
+        errors,
     );
-    check_other_keys(id, writes_record, o.other_keys, &o.other_keys_column, errors);
     check_compression_level(id, o.compression(), o.compression_level, o.format.compressor(), errors);
     if o.format == ObjectFormatDto::Avro && o.compression == Some(CompressionDto::Lz4) {
         errors.at("compression").push(format!(
