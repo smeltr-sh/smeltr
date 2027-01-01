@@ -104,7 +104,7 @@ main (`.github/workflows/nightly.yml`): `just check-live`, as
 fixes a failure in a PR of its own before other work. John runs `just check-all` before a merge to main.
 
 Every other thread tests only what it changed, once, before its push: the tests of the modules it touched
-(`SMELTR_NO_GUI=1 cargo nextest run <module>::`, as the checks build them, so neither rebuilds for the other), and
+(`cargo nextest run <module>::`), and
 after a change to the GUI or the API it calls, the specs it touched (`just check-gui specs/<name>.spec.ts`). It runs no `just check`, `just check-all` or whole `just check-gui`. A thread
 that changes `Cargo.toml`, `Cargo.lock` or the Kerberos tests also runs `just check-kerberos`, which `just check`
 leaves out.
