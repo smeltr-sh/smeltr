@@ -1211,18 +1211,47 @@ fn split_dots_under_a_declared_field_reads_as_the_whole_object_does() {
 /// is.
 #[test]
 fn split_dots_keeps_the_later_of_a_declared_field_and_a_key_under_it() {
-    for (text, want) in [
-        ("o=x o.a=1", serde_json::json!({"a": "1"})),
-        ("o.a=1 o=x", serde_json::json!("x")),
-        ("o.a=1 o=x o.b=2", serde_json::json!({"b": "2"})),
+    let later = |key: &str| format!("_raw.{key} contradicts a key before it; the later was kept");
+    let refused = |value: &str| format!("_raw.o is {value}, which could not convert to i64 in o");
+    for (ty, text, want, raised) in [
+        (
+            "variant",
+            "o=5 o.a=1",
+            serde_json::json!({"a": "1"}),
+            vec![later("o.a")],
+        ),
+        ("variant", "o.a=1 o=5", serde_json::json!("5"), vec![later("o")]),
+        (
+            "variant",
+            "o.a=1 o=5 o.b=2",
+            serde_json::json!({"b": "2"}),
+            vec![later("o"), later("o.b")],
+        ),
+        (
+            "str",
+            "o=5 o.a=1",
+            serde_json::json!(r#"{"a":"1"}"#),
+            vec![later("o.a")],
+        ),
+        ("str", "o.a=1 o=5", serde_json::json!("5"), vec![later("o")]),
+        (
+            "i64",
+            "o=5 o.a=1",
+            serde_json::json!(null),
+            vec![later("o.a"), refused(r#"{"a":"1"}"#)],
+        ),
+        ("i64", "o.a=1 o=5", serde_json::json!(5), vec![later("o")]),
     ] {
-        let plan = compile_ok(vec![code(0, "Object.assign($, kv(_raw) as {o: variant, ...});")]);
+        let plan = compile_ok(vec![code(
+            0,
+            &format!("Object.assign($, kv(_raw) as {{o: {ty}, ...}});"),
+        )]);
         let mut env = Env::new();
         let rows = env.run_raw(&plan, &[text, "c=1"]);
-        assert_eq!(rows[0]["o"], want, "{text}");
+        let names = plan.slot_names();
+        let messages: Vec<String> = env.errors.entries().iter().map(|e| e.message(&names)).collect();
+        assert_eq!((&rows[0]["o"], messages), (&want, raised), "o: {ty}, {text}");
         assert_eq!(rows[1].get("o"), None, "the next row has none");
-        let contradicts = |e: &smeltr::core::error::Exception| matches!(e.kind, ExceptionKind::KeyContradiction { .. });
-        assert!(env.errors.entries().iter().any(contradicts), "{text}");
     }
 }
 
