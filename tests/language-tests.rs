@@ -1552,6 +1552,9 @@ cases! {
         r#"x = json(_raw) as {r: array<{at: str}>}; ats = map(x.r, e => parseTime(e.at, "%d/%m/%Y %H:%M")); delete(x);"#,
         [r#"{"r": [{"at": "15/03/2024 07:30"}, {"at": "16/03/2024 07:30"}]}"#],
         Rows(&[(r#"{"ats": ["2024-03-15T07:30:00.000000Z", "2024-03-16T07:30:00.000000Z"]}"#, None)]);
+    a_failure_stops_a_finally_after_its_try_failed: r#"Object.assign($, json(_raw) as {s: str, t: str}); try { try { a = parseInt(s); } finally { b = parseInt(t); c = 1; } } catch { m = true; }"#,
+        [r#"{"s": "x", "t": "y"}"#, r#"{"s": "x", "t": "2"}"#, r#"{"s": "1", "t": "y"}"#],
+        Rows(&[(r#"{"s": "x", "t": "y", "m": true}"#, None), (r#"{"s": "x", "t": "2", "b": 2, "c": 1, "m": true}"#, None), (r#"{"s": "1", "t": "y", "a": 1, "m": true}"#, None)]);
     a_throw_stops_its_row_before_the_next_statement: r#"Object.assign($, json(_raw) as {s: str, t: str}); try { try { a = parseInt(s); } catch (e) { throw e; n = parseInt(t); } } catch (f) { m = f.message; }"#,
         [r#"{"s": "x", "t": "y"}"#],
         Rows(&[(r#"{"s": "x", "t": "y", "m": "s is \"x\", which could not convert to i64 in a"}"#, None)]);

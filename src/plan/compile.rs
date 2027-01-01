@@ -370,7 +370,8 @@ pub enum Op {
     Leave {
         to: Region,
     },
-    /// The rows that have an exception since the `try` that takes it began leave out to that `try` (`Instr::exits`).
+    /// The rows that raised an exception since the `Check` before this one leave out to the `try` that takes it
+    /// (`Instr::exits`).
     /// `covers` is what the instructions since the `Check` before this one wrote: any of them may have raised it, so
     /// each comes before this.
     Check {

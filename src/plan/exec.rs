@@ -208,19 +208,16 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
         Op::Check { .. } => None,
         _ => return,
     };
-    let mut leaving: Vec<u32> = match (to, instr.exits.last()) {
+    let mut leaving: Vec<u32> = match to {
         // A row a `drop()` took before has left already, so no `Leave` takes it again.
-        (Some(_), _) => {
+        Some(_) => {
             let taken = taken(instr, batch, ctx);
             (0..batch.rows() as u32).filter(|&r| taken[r as usize]).collect()
         }
-        // A row an earlier check took is out of the `try`, the outermost mask this one names, though a `finally`
-        // runs it again.
-        (None, Some(&(in_try, _))) => (0..ctx.raised.len())
-            .filter(|&row| ctx.raised[row] && is_set(batch.peek(in_try), row))
-            .map(|row| row as u32)
+        None => (0..)
+            .zip(ctx.raised.drain(..))
+            .filter_map(|(row, raised)| raised.then_some(row))
             .collect(),
-        (None, None) => unreachable!("a `Check` is inside the `try` it leaves to"),
     };
     leaving.sort_unstable();
     leaving.dedup();
