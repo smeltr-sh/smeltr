@@ -81,10 +81,10 @@ no infinite or NaN `f64`: an infinity is an `Overflow`, a NaN, as `(-8) ** 0.5`
 gives, a `NaN`, and a literal too large for a float is a compile error. A
 `datetime` or `duration` operand yields the type its operator says.
 
-Smeltr may leave out a value that the code does not use, and that value's
-exception with it. The code uses a value that is in a field when its step ends,
-and a value that a used value or a `drop()` depends on. It uses every exception
-that is raised in a `try`.
+Smeltr may omit unused values along with any exceptions they raise. The code
+uses a value that is in a field when its step ends, and a value that a used
+value or a `drop()` depends on. It uses every exception that is raised in a
+`try`.
 
 `+` takes two texts, two numbers, two arrays, a `datetime` and a `duration`, or
 two `duration`s; `str + i64` is a compile error. Text from a number is a
