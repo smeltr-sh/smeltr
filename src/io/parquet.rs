@@ -2868,7 +2868,10 @@ pub(crate) mod tests {
             &[Some(Tag::Object(vec![("o".into(), Tag::Str("us".into()))]))],
             &mut pool,
         );
-        let view = RecordView::from_places([("o.k".into(), &k), (crate::plan::tree::unclaimed(""), &unclaimed)]);
+        let view = RecordView::from_places([
+            ("o.k".into(), &k),
+            (crate::plan::tree::Place::Unclaimed(String::new()), &unclaimed),
+        ]);
         let chunk = Arc::new(Chunk::cut(&schema, &[(&view, &[0])], 0, &mut pool));
         drop(view);
         k.reclaim(&mut pool);
@@ -4754,7 +4757,10 @@ pub(crate) mod tests {
             (Cow::Borrowed("q"), Tag::I64(1)),
         ]);
         let unclaimed = tag::encode_column(&[Some(own)], &mut pool);
-        let view = RecordView::from_places([("a".into(), &a), (crate::plan::tree::unclaimed(""), &unclaimed)]);
+        let view = RecordView::from_places([
+            ("a".into(), &a),
+            (crate::plan::tree::Place::Unclaimed(String::new()), &unclaimed),
+        ]);
         let chunk = Chunk::cut(&schema, &[(&view, &[0])], 0, &mut pool);
         drop(view);
         a.reclaim(&mut pool);
@@ -4839,11 +4845,11 @@ pub(crate) mod tests {
             &DataType::Array(Box::new(DataType::Variant)),
             &mut pool,
         );
-        let leaf = |name: &str| name.to_string();
+        let leaf = crate::plan::tree::Place::from;
         let view = RecordView::from_places([
             (leaf("v"), &v),
             (leaf("o.k"), &k),
-            (crate::plan::tree::unclaimed(""), &unclaimed),
+            (crate::plan::tree::Place::Unclaimed(String::new()), &unclaimed),
             (leaf("s.w"), &w),
             (leaf("l"), &l),
         ]);

@@ -35,7 +35,7 @@ use crate::plan::lower;
 use crate::plan::resolve::{
     Origin, ResourceBuilder, SymbolTable, describe_expr, object_ir, resolve, undeclared_use, variant_use,
 };
-use crate::plan::tree::{self, Node, Object};
+use crate::plan::tree::{self, Object, Place};
 
 /// The parse functions, each a call `ParseCall::of` reads.
 pub(crate) const PARSE_FNS: [&str; 7] = ["json", "kv", "cef", "xml", "csv", "grok", "lookup"];
@@ -494,9 +494,8 @@ impl ParseCall<'_> {
             .map(|(name, closed)| {
                 let out = syms.temp(DataType::Variant, Origin::Function(id));
                 match closed {
-                    false => object.put(&tree::unclaimed(&name), Node::Leaf(out)),
-                    true if name.is_empty() => {}
-                    true => object.put(&name, Node::Object(Object::default())),
+                    false => object.put(Place::Unclaimed(name.clone()), out),
+                    true => _ = object.make_object(&name),
                 }
                 let schema = schema.clone().filter(|_| name.is_empty());
                 ParseObject {
@@ -512,7 +511,7 @@ impl ParseCall<'_> {
             .into_iter()
             .map(|DeclaredField { name, ty, time_source }| {
                 let slot = syms.temp(ty.clone(), Origin::Function(id));
-                object.put(&name, Node::Leaf(slot));
+                object.put(&name, slot);
                 Output {
                     name,
                     slot,
@@ -620,7 +619,7 @@ impl ParseCall<'_> {
                         _ => ty.clone(),
                     };
                     let slot = syms.temp(held, Origin::Function(calls.here.id));
-                    object.put(&field, Node::Leaf(slot));
+                    object.put(&field, slot);
                     Output {
                         name: source,
                         slot,
