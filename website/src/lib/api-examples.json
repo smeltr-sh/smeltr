@@ -665,6 +665,7 @@
       "east"
     ],
     "iceberg": false,
+    "keepsNulls": false,
     "ok": true,
     "partitionedBy": {},
     "unsortedTable": false,
@@ -674,8 +675,7 @@
         "id": "events",
         "kind": "source"
       }
-    ],
-    "keepsNulls": false
+    ]
   },
   "GET /api/auth/oidc": {
     "errors": [],

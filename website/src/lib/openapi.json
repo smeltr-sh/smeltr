@@ -832,6 +832,9 @@
                 "iceberg": {
                   "type": "boolean"
                 },
+                "keepsNulls": {
+                  "type": "boolean"
+                },
                 "ok": {
                   "const": false
                 },
@@ -853,9 +856,6 @@
                     "$ref": "#/components/schemas/AnswerConnected"
                   },
                   "type": "array"
-                },
-                "keepsNulls": {
-                  "type": "boolean"
                 }
               },
               "required": [
@@ -37659,6 +37659,9 @@
                     "iceberg": {
                       "type": "boolean"
                     },
+                    "keepsNulls": {
+                      "type": "boolean"
+                    },
                     "ok": {
                       "const": true
                     },
@@ -37680,9 +37683,6 @@
                         "$ref": "#/components/schemas/AnswerConnected"
                       },
                       "type": "array"
-                    },
-                    "keepsNulls": {
-                      "type": "boolean"
                     }
                   },
                   "required": [
