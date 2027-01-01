@@ -1521,6 +1521,16 @@ cases! {
         r#"x = json(_raw) as {r: array<{at: str}>}; ats = map(x.r, e => parseTime(e.at, "%d/%m/%Y %H:%M")); delete(x);"#,
         [r#"{"r": [{"at": "15/03/2024 07:30"}, {"at": "16/03/2024 07:30"}]}"#],
         Rows(&[(r#"{"ats": ["2024-03-15T07:30:00.000000Z", "2024-03-16T07:30:00.000000Z"]}"#, None)]);
+    a_push_of_two_values_in_a_loop_adds_both: "Object.assign($, json(_raw) as {xs: array<i64>}); out = []; for (let x of xs) { out = push(out, x, x + 1); }",
+        [r#"{"xs": [1, 5]}"#], Rows(&[(r#"{"xs": [1, 5], "out": [1, 2, 5, 6]}"#, None)]);
+    a_push_whose_second_value_raises_in_a_loop_adds_a_null_there:
+        "Object.assign($, json(_raw) as {xs: array<str>}); out: array<i64> = []; for (let x of xs) { out = push(out, 1, parseInt(x), 3); } delete(xs);",
+        [r#"{"xs": ["1", "b", "2"]}"#, r#"{"xs": ["4"]}"#, r#"{"xs": []}"#],
+        Rows(&[(r#"{"out": [1, 1, 3, 1, null, 3, 1, 2, 3]}"#, Some(r#"x is "b", which could not convert to i64"#)), (r#"{"out": [1, 4, 3]}"#, None), (r#"{"out": []}"#, None)]);
+    a_push_that_raises_in_a_try_adds_none_of_its_values:
+        "Object.assign($, json(_raw) as {xs: array<str>}); out: array<i64> = []; for (let x of xs) { try { out = push(out, 1, parseInt(x), 3); } catch { m = true; } } delete(xs);",
+        [r#"{"xs": ["1", "b", "2"]}"#, r#"{"xs": ["4"]}"#],
+        Rows(&[(r#"{"out": [1, 1, 3, 1, 2, 3], "m": true}"#, None), (r#"{"out": [1, 4, 3]}"#, None)]);
     // An array that is null has no elements to give, so what is made of it is null too.
     a_map_over_no_array_is_null: "y = map((json(_raw) as {xs: array<i64>}).xs, x => x + 1);",
         ["{}", r#"{"xs": null}"#, r#"{"xs": []}"#, r#"{"xs": [1, 2]}"#],
