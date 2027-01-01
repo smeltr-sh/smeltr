@@ -127,19 +127,19 @@
             {
               "expr": "o.declared()",
               "result": "{\"a\":1}",
-              "given": ["o = {\"a\": 1, \"b\": 2} as {a: i64, ...}"]
+              "given": ["o = json(\"{\\\"a\\\": 1, \\\"b\\\": 2}\") as {a: i64}"]
             }
           ]
         },
         {
           "name": "undeclared",
           "signature": "object.undeclared()",
-          "summary": "The object's undeclared keys, without its declared fields. An object whose type allows no undeclared keys does not compile.",
+          "summary": "The object's undeclared keys, without its declared fields.",
           "examples": [
             {
               "expr": "o.undeclared()",
               "result": "{\"b\":2}",
-              "given": ["o = {\"a\": 1, \"b\": 2} as {a: i64, ...}"]
+              "given": ["o = json(\"{\\\"a\\\": 1, \\\"b\\\": 2}\") as {a: i64}"]
             }
           ]
         }
@@ -3910,7 +3910,7 @@
     {
       "name": "{name: T, ...}",
       "declare": "{ip: str, port: i64}",
-      "holds": "Named fields. `{ip: str}` holds only the fields it names; `{ip: str, ...}` also keeps the others. See [Objects](#objects).",
+      "holds": "Named fields. See [Objects](#objects).",
       "example": {
         "expr": "{ip: \"10.0.0.1\", port: 443}",
         "result": "{\"ip\":\"10.0.0.1\",\"port\":443}"

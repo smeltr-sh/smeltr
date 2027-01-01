@@ -409,8 +409,8 @@ Every record is read in one shape, whatever is declared. An element that holds
 only text is its text. Any other element is an object of its attributes, its
 `#text` and its children. Same-named siblings are an array. A declared type
 converts what is read as it converts any value (A field is declared), so an
-array type gives a single element as an array of one, and an object type gives
-an element's text as its `#text`.
+array type gives a single element as an array of one, and an object type with a
+`#text` field gives an element's text as its `#text`.
 
 A `json`, `kv`, `cef`, `xml` or `csv` record that does not parse whole keeps the
 fields read before it broke off.

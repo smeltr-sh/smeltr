@@ -2473,7 +2473,7 @@ impl<'p> Compiler<'p> {
                 self.answer_cut(e, id);
                 self.expr_ast(e, here).map(|value| _ = self.once(value, None, here))
             }
-            // A computed key writes a position of an array, or a key of an open object. A literal key is a name the
+            // A computed key writes a position of an array, or a key of an object. A literal key is a name the
             // parser folds into the target.
             Stmt::IndexAssign {
                 target, index, value, ..
