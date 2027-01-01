@@ -471,7 +471,7 @@
             "prs": [2268]
           },
           {
-            "text": "When a parser splits keys at dots, a declared field such as `src` now takes keys such as `src.ip` as part of its value. Before, they were lost with no exception.",
+            "text": "Keys such as `src.ip` are no longer lost when a parser splits keys at dots and `src` is a declared field.",
             "prs": [2273]
           }
         ]

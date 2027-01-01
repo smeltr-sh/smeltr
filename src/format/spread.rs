@@ -223,9 +223,9 @@ pub(crate) struct Spread<'d> {
     contradictions: Vec<(usize, String)>,
     /// Whether each of `fields` is `Output::unclaimed`.
     unclaimed: Vec<bool>,
-    /// The row's value for each declared field that an object arrived at, by its position in `fields`. It is built as
-    /// the unclaimed fields are, so two objects at one key join. It goes to its field when the row ends. A preview
-    /// builds the value of every `unclaimed` field here, to tally the keys in it.
+    /// The row's value for each declared field that got an object, or a key under the field, by its position in
+    /// `fields`. It is built as the unclaimed fields are, so two objects at one key join. It goes to its field when the
+    /// row ends. A preview builds the value of every `unclaimed` field here, to tally the keys in it.
     laid: Vec<(usize, Held<'d>)>,
     /// Kept only for a preview.
     discovered: Option<Discovered>,
