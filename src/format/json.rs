@@ -817,7 +817,7 @@ fn needing_escape(word: u64) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Epoch microseconds → `"YYYY-MM-DDTHH:MM:SS.ffffffZ"`. The text is `ops::datetime`'s; the quotes are JSON's.
-fn write_iso8601_micros(micros: i64, out: &mut Vec<u8>) {
+pub(crate) fn write_iso8601_micros(micros: i64, out: &mut Vec<u8>) {
     out.push(b'"');
     crate::ops::datetime::write_iso8601_micros_bare(micros, out);
     out.push(b'"');
