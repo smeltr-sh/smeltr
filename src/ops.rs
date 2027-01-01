@@ -522,19 +522,6 @@ pub(crate) mod helpers {
         }
     }
 
-    /// Fold `unify` over the types a kernel's inputs carry: equal types stay, `I64` and `F64` widen, two structs take
-    /// the union of their fields, and a variant takes any. Types the compiler let meet always unify; any that do not
-    /// meet as a variant, which holds each value as it is. `None` for an empty iterator.
-    ///
-    /// The table is stated for the rows of one dynamically-parsed column; this is the same question asked across the
-    /// columns a kernel was handed, and it takes the same answer: `null` takes the other's type, at any depth. What an
-    /// unbound input contributes is the caller's to decide.
-    pub(crate) fn blend_types(types: impl IntoIterator<Item = DataType>) -> Option<DataType> {
-        let mut it = types.into_iter();
-        let first = it.next()?;
-        Some(it.fold(first, |acc, t| acc.unify(&t)))
-    }
-
     /// A fixed-width 8-byte column's values as `i64` (`I64`, `DateTime`, `Duration` share one storage shape). `None`
     /// otherwise.
     pub(crate) fn i64_values(c: &Column) -> Option<(&[i64], &Validity)> {

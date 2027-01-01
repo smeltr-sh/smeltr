@@ -180,6 +180,8 @@ mod tests {
     use super::*;
     use crate::core::buffer::BufferPool;
     use crate::core::column::{Column, Scalar};
+    use crate::core::ctx::Ctx;
+    use crate::ops::logic::coalesce_n;
     use crate::ops::testing::{one_of, rows_of, run};
     use DataType::*;
 
@@ -256,7 +258,7 @@ mod tests {
             let rows = rows_of(&mut p, &ty);
             let one = Column::constant(one_of(&ty), 4);
             let fill = Column::filled(&mut p, &one_of(&ty), 4);
-            let k = crate::ops::logic::coalesce_n;
+            let k = |ctx: &mut Ctx, ins: &[&Column]| coalesce_n(ctx, ins, &ins[0].data_type());
             assert_eq!(
                 run(&mut p, k, &[&one, &rows]),
                 run(&mut p, k, &[&fill, &rows]),
