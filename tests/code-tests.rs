@@ -1833,7 +1833,7 @@ fn a_function_names_an_arrow_at_any_depth() {
 }
 
 /// `map` and `filter` take any element and give any value: a nested array, an object, a chain of them. A row whose
-/// array is empty or null gives an empty array.
+/// array is empty gives an empty array, and one whose array is null gives null.
 #[test]
 fn map_and_filter_take_and_give_any_value() {
     let plan = ok(vec![
@@ -1862,7 +1862,7 @@ fn map_and_filter_take_and_give_any_value() {
                 ["n2", "n3"]
             ],
             [[], [], []],
-            [[], [], []]
+            [null, null, null]
         ]
     );
 }
@@ -4201,6 +4201,64 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
     }
 }
 
+/// A loop in a `try` gives the record and the exceptions that the general loop gives, whichever element raises.
+#[test]
+fn a_loop_in_a_try_answers_as_the_general_loop_does() {
+    let docs = [
+        r#"{"xs":["1","b","2"]}"#,
+        r#"{"xs":["b","1","2"]}"#,
+        r#"{"xs":["1","2","b"]}"#,
+        r#"{"xs":["1","2","3"]}"#,
+        r#"{"xs":["b","1","c"]}"#,
+        r#"{"xs":null}"#,
+        r#"{"xs":[]}"#,
+    ];
+    let cases = [
+        (r#"o = ["0"];"#, "o = push(o, x);"),
+        ("o = [0];", "o = push(o, parseInt(x));"),
+        ("o = [0];", "o = push(o, 7, parseInt(x));"),
+        ("o = [0];", "o = push(o, 7); o = push(o, parseInt(x));"),
+        ("o = [0];", "let n = parseInt(x); o = push(o, n);"),
+        (r#"o = "";"#, r#"o = o + (parseInt(x) as str);"#),
+        ("o = 0;", "o = parseInt(x);"),
+        (r#"o = [0]; p = "";"#, "p = p + x; o = push(o, parseInt(x));"),
+        (r#"o = [0]; p = "";"#, "o = push(o, parseInt(x)); p = p + x;"),
+        ("o = [0];", r#"if (x != "1") { o = push(o, parseInt(x)); }"#),
+        ("o = [0];", r#"if (x == "2") { break; } o = push(o, parseInt(x));"#),
+        ("o = [0];", r#"if (x == "1") { continue; } o = push(o, parseInt(x)); o = push(o, 7);"#),
+        ("o = [0];", "try { o = push(o, parseInt(x)); } catch { o = push(o, 9); }"),
+        ("o = [0];", "try { o = push(o, parseInt(x)); } finally { o = push(o, 9); }"),
+        ("o = 0;", "o = o + parseInt(x);"),
+    ];
+    let ends = [
+        "catch (e) { why = e.message; }",
+        "catch (e) { why = e.message; } finally { done = true; }",
+        "finally { done = true; }",
+    ];
+    let mut differ = Vec::new();
+    for (before, body) in cases {
+        for end in ends {
+            let code_ = format!("{before} try {{ for (let x of xs) {{ {body} }} }} {end}");
+            let steps = pipeline(vec![code(0, &json("xs: array<str>;")), code(1, &code_)]);
+            let meta = smeltr::plan::fields::SourceMeta::KAFKA;
+            let general = smeltr::plan::compile::compile_simple(&steps, &meta).unwrap();
+            assert!(!general.barriers.is_empty(), "{code_}");
+            let plan = compile(&steps, &meta).unwrap();
+            // One batch of every row, then each row alone.
+            let batches = std::iter::once(&docs[..]).chain(docs.chunks(1));
+            for batch in batches {
+                let (got, want) = (run(&plan, batch), run(&general, batch));
+                for ((doc, got), want) in batch.iter().zip(&got).zip(&want) {
+                    if got != want {
+                        differ.push(format!("{code_}\n  on {doc} of {} rows\n  optimized {got}\n  general   {want}", batch.len()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
+}
+
 /// A `finally`'s local ends with it, in a loop too.
 #[test]
 fn a_finally_may_have_a_local_in_a_loop() {
@@ -5993,6 +6051,213 @@ fn a_parser_reads_the_datetimes_inside_its_declared_objects_and_arrays() {
     );
     let plan = ok(vec![code(0, &json("inner: str;")), grok]);
     assert_eq!(run(&plan, &[r#"{"inner":"15/03/2024 07:30"}"#])[0]["ts"], json!(t));
+}
+
+/// A parser reads a date in the format its declaration gives, at the top, inside an object and inside an array of
+/// objects. A date the input lacks writes nothing. One that does not match its format is null, with an exception, and
+/// the values beside it stay.
+#[test]
+fn a_parser_reads_each_formatted_date_where_it_is() {
+    let format = || TimeSource::Format("%d/%m/%Y %H:%M".into());
+    let at = |time| TimeSource::Fields(vec![("at".to_string(), time)]);
+    let object = |keys: &[(&str, DataType)]| {
+        let keys = keys.iter().map(|(key, ty)| (key.to_string(), ty.clone()));
+        DataType::Struct(keys.collect(), false)
+    };
+    let element = object(&[("at", DataType::DateTime), ("e", DataType::I64)]);
+    let declared = [
+        ("ts", DataType::DateTime, format()),
+        ("o", object(&[("at", DataType::DateTime)]), at(format())),
+        (
+            "r",
+            DataType::Array(Box::new(element)),
+            TimeSource::Each(Box::new(at(format()))),
+        ),
+        ("d.at", DataType::DateTime, format()),
+        ("auto", DataType::DateTime, TimeSource::Auto),
+    ];
+    let declared = declared.map(|(name, ty, time)| DeclaredField {
+        name: name.to_string(),
+        ty,
+        time_source: Some(time),
+    });
+    let good = "15/03/2024 07:30";
+    let t = "2024-03-15T07:30:00.000000Z";
+    let auto = "2024-03-15T07:30:00Z";
+    let cases = [
+        (
+            json!({"ts": good, "o": {"at": good, "k": 1}, "r": [{"at": good, "e": 1}, {"at": good}], "d": {"at": good}, "auto": auto}),
+            json!({"ts": t, "o": {"at": t, "k": 1}, "r": [{"at": t, "e": 1}, {"at": t}], "d": {"at": t}, "auto": t}),
+            0,
+        ),
+        (json!({}), json!({}), 0),
+        (
+            json!({"n": 1, "o": {"k": 1}, "r": [{"e": 1}]}),
+            json!({"n": 1, "o": {"k": 1}, "r": [{"e": 1}]}),
+            0,
+        ),
+        (json!({"r": []}), json!({"r": []}), 0),
+        (json!({"ts": "x", "n": 1}), json!({"n": 1}), 1),
+        (json!({"o": {"at": "x", "k": 1}}), json!({"o": {"k": 1}}), 1),
+        (
+            json!({"r": [{"at": "x", "e": 1}, {"at": good}]}),
+            json!({"r": [{"e": 1}, {"at": t}]}),
+            1,
+        ),
+        (json!({"d": {"at": "x", "k": 1}}), json!({"d": {"k": 1}}), 1),
+    ];
+    for into in ["$", "app", "parsed"] {
+        let plan = ok(vec![func(
+            0,
+            FunctionKind::Parser {
+                input: "_raw".to_string(),
+                into: into.to_string(),
+                kind: ParserKind::Json { split_dots: false },
+                declared: declared.to_vec(),
+            },
+        )]);
+        for (input, want, exceptions) in &cases {
+            let doc = input.to_string();
+            let row = run(&plan, &[&doc]).remove(0);
+            let got = if into == "$" { Some(&row) } else { row.get(into) };
+            for key in ["ts", "o", "r", "d", "auto", "n"] {
+                assert_eq!(
+                    got.and_then(|got| got.get(key)),
+                    want.get(key),
+                    "{into}: `{key}` of {doc}"
+                );
+            }
+            assert_eq!(
+                run_scoped_on(&plan, &[&doc], None).entries().len(),
+                *exceptions,
+                "{into}: {doc}"
+            );
+        }
+    }
+}
+
+/// Two parsers in one pipeline each read their own formatted date, at the types each declares.
+#[test]
+fn two_parsers_each_read_their_own_formatted_date() {
+    let parser = |id, input: &str, into: &str, declared: Vec<DeclaredField>| {
+        let kind = ParserKind::Json { split_dots: false };
+        let (input, into) = (input.to_string(), into.to_string());
+        func(
+            id,
+            FunctionKind::Parser {
+                input,
+                into,
+                kind,
+                declared,
+            },
+        )
+    };
+    let field = |name: &str, ty, format: Option<&str>| DeclaredField {
+        name: name.to_string(),
+        ty,
+        time_source: format.map(|f| TimeSource::Format(f.into())),
+    };
+    let plan = ok(vec![
+        parser(
+            0,
+            "_raw",
+            "$",
+            vec![
+                field("ts", DataType::DateTime, Some("%d/%m/%Y %H:%M")),
+                field("inner", DataType::Str, None),
+                field("n", DataType::I64, None),
+            ],
+        ),
+        parser(
+            1,
+            "inner",
+            "app",
+            vec![
+                field("at", DataType::DateTime, Some("%Y-%m-%d")),
+                field("n", DataType::Str, None),
+            ],
+        ),
+    ]);
+    let rows = run(
+        &plan,
+        &[
+            r#"{"ts":"15/03/2024 07:30","n":1,"inner":"{\"at\":\"2024-03-16\",\"n\":2}"}"#,
+            r#"{"ts":"15/03/2024 07:30","n":1,"inner":"{}"}"#,
+            r#"{"n":1,"inner":"{\"at\":\"2024-03-16\"}"}"#,
+        ],
+    );
+    let (ts, at) = ("2024-03-15T07:30:00.000000Z", "2024-03-16T00:00:00.000000Z");
+    assert_eq!((&rows[0]["ts"], &rows[0]["n"]), (&json!(ts), &json!(1)));
+    assert_eq!(rows[0]["app"], json!({"at": at, "n": "2"}));
+    assert_eq!((&rows[1]["ts"], &rows[1]["n"]), (&json!(ts), &json!(1)));
+    assert_eq!(rows[1].get("app").and_then(|app| app.get("at")), None);
+    assert_eq!((rows[2].get("ts"), &rows[2]["n"]), (None, &json!(1)));
+    assert_eq!(rows[2]["app"], json!({"at": at}));
+}
+
+/// A parser with a formatted date writes into a field of any name, one spelled as the step's own local too: one the
+/// record lacks, and one it holds, whose other keys stay. Without brackets, a name with a `"` is none.
+#[test]
+fn a_parser_with_a_formatted_date_writes_into_a_field_named_parsed() {
+    let parser = |id, input: &str, into: &str| {
+        func(
+            id,
+            FunctionKind::Parser {
+                input: input.to_string(),
+                into: into.to_string(),
+                kind: ParserKind::Json { split_dots: false },
+                declared: vec![DeclaredField {
+                    name: "ts".to_string(),
+                    ty: DataType::DateTime,
+                    time_source: Some(TimeSource::Format("%d/%m/%Y %H:%M".into())),
+                }],
+            },
+        )
+    };
+    let parsed = json!({"ts": "15/03/2024 07:30", "n": 1}).to_string();
+    let t = "2024-03-15T07:30:00.000000Z";
+    for (into, key) in [
+        ("#parsed", "#parsed"),
+        ("parsed", "parsed"),
+        (r#"["\"parsed\""]"#, r#""parsed""#),
+    ] {
+        let plan = ok(vec![parser(0, "_raw", into)]);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(run(&plan, &[&parsed])[0][key], json!({"ts": t, "n": 1}), "{into}");
+
+        let plan = ok(vec![code(0, &json("inner: str;")), parser(1, "inner", into)]);
+        let doc = json!({key: {"z": 1}, "inner": parsed}).to_string();
+        assert_eq!(run(&plan, &[&doc])[0][key], json!({"ts": t, "n": 1, "z": 1}), "{into}");
+    }
+    let e = err(vec![parser(0, "_raw", r#""parsed""#)]);
+    assert!(e.contains("in brackets"), "{e}");
+}
+
+/// A parser with a formatted date rebuilds an input of any name, one spelled as the step's own local too.
+#[test]
+fn a_parser_with_a_formatted_date_rebuilds_a_field_named_parsed() {
+    for (input, key) in [("#parsed", "#parsed"), (r#"["\"parsed\""]"#, r#""parsed""#)] {
+        let read = format!("Object.assign($, json(_raw) as {{{}: str}});", json!(key));
+        let parser = FunctionKind::Parser {
+            input: input.to_string(),
+            into: "$".to_string(),
+            kind: ParserKind::KeyValue(smeltr::plan::config::KvConfig {
+                skip: vec!["tz".into()],
+                rebuild: true,
+                ..Default::default()
+            }),
+            declared: vec![DeclaredField {
+                name: "ts".to_string(),
+                ty: DataType::DateTime,
+                time_source: Some(TimeSource::Format("%Y-%m-%d".into())),
+            }],
+        };
+        let plan = ok(vec![code(0, &read), func(1, parser)]);
+        let row = run(&plan, &[&json!({key: "ts=2024-03-15 tz=UTC n=1"}).to_string()]).remove(0);
+        assert_eq!(row[key], "ts=2024-03-15 n=1", "{input}");
+        assert_eq!(row["ts"], "2024-03-15T00:00:00.000000Z", "{input}");
+        assert_eq!((&row["n"], row.get("tz")), (&json!("1"), None), "{input}");
+    }
 }
 
 /// A later parser's declared name replaces what an earlier parser passed through under it, as an assignment does.

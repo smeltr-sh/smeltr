@@ -121,15 +121,19 @@ fn fold_loop(
             // Paths meet, and the masks already tell which writes each element took.
             (Op::Eval { ir }, Some(at)) if picks(ir, &is_held) => _ = held.insert(instr.out, (at, None)),
             (Op::Eval { ir }, Some(at)) if matches!(origin, Origin::Function(_)) => {
-                let (op, value) = added_to(&is_held, ir)?;
-                let may_raise = value.ty.is_numeric() && matches!(op, FoldOp::Add | FoldOp::Mul);
+                let (op, values) = added_to(&is_held, ir)?;
+                let may_raise = values[0].ty.is_numeric() && matches!(op, FoldOp::Add | FoldOp::Mul);
                 if may_raise && checked.contains(&instr.out) {
                     return None;
                 }
-                let (mask, ty) = (instr.guard?, value.ty.clone());
-                let slot = new_slot(layout, provenance, place, ty.clone(), origin.clone());
-                body.push(Instr::new(Op::Eval { ir: value }, slot, ty, instr.guard, instr.function));
-                writes[at].push((op, slot, mask));
+                let mask = instr.guard?;
+                for value in values {
+                    let ty = value.ty.clone();
+                    let slot = new_slot(layout, provenance, place.clone(), ty.clone(), origin.clone());
+                    let eval = Op::Eval { ir: value };
+                    body.push(Instr::new(eval, slot, ty, instr.guard, instr.function));
+                    writes[at].push((op, slot, mask));
+                }
                 held.insert(instr.out, (at, None));
             }
             _ => body.push(instr.clone()),
@@ -166,9 +170,10 @@ fn picks(ir: &Ir, is_held: &impl Fn(&Ir) -> bool) -> bool {
     }
 }
 
-/// What `ir` adds to the accumulator whose versions `is_held` takes, and how. `None` where no kernel folds it. A value
-/// that reads the accumulator again is given as it is, for the caller to refuse.
-fn added_to(is_held: &impl Fn(&Ir) -> bool, ir: &Ir) -> Option<(FoldOp, Ir)> {
+/// How `ir` adds to an accumulator, and the values it adds, in order. A `push` may add several. `is_held` says which
+/// values are versions of the accumulator. `None` where no kernel folds `ir`. A value that reads the accumulator again is
+/// given as it is, for the caller to refuse.
+fn added_to(is_held: &impl Fn(&Ir) -> bool, ir: &Ir) -> Option<(FoldOp, Vec<Ir>)> {
     let joined = |parts: &[Ir], join: fn(Vec<Ir>) -> IrKind| match parts {
         [part] => part.clone(),
         parts => Ir::new(ir.ty.clone(), ir.span, join(parts.to_vec())),
@@ -211,12 +216,13 @@ fn added_to(is_held: &impl Fn(&Ir) -> bool, ir: &Ir) -> Option<(FoldOp, Ir)> {
             args,
         } if is_held(&args[0]) => {
             let DataType::Array(element) = &ir.ty else { return None };
-            (FoldOp::Push, coerce_ir(args[1].clone(), element, ir.span).ok()?)
+            let values = args[1..].iter().map(|value| coerce_ir(value.clone(), element, ir.span).ok());
+            return Some((FoldOp::Push, values.collect::<Option<_>>()?));
         }
         _ if matches!(ir.ty, DataType::Struct(..)) => return None,
         _ => (FoldOp::Last, ir.clone()),
     };
-    Some((op, value))
+    Some((op, vec![value]))
 }
 
 /// How many times each slot is read, the record's own reads included.
@@ -231,7 +237,7 @@ fn read_counts(plan: &Plan) -> HashMap<SlotId, usize> {
 /// `f` applied to every expression in `instrs`, inside loops too.
 fn every_ir(instrs: &mut [Instr], f: &mut impl FnMut(Ir) -> Ir) {
     every_instr_mut(instrs, &mut |instr| {
-        if let Op::Eval { ir } | Op::Begin { mask: Some(ir), .. } = &mut instr.op {
+        if let Op::Eval { ir } = &mut instr.op {
             let null = null_ir(DataType::Null, ir.span);
             *ir = rewrite(std::mem::replace(ir, null), f);
         }
