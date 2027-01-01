@@ -365,8 +365,8 @@ fn type_error_reports_the_function() {
 fn renaming_onto_a_bound_name_replaces_it() {
     let p = ok(vec![json("a: i64; b: i64;"), code(1, "move(a, b);")]);
     let leaves = p.tree.leaves();
-    let live: Vec<&str> = leaves.iter().map(|(n, _)| n.as_str()).collect();
-    assert!(live.contains(&"b") && !live.contains(&"a"), "{live:?}");
+    let live = |name: &str| leaves.iter().any(|(place, _)| *place == name.into());
+    assert!(live("b") && !live("a"), "{leaves:?}");
     let b = p.tree.leaf("b").unwrap();
     assert_eq!(p.provenance[b].slot, b);
     let parsed = ok(vec![json("a: i64; b: i64;")]);
@@ -518,8 +518,8 @@ fn a_renamed_declared_struct_carries_its_dotted_reads_with_it() {
 fn a_dotted_read_of_a_locally_built_object_reads_its_path() {
     let p = ok(vec![code(1, "obj = {k: 1};"), code(2, "out = obj.k;")]);
     assert!(p.warnings.is_empty(), "{:?}", p.warnings);
-    assert!(p.tree.leaves().iter().any(|(n, _)| n == "obj.k"));
-    assert!(!p.tree.leaves().iter().any(|(n, _)| n == "obj"));
+    assert!(p.tree.leaves().iter().any(|(place, _)| *place == "obj.k".into()));
+    assert!(!p.tree.leaves().iter().any(|(place, _)| *place == "obj".into()));
 }
 
 /// A parser's declared `source.ip` makes `source` an object, and an object keeps its type: a scalar written over it is
@@ -630,7 +630,7 @@ fn a_realistic_pipeline_compiles() {
 
     // The rename writes `source.ip = srcip`. `source` is a key of the record's unclaimed fields, so the write splits it,
     // which keeps the key's other keys (rule 3).
-    let source = p.tree.object("source").and_then(|o| o.unclaimed());
+    let source = p.tree.object("source").and_then(|o| o.unclaimed);
     let mut renamed = p.instrs.iter().filter(|i| i.function == FunctionId::new(1));
     assert!(renamed.any(|i| Some(i.out) == source), "the rename splits `source`");
     assert!(!p.instrs.is_empty());

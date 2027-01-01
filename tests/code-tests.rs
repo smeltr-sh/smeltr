@@ -1291,15 +1291,7 @@ fn an_arrow_parameter_is_not_a_field() {
         code(0, &json("items: array<{n: i64, tag: str}>;")),
         code(1, r#"out = items.filter(it => it.n > 1).map(it => it.tag + "!");"#),
     ]);
-    assert!(
-        !plan
-            .tree
-            .leaves()
-            .iter()
-            .any(|(n, _)| n == "it" || n.starts_with("it.")),
-        "{:?}",
-        plan.tree.leaves()
-    );
+    assert!(plan.tree.get("it").is_none(), "{:?}", plan.tree.leaves());
     let doc = r#"{"items":[{"n":1,"tag":"a"},{"n":2,"tag":"b"},{"n":3,"tag":"c"}]}"#;
     assert_eq!(run(&plan, &[doc])[0]["out"], json!(["b!", "c!"]));
 }
@@ -3559,8 +3551,8 @@ fn a_code_blocks_locals_are_not_fields() {
         ),
     ]);
     let leaves = plan.tree.leaves();
-    let live: Vec<&str> = leaves.iter().map(|(n, _)| n.as_str()).collect();
-    assert!(!live.iter().any(|n| *n == "r" || *n == "c"), "{live:?}");
+    let live = |name: &str| leaves.iter().any(|(place, _)| *place == name.into());
+    assert!(!live("r") && !live("c"), "{leaves:?}");
     let rows = run(&plan, &[r#"{"rowsOf":[[1,2,3,20,4],[5]]}"#]);
     assert_eq!(rows[0]["total"], 9, "1 and 3 before the break, then 5");
 }
@@ -4798,7 +4790,7 @@ fn the_operands_ahead_of_a_map_keep_their_types() {
         code(0, &json("xs: array<i64>; a: i64;")),
         code(1, r#"r = a ?? xs.map(x => "f")[0];"#),
     ]);
-    let (_, r) = plan.tree.leaves().into_iter().find(|(n, _)| n == "r").unwrap();
+    let r = plan.tree.leaf("r").unwrap();
     assert_eq!(plan.slot_layout[r], DataType::Variant);
     assert_eq!(
         cols(&run(&plan, &[r#"{"xs":[1],"a":9}"#, r#"{"xs":[1]}"#]), &["r"]),

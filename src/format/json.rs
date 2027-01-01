@@ -830,7 +830,7 @@ mod tests {
     use crate::core::column::{Column, StrBuilder, VarType};
     use crate::core::id::Slots;
     use crate::format::tag::Tag;
-    use crate::plan::tree::{self, Node};
+    use crate::plan::tree::{self, Place};
 
     /// The escaper writes what escaping one byte at a time writes, for any bytes, wherever in a word the bytes to
     /// escape fall.
@@ -1208,10 +1208,10 @@ mod tests {
         let mut tree = tree::Object::default();
         let mut cols: Slots<&'a Column> = Slots::new();
         for (name, col) in fields {
-            tree.put(name, Node::Leaf(cols.push(col)));
+            tree.put(name, cols.push(col));
         }
         if let Some((at, col)) = unclaimed {
-            tree.put(&tree::unclaimed(at), Node::Leaf(cols.push(col)));
+            tree.put(Place::Unclaimed(at.to_string()), cols.push(col));
         }
         if show_internal {
             RecordView::new_with_internal(&tree, move |s| cols[s])
@@ -1298,7 +1298,7 @@ mod tests {
         let b = i64_col(&mut pool, &[None, None]);
         let inner = Tag::Object(vec![("k".into(), Tag::I64(1))]);
         let rest = crate::format::tag::encode_column(&[Some(Tag::Object(vec![("o".into(), inner)])), None], &mut pool);
-        let s = RecordView::from_places([(tree::unclaimed(""), &rest), ("o.b".into(), &b)]);
+        let s = RecordView::from_places([(Place::Unclaimed(String::new()), &rest), ("o.b".into(), &b)]);
         assert_eq!(s.row(0), br#"{"o":{"k":1}}"#);
         assert_eq!(s.row(1), b"{}");
         b.reclaim(&mut pool);
@@ -1322,7 +1322,11 @@ mod tests {
             ],
             &mut pool,
         );
-        let s = RecordView::from_places([(tree::unclaimed(""), &rest), ("a".into(), &a), ("o.b".into(), &b)]);
+        let s = RecordView::from_places([
+            (Place::Unclaimed(String::new()), &rest),
+            ("a".into(), &a),
+            ("o.b".into(), &b),
+        ]);
         let mut writer = Writer::new(&s, 4);
         let mut out = Vec::new();
         for row in 0..4 {

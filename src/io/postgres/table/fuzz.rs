@@ -554,7 +554,7 @@ fn run(seed: u64) -> Result<(), String> {
         records.push_grow(&mut pool, &out);
     }
     let records = records.finish();
-    let view = RecordView::from_places([(crate::plan::tree::unclaimed(""), &records)]);
+    let view = RecordView::from_places([(crate::plan::tree::Place::Unclaimed(String::new()), &records)]);
     let at: Vec<u32> = (0..rows as u32).collect();
     let chunk = Arc::new(Chunk::cut(&shape.schema, &[(&view, &at)], 0, &mut pool));
     drop(view);
