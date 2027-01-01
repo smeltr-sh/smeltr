@@ -3123,7 +3123,7 @@ impl Run {
         let sorts = self.config.listed.sort_order.is_some();
         let order = sort::order(&snapshot, &schema, "t");
         match rng.below(12) {
-            _ if !self.schemas.is_empty() && self.comments.chance(8) => {
+            _ if !self.schemas.is_empty() && !schema.fields.is_empty() && self.comments.chance(8) => {
                 let field = self.comments.index(schema.fields.len()).expect("a table has columns");
                 let comments = &mut schema.fields[field].metadata;
                 match self.comments.chance(2) {
