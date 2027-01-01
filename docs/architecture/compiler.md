@@ -120,7 +120,7 @@ A key only the record knows is a path too.
 - A write by one is a guarded write of each leaf, at any depth, where the key
   names it. At each open object it is also a set, in the object's unclaimed
   fields, of the rest of a key that runs under it and that none of its fields
-  takes. A closed object refuses the write.
+  takes.
 - A loop that writes by key has its target bound before the loop. An unbound
   name is bound to an open object with the keys the record has under that name.
   A name bound to null is bound to an open object with no keys. An open object

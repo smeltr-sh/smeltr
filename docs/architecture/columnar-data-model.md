@@ -77,7 +77,7 @@ its name is its key there: after `http.x = 1`, a parse that finds
 `http.method` lays `method` into `http`'s unclaimed fields.
 
 - A parse can find a value that is not an object where the tree has an object.
-  Text becomes the object's `#text`, where the object is open or names `#text`.
+  Text becomes the object's `#text`, where the object names `#text`.
   Any other value is dropped, and the record carries an exception. For example,
   after `http.x = 1`, `"http": 5` is dropped.
 - A parse lays its keys over the object's unclaimed fields from before it.

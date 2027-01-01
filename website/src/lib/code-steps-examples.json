@@ -244,32 +244,6 @@
         "rounded": 3
       }
     },
-    "objectTypes": {
-      "code": "closed = obj as {ip: str};\nopen = obj as {ip: str, ...};\ntext = obj as {ip: str, port: str};",
-      "input": {
-        "obj": {
-          "ip": "a",
-          "port": 1
-        }
-      },
-      "output": {
-        "obj": {
-          "ip": "a",
-          "port": 1
-        },
-        "closed": {
-          "ip": "a"
-        },
-        "open": {
-          "ip": "a",
-          "port": 1
-        },
-        "text": {
-          "ip": "a",
-          "port": "1"
-        }
-      }
-    },
     "keyedWrite": {
       "code": "o = {ip: \"a\"};\no[key] = 1;",
       "declared": {
@@ -589,15 +563,6 @@
       {
         "code": "n: i64 = 1; n = 2.5;",
         "fixes": ["2.5 as i64", "n: f64 = 2.5"]
-      }
-    ],
-    "objects": [
-      {
-        "code": "o: {ip: str} = {ip: \"a\"}; o[key] = 1;",
-        "declared": {
-          "key": "str"
-        },
-        "fixes": ["o: {...} = o as {...}"]
       }
     ]
   }
