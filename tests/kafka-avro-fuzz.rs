@@ -586,10 +586,7 @@ fn decoded(
                 *r as usize == row && matches!(kind, smeltr::core::error::ExceptionKind::Unparsable)
             });
             let record = serde_json::from_slice(&batch.record_json(meta, row)).unwrap_or_default();
-            (
-                record,
-                unread.and_then(|(_, _, _, why)| why.as_ref()?.as_str().map(str::to_string)),
-            )
+            (record, unread.and_then(|(_, _, _, why)| why.clone()))
         })
         .collect();
     batch.batch.reclaim(&mut pool);

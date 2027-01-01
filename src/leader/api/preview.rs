@@ -599,7 +599,10 @@ mod tests {
         let meta = crate::plan::fields::SourceMeta::of_columns(&held.columns).unwrap();
         let read = crate::leader::preview::read_sample(&meta, &held).unwrap().records;
         let chunk = &read[1].chunk;
-        assert_eq!(chunk.failed(), &[(1, 0, "1".into()), (1, 1, "bo".into())]);
+        assert_eq!(
+            chunk.failed(),
+            &[(1, 0, r#""1""#.to_string()), (1, 1, r#""bo""#.to_string())]
+        );
         assert_eq!(
             meta.record_object(&read[0]),
             *serde_json::json!({"id": 1, "user": {"name": "ann"}, "__source": {"offset": 7}})
@@ -666,7 +669,7 @@ mod tests {
             serde_json::json!({"id": "1"}),
             "a number reads as its text under str"
         );
-        assert_eq!(failed, [(1, 0, "1".into())]);
+        assert_eq!(failed, [(1, 0, r#""1""#.to_string())]);
 
         // A sample captured with an object's leaves as columns reads as one value where the source now declares the
         // object as one value.
@@ -680,7 +683,14 @@ mod tests {
             ("user.name".into(), DataType::Str),
         ]);
         assert_eq!(rows[0], serde_json::json!({"user": {"name": "ann"}}));
-        assert_eq!(failed, [(0, 0, 1.into()), (1, 0, "1".into()), (1, 1, "bo".into())]);
+        assert_eq!(
+            failed,
+            [
+                (0, 0, "1".to_string()),
+                (1, 0, r#""1""#.to_string()),
+                (1, 1, r#""bo""#.to_string())
+            ]
+        );
     }
 
     /// A capture keeps the payload as read and the text its source decoded: a Latin-1 `café` previews as `café`, its

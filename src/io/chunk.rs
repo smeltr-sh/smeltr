@@ -584,9 +584,9 @@ pub struct RecordChunk {
     columns: Vec<Column>,
     /// The `__source` fields its source read, each by name.
     source: Vec<SourceColumn>,
-    /// Each value that is not of its field's type, null in its column: its row, its field's index, and the value
-    /// itself, in ascending row order.
-    failed: Vec<(u32, usize, serde_json::Value)>,
+    /// Each value that is not its field's type, null in its column: its row, its field's index, and the value as the
+    /// source spelled it, in ascending row order.
+    failed: Vec<(u32, usize, String)>,
     /// Where its buffers go back to: the thread's that built it, if one did.
     home: Option<Arc<Home>>,
     /// What each row's values hold, counted once when the chunk is made, which every limit asks for, of each record.
@@ -598,7 +598,7 @@ pub struct RecordChunk {
 
 impl RecordChunk {
     /// A chunk of a typed source's `columns`, each as long as the others, in the order the source declares its fields.
-    pub(crate) fn new(columns: Vec<Column>, mut failed: Vec<(u32, usize, serde_json::Value)>) -> RecordChunk {
+    pub(crate) fn new(columns: Vec<Column>, mut failed: Vec<(u32, usize, String)>) -> RecordChunk {
         let rows = columns.first().map_or(0, Column::len);
         assert!(
             columns.iter().all(|c| c.len() == rows),
@@ -727,8 +727,8 @@ impl RecordChunk {
         }
     }
 
-    /// Each value that is not of its field's type: its row, its field's index, and the value itself.
-    pub fn failed(&self) -> &[(u32, usize, serde_json::Value)] {
+    /// Each value that is not its field's type: its row, its field's index, and the value as the source spelled it.
+    pub fn failed(&self) -> &[(u32, usize, String)] {
         &self.failed
     }
 

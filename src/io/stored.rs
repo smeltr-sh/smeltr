@@ -232,7 +232,7 @@ impl RecordChunk {
                     // would convert now is null, because its source refused it.
                     Err(value) if listed(row) && refuses(value) => Some(*value),
                     Err(value) => {
-                        failed.push((row as u32, i, (*value).clone()));
+                        failed.push((row as u32, i, value.to_string()));
                         None
                     }
                 })
@@ -241,7 +241,7 @@ impl RecordChunk {
             let (column, refused) = values::column(&mut pool, ty, &given).expect("every field's type was checked");
             for row in refused {
                 let v = read[row].expect("a refused value is present");
-                failed.push((row as u32, i, v.clone()));
+                failed.push((row as u32, i, v.to_string()));
             }
             out.push(column);
         }

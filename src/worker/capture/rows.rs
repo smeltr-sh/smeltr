@@ -66,7 +66,9 @@ pub(crate) fn source_row(
     for (_, slot, _, original) in noted {
         let field = slot.index().checked_sub(crate::core::batch::PREFIX_SLOTS);
         if let (Some(field), Some(original)) = (field.filter(|field| *field < values.len()), original) {
-            values[field] = original.clone();
+            // Text that is not JSON stays text: the reason a payload could not be read, or a value nested deeper than
+            // `serde_json` reads.
+            values[field] = serde_json::from_str(original).unwrap_or_else(|_| original.as_str().into());
             failed.push(field);
         }
     }
@@ -472,7 +474,7 @@ pub(crate) mod tests {
     fn a_value_that_failed_its_type_reads_back_as_its_source_read_it() {
         use crate::io::values::{Value, chunk, json};
         let ints = || DataType::Array(Box::new(DataType::I64));
-        let object = || json(br#"{"b":1,"a":[2]}"#).unwrap();
+        let object = || json(br#"{"a":[2],"b":1}"#).unwrap();
         let cases = [
             (
                 ints(),
@@ -482,10 +484,11 @@ pub(crate) mod tests {
             (ints(), Value::Str("x".into()), serde_json::json!("x")),
             (DataType::I64, Value::Str("x".into()), serde_json::json!("x")),
             (DataType::I64, Value::Bool(true), serde_json::json!(true)),
+            (DataType::Bool, Value::Int(7), serde_json::json!(7)),
             (
                 DataType::I64,
                 Value::Float(f64::NAN),
-                serde_json::json!(r#"{"float":"NaN"}"#),
+                serde_json::json!({"float": "NaN"}),
             ),
             (DataType::I64, object(), serde_json::json!({"a": [2], "b": 1})),
             (
@@ -509,6 +512,26 @@ pub(crate) mod tests {
             assert_eq!(meta.record_object(&read[0]), meta.record_object(&live[0]), "{sent:?}");
             assert_eq!(read[0].chunk.failed(), live[0].chunk.failed(), "{sent:?}");
         }
+    }
+
+    /// A value nested deeper than `serde_json` reads is captured as its text, and is still failed when read back.
+    #[test]
+    fn a_failed_value_nested_too_deep_for_json_is_captured_as_text() {
+        use crate::io::values::{Value, chunk};
+        let deep = (0..200).fold(Value::Int(1), |held, _| Value::Array(vec![held]));
+        let fields = vec![("v".to_string(), DataType::I64)];
+        let meta = SourceMeta::KAFKA.declaring(fields.clone()).unwrap();
+        let live = chunk(&fields, vec![vec![deep]]).into_records();
+        let row = first_row(&meta, &live);
+        let text = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        assert_eq!((&row.values[0], &row.failed[..]), (&text.into(), &[0][..]));
+        let captured = crate::heartbeat::CaptureBatch {
+            columns: source_columns(&meta),
+            rows: vec![row],
+        };
+        let read = meta.read_table(&captured).unwrap();
+        assert_eq!(read[0].chunk.failed().len(), 1);
+        assert!(meta.record_object(&read[0]).is_empty());
     }
 
     /// A sample saved by an earlier release holds each failed value as text, and still loads: the value is failed, and
