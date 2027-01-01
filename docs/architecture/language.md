@@ -713,15 +713,14 @@ flowchart LR
 `o[k] = v` writes the same place `o.a = v` would, on each record whose `k` is
 `a`: the field of that key, a leaf or an object, else the key in `o`'s
 unclaimed fields. `v` is coerced to the field's type by the table above. On a
-record where it does not fit, the field keeps its value, and the record carries
-an exception. A null `v` takes the
-key out; `omit(o, k)` is that write. On a closed object it is a compile
-error. An unbound name first becomes an open object with the keys the record
-has under that name, so a loop may build one:
-`for (let p of pairs) { o[p.key] = p.value; }`.
-Each trip writes the record's unclaimed fields whole, so a loop writing n keys
-costs time in n²; `fromEntries(pairs)` builds the same object in time linear
-in n.
+record where it does not fit, the field is null, and the record carries an
+exception. In a `try`, the record leaves the body before the write, so the field
+keeps its value. A null `v` takes the key out; `omit(o, k)` is that write. On a
+closed object it is a compile error. An unbound name first becomes an open
+object with the keys the record has under that name, so a loop may build one:
+`for (let p of pairs) { o[p.key] = p.value; }`. Each trip writes the record's
+unclaimed fields whole, so a loop writing n keys costs time in n²;
+`fromEntries(pairs)` builds the same object in time linear in n.
 
 Parsers that output undeclared keys (`json`, `kv`, `cef`, or `xml`) produce
 open objects, including the record itself, so `$.typo` is a variant that
