@@ -421,8 +421,13 @@ impl<'d> Spread<'d> {
     }
 
     fn push(&mut self, key: Cow<'d, str>) {
-        let parent = *self.frames.last().expect("the root's frame");
         let depth = self.keys.len();
+        let parent = self.frames.last_mut().expect("the root's frame");
+        // A key under a declared field is part of the field's value, even when one dotted name led to both the field and
+        // the key.
+        let leaf = parent.node.and_then(|n| self.nodes[n].leaf);
+        parent.laid = parent.laid.or(leaf.map(|i| (i, depth)));
+        let parent = *parent;
         // Past the nesting bound the rest of a name is one key, which no node names.
         let found = match depth + 1 < MAX_NESTING {
             true => parent.node.and_then(|n| self.child_after(n, parent.last, &key)),

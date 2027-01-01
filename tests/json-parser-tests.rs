@@ -1164,6 +1164,65 @@ fn split_dots_nests_a_flat_key_into_its_declared_field() {
     }
 }
 
+/// A dotted key that falls under a declared field is part of that field's value, just as when the record has the field
+/// as one object.
+#[test]
+fn split_dots_under_a_declared_field_reads_as_the_whole_object_does() {
+    let json = "json(_raw, {splitDots: true})";
+    let kv = "kv(_raw)";
+    let (a, ab, nested) = (
+        r#"{"o":{"a":"1"}}"#,
+        r#"{"o":{"a":"1","b":"2"}}"#,
+        r#"{"o":{"a":{"b":1,"c.d":2}}}"#,
+    );
+    for ty in ["str", "i64", "variant", "datetime", "array<i64>"] {
+        for (parse, flat, whole) in [
+            (kv, "o.a=1", a),
+            (kv, "o.a=1 o.b=2", ab),
+            (json, r#"{"o.a":"1"}"#, a),
+            (json, r#"{"o.a":"1","o.b":"2"}"#, ab),
+            (json, r#"{"o":{"a":"1"},"o.b":"2"}"#, ab),
+            (json, r#"{"o.a":{"b":1,"c.d":2}}"#, nested),
+        ] {
+            let read = |parse: &str, text: &str| {
+                let plan = compile_ok(vec![code(0, &format!("Object.assign($, {parse} as {{o: {ty}, ...}});"))]);
+                let mut env = Env::new();
+                let mut row = env.run_raw(&plan, &[text]).remove(0);
+                row.as_object_mut().unwrap().remove("_raw");
+                let names = plan.slot_names();
+                let raised: Vec<String> = env.errors.entries().iter().map(|e| e.message(&names)).collect();
+                (row, raised)
+            };
+            let (row, raised) = read(parse, flat);
+            assert_eq!(
+                (&row, &raised),
+                (&read(json, whole).0, &read(json, whole).1),
+                "o: {ty}, {flat}"
+            );
+            assert!(row.get("o").is_some() || !raised.is_empty(), "o: {ty}, {flat} is lost");
+        }
+    }
+}
+
+/// A value at a declared field and a key under it contradict. The one that comes later is kept, whichever of the two it
+/// is.
+#[test]
+fn split_dots_keeps_the_later_of_a_declared_field_and_a_key_under_it() {
+    for (text, want) in [
+        ("o=x o.a=1", serde_json::json!({"a": "1"})),
+        ("o.a=1 o=x", serde_json::json!("x")),
+        ("o.a=1 o=x o.b=2", serde_json::json!({"b": "2"})),
+    ] {
+        let plan = compile_ok(vec![code(0, "Object.assign($, kv(_raw) as {o: variant, ...});")]);
+        let mut env = Env::new();
+        let rows = env.run_raw(&plan, &[text, "c=1"]);
+        assert_eq!(rows[0]["o"], want, "{text}");
+        assert_eq!(rows[1].get("o"), None, "the next row has none");
+        let contradicts = |e: &smeltr::core::error::Exception| matches!(e.kind, ExceptionKind::KeyContradiction { .. });
+        assert!(env.errors.entries().iter().any(contradicts), "{text}");
+    }
+}
+
 /// A declared name may hold a key that is not plain, spelled in brackets, and the key fills it.
 #[test]
 fn a_declared_bracketed_key_fills_from_the_record() {
