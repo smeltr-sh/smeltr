@@ -876,8 +876,8 @@ pub(crate) fn compile_steps(
     let before = crate::plan::dictionary::record_type(&plan, crate::plan::config::DEFAULT_TAG_FIELD);
     passes(&mut plan);
     if crate::plan::dictionary::record_type(&plan, crate::plan::config::DEFAULT_TAG_FIELD) != before {
-        let why = "This is a bug in Smeltr, not a mistake in your pipeline. Please report it: optimizing the pipeline \
-                   changed its record's fields or their types.";
+        let why = "This is a bug in Smeltr, not a mistake in your pipeline. Please report it: an internal optimization \
+                   changed the pipeline's record fields or types.";
         return fail(None, why);
     }
     let mut instrs = std::mem::take(&mut plan.instrs);
@@ -3577,8 +3577,8 @@ mod tests {
             let slot = plan.tree.leaf("b").expect("the record has `b`");
             plan.slot_layout[slot] = DataType::Str;
         });
-        let why = "This is a bug in Smeltr, not a mistake in your pipeline. Please report it: optimizing the pipeline \
-                   changed its record's fields or their types.";
+        let why = "This is a bug in Smeltr, not a mistake in your pipeline. Please report it: an internal optimization \
+                   changed the pipeline's record fields or types.";
         assert_eq!(refused.err().map(|e| e.message), Some(why.into()));
     }
 
