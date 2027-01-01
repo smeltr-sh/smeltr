@@ -1881,9 +1881,6 @@ impl<'p> Compiler<'p> {
         if let Some(e) = self.syms.write_refused(target) {
             return fail(Some(here.id), e.message);
         }
-        if tree::is_unclaimed(target) {
-            return fail(Some(here.id), tree::reserved(tree::UNCLAIMED));
-        }
         self.open_path(target, here);
         let writes = self.split(target, ir, here);
         for (place, value) in &writes {

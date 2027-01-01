@@ -519,13 +519,29 @@ cases! {
         ["{}"], Rows(&[(r#"{"o": {"name": "a"}, "x": "a"}"#, None)]);
     a_field_is_not_named_as_the_unclaimed_fields_are: r#"o = {a: 1}; o["..."] = 2;"#,
         ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
+    a_path_has_no_key_named_as_the_unclaimed_fields_are: r#"Object.assign($, json(_raw)); a["..."].b = 1;"#,
+        [r#"{"a": {"q": 7}}"#], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
+    a_read_names_no_unclaimed_fields: r#"Object.assign($, json(_raw)); x = a["..."];"#,
+        ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
+    a_read_under_the_unclaimed_fields_is_refused: r#"Object.assign($, json(_raw)); x = a["..."].b;"#,
+        ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
+    a_delete_under_the_unclaimed_fields_is_refused: r#"Object.assign($, json(_raw)); delete(a["..."].b);"#,
+        ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
+    a_computed_key_under_the_unclaimed_fields_is_refused: r#"k: str; Object.assign($, json(_raw)); a["..."][k] = 1;"#,
+        ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
+    a_declaration_names_no_unclaimed_fields: r#"a["..."]: i64;"#,
+        ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
+    an_arrow_names_no_unclaimed_fields: r#"Object.assign($, json(_raw)); x = [1].map(e => a["..."]);"#,
+        ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
     a_literal_has_no_key_named_as_the_unclaimed_fields_are: r#"o = {"...": 1};"#,
         ["{}"], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
     a_key_in_the_data_may_be_named_as_the_unclaimed_fields_are: "Object.assign($, json(_raw)); p.q = 1;",
         [r#"{"...": 5, "p": {"...": 2}}"#], Rows(&[(r#"{"...": 5, "p": {"...": 2, "q": 1}}"#, None)]);
-    the_unclaimed_fields_read_by_their_name_as_undeclared_reads_them:
-        r#"Object.assign($, json(_raw) as {a: i64}); x = $["..."]; y = undeclared($); delete(b);"#,
-        [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"a": 1, "x": {"b": 2}, "y": {"b": 2}}"#, None)]);
+    the_records_unclaimed_fields_are_not_read_by_their_name:
+        r#"Object.assign($, json(_raw) as {a: i64}); x = $["..."];"#,
+        [r#"{"a": 1, "b": 2}"#], Error(&["`...` is reserved and not a valid field name; give the field another name"]);
+    undeclared_reads_the_unclaimed_fields: "Object.assign($, json(_raw) as {a: i64}); y = undeclared($); delete(b);",
+        [r#"{"a": 1, "b": 2}"#], Rows(&[(r#"{"a": 1, "y": {"b": 2}}"#, None)]);
     a_value_converted_to_a_variant_keeps_its_name_in_an_exception:
         r#"v: str; Object.assign($, json(_raw)); x: i64 = (v as variant); delete(v);"#,
         [r#"{"v": "big"}"#], Rows(&[("{}", Some(r#"v is "big", which could not convert to i64 in x"#))]);
