@@ -129,7 +129,7 @@ pub(crate) struct Widening<T> {
 /// A set of new keys, each by its open struct's path, that a build refused, with why and the time the refusal ends.
 struct Refusal {
     keys: Vec<(String, String)>,
-    why: String,
+    why: Refused,
     until: Instant,
 }
 
@@ -173,19 +173,24 @@ impl<T> Widening<T> {
         let now = Instant::now();
         self.refused.retain(|r| now < r.until);
         if let Some(r) = (self.refused.iter()).find(|r| r.keys.iter().all(|k| new.contains(k))) {
-            return Err(Refused::Row(r.why.clone()));
+            return Err(r.why.clone());
         }
         let schema = match build(&widened(&self.record, &seen)) {
             Ok(schema) => Arc::new(schema),
-            Err(Refused::Row(why)) => {
+            Err(Refused::Waits) => return Err(Refused::Waits),
+            Err(why) => {
+                // `Unfit` is about the table, so it applies to every new key.
+                let keys = match why {
+                    Refused::Unfit(_) => Vec::new(),
+                    _ => new,
+                };
                 self.refused.push(Refusal {
-                    keys: new,
+                    keys,
                     why: why.clone(),
                     until: now + RETRY_REFUSED,
                 });
-                return Err(Refused::Row(why));
+                return Err(why);
             }
-            Err(unfit) => return Err(unfit),
         };
         self.seen = seen;
         self.current = Ok(schema.clone());
@@ -283,6 +288,25 @@ impl<T> Parts<T> {
             *part = held.schemas.len() - 1;
         }
         Ok((*part, schema))
+    }
+
+    /// Widens record type `record` by `keys`, so that `place` takes a row with them, or says why it cannot. `build`
+    /// may wait on the network: rows are placed meanwhile. Only one call at a time.
+    pub(crate) fn widen(
+        &self,
+        record: usize,
+        keys: &[(String, String)],
+        build: impl FnOnce(&DataType) -> Result<T, Refused>,
+    ) {
+        let mut wider = None;
+        let _ = self.place(record, keys, |widened| {
+            wider = Some(widened.clone());
+            Err(Refused::Waits)
+        });
+        if let Some(wider) = wider {
+            let built = build(&wider);
+            let _ = self.place(record, keys, |_| built);
+        }
     }
 }
 
