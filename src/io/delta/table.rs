@@ -390,9 +390,6 @@ struct DeltaCommitter {
     /// version, so a commit whose answer was lost is found in the log by it.
     tried: Vec<String>,
     txn_version: i64,
-    /// Why the files this destination writes do not fit the table as last read: every commit is refused as `Unfit`
-    /// until the table is opened again.
-    unfit: Option<String>,
     /// The table, listed for this worker's maintenance. None before it is listed.
     maintained: Option<Listed>,
 }
@@ -412,14 +409,14 @@ impl Committer for DeltaCommitter {
             self.txn_version += 1;
         }
         // Other writers may have committed since the log was last read, and a commit lands only as its next version.
-        self.advance().map_err(CommitError::Transient)?;
+        self.snapshot.advance(&self.log)?;
         if self.landed() {
             tracing::debug!(name: "commit_found", target: "destinations", destination = self.log.subject(), version = self.snapshot.version, "a commit whose answer was lost had landed");
             return Ok(());
         }
-        if let Some(why) = &self.unfit {
-            return Err(CommitError::Unfit(why.clone()));
-        }
+        // Checked before every commit, not only after a new version was read: a read that failed may have read a change
+        // first.
+        self.fit().map_err(CommitError::Unfit)?;
         let now = now_millis();
         let version = self.snapshot.version + 1;
         let mut commit_info = self.snapshot.commit_info(now, "WRITE");
@@ -468,11 +465,11 @@ impl Committer for DeltaCommitter {
             // Refused or lost. A refusal may be of our own commit: after a server error, the store's client sends it
             // again, and the first may have landed.
             written => {
-                let read = self.advance();
+                let read = self.snapshot.advance(&self.log);
                 if read.is_ok() && self.landed() {
                     return Ok(());
                 }
-                match written.and(read) {
+                match written.and(read.map_err(|e| e.to_string())) {
                     Ok(()) => Err(CommitError::Conflict),
                     Err(why) => Err(CommitError::Unknown(format!(
                         "the commit may be in the table, so Smeltr reads the log before it commits again: {why}"
@@ -623,7 +620,6 @@ impl DeltaCommitter {
             partitions,
             txn_version: 0,
             tried: Vec::new(),
-            unfit: None,
             maintained: None,
         })
     }
@@ -655,8 +651,6 @@ impl DeltaCommitter {
             };
             Ok(Next::Commit(operation, Box::new(metadata)))
         });
-        // The change may have read other writers' commits.
-        self.unfit = self.fit().err();
         let commented = commented.map(|(_, committed)| committed.is_some());
         log_commented(
             self.log.subject(),
@@ -685,7 +679,8 @@ impl DeltaCommitter {
             return Ok(Asked::Had);
         }
         // Another writer may have given the table an order, or removed it, since the last commit.
-        self.advance()?;
+        self.snapshot.advance(&self.log).map_err(|e| e.to_string())?;
+        self.fit()?;
         let paths = sort::paths(columns, &self.schema)?;
         let evolves = self.config.changes.evolve_schema;
         let changed = change(&self.log, &mut self.snapshot, "the sort order", |table| {
@@ -699,8 +694,6 @@ impl DeltaCommitter {
             (metadata.configuration).insert(sort::SORT_ORDER.into(), json!(paths).to_string());
             Ok(Next::Commit("SET TBLPROPERTIES", Box::new(metadata)))
         });
-        // The change may have read other writers' commits.
-        self.unfit = self.fit().err();
         Ok(match changed.map_err(|e| e.to_string())? {
             (_, Some(_)) => Asked::Set,
             (true, None) => Asked::Had,
@@ -721,14 +714,6 @@ impl DeltaCommitter {
         self.maintained = Some(Listed::new(key, Box::new(maintainer)));
     }
 
-    /// Reads the commits since, and notes whether the files this destination writes still fit the table.
-    fn advance(&mut self) -> Result<(), String> {
-        if self.snapshot.advance(&self.log)? > 0 {
-            self.unfit = self.fit().err();
-        }
-        Ok(())
-    }
-
     /// Takes the table as last read when the files this destination writes fit it: its columns hold the record's
     /// fields under the physical names the files carry, and its partitioning is the one the files are written by.
     /// Columns another writer added, and features this writer supports, change nothing. Err names what does not fit.
@@ -745,7 +730,7 @@ impl DeltaCommitter {
         // table hold, and their stats are read by the schema they were written by.
         let widened = files(&self.arrow, &now.schema, &defaulted) != self.written;
         let why = if self.snapshot.metadata.id != self.table_id {
-            "another table replaced the one at its location"
+            "another table replaced the table at this location"
         } else if now.identities != self.identities {
             "another writer changed the table's identity columns"
         } else if !evolution.changed.is_empty() {
@@ -774,10 +759,8 @@ impl DeltaCommitter {
     /// be read yet.
     fn widen(&mut self, widened: &DataType) -> Result<parquet::Schema, Refused> {
         let arrow = written(&self.record, widened, &self.config.other_keys)?.named().clone();
-        self.advance().map_err(Refused::Waits)?;
-        if let Some(why) = &self.unfit {
-            return Err(Refused::Unfit(why.clone()));
-        }
+        self.snapshot.advance(&self.log)?;
+        self.fit().map_err(Refused::Unfit)?;
         let evolved = evolved(
             &self.log,
             &mut self.snapshot,
@@ -786,10 +769,9 @@ impl DeltaCommitter {
             &arrow,
             self.config.changes,
         );
-        // Committing the columns reads any commit another writer made first, and the files open now must fit the table as that leaves it.
-        if let Err(why) = self.fit() {
-            return Err(Refused::Unfit(self.unfit.insert(why).clone()));
-        }
+        // Committing the columns reads any commit another writer made first, and the files open now must fit the table
+        // as that leaves it.
+        self.fit().map_err(Refused::Unfit)?;
         let evolved = evolved?;
         let generating = generated(&self.identities, &self.arrow, &self.snapshot.metadata.partition_columns)?;
         if evolved.generated != generating {
@@ -923,14 +905,13 @@ impl Fit {
     /// Reads the commits since the last read. Err when the table no longer fits, and the run then changes nothing more.
     fn advance(&mut self, log: &Log) -> Result<(), String> {
         let shredded = shreds(&self.snapshot);
-        if self.snapshot.advance(log)? > 0 {
-            fits(&self.snapshot)?;
-            // The run may have written shredded files, which the table no longer accepts.
-            if shredded && !shreds(&self.snapshot) {
-                return Err("another writer turned off the shredding of the table's variants".to_string());
-            }
-            self.schema = StructType::of(&self.snapshot.protocol, &self.snapshot.metadata)?;
+        self.snapshot.advance(log).map_err(|e| e.to_string())?;
+        fits(&self.snapshot)?;
+        // The run may have written shredded files, which the table no longer accepts.
+        if shredded && !shreds(&self.snapshot) {
+            return Err("another writer turned off the shredding of the table's variants".to_string());
         }
+        self.schema = StructType::of(&self.snapshot.protocol, &self.snapshot.metadata)?;
         Ok(())
     }
 }
@@ -1151,7 +1132,7 @@ fn change<T>(
                 retry
                     .again(error)
                     .map_err(|e| e.prefixed(&format!("{what} could not be committed")))?;
-                snapshot.advance(log).map_err(IoError::transient)?;
+                snapshot.advance(log).map_err(|e| IoError::transient(e.to_string()))?;
             }
         }
     }
@@ -1805,7 +1786,7 @@ mod tests {
     use crate::format::record::RecordView;
     use crate::io::delta::fake_store::{FakeStore, Fault};
     use crate::io::delta::log::each_since;
-    use crate::io::files::FileRow;
+    use crate::io::files::{FileRow, tests::written_again};
     use crate::io::parquet::{Chunk, Columns};
     use crate::io::sort::curve::tests::{day_of_numbers, rows_described};
     use crate::io::writers::tests::{lowest_writer, named_by, path};
@@ -2722,6 +2703,103 @@ mod tests {
         assert!(table.commit(2).is_none());
     }
 
+    impl DeltaCommitter {
+        /// Reads the commits since.
+        fn advance(&mut self) -> Result<(), CommitError> {
+            self.snapshot.advance(&self.log)
+        }
+    }
+
+    /// The first try to commit after the change reads the change and then fails to read a later version. The next try
+    /// finds nothing new to read.
+    #[test]
+    fn a_change_read_before_a_read_that_failed_refuses_files_that_do_not_fit() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        meta["partitionColumns"] = json!(["a"]);
+        table.put(1, &[json!({"metaData": meta})]);
+        table.put(2, &[json!("unreadable")]);
+        let mut commit = || {
+            let files = [file(&committer, &[], &[], None)];
+            committer.commit(&files).unwrap_err()
+        };
+        assert!(matches!(commit(), CommitError::Transient(_)));
+        table.log().delete(&commit_name(2)).unwrap();
+        assert!(matches!(commit(), CommitError::Unfit(why) if why.contains("partitioning")));
+        assert_eq!(table.names(), [commit_name(0), commit_name(1)]);
+    }
+
+    /// The new table has a checkpoint after the last version read from the old one, so it is read in its place. Only
+    /// the table's id shows that it is another table.
+    #[test]
+    fn a_table_replaced_by_one_with_a_later_checkpoint_takes_no_commit() {
+        let (table, record) = (Table::new(), st(&[("a", DataType::Str)]));
+        let mut committer = table.open(&record, &[]).unwrap();
+        table.log().delete(&commit_name(0)).unwrap();
+        let mut other = table.open(&record, &[]).unwrap();
+        for _ in 0..2 {
+            other.commit(&[file(&other, &[], &[], None)]).unwrap();
+        }
+        checkpoint::write(&other.log, &other.snapshot, Compression::Snappy).unwrap();
+        table.log().delete(&commit_name(1)).unwrap();
+
+        let refused = committer.commit(&[file(&committer, &[], &[], None)]);
+
+        let why = "another table replaced the table at this location";
+        assert_eq!(refused, Err(CommitError::Unfit(why.to_string())));
+        assert_eq!(table.commit(3), None);
+    }
+
+    /// The destination opens the new table without a restart, or creates it, and writes each row once.
+    #[test]
+    fn a_table_deleted_while_a_destination_writes_to_it_is_opened_again() {
+        let record = st(&[("host", DataType::Str)]);
+        for created_again in [true, false] {
+            let table = Table::new();
+            let row = host_rows(&parquet::Schema::route(&record).unwrap(), 1).remove(0);
+            let open = {
+                let (store, runtime, record) = (table.store.clone(), table.runtime.clone(), record.clone());
+                move || {
+                    let (store, runtime) = (store.clone(), runtime.clone());
+                    let table = Table { store, runtime };
+                    let committer = Arc::new(Mutex::new(table.open_as(&record, &config(&[]))?));
+                    let layout = layout(&committer, &record, &config(&[])).map_err(IoError::rejected)?;
+                    Ok(Target::new(layout, table.store, Box::new(committer), 1 << 20))
+                }
+            };
+            let (failed, opens) = written_again(&record, row, open, || {
+                for name in table.names() {
+                    table.log().delete(&name).unwrap();
+                }
+                if created_again {
+                    table.open(&record, &[]).unwrap();
+                }
+            });
+            assert!(failed.message.contains("the table is gone"), "{failed}");
+            assert_eq!(opens, 2);
+            assert_eq!(table.names(), [commit_name(0), commit_name(1)]);
+            assert_eq!(adds(&table.commit(1).unwrap()).len(), 1);
+        }
+    }
+
+    /// Under `each`, a new key's column is not committed to a table that was deleted.
+    #[test]
+    fn a_deleted_table_gets_no_column() {
+        let record = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("b".into(), DataType::Str)], true);
+        let table = Table::new();
+        let mut committer = table.open_with(&record, &[], &OtherKeys::Each).unwrap();
+        for name in table.names() {
+            table.log().delete(&name).unwrap();
+        }
+
+        let refused = committer.widen(&widened).map(|_| ());
+
+        assert_eq!(refused, Err(Refused::Unfit("the table is gone".to_string())));
+        assert_eq!(table.names(), [""; 0]);
+    }
+
     /// Under `each`, opening a table reads its log a second time, for the schema of its files.
     #[test]
     fn a_log_that_is_away_or_moved_on_while_the_table_opens_refuses_no_row() {
@@ -2835,6 +2913,19 @@ mod tests {
         assert!(
             open.format.admit(&row, &mut partition).is_ok(),
             "the table is read again"
+        );
+
+        // The table is deleted before a row needs a value.
+        committer.lock().reopen().unwrap();
+        let open = layout(&committer, &record, &config(&[])).unwrap();
+        for name in table.names() {
+            table.log().delete(&name).unwrap();
+        }
+        open.format.prepare(&row, &partition, 1).unwrap();
+        let gone = open.format.admit(&row, &mut partition).map(|_| ());
+        assert!(
+            matches!(&gone, Err(Refused::Unfit(why)) if why.contains("the table is gone")),
+            "{gone:?}"
         );
     }
 
@@ -4588,6 +4679,49 @@ mod tests {
         assert!(!committer.leaves_out_partitions);
     }
 
+    /// As `a_change_read_before_a_read_that_failed_refuses_files_that_do_not_fit`, for maintenance.
+    #[test]
+    fn a_run_stops_at_a_change_read_before_a_read_that_failed() {
+        let table = Table::new();
+        let maintainer = maintainer(&table.open(&st(&[("a", DataType::Str)]), &[]).unwrap());
+        let mut fit = maintainer.read().unwrap();
+        let protocol = json!({"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": ["notYetMade"]});
+        table.put(1, &[json!({"protocol": protocol})]);
+        table.put(2, &[json!("unreadable")]);
+        fit.advance(&maintainer.log).unwrap_err();
+        table.log().delete(&commit_name(2)).unwrap();
+
+        let refused = fit.advance(&maintainer.log).unwrap_err();
+
+        assert!(refused.contains("notYetMade"), "{refused}");
+    }
+
+    /// The new table has fewer versions than the old one. It has a checkpoint at the version that the run read its files
+    /// from in the old table.
+    #[test]
+    fn a_run_stops_when_another_table_replaces_the_one_it_read() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let checkpointed_at_1 = || {
+            let mut committer = table.open(&record, &[]).unwrap();
+            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
+            committer
+        };
+        let mut committer = checkpointed_at_1();
+        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+        let maintainer = maintainer(&committer);
+        let mut fit = maintainer.read().unwrap();
+        for name in table.names() {
+            table.log().delete(&name).unwrap();
+        }
+        checkpointed_at_1();
+
+        let refused = fit.advance(&maintainer.log).unwrap_err();
+
+        assert!(refused.contains("the table is gone"), "{refused}");
+    }
+
     #[test]
     fn a_run_stops_only_when_another_writer_turns_off_the_tables_shredding() {
         let record = st(&[("id", DataType::I64), ("doc", DataType::Variant)]);
@@ -4921,7 +5055,7 @@ mod tests {
         let add = add(&committer, &written_batch(&table, &committer, None, &both), 0).unwrap();
         table.put(committer.snapshot.version + 2, &[json!({ "add": add })]);
         committer.advance().unwrap();
-        assert_eq!(committer.unfit, None);
+        assert_eq!(committer.fit(), Ok(()));
         checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
 
         let version = committer.snapshot.version;

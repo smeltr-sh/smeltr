@@ -1197,10 +1197,7 @@ impl IcebergCommitter {
         widened: &DataType,
     ) -> Result<parquet::Schema, Refused> {
         let schema = parquet::Schema::route(record)?.with_keys(widened)?;
-        let loaded = self.load().map_err(|e| match e {
-            CommitError::Unfit(why) => Refused::Unfit(why),
-            e => Refused::Waits(e.to_string()),
-        })?;
+        let loaded = self.load()?;
         if loaded.metadata.default_spec_id != self.fit.spec.spec_id {
             return Err(Refused::Unfit(RESPECIFIED.into()));
         }

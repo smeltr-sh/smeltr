@@ -265,9 +265,9 @@ impl Sequences {
         Ok(())
     }
 
-    /// Reserves a block when a column has no value left for `claim`, enough for a batch of `rows`. When another writer
-    /// changed the table's identity columns, `claim` refuses a row with that once no value is free. Err when no block
-    /// could be reserved within `stallAfterSecs`.
+    /// Reserves a block when a column has no value left for `claim`, enough for a batch of `rows`. When the table
+    /// is gone, or another writer changed its identity columns, `claim` refuses a row with that reason once no value is
+    /// free. Err when no block could be reserved within `stallAfterSecs`.
     fn prepare(&self, rows: u64) -> Result<(), IoError> {
         let waits = |reserve: &Reserve| reserve.free == 0 && reserve.ended.is_none();
         if !self.reserves.lock().iter().any(waits) {
@@ -291,7 +291,7 @@ impl Sequences {
         let reserved = Retry::run(self.log.stall_after(), || {
             // Rare enough to read the log whole, from its last checkpoint.
             let snapshot = (Snapshot::load(&self.log, "").map_err(CommitError::Transient)?)
-                .ok_or_else(|| CommitError::Transient("the table's log has no commit".to_string()))?;
+                .ok_or_else(|| CommitError::Unfit("the table is gone".to_string()))?;
             match self.raised(&snapshot.metadata, values).map_err(CommitError::Unfit)? {
                 Some(raised) => self.commit(&snapshot, raised),
                 None => Ok(()),

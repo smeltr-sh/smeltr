@@ -299,6 +299,17 @@ pub enum Refused {
     Waits(String),
 }
 
+/// A commit that would be refused again means the table must be opened again. After any other failure, the row waits
+/// until the table is asked again.
+impl From<CommitError> for Refused {
+    fn from(e: CommitError) -> Refused {
+        match e {
+            CommitError::Unfit(why) => Refused::Unfit(why),
+            e => Refused::Waits(e.to_string()),
+        }
+    }
+}
+
 impl From<String> for Refused {
     fn from(why: String) -> Refused {
         Refused::Row(why)
@@ -2678,8 +2689,9 @@ pub(crate) mod tests {
         drop(committed);
         let done = destination.poll_completions().unwrap();
         assert!(done.is_empty(), "the second batch was committed by itself");
-        let _full = account.try_take(commit_at(share)).unwrap().expect("the commit's room");
+        // Sent before the account fills, because the writer commits the second batch alone if it wakes in between.
         destination.send(3, &row()).unwrap();
+        let _full = account.try_take(commit_at(share)).unwrap().expect("the commit's room");
         assert_eq!(next_commit(&destination), [2, 3]);
     }
 
