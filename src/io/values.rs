@@ -622,6 +622,8 @@ pub(crate) fn spell(v: &Value) -> String {
     let (mut encoded, mut text) = (Vec::new(), Vec::new());
     put_variant(&mut encoded, v);
     match v {
+        Value::Null => return "null".to_string(),
+        Value::Array(items) => return format!("[{}]", items.iter().map(spell).collect::<Vec<_>>().join(",")),
         Value::Json(json) => json_text(json.get(), &mut text),
         _ if crate::format::json::write_variant(Encoded::check(&encoded), &mut text) => {}
         // JSON has no number for NaN or an infinity.

@@ -481,6 +481,16 @@ pub(crate) mod tests {
                 Value::Array(vec![Value::Int(1), Value::Str("x".into())]),
                 serde_json::json!([1, "x"]),
             ),
+            (
+                ints(),
+                Value::Array(vec![json(b"{}").unwrap(), Value::Null, Value::Int(1)]),
+                serde_json::json!([{}, null, 1]),
+            ),
+            (
+                ints(),
+                Value::Array(vec![Value::Float(f64::NAN), Value::Int(1)]),
+                serde_json::json!([{"float": "NaN"}, 1]),
+            ),
             (ints(), Value::Str("x".into()), serde_json::json!("x")),
             (DataType::I64, Value::Str("x".into()), serde_json::json!("x")),
             (DataType::I64, Value::Bool(true), serde_json::json!(true)),
