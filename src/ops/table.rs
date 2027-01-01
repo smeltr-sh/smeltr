@@ -2,7 +2,8 @@
 //! dispatcher (`kernel`) are generated.
 //!
 //! Every kernel returns the type `result_type` declares for its row. The compiler types slots and accumulators from
-//! `result_type`, and the runtime types them from what the kernel returned, so the two agree.
+//! `result_type`, and the run time relies on that: a kernel's column goes into its slot as it is, and a loop's results
+//! are gathered at the accumulator's type.
 //!
 //! `Coalesce` is not tabulated: its result is `DataType::unify` of the operands.
 
@@ -19,7 +20,7 @@ fn array_add(op: BinOp, lhs: &DataType, rhs: &DataType) -> Option<DataType> {
     };
     // The elements meet as `concat`'s do: an `i64` array beside an `f64` one is an array of `f64`, and beside a `str` one
     // an array of variants.
-    let elem = a.unify(b);
+    let elem = (**a).clone().unify(b);
     (op == BinOp::Add).then(|| DataType::Array(Box::new(elem)))
 }
 use crate::core::column::DataType;

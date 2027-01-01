@@ -276,6 +276,9 @@ that a `try` catches each make a path of their own. Where paths meet, so do the
 versions they bring:
 
 - Versions of one type keep it, and `i64` with `f64` is `f64`.
+- Versions that are arrays meet at their elements, and versions that are objects at
+  each key. The name keeps the type they meet at. For example, `[1]` and `["a"]`
+  make an `array<variant>`.
 - Versions of any other two types make a variant, and so does a typed version with
   what the record arrived with. No type is kept then, so the next write may give
   any type.
@@ -471,7 +474,10 @@ binds is a compile error before the deployment starts, wherever it appears.
 
 Where two values of types that do not meet blend, as a variant and a number
 do in `flag ? o : 0`, the result is a variant: each record keeps the value of the
-branch it took, as that branch had it.
+branch it took, as that branch had it. Two arrays meet at their elements, and two
+objects at each key, so mismatched types become a variant at that position alone:
+`[{a: 1, b: 2}, {a: "x", b: 3}]` is `array<{a: variant, b: i64}>`, and `b` is
+still a number.
 
 ## The expression language
 
