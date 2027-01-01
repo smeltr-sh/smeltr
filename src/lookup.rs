@@ -1195,7 +1195,7 @@ impl OutBuilder {
     }
 
     /// `live[r]` false makes row `r` null: a row the guard masks takes nothing, not an empty array.
-    fn finish(self, pool: &mut BufferPool, live: &[bool]) -> Column {
+    fn finish(self, pool: &mut BufferPool, live: &[u64]) -> Column {
         match self {
             OutBuilder::Scalar(b) => b.finish(),
             OutBuilder::Array { elements, offsets } => {
@@ -1203,8 +1203,8 @@ impl OutBuilder {
                 let mut buf = pool.take(offsets.len() * 4);
                 buf.as_mut_slice::<u32>().copy_from_slice(&offsets);
                 let mut validity = Validity::alloc_null(pool, rows);
-                for (r, &l) in live.iter().enumerate() {
-                    validity.set_valid(r, l);
+                for r in 0..rows {
+                    validity.set_valid(r, bits::get_row(live, r));
                 }
                 Column::list_from_parts(buf, elements.finish_growing(), validity, rows)
             }
@@ -1215,12 +1215,12 @@ impl OutBuilder {
 /// Run one lookup: stringify every row's `input` value (see [`stringify_key`]), match it against the table per its
 /// multiplicity, and write each of `outputs`' matched column or path, as text, straight into its own slot. A row with
 /// no match writes that output's own default, or null (an empty array under `All`), never an exception, as an absent
-/// JSON key does. Only the rows `live` selects (`spread::selected`) are looked up.
+/// JSON key does. Only the rows `live` selects are looked up.
 pub(crate) fn run(
     input: SlotId,
     lookup: &Lookup,
     outputs: &[Output],
-    live: &[bool],
+    live: &[u64],
     batch: &mut Batch,
     pool: &mut BufferPool,
 ) {
@@ -1257,9 +1257,9 @@ pub(crate) fn run(
     // by its offset in the file. One entry per output, in `outputs` order.
     let mut decoded: HashMap<usize, Vec<Option<String>>> = HashMap::new();
 
-    for (row, &live) in live.iter().enumerate() {
+    for row in 0..rows {
         // A row the guard masks takes nothing: the write's blend keeps its prior there.
-        if !live {
+        if !bits::get_row(live, row) {
             for builder in &mut builders {
                 match all {
                     true => builder.push_array_row(pool, row, std::iter::empty(), None),
@@ -1378,7 +1378,7 @@ mod tests {
                 unclaimed: false,
             })
             .collect();
-        run(SLOT_RAW, &lookup, &outputs, &vec![true; batch.rows()], batch, pool);
+        run(SLOT_RAW, &lookup, &outputs, &bits::every_row(batch.rows()), batch, pool);
     }
 
     // -- from_csv -----------------------------------------------------
@@ -1692,7 +1692,7 @@ mod tests {
         out.push_array_row(&mut pool, 0, values.into_iter(), None);
         assert!(budget.used() >= 1 << 20, "{} bytes charged", budget.used());
         out.push_array_row(&mut pool, 1, std::iter::empty(), Some(b"miss"));
-        let col = out.finish(&mut pool, &[true, true]);
+        let col = out.finish(&mut pool, &bits::every_row(2));
         assert_eq!(list_row(&col, 0).len(), 1024);
         assert_eq!(list_row(&col, 1), ["miss"]);
         col.reclaim(&mut pool);

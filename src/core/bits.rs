@@ -35,6 +35,14 @@ pub fn fill_valid(bits: &mut [u64], len: usize) {
     mask_tail(&mut bits[..words], len);
 }
 
+/// A selection of all `rows` rows, for a test that leaves none out.
+#[cfg(test)]
+pub(crate) fn every_row(rows: usize) -> Vec<u64> {
+    let mut bits = vec![0; words_for(rows)];
+    fill_valid(&mut bits, rows);
+    bits
+}
+
 pub(crate) fn fill_invalid(bits: &mut [u64]) {
     bits.fill(0u64);
 }

@@ -441,7 +441,7 @@ mod tests {
 
         let mut tally = FieldTally::new();
         let mut ctx = Ctx::new(&mut pool, &mut errors).tallying(&mut tally);
-        let every = vec![true; rows.len()];
+        let every = crate::core::bits::every_row(rows.len());
         spread::parse_batch(
             Xml(split_dots),
             SLOT_RAW,
