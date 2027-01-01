@@ -26,9 +26,8 @@ use crate::format::json;
 use crate::format::json_scan::Reader;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
-use crate::io::parquet::{Chunk, OTHER_KEYS};
+use crate::io::parquet::Chunk;
 use crate::ops::civil::MICROS_PER_DAY;
-use crate::plan::tree::Place;
 
 /// The seeds a run takes.
 const SEEDS: std::ops::Range<u64> = 1..2001;
@@ -235,7 +234,7 @@ fn data_type(rng: &mut Rng, depth: usize) -> DataType {
 }
 
 /// One to `most` fields of distinct names.
-fn fields(rng: &mut Rng, most: usize, depth: usize) -> Vec<(String, DataType)> {
+fn fields(rng: &mut Rng, most: usize, depth: usize) -> std::collections::BTreeMap<String, DataType> {
     let mut names: Vec<&str> = NAMES.to_vec();
     (0..1 + rng.below(most))
         .map(|_| (names.remove(rng.below(names.len())).to_string(), data_type(rng, depth)))
@@ -422,6 +421,7 @@ fn run(seed: u64) -> Result<(), String> {
             t: DataType::Str,
             rest: true,
         });
+        written.sort_by(|a, b| a.name.cmp(&b.name));
     }
 
     // The table: each written column, or none for it, and columns of its own.
@@ -541,21 +541,22 @@ fn run(seed: u64) -> Result<(), String> {
                 .collect()
         })
         .collect();
-    let arrow = shape.schema.arrow().clone();
+    let arrow = shape.schema.named().clone();
     // Each row is a variant object, cut to the record's columns as egress cuts it.
     let mut pool = BufferPool::new();
     let mut records = StrBuilder::new(&mut pool, VarType::Variant, rows);
     for at in 0..rows {
-        let rest = match cells.get(fields.len()).map(|c| &c[at]) {
+        let (rest, named): (Vec<_>, Vec<_>) = (written.iter().zip(&cells)).partition(|(w, _)| w.rest);
+        let rest = match rest.first().map(|(_, c)| &c[at]) {
             Some(M::Str(rest)) => rest,
             _ => "{}",
         };
         let mut out = Vec::new();
-        put_object(&fields, cells.iter().map(|c| &c[at]), rest, &mut out);
+        put_object(&fields, named.iter().map(|(_, c)| &c[at]), rest, &mut out);
         records.push_grow(&mut pool, &out);
     }
     let records = records.finish();
-    let view = RecordView::from_places([(Place::Unclaimed(String::new()), &records)]);
+    let view = RecordView::from_places([(crate::plan::tree::Place::Unclaimed(String::new()), &records)]);
     let at: Vec<u32> = (0..rows as u32).collect();
     let chunk = Arc::new(Chunk::cut(&shape.schema, &[(&view, &at)], 0, &mut pool));
     drop(view);
@@ -577,7 +578,7 @@ fn run(seed: u64) -> Result<(), String> {
                         reach("refused null in a required column");
                         Expect::Refused
                     }
-                    _ => expect(m, t, ty, arrow.field(*i).data_type(), keep),
+                    _ => expect(m, t, ty, arrow.field_with_name(name).unwrap().data_type(), keep),
                 };
                 (*i, e)
             })
@@ -690,7 +691,7 @@ fn value(rng: &mut Rng, t: &DataType) -> M {
         DataType::Variant => M::Variant(rng.pick(&VARIANTS)),
         DataType::Array(element) => M::List((0..rng.below(4)).map(|_| value(rng, element)).collect()),
         DataType::Struct(fields, open) => {
-            let values: Vec<M> = fields.iter().map(|(_, t)| value(rng, t)).collect();
+            let values: Vec<M> = fields.values().map(|t| value(rng, t)).collect();
             let rest = if *open { *rng.pick(&OTHER_KEYS_TEXT) } else { "{}" };
             let object = M::Obj(values, rest.to_string());
             // A batch holds an object with nothing in it as null.
@@ -723,7 +724,12 @@ fn put(m: &M, t: &DataType, out: &mut Vec<u8>) {
 
 /// Puts an object of `fields`, each with its value from `values` unless that is null, and of `rest`, its other keys as
 /// JSON text.
-fn put_object<'m>(fields: &[(String, DataType)], values: impl Iterator<Item = &'m M>, rest: &str, out: &mut Vec<u8>) {
+fn put_object<'m>(
+    fields: &std::collections::BTreeMap<String, DataType>,
+    values: impl Iterator<Item = &'m M>,
+    rest: &str,
+    out: &mut Vec<u8>,
+) {
     let open = variant::begin_object(out);
     let mut count = 0;
     for ((name, t), m) in fields.iter().zip(values).filter(|(_, m)| !matches!(m, M::Null)) {
@@ -872,27 +878,26 @@ fn json(m: &M, t: &DataType, arrow: &Arrow, keep: bool, out: &mut Vec<u8>) {
             }
             out.push(b']');
         }
-        (M::Obj(values, rest), DataType::Struct(fields, open), Arrow::Struct(arrows)) => {
+        (M::Obj(values, rest), DataType::Struct(fields, _), Arrow::Struct(arrows)) => {
             out.push(b'{');
             let mut first = true;
-            for ((name, t), (value, arrow)) in fields.iter().zip(values.iter().zip(arrows.iter())) {
-                if writes_nothing(value, keep) {
+            for arrow in arrows {
+                let member = (fields.iter().zip(values)).find(|((name, _), _)| *name == arrow.name());
+                let other_keys = member.is_none() && keep && rest.len() > 2;
+                if !other_keys && member.is_none_or(|(_, value)| writes_nothing(value, keep)) {
                     continue;
                 }
                 if !std::mem::take(&mut first) {
                     out.push(b',');
                 }
+                let Some(((name, t), value)) = member else {
+                    reach("json other keys merged");
+                    out.extend_from_slice(&rest.as_bytes()[1..rest.len() - 1]);
+                    continue;
+                };
                 json::write_json_string(name.as_bytes(), out);
                 out.push(b':');
                 json(value, t, arrow.data_type(), keep, out);
-            }
-            let holds = arrows.iter().any(|f| f.name() == OTHER_KEYS);
-            if *open && keep && holds && rest.len() > 2 {
-                reach("json other keys merged");
-                if !first {
-                    out.push(b',');
-                }
-                out.extend_from_slice(&rest.as_bytes()[1..rest.len() - 1]);
             }
             out.push(b'}');
         }

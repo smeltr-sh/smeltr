@@ -828,7 +828,7 @@ mod tests {
             (OtherKeys::default(), vec!["a", "o", "o.k", "o.rest", "rest"]),
             (
                 OtherKeys::Column("extra".into()),
-                vec!["a", "o", "o.k", "o.extra", "extra"],
+                vec!["a", "extra", "o", "o.extra", "o.k"],
             ),
             (OtherKeys::Drop, vec!["a", "o", "o.k"]),
         ] {
@@ -839,7 +839,7 @@ mod tests {
         assert!(
             table_schema(&named, &OtherKeys::Column("extra".into()), None, 0, 2)
                 .unwrap_err()
-                .contains("whose other keys the column extra holds")
+                .contains("conflicts with the column designated for other keys")
         );
     }
 
@@ -966,15 +966,15 @@ mod tests {
         assert_eq!(
             e.schema.fields,
             vec![
-                field(1, "ts", prim(Primitive::Timestamptz)),
                 field(
-                    2,
+                    1,
                     "http",
                     strukt(vec![
-                        field(6, "status", prim(Primitive::Long)),
-                        field(7, "hdrs", list(8, prim(Primitive::String))),
+                        field(6, "hdrs", list(8, prim(Primitive::String))),
+                        field(7, "status", prim(Primitive::Long)),
                     ])
                 ),
+                field(2, "raw", prim(Primitive::Binary)),
                 field(
                     3,
                     "tags",
@@ -986,7 +986,7 @@ mod tests {
                         ])
                     )
                 ),
-                field(4, "raw", prim(Primitive::Binary)),
+                field(4, "ts", prim(Primitive::Timestamptz)),
                 field(5, "v", prim(Primitive::String)),
             ]
         );
@@ -1019,14 +1019,11 @@ mod tests {
         table
             .fields
             .push(field(21, "o", prim(Primitive::Other("unknown".into()))));
-        let mut fields = vec![
-            ("u".to_string(), DataType::Str),
-            ("o".to_string(), st(&[("x", DataType::I64)], false)),
-        ];
-        let DataType::Struct(own, _) = record() else {
+        let DataType::Struct(mut fields, _) = record() else {
             unreachable!("the record is a struct")
         };
-        fields.splice(0..0, own);
+        fields.insert("u".to_string(), DataType::Str);
+        fields.insert("o".to_string(), st(&[("x", DataType::I64)], false));
         let e = table_schema(
             &DataType::Struct(fields, false),
             &OtherKeys::default(),
@@ -1051,7 +1048,7 @@ mod tests {
         let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 3)
             .unwrap()
             .schema;
-        let Type::Struct(http) = &mut table.fields[1].field_type else {
+        let Type::Struct(http) = &mut table.fields[0].field_type else {
             panic!("http is a struct")
         };
         http.fields
@@ -1070,7 +1067,7 @@ mod tests {
         );
         let e = table_schema(&wider, &OtherKeys::default(), Some(&table), 23, 3).unwrap();
         assert_eq!(e.typed, ["http.u", "l[]"]);
-        let Type::Struct(http) = &e.schema.fields[1].field_type else {
+        let Type::Struct(http) = &e.schema.fields[0].field_type else {
             panic!("http is a struct")
         };
         assert_eq!(http.fields[2].field_type, prim(Primitive::Boolean));
@@ -1112,7 +1109,7 @@ mod tests {
         assert!(!e.changed.is_empty());
         assert_eq!(e.schema.schema_id, 4);
         assert_eq!(e.last_column_id, 23);
-        let Type::Struct(http) = &e.schema.fields[1].field_type else {
+        let Type::Struct(http) = &e.schema.fields[0].field_type else {
             panic!("http is a struct")
         };
         assert_eq!(
@@ -1209,9 +1206,9 @@ mod tests {
         assert_eq!(
             types,
             vec![
-                Arrow::Int32,
-                Arrow::Float32,
                 Arrow::Date32,
+                Arrow::Float32,
+                Arrow::Int32,
                 Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
                 Arrow::FixedSizeBinary(16),
                 Arrow::FixedSizeBinary(16),
@@ -1293,6 +1290,29 @@ mod tests {
                 .unwrap_err()
                 .starts_with("http is struct in the table")
         );
+        // A variant's column, as format versions 2 and 3 have it, takes no array or object, so a pipeline whose field
+        // was a variant and is now one of those is refused.
+        let array = |of| DataType::Array(Box::new(of));
+        let object = st(&[("a", DataType::Variant)], false);
+        for (was, is) in [
+            (DataType::Variant, array(DataType::Variant)),
+            (array(DataType::Variant), array(object)),
+        ] {
+            for version in [2, 3] {
+                let held = table_schema(
+                    &st(&[("v", was.clone())], false),
+                    &OtherKeys::default(),
+                    None,
+                    0,
+                    version,
+                )
+                .unwrap()
+                .schema;
+                let record = st(&[("v", is.clone())], false);
+                let why = table_schema(&record, &OtherKeys::default(), Some(&held), 12, version).unwrap_err();
+                assert!(why.starts_with('v') && why.contains(" in the table"), "{why}");
+            }
+        }
     }
 
     /// An `unknown` field holds no column, so the fields after it in a struct the record lacks take their own defaults.
@@ -1358,7 +1378,7 @@ mod tests {
         let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
             .unwrap()
             .schema;
-        let Type::Struct(http) = &mut table.fields[1].field_type else {
+        let Type::Struct(http) = &mut table.fields[0].field_type else {
             panic!("http is a struct")
         };
         http.fields.push(field(12, "v", prim(Primitive::Other("file".into()))));
@@ -1374,32 +1394,32 @@ mod tests {
         let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
             .unwrap()
             .schema;
-        let Type::Struct(http) = &mut table.fields[1].field_type else {
+        let Type::Struct(http) = &mut table.fields[0].field_type else {
             panic!("http is a struct")
         };
-        http.fields[0]
+        http.fields[1]
             .other
             .insert("write-default".into(), serde_json::json!(200));
-        http.fields[0]
+        http.fields[1]
             .other
             .insert("initial-default".into(), serde_json::json!(0));
         let evolved = table_schema(&record(), &OtherKeys::default(), Some(&table), 11, 2)
             .unwrap()
             .schema;
-        let Type::Struct(http) = &evolved.fields[1].field_type else {
+        let Type::Struct(http) = &evolved.fields[0].field_type else {
             panic!("http is a struct")
         };
         assert_eq!(
-            http.fields[0].other["write-default"], 200,
+            http.fields[1].other["write-default"], 200,
             "a schema evolved keeps a field's defaults"
         );
-        assert_eq!(http.fields[0].other["initial-default"], 0);
+        assert_eq!(http.fields[1].other["initial-default"], 0);
 
         // Every row takes the default where the record does not write the column, so it may be required.
-        let Type::Struct(http) = &mut table.fields[1].field_type else {
+        let Type::Struct(http) = &mut table.fields[0].field_type else {
             panic!("http is a struct")
         };
-        http.fields[0].required = true;
+        http.fields[1].required = true;
         let without = st(&[("http", st(&[("hdrs", arr(DataType::Str))], false))], false);
         let evolved = table_schema(&without, &OtherKeys::default(), Some(&table), 11, 2)
             .unwrap()
@@ -1412,10 +1432,10 @@ mod tests {
         let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
             .unwrap()
             .schema;
-        let Type::Struct(http) = &mut table.fields[1].field_type else {
+        let Type::Struct(http) = &mut table.fields[0].field_type else {
             panic!("http is a struct")
         };
-        http.fields[0].required = true;
+        http.fields[1].required = true;
         let without = st(&[("http", st(&[("hdrs", arr(DataType::Str))], false))], false);
         assert_eq!(
             table_schema(&without, &OtherKeys::default(), Some(&table), 11, 2).unwrap_err(),
@@ -1441,7 +1461,7 @@ mod tests {
         );
         // The same holds in a struct the record writes.
         table.fields.pop();
-        let Type::Struct(http) = &mut table.fields[1].field_type else {
+        let Type::Struct(http) = &mut table.fields[0].field_type else {
             panic!("http is a struct")
         };
         http.fields.push(NestedField {
@@ -1487,24 +1507,24 @@ mod tests {
         let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
             .unwrap()
             .schema;
-        table.fields[0].required = true;
-        let Type::Struct(http) = &mut table.fields[1].field_type else {
+        table.fields[3].required = true;
+        let Type::Struct(http) = &mut table.fields[0].field_type else {
             panic!("http is a struct")
         };
-        http.fields[0].required = true;
+        http.fields[1].required = true;
         let evolved = table_schema(&record(), &OtherKeys::default(), Some(&table), 11, 2)
             .unwrap()
             .schema;
         assert_eq!(evolved.fields, table.fields);
         let parquet = crate::io::parquet::Schema::new(&record()).unwrap();
         let (written, _) = with_field_ids(parquet.named(), &evolved).unwrap();
-        assert!(!written.field(0).is_nullable());
-        let Arrow::Struct(http) = written.field(1).data_type() else {
+        assert!(!written.field(3).is_nullable());
+        let Arrow::Struct(http) = written.field(0).data_type() else {
             panic!("http is a struct")
         };
-        assert!(!http[0].is_nullable(), "http.status");
+        assert!(!http[1].is_nullable(), "http.status");
         assert!(
-            http[1].is_nullable() && written.field(1).is_nullable(),
+            http[0].is_nullable() && written.field(0).is_nullable(),
             "an optional column stays optional"
         );
     }
@@ -1653,15 +1673,15 @@ mod tests {
         };
 
         let http = labelled.field_with_name("http").unwrap();
-        assert_eq!(id(http), Some(2));
+        assert_eq!(id(http), Some(1));
         let Arrow::Struct(children) = http.data_type() else {
             panic!("http is a struct")
         };
-        assert_eq!(id(&children[0]), Some(6));
-        let Arrow::List(hdrs) = children[1].data_type() else {
+        assert_eq!(id(&children[1]), Some(7));
+        let Arrow::List(hdrs) = children[0].data_type() else {
             panic!("hdrs is a list")
         };
-        assert_eq!((id(&children[1]), id(hdrs)), (Some(7), Some(8)));
+        assert_eq!((id(&children[0]), id(hdrs)), (Some(6), Some(8)));
 
         let tags = labelled.field_with_name("tags").unwrap();
         let Arrow::List(element) = tags.data_type() else {

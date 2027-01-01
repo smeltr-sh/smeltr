@@ -2,6 +2,7 @@
 //! `encode`, `parseBytes`. There is no implicit `Str` <-> number coercion (design doc, Language). A row that does not
 //! parse is null, not an exception.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 
 use super::datetime;
@@ -267,7 +268,7 @@ pub fn parse_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 
 /// The coercion table (design doc, Language) applied at run time: every row of `col` becomes `to`, or
 /// null with a `CoercionRefused` exception. A blank text under a number, bool or time is null and clean. A refused
-/// element refuses the row's whole array; a refused leaf of a struct is null on its own.
+/// element of an array is null on its own, and so is a refused leaf of a struct. Its row gets the exception.
 pub(crate) fn coerce(ctx: &mut Ctx, col: &Column, to: &DataType) -> Column {
     let (out, refused) = coerce_with_refusals(ctx, col, to);
     if let Some(refused) = refused {
@@ -299,15 +300,15 @@ pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -
         (T::Str, _) => (stringify(ctx, col), None),
         (T::Array(elem), _) => to_array(ctx, col, elem),
         // Text is the object's `#text`, where the type takes it.
-        (T::Struct(fields, _), T::Str) if takes_text(fields.iter().map(|(name, _)| name.as_str())) => {
-            let text = Column::struct_from_parts(vec![(TEXT.to_string(), col.deep_copy(ctx.pool))], len);
+        (T::Struct(fields, _), T::Str) if takes_text(fields.keys().map(String::as_str)) => {
+            let text = Column::struct_from_parts([(TEXT.to_string(), col.deep_copy(ctx.pool))].into(), len);
             let out = coerce_with_refusals(ctx, &text, to);
             text.reclaim(ctx.pool);
             out
         }
         (T::Struct(fields, open), T::Struct(..)) => {
             let mut refused: Option<Vec<u64>> = None;
-            let mut out = Vec::with_capacity(fields.len());
+            let mut out = BTreeMap::new();
             for (name, ty) in fields {
                 // A field the value holds only as a key of its unclaimed fields is read from there.
                 let member = match (col.field(name), col.unclaimed_fields()) {
@@ -330,7 +331,7 @@ pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -
                 if let Some(m) = member {
                     m.reclaim(ctx.pool);
                 }
-                out.push((name.clone(), leaf));
+                out.insert(name.clone(), leaf);
             }
             // What the type does not name stays, as the struct's unclaimed fields, where the type is open. A
             // closed type drops each such key.
@@ -344,8 +345,8 @@ pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -
     }
 }
 
-/// `col` as an array of `elem`: each array's elements converted, or any other value as its array's one element. An
-/// element that is refused refuses its row.
+/// `col` as an array of `elem`: each array's elements converted, or any other value as the one element of an array. A
+/// refused element is null, and its row is returned as refused.
 fn to_array(ctx: &mut Ctx, col: &Column, elem: &DataType) -> (Column, Option<Vec<u64>>) {
     let len = col.len();
     let mut validity = Validity::alloc_null(ctx.pool, len);
@@ -365,7 +366,6 @@ fn to_array(ctx: &mut Ctx, col: &Column, elem: &DataType) -> (Column, Option<Vec
             let (lo, hi) = (starts[r] as usize, starts[r + 1] as usize);
             if validity.is_valid(r) && (lo..hi).any(|i| bits::get_row(&child_refused, i)) {
                 bits::set_row(&mut refused, r, true);
-                validity.set_valid(r, false);
             }
         }
         refused
@@ -625,8 +625,8 @@ mod tests {
         let mut pool = BufferPool::new();
         let mut errors = ErrorSink::new();
         let mut ctx = Ctx::new(&mut pool, &mut errors);
-        let object = |open| DataType::Struct(vec![("a".into(), DataType::I64)], open);
-        let nested = |outer, inner| DataType::Struct(vec![("x".into(), object(inner))], outer);
+        let object = |open| DataType::Struct([("a".into(), DataType::I64)].into(), open);
+        let nested = |outer, inner| DataType::Struct([("x".into(), object(inner))].into(), outer);
         for (ty, other) in [
             (object(true), object(false)),
             (object(false), object(true)),
@@ -641,8 +641,8 @@ mod tests {
             let made = [
                 coerce(&mut ctx, &variant, &ty),
                 converted.gather(ctx.pool, &[1]),
-                coalesce_n(&mut ctx, &[&converted, &converted]),
-                coalesce_n(&mut ctx, &[&Column::empty(ty.clone(), 2), &converted]),
+                coalesce_n(&mut ctx, &[&converted, &converted], &ty),
+                coalesce_n(&mut ctx, &[&Column::empty(ty.clone(), 2), &converted], &ty),
                 build(ctx.pool, &ty, &[Piece::Null(1), Piece::Span(&converted, 0, 2)], 3),
                 build(ctx.pool, &ty, &[Piece::Null(2)], 2),
                 converted,
@@ -713,7 +713,7 @@ mod tests {
                         fields.push((name.to_string(), any_type(r, depth - 1)));
                     }
                 }
-                DataType::Struct(fields, r.chance(2))
+                DataType::Struct(fields.into_iter().collect(), r.chance(2))
             }
         }
     }

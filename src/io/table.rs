@@ -722,8 +722,8 @@ pub(crate) fn in_chunk(record: &DataType, other_keys: &OtherKeys, names: &[Strin
     let mut ty = Some(record);
     (names.iter())
         .flat_map(|name| match ty {
-            Some(DataType::Struct(fields, open)) => match fields.iter().find(|(n, _)| n == name) {
-                Some((_, t)) => {
+            Some(DataType::Struct(fields, open)) => match fields.get(name) {
+                Some(t) => {
                     ty = Some(t);
                     vec![name.clone()]
                 }
@@ -1757,8 +1757,8 @@ pub(crate) mod tests {
     #[test]
     fn the_other_keys_column_is_read_from_the_chunk_s_own() {
         let names = |path: &[&str]| path.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let o = DataType::Struct(vec![("k".into(), DataType::I64)], true);
-        let record = DataType::Struct(vec![("o".into(), o), ("a".into(), DataType::Str)], true);
+        let o = DataType::Struct([("k".into(), DataType::I64)].into(), true);
+        let record = DataType::Struct([("o".into(), o), ("a".into(), DataType::Str)].into(), true);
         let column = OtherKeys::Column("extra".into());
         assert_eq!(in_chunk(&record, &column, &names(&["extra"])), [OTHER_KEYS]);
         assert_eq!(in_chunk(&record, &column, &names(&["o", "extra"])), ["o", OTHER_KEYS]);
@@ -1771,7 +1771,7 @@ pub(crate) mod tests {
             ["o", OTHER_KEYS, "extra"]
         );
         assert_eq!(in_chunk(&record, &each, &names(&["o", "k"])), ["o", "k"]);
-        let closed = DataType::Struct(vec![("a".into(), DataType::Str)], false);
+        let closed = DataType::Struct([("a".into(), DataType::Str)].into(), false);
         assert_eq!(in_chunk(&closed, &column, &names(&["extra"])), ["extra"]);
         assert_eq!(in_chunk(&closed, &each, &names(&["extra"])), ["extra"]);
     }

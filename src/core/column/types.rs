@@ -1,5 +1,7 @@
 //! The types a column holds: the storage types, the compile-time `DataType`, and how types meet.
 
+use std::collections::BTreeMap;
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -51,7 +53,7 @@ pub enum DataType {
     Array(Box<DataType>),
     /// An object: its named fields, and whether it is open, `{a: i64, ...}`: it may have unclaimed fields, and a read
     /// reaches them, each value a variant. A closed object has none.
-    Struct(Vec<(String, DataType)>, bool),
+    Struct(BTreeMap<String, DataType>, bool),
     /// A value whose shape only the row knows: the language's variant. Its column holds one encoded value per row
     /// (`core::variant`).
     Variant,
@@ -92,43 +94,41 @@ impl DataType {
         matches!(self, DataType::I64 | DataType::F64)
     }
 
-    /// The one type that takes values of both types: the type they meet at, else a variant, which takes any value as it
-    /// is.
-    pub fn unify(&self, other: &DataType) -> DataType {
-        self.meet(other).unwrap_or(DataType::Variant)
+    /// The one type that takes values of both types: equal types meet at themselves, `null` takes the other's type, and
+    /// an `I64` beside an `F64` widens to `F64`. Two arrays meet at their elements, and two structs field by field, each
+    /// side with the type it has at that key (`key_type`), so a disagreement is a variant at that field alone. Structs
+    /// meet open where either is open, since the value may then have unclaimed fields. Any other two types meet at a
+    /// variant, which takes any value as it is: `Str` and `Bytes` too, since `Bytes` carries no UTF-8 guarantee.
+    pub fn unify(self, other: &DataType) -> DataType {
+        if self == *other {
+            return self;
+        }
+        match (self, other) {
+            (DataType::Null, t) => t.clone(),
+            (t, DataType::Null) => t,
+            (DataType::Array(x), DataType::Array(y)) => DataType::Array(Box::new(x.unify(y))),
+            (DataType::Struct(mut fields, open), DataType::Struct(more, more_open)) => {
+                // A closed struct has null at a key it does not name, and null changes no type.
+                let lacking: Vec<_> = match more_open {
+                    true => fields.keys().filter(|key| !more.contains_key(*key)).cloned().collect(),
+                    false => Vec::new(),
+                };
+                for key in more.keys().chain(&lacking) {
+                    let ours = fields
+                        .remove(key)
+                        .unwrap_or_else(|| key_type(&fields, open, key).clone());
+                    fields.insert(key.clone(), ours.unify(key_type(more, *more_open, key)));
+                }
+                DataType::Struct(fields, open || *more_open)
+            }
+            (a, b) if a.is_numeric() && b.is_numeric() => DataType::F64,
+            _ => DataType::Variant,
+        }
     }
 
     /// Whether `unify` gives the type these two meet at, not a variant because they meet at none.
     pub(crate) fn meets(&self, other: &DataType) -> bool {
-        self.meet(other).is_some()
-    }
-
-    /// Where two values of these types meet: equal types meet at themselves, `null` takes the other's type, and
-    /// an `I64` beside an `F64` widens to `F64`, inside an array's element and a struct's field too. Two structs
-    /// meet field by field, and a field one side lacks is null there. They meet open where either is open, since the
-    /// value may then have unclaimed fields. `Str` and `Bytes` do not meet, since `Bytes` carries no UTF-8 guarantee. A
-    /// variant meets anything as a variant: it holds any value as it is.
-    fn meet(&self, other: &DataType) -> Option<DataType> {
-        if self == other {
-            return Some(self.clone());
-        }
-        match (self, other) {
-            (DataType::Null, t) | (t, DataType::Null) => Some(t.clone()),
-            (DataType::Variant, _) | (_, DataType::Variant) => Some(DataType::Variant),
-            (DataType::Array(x), DataType::Array(y)) => x.meet(y).map(|e| DataType::Array(Box::new(e))),
-            (DataType::Struct(fa, oa), DataType::Struct(fb, ob)) => {
-                let mut fields = fa.clone();
-                for (name, y) in fb {
-                    match fields.iter_mut().find(|(n, _)| n == name) {
-                        Some((_, x)) => *x = x.meet(y)?,
-                        None => fields.push((name.clone(), y.clone())),
-                    }
-                }
-                Some(DataType::Struct(fields, *oa || *ob))
-            }
-            _ if self.is_numeric() && other.is_numeric() => Some(DataType::F64),
-            _ => None,
-        }
+        *self == DataType::Variant || *other == DataType::Variant || self.clone().unify(other) != DataType::Variant
     }
 
     /// The type as a declaration spells it: `array<i64>`, `{ip: str, port: i64}`, `{ip: str, ...}`. For an
@@ -171,6 +171,13 @@ impl DataType {
                 | (Array(_), Array(_))
         )
     }
+}
+
+/// The type of what an object with these `fields` has at `key`. A key that no field names is a variant where the object
+/// is `open`, since the object may have it among its unclaimed fields, and null where it is closed.
+pub(crate) fn key_type<'t>(fields: &'t BTreeMap<String, DataType>, open: bool, key: &str) -> &'t DataType {
+    let absent = if open { &DataType::Variant } else { &DataType::Null };
+    fields.get(key).unwrap_or(absent)
 }
 
 impl From<FixedType> for DataType {

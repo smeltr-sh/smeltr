@@ -353,7 +353,7 @@ impl<'r> Shape<'r> {
 }
 
 /// The fields of an object, or of an array's element where that is one.
-fn fields_of(ty: &DataType) -> Option<&[(String, DataType)]> {
+fn fields_of(ty: &DataType) -> Option<&BTreeMap<String, DataType>> {
     match ty {
         DataType::Struct(fields, _) => Some(fields),
         DataType::Array(element) => fields_of(element),
@@ -371,7 +371,7 @@ impl Schema {
     fn check(&self, record: &DataType) -> Vec<Finding> {
         let shape = Shape::of(record);
         let declared: HashSet<&str> = self.fields.iter().map(|f| f.path.as_str()).collect();
-        let object = DataType::Struct(Vec::new(), true);
+        let object = DataType::Struct(Default::default(), true);
         let mut out = Vec::new();
         for f in &self.fields {
             let keys = f.keys();

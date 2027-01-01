@@ -896,10 +896,11 @@ impl Captures {
         use crate::core::column::DataType;
         let text = |v: &str| serde_json::Value::String(v.to_string());
         let failure = DataType::Struct(
-            vec![
+            [
                 ("worker".to_string(), DataType::Str),
                 ("reason".to_string(), DataType::Str),
-            ],
+            ]
+            .into(),
             false,
         );
         [

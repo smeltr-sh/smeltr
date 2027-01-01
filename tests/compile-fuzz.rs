@@ -9,7 +9,7 @@
 //!    as a method, each step written as the code it lowers to, each open object declared with its type, each write under
 //!    a record key by a computed key -- gives the same records. A name resolved to the wrong slot breaks this, where no
 //!    assertion on the resolution path can see it.
-//! 4. The program compiled without the optimizer gives the same records and exceptions.
+//! 4. The program compiled without the optimizer gives the same records.
 //! 5. The program broken in one place -- a write of another type, an operator on an operand it does not take, a
 //!    condition that is not `bool`, a local declared twice in its block -- is refused.
 //!
@@ -87,7 +87,10 @@ fn universe() -> Vec<DataType> {
 }
 
 fn object() -> DataType {
-    DataType::Struct(vec![("k0".into(), DataType::I64), ("k1".into(), DataType::Str)], false)
+    DataType::Struct(
+        [("k0".into(), DataType::I64), ("k1".into(), DataType::Str)].into(),
+        false,
+    )
 }
 
 fn arr(t: DataType) -> DataType {
@@ -406,7 +409,7 @@ fn timed_shape(shape: usize, formatted: bool, kind: Parser, name: &str) -> (Data
         (_, 2) => format!(", \"{name}\": [{text}, {text}]"),
         _ => format!(", \"{name}\": [{{\"at\": {text}, \"n\": 1}}]"),
     };
-    let at = |open| DataType::Struct(vec![("at".into(), DataType::DateTime)], open);
+    let at = |open| DataType::Struct([("at".into(), DataType::DateTime)].into(), open);
     let fields = |t: Option<TimeSource>| t.map(|t| TimeSource::Fields(vec![("at".into(), t)]));
     let each = |t: Option<TimeSource>| t.map(|t| TimeSource::Each(Box::new(t)));
     match shape {
@@ -920,7 +923,7 @@ impl Gen {
                     E::Arr((0..n).map(|_| self.expr(&elem, d)).collect())
                 }
                 T::Struct(fields, _) => {
-                    let fields = fields.clone();
+                    let fields: Vec<_> = fields.clone().into_iter().collect();
                     let mut entries = Vec::new();
                     match (self.rng.below(3), self.var(ty)) {
                         // A name of the type spread, some of its fields written again over it.
@@ -1009,7 +1012,7 @@ impl Gen {
             match t {
                 DataType::Struct(fields, _) => fields
                     .iter()
-                    .filter(|(_, ft)| ft == ty)
+                    .filter(|(_, ft)| *ft == ty)
                     .map(|(k, _)| k.clone())
                     .collect(),
                 _ => Vec::new(),
@@ -1232,7 +1235,7 @@ impl Gen {
                 };
                 let catch = catch.then(|| {
                     self.scopes.push(Vec::new());
-                    let kind = T::Struct(vec![("kind".into(), T::Str), ("message".into(), T::Str)], false);
+                    let kind = T::Struct([("kind".into(), T::Str), ("message".into(), T::Str)].into(), false);
                     // A name of its own: the catch's body is the block it binds in.
                     let e = self.fixed(kind, None);
                     self.bindings[e].name = format!("e{e}");
@@ -1562,6 +1565,7 @@ impl Gen {
     fn place(&mut self, id: usize) -> (Place, DataType) {
         match self.bindings[id].ty.clone() {
             DataType::Struct(fields, _) => {
+                let fields: Vec<_> = fields.into_iter().collect();
                 let (k, t) = self.rng.pick(&fields).clone();
                 (Place::Key(k), t)
             }
@@ -1674,7 +1678,7 @@ impl Gen {
         let read = self.field(format!("f{}", self.bindings.len()), DataType::Str);
         self.scopes.push(Vec::new());
         let objects = [(); 2].map(|()| {
-            let ty = DataType::Struct(vec![("z".into(), DataType::I64)], true);
+            let ty = DataType::Struct([("z".into(), DataType::I64)].into(), true);
             let id = self.fixed(ty, None);
             self.bindings[id].name = format!("o{id}");
             id
@@ -2392,17 +2396,13 @@ impl Writer<'_> {
                 unreachable!("a field is no object of fields")
             };
             let Some((key, rest)) = name.split_once('.') else {
-                // A step may declare a field twice, which a type may not.
-                fields.retain(|(k, _)| k != name);
-                return fields.push((name.to_string(), ty));
+                fields.insert(name.to_string(), ty);
+                return;
             };
-            let at = fields.iter().position(|(k, _)| k == key).unwrap_or_else(|| {
-                fields.push((key.to_string(), DataType::Struct(Vec::new(), true)));
-                fields.len() - 1
-            });
-            nest(&mut fields[at].1, rest, ty);
+            let at = (fields.entry(key.to_string())).or_insert_with(|| DataType::Struct(Default::default(), true));
+            nest(at, rest, ty);
         }
-        let mut shape = DataType::Struct(Vec::new(), true);
+        let mut shape = DataType::Struct(Default::default(), true);
         for (id, name) in fields {
             nest(&mut shape, &name, self.p.bindings[id].ty.clone());
         }

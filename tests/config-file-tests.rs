@@ -217,7 +217,7 @@ fn a_second_parser_cannot_declare_a_bound_name_another_type() {
     let e = compile(&system.pipelines[0], &smeltr::plan::fields::SourceMeta::KAFKA)
         .unwrap_err()
         .to_string();
-    assert!(e.contains("`ts` is already datetime"), "{e}");
+    assert!(e.contains("`ts` is i64, and `ts` is datetime"), "{e}");
 }
 
 /// A key the second parser's input lacks on a row leaves the name's value alone: each parser assigns a declared name by
@@ -368,11 +368,10 @@ fn a_routing_field_set_before_a_parser_survives_it() {
     );
 }
 
-/// A declaration in code of a key no parser declared is a compile error that names the conversion. Neither parser
-/// declares `ts`, so the key passes through in the record's unclaimed fields: `ts: i64;` in the code step after them
-/// is an error that points at `ts: i64 = ts`. The error names that step.
+/// A declaration in code of a key no parser declared converts it. Neither parser declares `ts`, so the key passes
+/// through in the record's unclaimed fields, and `ts: i64;` in the code step after them is `ts: i64 = ts;`.
 #[test]
-fn a_declaration_in_code_of_a_key_no_parser_declared_does_not_compile() {
+fn a_declaration_in_code_of_a_key_no_parser_declared_converts_it() {
     let json = r#"{
       "version": 1,
       "pipelines": [{
@@ -387,15 +386,7 @@ fn a_declaration_in_code_of_a_key_no_parser_declared_does_not_compile() {
     }"#;
     let system = load_str(json).unwrap_or_else(|e| panic!("load failed: {e}"));
     let pipeline = &system.pipelines[0];
-    let err = compile(pipeline, &smeltr::plan::fields::SourceMeta::KAFKA)
-        .expect_err("a declaration of a name nothing bound must not compile");
-    let conversion = "`ts` may be a key of the record; to give it a type, write `ts: i64 = ts`";
-    assert!(err.message.contains(conversion), "{err}");
-    assert_eq!(
-        system.step_id_for(Some(pipeline.id), err.function).as_deref(),
-        Some("e"),
-        "{err}"
-    );
+    compile(pipeline, &smeltr::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// A declaration is a definite write, so a later parser leaves the name alone.
@@ -4684,7 +4675,7 @@ fn a_parquet_destination_writes_each_routes_own_record() {
         let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(route)].record else {
             panic!("{:?}", compiled.records[&lake]);
         };
-        fields.iter().find(|(name, _)| name == "n").map(|(_, t)| t.clone())
+        fields.get("n").cloned()
     };
     assert_eq!(n(0), Some(DataType::I64));
     assert_eq!(n(1), Some(DataType::F64));
@@ -4731,14 +4722,11 @@ fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
         .find(|d| d.name == "lake")
         .unwrap()
         .id;
-    let expected = DataType::Struct(vec![("exception".into(), DataType::Variant)], true);
+    let expected = DataType::Struct([("exception".into(), DataType::Variant)].into(), false);
     let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(0)].record else {
         panic!("{:?}", compiled.records[&lake]);
     };
-    assert_eq!(
-        fields.iter().find(|(n, _)| n == "smeltr").map(|(_, t)| t),
-        Some(&expected)
-    );
+    assert_eq!(fields.get("smeltr"), Some(&expected));
 }
 
 /// A record no route takes reaches a Parquet destination through the group's answer with its source's record type:
@@ -4771,16 +4759,20 @@ fn a_parquet_destination_only_the_group_answer_reaches_writes_each_source_s_reco
         .unwrap()
         .id;
     let of = |name: &str| &compiled.records[&lake][&smeltr::io::RecordOf::Source(id(name))].record;
-    assert_eq!(*of("s"), DataType::Struct(vec![("_raw".into(), DataType::Str)], false));
+    assert_eq!(
+        *of("s"),
+        DataType::Struct([("_raw".into(), DataType::Str)].into(), false)
+    );
     assert_eq!(
         *of("pg"),
         DataType::Struct(
-            vec![
+            [
                 ("event_id".into(), DataType::I64),
                 ("occurred_at".into(), DataType::DateTime),
                 ("tags".into(), DataType::Array(Box::new(DataType::Str))),
                 ("user_name".into(), DataType::Str),
-            ],
+            ]
+            .into(),
             false
         )
     );
@@ -7090,7 +7082,7 @@ fn an_other_keys_column_a_declared_field_takes_does_not_compile() {
         .compile_topology()
         .expect_err("must not compile");
     assert!(
-        format!("{errors:?}").contains("extra is a field of an open struct, whose other keys the column extra holds"),
+        format!("{errors:?}").contains("conflicts with the column designated for other keys"),
         "{errors:?}"
     );
 }

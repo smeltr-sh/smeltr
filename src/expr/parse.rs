@@ -1,6 +1,8 @@
 //! The parser: Pratt (top-down operator precedence). Each infix operator has a `(left_bp, right_bp)` pair; `left <
 //! right` is left-associative, `left > right` right-associative.
 
+use std::collections::BTreeMap;
+
 use crate::core::column::DataType;
 use crate::expr::ast::{Catch, Expr, ExprKind, Function, Parameter, PatternSrc, Region, Site, Span, Stmt, Value};
 use crate::expr::lex::{Keyword, Lexer, Punct, Spanned, TemplatePart, Token};
@@ -1754,13 +1756,13 @@ impl<'s> Parser<'s> {
 /// The object type whose fields are `entries`, each a path and its type. A path such as `a.b` gives the object type at
 /// its first key, `a`, with the rest of the path inside it. Object types under one key merge field by field.
 fn object_type(entries: Vec<(Span, Vec<String>, DataType)>) -> Result<DataType, ParseError> {
-    let mut fields: Vec<(String, DataType)> = Vec::new();
+    let mut fields = BTreeMap::new();
     for (span, path, ty) in entries {
         let (first, rest) = path.split_first().expect("a field has a key");
         let ty = rest
             .iter()
             .rev()
-            .fold(ty, |t, k| DataType::Struct(vec![(k.clone(), t)], false));
+            .fold(ty, |t, k| DataType::Struct([(k.clone(), t)].into(), false));
         put_field(&mut fields, first, ty, &tree::spell(first)).map_err(|message| ParseError { span, message })?;
     }
     Ok(DataType::Struct(fields, false))
@@ -1769,9 +1771,9 @@ fn object_type(entries: Vec<(Span, Vec<String>, DataType)>) -> Result<DataType, 
 /// Puts `ty` in `fields` under `key`; `name` is the path to the field, from the type's top, for the error. An object
 /// type already there takes `ty`'s fields in when `ty` is an object type too; any other pair of types is the error
 /// "object type names `name` twice".
-fn put_field(fields: &mut Vec<(String, DataType)>, key: &str, ty: DataType, name: &str) -> Result<(), String> {
-    let Some((_, have)) = fields.iter_mut().find(|(k, _)| k == key) else {
-        fields.push((key.to_string(), ty));
+fn put_field(fields: &mut BTreeMap<String, DataType>, key: &str, ty: DataType, name: &str) -> Result<(), String> {
+    let Some(have) = fields.get_mut(key) else {
+        fields.insert(key.to_string(), ty);
         return Ok(());
     };
     let (DataType::Struct(inner, _), DataType::Struct(more, _)) = (have, ty) else {
@@ -1837,11 +1839,12 @@ mod tests {
             DataType::Variant,
             DataType::Array(Box::new(DataType::Array(Box::new(DataType::F64)))),
             DataType::Struct(
-                vec![
+                [
                     ("ip".into(), DataType::Str),
                     ("a.b".into(), DataType::Array(Box::new(DataType::Bool))),
-                ],
-                true,
+                ]
+                .into(),
+                false,
             ),
         ];
         for ty in types {
@@ -2938,7 +2941,7 @@ mod tests {
             &s[1],
             Stmt::Declare { name, ty, .. }
                 if name == "source"
-                    && *ty == DataType::Struct(vec![("ip".into(), DataType::Str), ("port".into(), DataType::I64)], false)
+                    && *ty == DataType::Struct([("ip".into(), DataType::Str), ("port".into(), DataType::I64)].into(), false)
         ));
         match &s[2] {
             Stmt::Assign { target, value, .. } => {
@@ -2970,46 +2973,36 @@ mod tests {
             assert!(parse_block(src).is_err(), "{src} should be refused");
         }
 
-        // An object type is open where it ends in `...`.
+        // A `...` in an object type is read and changes nothing.
         let open = |src: &str| match &parse_block(src).unwrap()[0] {
             Stmt::Declare { ty, .. } => ty.clone(),
             other => panic!("{other:?}"),
         };
         assert_eq!(
             open("x: {a: i64, ...};"),
-            DataType::Struct(vec![("a".into(), DataType::I64)], true)
+            DataType::Struct([("a".into(), DataType::I64)].into(), false)
         );
-        assert_eq!(open("x: {...};"), DataType::Struct(vec![], true));
-        assert_eq!(open("x: {a: i64, ...,};").spell(), "{a: i64, ...}");
-        for src in ["x: {..., a: str};", "x: {...: str};"] {
-            assert!(parse_block(src).is_err(), "{src} should be refused");
-        }
-        // A dotted field is a path: the object type of its first key, open where the type it is written in is. A
-        // string is one key.
+        assert_eq!(open("x: {..., a: i64};"), open("x: {a: i64};"));
+        assert!(parse_block("x: {...: str};").is_err());
+        // A dotted field is a path: the object type of its first key. A string is one key.
         let spelled = |src: &str| open(src).spell();
         assert_eq!(
             spelled("x: {a.b: i64, a.c: str, d: f64};"),
             "{a: {b: i64, c: str}, d: f64}"
         );
-        assert_eq!(spelled("x: {a.b.c: i64, ...};"), "{a: {b: {c: i64, ...}, ...}, ...}");
+        assert_eq!(spelled("x: {a.b.c: i64, ...};"), "{a: {b: {c: i64}}}");
         assert_eq!(
             spelled("x: {a: {b: i64}, c.d: str, ...};"),
-            "{a: {b: i64}, c: {d: str, ...}, ...}"
+            "{a: {b: i64}, c: {d: str}}"
         );
-        assert_eq!(spelled("x: {\"a.b\": i64, a.c: str};"), "{\"a.b\": i64, a: {c: str}}");
+        assert_eq!(spelled("x: {\"a.b\": i64, a.c: str};"), "{a: {c: str}, \"a.b\": i64}");
         assert_eq!(spelled("x: array<{a.b: i64}>;"), "array<{a: {b: i64}}>");
-        // Object types under one key merge field by field, open where either is open.
-        assert_eq!(
-            spelled("x: {a: {c: i64}, a.b: str, ...};"),
-            "{a: {c: i64, b: str, ...}, ...}"
-        );
-        assert_eq!(
-            spelled("x: {a.b: str, a: {c: i64, ...}};"),
-            "{a: {b: str, c: i64, ...}}"
-        );
+        // Object types under one key merge field by field.
+        assert_eq!(spelled("x: {a: {c: i64}, a.b: str, ...};"), "{a: {b: str, c: i64}}");
+        assert_eq!(spelled("x: {a.b: str, a: {c: i64, ...}};"), "{a: {b: str, c: i64}}");
         assert_eq!(
             spelled("x: {a.b.d: str, a: {b: {c: i64}}};"),
-            "{a: {b: {d: str, c: i64}}}"
+            "{a: {b: {c: i64, d: str}}}"
         );
         assert_eq!(spelled("x: {a: {c: i64}, a: {d: i64}};"), "{a: {c: i64, d: i64}}");
         for (src, message) in [
@@ -3032,7 +3025,7 @@ mod tests {
         let mut ty = open(&format!("x: {{{}: i64}};", path(20_000)));
         let mut keys = Vec::new();
         while let DataType::Struct(fields, _) = ty {
-            let [(key, inner)] = <[_; 1]>::try_from(fields).expect("one field");
+            let (key, inner) = fields.into_iter().next().expect("one field");
             keys.push(key);
             ty = inner;
         }

@@ -625,7 +625,7 @@ fn an_array_and_an_object_arrive_as_their_declared_types() {
            (1, ARRAY['2024-01-01T00:00:00Z', NULL]::timestamptz[], ARRAY[3, 4], '{{\"name\": \"ann\", \"at\": \"2024-01-01T00:00:01Z\", \"extra\": 1}}');"
     ));
     let doc = DataType::Struct(
-        vec![("at".into(), DataType::DateTime), ("name".into(), DataType::Str)],
+        [("at".into(), DataType::DateTime), ("name".into(), DataType::Str)].into(),
         false,
     );
     let fields = [

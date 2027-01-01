@@ -9,7 +9,7 @@ use crate::core::id::SlotId;
 use crate::expr::ir::{Ir, IrKind};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::Arg;
-use crate::plan::compile::{Instr, Op, Plan, walk};
+use crate::plan::compile::{Instr, Op, Plan, Use, walk};
 use crate::plan::fields::SOURCE_BYTES;
 use crate::plan::resolve::{binop_result, coercible, is_condition, unop_result};
 
@@ -19,7 +19,7 @@ use crate::plan::resolve::{binop_result, coercible, is_condition, unop_result};
 /// - A slot is written before anything reads it, and nothing reads it once an instruction reuses or clears it.
 /// - Every expression has the type that its parts make.
 /// - Every region that begins ends, the innermost first.
-/// - Every slot of the record is written.
+/// - Every slot of the record is written, and so is every slot that a step leaves under a name.
 pub(crate) fn verify(plan: &Plan, pass: &str) {
     if cfg!(debug_assertions)
         && let Err(message) = check(plan)
@@ -38,8 +38,11 @@ fn check(plan: &Plan) -> Result<(), String> {
     check.instrs(&plan.instrs, &mut written)?;
     // An unroll clears `__source.bytes` where no step reads it: a destination takes it from the source's record.
     let payload = plan.tree.leaf(SOURCE_BYTES);
-    match (plan.tree.slots().into_iter()).find(|slot| !written.contains(slot) && Some(*slot) != payload) {
-        Some(slot) => Err(format!("the record has {}, which nothing writes", check.slot(slot))),
+    if let Some(slot) = (plan.tree.slots().into_iter()).find(|slot| !written.contains(slot) && Some(*slot) != payload) {
+        return Err(format!("the record has {}, which nothing writes", check.slot(slot)));
+    }
+    match plan.held().into_iter().find(|slot| !check.made.contains(slot)) {
+        Some(slot) => Err(format!("a step leaves {}, which nothing writes", check.slot(slot))),
         None => Ok(()),
     }
 }
@@ -76,33 +79,37 @@ impl Check<'_> {
                         return Err(format!("{made} is written to {out}, in {instr:?}"));
                     }
                 }
-                Op::Begin { mask, .. } => {
-                    mask.iter().try_for_each(|mask| self.typed(mask))?;
-                    open.push(instr.out);
-                }
+                Op::Begin { .. } => open.push(instr.out),
                 Op::End { mask } => {
                     if open.pop() != Some(*mask) {
                         return Err(format!("the region of {} is not the innermost", self.slot(*mask)));
                     }
                 }
-                Op::Loop(l) => {
-                    let mut trip = written.clone();
-                    l.array
-                        .iter()
-                        .try_for_each(|&(_, element)| self.write(element, &mut trip))?;
-                    self.instrs(&l.body, &mut trip)?;
-                    for &(before, after) in &l.accumulators {
-                        let layout = &self.plan.slot_layout;
-                        if !trip.contains(&after) || layout[before] != layout[after] {
-                            let (before, after) = (self.slot(before), self.slot(after));
-                            return Err(format!("a trip starts with {before} and ends with {after}"));
-                        }
+                Op::Loop(_) | Op::ArrayFold(_) => {
+                    let (mut trip, mut fills, mut takes) = (written.clone(), Vec::new(), Vec::new());
+                    instr.uses(&mut |used, &slot| match used {
+                        Use::Fill => fills.push(slot),
+                        Use::Take => takes.push(slot),
+                        Use::Read | Use::Write => {}
+                    });
+                    fills.into_iter().try_for_each(|slot| self.write(slot, &mut trip))?;
+                    self.instrs(instr.body().expect("a loop has a body"), &mut trip)?;
+                    if let Some(slot) = takes.into_iter().find(|slot| !trip.contains(slot)) {
+                        return Err(format!("a trip ends with {}, which it does not write", self.slot(slot)));
                     }
-                }
-                Op::ArrayFold(l) => {
-                    let mut trip = written.clone();
-                    self.write(l.element_slot, &mut trip)?;
-                    self.instrs(&l.body, &mut trip)?;
+                    let layout = &self.plan.slot_layout;
+                    let carried = match &instr.op {
+                        Op::Loop(l) => &l.accumulators[..],
+                        _ => &[],
+                    };
+                    if let Some(held) = carried.iter().find(|held| {
+                        [held.start, held.end, held.out]
+                            .iter()
+                            .any(|&slot| layout[slot] != layout[held.seed])
+                    }) {
+                        let (seed, out) = (self.slot(held.seed), self.slot(held.out));
+                        return Err(format!("a loop starts with {seed} and ends with {out}"));
+                    }
                 }
                 Op::Unroll { clear, .. } => clear.iter().for_each(|s| _ = written.remove(s)),
                 _ => {}
@@ -113,6 +120,11 @@ impl Check<'_> {
                     self.slot(instr.out),
                     instr.out_ty.spell()
                 ));
+            }
+            for (before, after) in &instr.exits {
+                open.iter_mut()
+                    .filter(|mask| *mask == before)
+                    .for_each(|mask| *mask = *after);
             }
             let mut outs = Vec::new();
             instr.writes(&mut |slot| outs.push(slot));
@@ -183,16 +195,16 @@ impl Check<'_> {
                 let DataType::Struct(types, open) = ty else {
                     return false;
                 };
-                let same = |((key, ir), (name, ty)): (&(String, Ir), &(String, DataType))| key == name && ir.ty == *ty;
-                types.len() == fields.len()
-                    && fields.iter().zip(types).all(same)
+                fields.iter().map(|(key, ir)| (key, &ir.ty)).eq(types)
                     && (unclaimed.is_some() || !open)
                     && unclaimed.iter().all(|u| u.ty == DataType::Variant)
             }
             IrKind::Coerce { to, value, .. } => to == ty && coercible(&value.ty, to),
-            IrKind::SetElement { array, .. } => alike(&[array]),
+            IrKind::SetElement { array, value, .. } => {
+                alike(&[array]) && *ty == DataType::Array(Box::new(value.ty.clone()))
+            }
             IrKind::Index { base, .. } => match &base.ty {
-                DataType::Struct(fields, _) => fields.iter().any(|(_, field)| field == ty),
+                DataType::Struct(fields, _) => fields.values().any(|field| field == ty),
                 DataType::Variant => *ty == DataType::Variant,
                 _ => false,
             },
@@ -226,14 +238,20 @@ impl Check<'_> {
 mod tests {
     use super::*;
     use crate::core::id::FunctionId;
+    use crate::expr::ast::Value as Literal;
     use crate::plan::compile::compile;
     use crate::plan::config::{FunctionConfig, FunctionKind, PipelineConfig, Step};
     use crate::plan::fields::SourceMeta;
 
     /// The plan of a pipeline with one code step, `body`.
     fn plan(body: &str) -> Plan {
+        compile(&pipeline(body), &SourceMeta::KAFKA).unwrap()
+    }
+
+    /// A pipeline with one code step, `body`.
+    fn pipeline(body: &str) -> PipelineConfig {
         let step = FunctionConfig::new(FunctionId::new(0), FunctionKind::Code { body: body.into() });
-        let pipeline = PipelineConfig {
+        PipelineConfig {
             id: 0,
             name: "p".into(),
             body: vec![Step::Function(step)],
@@ -241,15 +259,14 @@ mod tests {
             lookup_tables: Default::default(),
             grok_patterns: Default::default(),
             produces: Vec::new(),
-        };
-        compile(&pipeline, &SourceMeta::KAFKA).unwrap()
+        }
     }
 
     /// Each rule catches a plan that breaks it, and takes the plan before it was broken.
     #[test]
     fn a_broken_plan_is_caught() {
         type Break = fn(&mut Plan);
-        let cases: [(&str, Break, &str); 6] = [
+        let cases: [(&str, Break, &str); 9] = [
             (
                 "a = 1; b = a + 1;",
                 |p| p.instrs.swap(0, 1),
@@ -261,6 +278,15 @@ mod tests {
                 "is written twice",
             ),
             ("a = 1; b = 2;", |p| _ = p.instrs.pop(), "which nothing writes"),
+            (
+                "a = 1;",
+                |p| {
+                    let slot = p.slot_layout.next_id();
+                    p.slot_layout.push(DataType::I64);
+                    p.steps[0].2.put("a", slot);
+                },
+                "a step leaves",
+            ),
             ("a = 1;", |p| p.instrs[0].out_ty = DataType::Str, "is written to"),
             (
                 "if (length(_raw) > 1) { a = 1; }",
@@ -272,6 +298,33 @@ mod tests {
                 |p| p.instrs[1].reuse = Some(p.instrs[0].out),
                 "is read where it has no value",
             ),
+            // An instruction that may raise comes before the `Check` that takes its rows out of the `try`.
+            (
+                "try { a = length(_raw) + 1; } catch { a = 0; }",
+                |p| {
+                    let check = p.instrs.iter().position(|i| matches!(i.op, Op::Check { .. }));
+                    let check = check.expect("the `try` has a check");
+                    p.instrs.swap(check - 1, check);
+                },
+                "is read where it has no value",
+            ),
+            // The value an element write writes has the element type.
+            (
+                "a = [1]; a[0] = length(_raw);",
+                |p| {
+                    let value = (p.instrs.iter_mut())
+                        .find_map(|i| match &mut i.op {
+                            Op::Eval { ir } => match &mut ir.kind {
+                                IrKind::SetElement { value, .. } => Some(value),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .expect("the plan writes an element");
+                    **value = Ir::new(DataType::Str, value.span, IrKind::Literal(Literal::Str("x".into())));
+                },
+                "is not array<i64>",
+            ),
         ];
         for (body, broken, message) in cases {
             let mut plan = plan(body);
@@ -280,6 +333,148 @@ mod tests {
             let found = check(&plan).expect_err(body);
             assert!(found.contains(message), "{body}: {found}");
         }
+    }
+
+    /// Renaming every slot leaves none of the old ones in any instruction: `Instr::uses_mut` reaches each place an
+    /// instruction holds a slot.
+    #[test]
+    fn renaming_reaches_every_slot_an_instruction_holds() {
+        use crate::core::id::Id;
+        use crate::plan::compile::TryStep;
+        let step = |id, body: &str| {
+            Step::Function(FunctionConfig::new(
+                FunctionId::new(id),
+                FunctionKind::Code { body: body.into() },
+            ))
+        };
+        let body = "Object.assign($, json(_raw) as {xs: array<i64>, tags: array<str>}); n = 0; m = 0; \
+                    for (let x of xs) { n = n + x; } \
+                    for (let x of xs) { if (x > 10) { break; } m = m * 2 + x; } \
+                    try { if (n > 5) { drop(); } k = parseInt(toString(n)); } catch (e: NaN) { k = 0; throw e; }";
+        let pipeline = PipelineConfig {
+            id: 0,
+            name: "p".into(),
+            body: vec![step(0, body), step(1, "unroll(tags)")],
+            step_ids: vec!["code-1".into(), "code-2".into()].into(),
+            lookup_tables: Default::default(),
+            grok_patterns: Default::default(),
+            produces: Vec::new(),
+        };
+        let mut plan = compile(&pipeline, &SourceMeta::KAFKA).unwrap();
+        let slots = plan.slot_layout.len();
+        plan.rename(&mut |_, slot| SlotId::at(slot.index() + slots));
+        // What is worked out from the finished plan is no use of a slot.
+        crate::plan::compile::every_instr_mut(&mut plan.instrs, &mut |instr| {
+            instr.reuse = None;
+            match &mut instr.op {
+                Op::Try(TryStep::Caught { names, .. }) => *names = Default::default(),
+                Op::Unroll { clear, .. } => clear.clear(),
+                _ => {}
+            }
+        });
+        let text = format!("{:?}", plan.instrs);
+        for op in [
+            "Eval",
+            "Call",
+            "Loop",
+            "ArrayFold",
+            "Unroll",
+            "Begin",
+            "End",
+            "Leave",
+            "Check",
+            "Try",
+        ] {
+            assert!(text.contains(&format!("op: {op}")), "the plan has no {op}");
+        }
+        assert!(text.contains("SlotId("), "{text}");
+        let old = text.split("SlotId(").skip(1).find_map(|rest| {
+            let slot: usize = rest.split(')').next()?.parse().ok()?;
+            (slot < slots).then_some(slot)
+        });
+        assert_eq!(old, None, "{text}");
+    }
+
+    /// A `Check` covers exactly what the instructions in a `try` write, in a loop's body too, so a pass that asks
+    /// whether an exception takes the row out asks the checks. A loop's body ends, after its last check, with the
+    /// merges of the ways a row ended the trip, which no check covers.
+    #[test]
+    fn a_check_covers_what_is_written_in_a_try() {
+        fn tried(instrs: &[Instr], around: Option<bool>, found: &mut Vec<(SlotId, bool)>) {
+            let mut open = vec![around == Some(true)];
+            let merges = instrs.iter().rposition(|instr| matches!(instr.op, Op::End { .. }));
+            let checked = merges.filter(|_| around.is_some()).map_or(instrs.len(), |end| end + 1);
+            for (at, instr) in instrs.iter().enumerate() {
+                match &instr.op {
+                    Op::Begin { region, .. } => open.push(matches!(region, crate::expr::ast::Region::Try { .. })),
+                    Op::End { .. } => _ = open.pop(),
+                    _ => {}
+                }
+                if matches!(instr.op, Op::Eval { .. } | Op::Call { .. } | Op::Loop(_)) {
+                    found.push((instr.out, at < checked && open.contains(&true)));
+                }
+                if let Some(body) = instr.body() {
+                    tried(body, Some(open.contains(&true)), found);
+                }
+            }
+        }
+        let code = "a = _raw + 'x'; if (a == 'q') { a = 'r'; }
+            try { n = 0; for (let x of [1, 2]) { n = n + x; if (x == 1) { m = parseInt(a); } } o = json(a); }
+            catch (e) { p = parseInt(a); }
+            try { q = parseInt(a); } finally { r = 1; }
+            s = a + 'y';";
+        let plan = crate::plan::compile::compile_simple(&pipeline(code), &SourceMeta::KAFKA).unwrap();
+        let mut covered = HashSet::new();
+        crate::plan::compile::every_instr(&plan.instrs, &mut |instr| {
+            if let Op::Check { covers } = &instr.op {
+                covered.extend(covers.iter().copied());
+            }
+        });
+        let mut found = Vec::new();
+        tried(&plan.instrs, None, &mut found);
+        assert!(found.iter().any(|&(_, tried)| tried) && found.iter().any(|&(_, tried)| !tried));
+        for (slot, tried) in found {
+            assert_eq!(covered.contains(&slot), tried, "{slot:?}");
+        }
+    }
+
+    /// A value a loop carries has a slot for each role, and the body reads the one a trip starts with: no slot is the
+    /// row's value in the loop's batch and the trip's in the body.
+    #[test]
+    fn a_loops_body_reads_the_slot_a_trip_starts_with() {
+        let plan = plan("n = 1; for (let x of [1, 2, 3]) { if (x == 2) { break; } n = n * 2 + x; }");
+        let mut loops = 0;
+        crate::plan::compile::every_instr(&plan.instrs, &mut |instr| {
+            let Op::Loop(l) = &instr.op else { return };
+            loops += 1;
+            assert!(!l.accumulators.is_empty());
+            for held in &l.accumulators {
+                let roles = HashSet::from([held.seed, held.start, held.end, held.out]);
+                assert_eq!(roles.len(), 4, "{held:?}");
+                let mut reads = Vec::new();
+                crate::plan::compile::every_read(&l.body, &mut |slot| reads.push(slot));
+                assert!(
+                    reads.contains(&held.start) && !reads.contains(&held.seed),
+                    "{held:?} {reads:?}"
+                );
+            }
+        });
+        assert_eq!(loops, 1);
+    }
+
+    /// A mask is written once, so what keeps the rows a region had keeps the mask: no plan copies one.
+    #[test]
+    fn no_plan_copies_a_mask() {
+        let body = "n = 0; for (let x of [1, 2, 3]) { try { if (x == 2) { break; } n = n + x; } finally { n = n + 10; } } \
+                    try { m = length(_raw) + n; } catch (e: NaN) { m = 0; }";
+        let plan = plan(body);
+        let mut copies = Vec::new();
+        crate::plan::compile::every_eval(&plan.instrs, &mut |_, out| {
+            if plan.provenance[out].origin == crate::plan::resolve::Origin::Guard {
+                copies.push(out);
+            }
+        });
+        assert_eq!(copies, Vec::new(), "{body}");
     }
 
     /// An expression whose type is not what its parts make is caught, wherever it is in the instruction.

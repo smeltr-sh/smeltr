@@ -19,6 +19,7 @@
 //! A column, once added, stays: the record only widens. Its cost is a file closed early, a table commit or a schema
 //! registration for each new key, and a table that keeps every key it was ever sent as a column.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -67,7 +68,7 @@ pub(crate) fn widened(record: &DataType, seen: &Seen) -> DataType {
         match ty {
             DataType::Array(element) => DataType::Array(Box::new(widen(element, seen, &format!("{path}[]")))),
             DataType::Struct(fields, open) => {
-                let mut fields: Vec<(String, DataType)> = (fields.iter())
+                let mut fields: BTreeMap<_, _> = (fields.iter())
                     .map(|(name, t)| (name.clone(), widen(t, seen, &at(path, name))))
                     .collect();
                 if *open {
@@ -94,8 +95,8 @@ pub(crate) fn keys_of_variant<'v>(record: &DataType, value: Encoded<'v>, found: 
             }
             (DataType::Struct(fields, open), Value::Object(entries)) => {
                 for (key, member) in entries {
-                    match fields.iter().find(|(name, _)| name == key) {
-                        Some((name, t)) => walk(t, member, &at(path, name), found),
+                    match fields.get(key) {
+                        Some(t) => walk(t, member, &at(path, key), found),
                         None if *open && !matches!(variant::read(member), Value::Null) => found(path, key),
                         None => {}
                     }

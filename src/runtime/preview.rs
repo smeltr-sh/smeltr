@@ -6,6 +6,7 @@ use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::DestId;
 use crate::core::time::DateTime;
+use crate::expr::eval::truthy_rows;
 use crate::io::SourceRecord;
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
@@ -181,10 +182,7 @@ pub(crate) fn preview_routes_at(
             while let Some((route_idx, mask)) = masks.next() {
                 // Read the mask before it is handed on: it is what says a route *matched*, which a route whose
                 // pipeline then dropped the record would otherwise have no way to report.
-                let matched = mask
-                    .bool()
-                    .map(|b| (0..decoded.rows()).any(|i| b.validity.is_valid(i) && bits::get_row(b.values, i)))
-                    .unwrap_or(false);
+                let matched = bits::any_set(&truthy_rows(&mask, decoded.rows()), decoded.rows());
                 if matched {
                     entry.matched.push(route_idx);
                 }
@@ -531,9 +529,8 @@ mod tests {
         }"#;
         let system = config_file::load_str(json).unwrap_or_else(|e| panic!("load: {e}"));
         let source = &system.topology.sources[0];
-        let meta = SourceMeta::KAFKA
-            .declaring(vec![("id".into(), DataType::I64), ("name".into(), DataType::Str)])
-            .unwrap();
+        let declared = vec![("id".into(), DataType::I64), ("name".into(), DataType::Str)];
+        let meta = SourceMeta::KAFKA.declaring(declared.clone()).unwrap();
         let metas = crate::io::settings::SourceMetas::from([(source.id, meta.clone())]);
         let compiled = crate::topology::compile_topology_with(
             &system.topology.routes,
@@ -569,6 +566,23 @@ mod tests {
             "a value not its type is null and names the field"
         );
         assert_eq!(rows[2].matched, [1], "a route condition reads a declared field");
+
+        // A value its source read as another type is named as the value is, whatever its type.
+        use crate::io::values::Value;
+        for (read, named) in [
+            (Value::Str("forty".into()), r#"id is "forty""#),
+            (Value::Bool(true), "id is true"),
+            (
+                Value::Array(vec![Value::Int(1), Value::Str("x".into())]),
+                r#"id is [1,"x"]"#,
+            ),
+        ] {
+            let held = vec![vec![read], vec![Value::Str("b".into())]];
+            let live = crate::io::values::chunk(&declared, held).into_records();
+            let rows = preview_routes(&compiled, source, &live, preview_memory_budget());
+            let message = &doc(&rows[0])["smeltr"]["exception"]["exceptions"][0]["message"];
+            assert_eq!(message, &format!("{named}, which could not convert to i64"));
+        }
     }
 
     /// A row no pipeline made goes to a destination as its record object, and one field's text is that field's. A

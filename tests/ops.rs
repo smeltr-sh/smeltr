@@ -8,7 +8,6 @@ use smeltr::core::buffer::BufferPool;
 use smeltr::core::column::{Column, DataType, Scalar, StrBuilder, Validity, VarType};
 use smeltr::core::ctx::{CompiledPattern, Ctx};
 use smeltr::core::error::{ErrorSink, ExceptionKind};
-use smeltr::core::id::{Id, SlotId};
 use smeltr::ops::stdfuncs::{regex_replace, regex_test};
 use smeltr::ops::{
     BinOp, OpKernel, UnOp, arith, arrayops, cmp, convert, datetime, logic, netops, strops, table, timeparse,
@@ -778,13 +777,18 @@ fn is_null_is_never_itself_null() {
 // Coalesce
 // ---------------------------------------------------------------------------
 
+/// `??` at the type of its first operand.
+fn coalesce(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+    logic::coalesce_n(ctx, ins, &ins[0].data_type())
+}
+
 #[test]
 fn coalesce_takes_first_non_null_per_row() {
     let mut p = BufferPool::new();
     let a = opt_i64_col(&mut p, &[Some(1), None, None]);
     let b = opt_i64_col(&mut p, &[Some(9), Some(2), None]);
     let c = opt_i64_col(&mut p, &[Some(9), Some(9), Some(3)]);
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&a, &b, &c]);
+    let (out, _) = run(&mut p, coalesce, &[&a, &b, &c]);
     let f = out.i64().unwrap();
     assert_eq!(f.values, &[1, 2, 3]);
     assert_eq!(f.validity.valid_count(), 3);
@@ -799,7 +803,7 @@ fn coalesce_tests_null_not_truthiness() {
     let mut p = BufferPool::new();
     let a = opt_i64_col(&mut p, &[Some(0)]);
     let b = opt_i64_col(&mut p, &[Some(5)]);
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&a, &b]);
+    let (out, _) = run(&mut p, coalesce, &[&a, &b]);
     assert_eq!(out.i64().unwrap().values, &[0]);
     for c in [out, a, b] {
         c.reclaim(&mut p);
@@ -811,7 +815,7 @@ fn coalesce_leaves_a_row_null_when_every_operand_is_null() {
     let mut p = BufferPool::new();
     let a = opt_i64_col(&mut p, &[None]);
     let b = opt_i64_col(&mut p, &[None]);
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&a, &b]);
+    let (out, _) = run(&mut p, coalesce, &[&a, &b]);
     assert!(!out.i64().unwrap().validity.is_valid(0));
     for c in [out, a, b] {
         c.reclaim(&mut p);
@@ -823,7 +827,7 @@ fn coalesce_skips_unbound_operands() {
     let mut p = BufferPool::new();
     let a = Column::empty(DataType::I64, 2);
     let b = opt_i64_col(&mut p, &[Some(7), Some(8)]);
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&a, &b]);
+    let (out, _) = run(&mut p, coalesce, &[&a, &b]);
     assert_eq!(out.i64().unwrap().values, &[7, 8]);
     for c in [out, a, b] {
         c.reclaim(&mut p);
@@ -839,7 +843,7 @@ fn coalesce_takes_first_non_null_string_per_row() {
     a.validity_mut().unwrap().set_valid(1, false);
     a.validity_mut().unwrap().set_valid(2, false);
     let b = str_col(&mut p, &["9", "2", "9"]);
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&a, &b]);
+    let (out, _) = run(&mut p, coalesce, &[&a, &b]);
     let v = out.var().unwrap();
     assert_eq!(v.get(0), b"x");
     assert_eq!(v.get(1), b"2");
@@ -857,30 +861,10 @@ fn coalesce_over_strings_leaves_a_row_null_when_every_operand_is_null() {
     a.validity_mut().unwrap().set_valid(0, false);
     let mut b = str_col(&mut p, &["y"]);
     b.validity_mut().unwrap().set_valid(0, false);
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&a, &b]);
+    let (out, _) = run(&mut p, coalesce, &[&a, &b]);
     assert!(!out.var().unwrap().validity.is_valid(0));
     for c in [out, a, b] {
         c.reclaim(&mut p);
-    }
-}
-
-/// Operands that cannot widen together meet as a variant: each row keeps the value it took, as it is, and nothing is
-/// marked, since nothing was lost.
-#[test]
-fn coalesce_meets_operands_that_cannot_widen_as_a_variant() {
-    use smeltr::format::tag::{Tag, decode};
-    let mut p = BufferPool::new();
-    let a = opt_str_col(&mut p, &[None, Some("b")]);
-    let b = i64_col(&mut p, &[10, 20]);
-    let (out, kinds) = run(&mut p, logic::coalesce_n, &[&a, &b]);
-
-    assert_eq!(out.data_type(), DataType::Variant);
-    let v = out.variant().unwrap();
-    assert_eq!(decode(v.get(0)), Some(Tag::I64(10)), "a number stays a number");
-    assert_eq!(decode(v.get(1)), Some(Tag::Str("b".into())));
-    assert!(kinds.is_empty(), "got {kinds:?}");
-    for x in [out, a, b] {
-        x.reclaim(&mut p);
     }
 }
 
@@ -890,7 +874,7 @@ fn coalesce_over_bytes_basic() {
     let mut a = bytes_col(&mut p, &[b"\x00\x01", b"\x02"]);
     a.validity_mut().unwrap().set_valid(1, false);
     let b = bytes_col(&mut p, &[b"\xff", b"\x03"]);
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&a, &b]);
+    let (out, _) = run(&mut p, coalesce, &[&a, &b]);
     let v = out.var().unwrap();
     assert_eq!(v.get(0), b"\x00\x01");
     assert_eq!(v.get(1), b"\x03");
@@ -907,9 +891,9 @@ fn coalesce_reads_a_literal_as_one_value() {
     let a = opt_i64_col(&mut p, &[Some(1), None, None]);
     let b = opt_i64_col(&mut p, &[Some(9), Some(2), None]);
     let zero = Column::constant(Scalar::I64(0), 3);
-    let (last, _) = run(&mut p, logic::coalesce_n, &[&a, &b, &zero]);
+    let (last, _) = run(&mut p, coalesce, &[&a, &b, &zero]);
     assert_eq!(read_i64s(&last), vec![Some(1), Some(2), Some(0)]);
-    let (first, _) = run(&mut p, logic::coalesce_n, &[&zero, &a]);
+    let (first, _) = run(&mut p, coalesce, &[&zero, &a]);
     assert_eq!(read_i64s(&first), vec![Some(0); 3]);
     for c in [last, first, a, b, zero] {
         c.reclaim(&mut p);
@@ -921,19 +905,9 @@ fn coalesce_over_text_reads_a_literal_as_one_value() {
     let mut p = BufferPool::new();
     let a = opt_str_col(&mut p, &[Some("x"), None, None]);
     let dash = Column::constant(Scalar::Str("-".into()), 3);
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&a, &dash]);
+    let (out, _) = run(&mut p, coalesce, &[&a, &dash]);
     assert_eq!(read_strs(&out), ["x", "-", "-"].map(|s| Some(s.to_string())));
-
-    // A literal that meets the text as a variant is held as one, a number still.
-    let seven = Column::constant(Scalar::I64(7), 3);
-    let (rendered, kinds) = run(&mut p, logic::coalesce_n, &[&a, &seven]);
-    assert_eq!(rendered.data_type(), DataType::Variant);
-    let v = rendered.variant().unwrap();
-    use smeltr::format::tag::{Tag, decode};
-    assert_eq!(decode(v.get(0)), Some(Tag::Str("x".into())));
-    assert_eq!(decode(v.get(2)), Some(Tag::I64(7)));
-    assert!(kinds.is_empty(), "got {kinds:?}");
-    for c in [out, rendered, a, dash, seven] {
+    for c in [out, a, dash] {
         c.reclaim(&mut p);
     }
 }
@@ -950,7 +924,7 @@ fn coalesce_takes_the_first_array_per_row() {
     let mut b = arr_col(&mut p, &[&["z"], &["c"], &[], &["x"]]);
     b.validity_mut().unwrap().set_valid(3, false);
     let unbound = Column::empty(DataType::Array(Box::new(DataType::Str)), 4);
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&unbound, &a, &b]);
+    let (out, _) = run(&mut p, coalesce, &[&unbound, &a, &b]);
     assert_eq!(out.data_type(), DataType::Array(Box::new(DataType::Str)));
     let text = |row: &[&str]| Some(row.iter().map(|s| Some(s.to_string())).collect::<Vec<_>>());
     assert_eq!(
@@ -967,26 +941,28 @@ fn coalesce_takes_the_first_struct_row() {
     // A struct row holds a value when any leaf does. The winner's whole row is taken, its null fields included.
     let mut p = BufferPool::new();
     let s = Column::struct_from_parts(
-        vec![
+        [
             ("x".to_string(), opt_i64_col(&mut p, &[Some(1), None, None, None])),
             (
                 "y".to_string(),
                 opt_str_col(&mut p, &[Some("a"), Some("b"), None, None]),
             ),
-        ],
+        ]
+        .into(),
         4,
     );
     let t = Column::struct_from_parts(
-        vec![
+        [
             ("x".to_string(), opt_i64_col(&mut p, &[Some(9), Some(2), Some(3), None])),
             (
                 "y".to_string(),
                 opt_str_col(&mut p, &[Some("z"), Some("q"), None, None]),
             ),
-        ],
+        ]
+        .into(),
         4,
     );
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&s, &t]);
+    let (out, _) = run(&mut p, coalesce, &[&s, &t]);
     assert_eq!(read_i64s(out.field("x").unwrap()), vec![Some(1), None, Some(3), None]);
     assert_eq!(
         read_strs(out.field("y").unwrap()),
@@ -995,20 +971,22 @@ fn coalesce_takes_the_first_struct_row() {
 
     // A field the winner never had is null in the rows it wins.
     let u = Column::struct_from_parts(
-        vec![
+        [
             ("x".to_string(), Column::empty(DataType::I64, 2)),
             ("y".to_string(), opt_str_col(&mut p, &[Some("a"), None])),
-        ],
+        ]
+        .into(),
         2,
     );
     let v = Column::struct_from_parts(
-        vec![
+        [
             ("x".to_string(), opt_i64_col(&mut p, &[Some(1), Some(2)])),
             ("y".to_string(), opt_str_col(&mut p, &[Some("p"), Some("q")])),
-        ],
+        ]
+        .into(),
         2,
     );
-    let (out2, _) = run(&mut p, logic::coalesce_n, &[&u, &v]);
+    let (out2, _) = run(&mut p, coalesce, &[&u, &v]);
     assert_eq!(read_i64s(out2.field("x").unwrap()), vec![None, Some(2)]);
     assert_eq!(
         read_strs(out2.field("y").unwrap()),
@@ -1017,75 +995,6 @@ fn coalesce_takes_the_first_struct_row() {
     for c in [out, out2, s, t, u, v] {
         c.reclaim(&mut p);
     }
-}
-
-#[test]
-fn coalesce_and_ternary_meet_a_struct_field_as_its_columns_hold_it() {
-    // `a.k` is text and `b.k` a variant, so the field meets as a variant and `a`'s text is held as one, value by value.
-    // Row 0: `a` holds nothing, and both `a ?? b` and `c ? a : b` (`c` false) take `b`. Row 1: both take `a`.
-    use smeltr::core::batch::{Batch, RAW_SLOTS, raw_layout};
-    use smeltr::expr::ast::Span;
-    use smeltr::expr::ir::{Ir, IrKind};
-
-    let mut p = BufferPool::new();
-    let a = |p: &mut BufferPool| {
-        Column::struct_from_parts(
-            vec![
-                ("k".to_string(), opt_str_col(p, &[None, Some("x")])),
-                ("n".to_string(), opt_i64_col(p, &[None, Some(1)])),
-            ],
-            2,
-        )
-    };
-    let b = |p: &mut BufferPool| {
-        let ints = i64_col(p, &[5, 6]);
-        let k = smeltr::format::tag::to_variant(&ints, p);
-        ints.reclaim(p);
-        Column::struct_from_parts(vec![("k".to_string(), k)], 2)
-    };
-
-    let (ca, cb) = (a(&mut p), b(&mut p));
-    let (coalesced, _) = run(&mut p, logic::coalesce_n, &[&ca, &cb]);
-
-    let (ta, tb) = (ca.data_type(), cb.data_type());
-    let mut layout = raw_layout();
-    layout.extend([ta.clone(), tb.clone(), DataType::Bool]);
-    let mut batch = Batch::new(&layout, 2, 0);
-    batch.put(SlotId::at(RAW_SLOTS), ca, &mut p);
-    batch.put(SlotId::at(RAW_SLOTS + 1), cb, &mut p);
-    let cond = bool_col(&mut p, &[Some(false), Some(true)]);
-    batch.put(SlotId::at(RAW_SLOTS + 2), cond, &mut p);
-    let field = |slot, ty| Ir::new(ty, Span::default(), IrKind::Field(slot));
-    let ir = Ir::new(
-        ta.unify(&tb),
-        Span::default(),
-        IrKind::Select {
-            arms: vec![(
-                field(SlotId::at(RAW_SLOTS + 2), DataType::Bool),
-                field(SlotId::at(RAW_SLOTS), ta),
-            )],
-            else_: Box::new(field(SlotId::at(RAW_SLOTS + 1), tb)),
-        },
-    );
-    let mut errors = ErrorSink::new();
-    let selected = smeltr::expr::eval::eval(&ir, &batch, &mut Ctx::new(&mut p, &mut errors));
-
-    let rows = |c: &Column| -> Vec<Option<Vec<u8>>> {
-        let v = c.variant().expect("the field meets as a variant");
-        (0..c.len())
-            .map(|i| v.validity.is_valid(i).then(|| v.get(i).bytes().to_vec()))
-            .collect()
-    };
-    assert_eq!(coalesced.data_type(), selected.data_type());
-    let k = rows(coalesced.field("k").unwrap());
-    assert!(k.iter().all(Option::is_some), "`??` keeps `a`'s text: {k:?}");
-    assert_eq!(k, rows(selected.field("k").unwrap()));
-    assert_eq!(read_i64s(coalesced.field("n").unwrap()), vec![None, Some(1)]);
-    assert_eq!(read_i64s(selected.field("n").unwrap()), vec![None, Some(1)]);
-    for c in [coalesced, selected] {
-        c.reclaim(&mut p);
-    }
-    batch.reclaim(&mut p);
 }
 
 /// A list over `child` whose rows have the given lengths, `None` for a null row.
@@ -1110,20 +1019,22 @@ fn coalesce_over_structs_gathers_an_array_field() {
     let mut s_tags = arr_col(&mut p, &[&["a"], &["x"]]);
     s_tags.validity_mut().unwrap().set_valid(1, false);
     let s = Column::struct_from_parts(
-        vec![
+        [
             ("tags".to_string(), s_tags),
             ("n".to_string(), opt_i64_col(&mut p, &[Some(1), None])),
-        ],
+        ]
+        .into(),
         2,
     );
     let t = Column::struct_from_parts(
-        vec![
+        [
             ("tags".to_string(), arr_col(&mut p, &[&["p"], &["q", "r"]])),
             ("n".to_string(), opt_i64_col(&mut p, &[Some(8), Some(9)])),
-        ],
+        ]
+        .into(),
         2,
     );
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&s, &t]);
+    let (out, _) = run(&mut p, coalesce, &[&s, &t]);
     let text = |row: &[&str]| Some(row.iter().map(|s| Some(s.to_string())).collect::<Vec<_>>());
     assert_eq!(
         read_str_lists(out.field("tags").unwrap()),
@@ -1145,7 +1056,7 @@ fn coalesce_reads_three_arrays_in_order() {
     b.validity_mut().unwrap().set_valid(0, false);
     b.validity_mut().unwrap().set_valid(2, false);
     let c = arr_col(&mut p, &[&["z"], &["z"], &["c"]]);
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&a, &b, &c]);
+    let (out, _) = run(&mut p, coalesce, &[&a, &b, &c]);
     let text = |row: &[&str]| Some(row.iter().map(|s| Some(s.to_string())).collect::<Vec<_>>());
     assert_eq!(read_str_lists(&out), vec![text(&["a"]), text(&["b"]), text(&["c"])]);
     for c in [out, a, b, c] {
@@ -1160,7 +1071,7 @@ fn an_all_empty_array_column_has_an_unbound_child_and_still_gathers() {
     let mut p = BufferPool::new();
     let empties = list_col(&mut p, Column::empty(DataType::Str, 0), &[Some(0), Some(0)]);
     let ys = arr_col(&mut p, &[&["y"], &["y"]]);
-    let (out, _) = run(&mut p, logic::coalesce_n, &[&empties, &ys]);
+    let (out, _) = run(&mut p, coalesce, &[&empties, &ys]);
     assert_eq!(read_str_lists(&out), vec![Some(vec![]), Some(vec![])]);
     let (cat, _) = run(&mut p, arrayops::array_concat, &[&empties, &ys]);
     let text = |row: &[&str]| Some(row.iter().map(|s| Some(s.to_string())).collect::<Vec<_>>());
@@ -1176,12 +1087,15 @@ fn an_all_empty_array_column_has_an_unbound_child_and_still_gathers() {
 #[test]
 fn coalesce_keeps_an_f64_field_and_an_f64_element_type() {
     let mut p = BufferPool::new();
-    let s = Column::struct_from_parts(vec![("n".to_string(), opt_f64_col(&mut p, &[Some(1.0), None]))], 2);
-    let t = Column::struct_from_parts(vec![("n".to_string(), opt_f64_col(&mut p, &[Some(9.0), Some(2.5)]))], 2);
-    let (out, kinds) = run(&mut p, logic::coalesce_n, &[&s, &t]);
+    let s = Column::struct_from_parts([("n".to_string(), opt_f64_col(&mut p, &[Some(1.0), None]))].into(), 2);
+    let t = Column::struct_from_parts(
+        [("n".to_string(), opt_f64_col(&mut p, &[Some(9.0), Some(2.5)]))].into(),
+        2,
+    );
+    let (out, kinds) = run(&mut p, coalesce, &[&s, &t]);
     assert_eq!(
         out.data_type(),
-        DataType::Struct(vec![("n".to_string(), DataType::F64)], false)
+        DataType::Struct([("n".to_string(), DataType::F64)].into(), false)
     );
     assert_eq!(read_f64s(out.field("n").unwrap()), vec![Some(1.0), Some(2.5)]);
     assert!(kinds.is_empty(), "no coercion: {kinds:?}");
@@ -1190,7 +1104,7 @@ fn coalesce_keeps_an_f64_field_and_an_f64_element_type() {
     let xs = list_col(&mut p, xs_elems, &[Some(2), None]);
     let ys_elems = f64_col(&mut p, &[9.5, 3.5]);
     let ys = list_col(&mut p, ys_elems, &[Some(1), Some(1)]);
-    let (out2, _) = run(&mut p, logic::coalesce_n, &[&xs, &ys]);
+    let (out2, _) = run(&mut p, coalesce, &[&xs, &ys]);
     assert_eq!(out2.data_type(), DataType::Array(Box::new(DataType::F64)));
     let l = out2.list().unwrap();
     assert_eq!(l.offsets, &[0, 2, 3]);

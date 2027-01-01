@@ -717,6 +717,163 @@ fn a_dropped_row_raises_nothing_in_a_later_step() {
     assert_eq!((errored("2"), errored("3")), (None, None));
 }
 
+/// An object type is one type whatever order its keys are written in, so objects that name their keys in different
+/// orders meet inside an array. The same holds for a declared type and a function's result.
+#[test]
+fn an_object_type_is_one_type_in_any_key_order() {
+    let both = json!([{"b": 1}, {"a": 2}]);
+    let cases = [
+        ("x = push([{b: 1}], {a: 2});", both.clone()),
+        ("x = [{b: 1}, {a: 2}];", both.clone()),
+        ("x = [{b: 1}] + [{a: 2}];", both.clone()),
+        ("x = concat([{b: 1}], [{a: 2}]);", both),
+        ("x = insert([{b: 1}], 0, {a: 2});", json!([{"a": 2}, {"b": 1}])),
+        ("x = [{b: 1}] ?? [{a: 2}];", json!([{"b": 1}])),
+        ("x = [{b: null} ?? {a: 2}];", json!([{"a": 2}])),
+        (r#"x = _raw == "r" ? [{b: 1}] : [{a: 2}];"#, json!([{"b": 1}])),
+        (
+            r#"if (_raw == "r") { x = [{b: 1}]; } else { x = [{a: 2}]; }"#,
+            json!([{"b": 1}]),
+        ),
+        (
+            "let a: array<{z: i64, a: i64}> = [{z: 1, a: 2}]; x = [a];",
+            json!([[{"a": 2, "z": 1}]]),
+        ),
+        (
+            "let a: array<{z: i64, a: i64}> = null; x = a ?? [{z: 3}];",
+            json!([{"z": 3}]),
+        ),
+        (
+            "let a: array<{z: i64, a: i64}> = null; x = push(a, {z: 1, a: 2});",
+            json!([{"a": 2, "z": 1}]),
+        ),
+        (r#"x = [registeredDomain("www.example.co.uk")].length();"#, json!(1)),
+        (r#"x = [parseUrl("http://h:8/p?q=1")][0].port;"#, json!(8)),
+        (r#"x = [parseUserAgent("x")].length();"#, json!(1)),
+    ];
+    for (body, x) in cases {
+        assert_eq!(run(&ok(vec![code(0, body)]), &["r"])[0]["x"], x, "{body}");
+    }
+    let plan = ok(vec![code(0, "a: array<{z: i64, a: i64}> = []; b = [a];")]);
+    assert_eq!(cols(&run(&plan, &["r"]), &["b"]), rows![[[[]]]]);
+}
+
+/// Where values of two types meet as a variant, each stays as it is, whichever paths give them.
+#[test]
+fn values_that_meet_as_a_variant_stay_as_they_are() {
+    let values = [
+        (r#""s""#, "7"),
+        (r#"["s"]"#, "[[1], [2]]"),
+        (r#"{k: "s", n: 1}"#, r#"{k: 7}"#),
+        (r#"{k: "s", n: 1}"#, r#"{k: {d: 7}, m: "t"}"#),
+    ];
+    for (a, b) in values.into_iter().chain(values.map(|(a, b)| (b, a))) {
+        let alone = |value: &str| run(&ok(vec![code(0, &format!("x = {value};"))]), &["r"])[0]["x"].clone();
+        let merges = [
+            format!("x = _raw == \"a\" ? {a} : {b};"),
+            format!("x = (_raw == \"a\" ? {a} : null) ?? {b};"),
+            format!("if (_raw == \"a\") {{ x = {a}; }} else {{ x = {b}; }}"),
+            format!("let y = {b}; for (let v of [1, 2]) {{ if (_raw == \"a\") {{ y := {a}; }} }} x = y;"),
+            format!("let y = {b}; let i = 0; while (i < 2) {{ if (_raw == \"a\") {{ y := {a}; }} i = i + 1; }} x = y;"),
+        ];
+        // A write that a later write in the same trip replaces leaves nothing, whatever its type.
+        let overwritten = format!("let y = {a}; for (let v of [1, 2]) {{ y := {b}; y := {a}; }} x = y;");
+        let rows = run(&ok(vec![code(0, &overwritten)]), &["r"]);
+        assert_eq!(rows[0]["x"], alone(a), "{overwritten}");
+        for body in merges {
+            let rows = run(&ok(vec![code(0, &body)]), &["a", "b"]);
+            assert_eq!([&rows[0]["x"], &rows[1]["x"]], [&alone(a), &alone(b)], "{body}");
+        }
+    }
+}
+
+/// Where two types meet and disagree, the disagreement is a variant at that field or element alone. Each other field keeps
+/// its type, so code may calculate with it, and each value stays as it was.
+#[test]
+fn a_disagreement_is_a_variant_at_its_place_alone() {
+    let both = json!([{"a": 1, "b": 2}, {"a": "s", "b": 3}]);
+    let objects = "array<{a: variant, b: i64}>";
+    let cases = [
+        (r#"x = [{a: 1, b: 2}, {a: "s", b: 3}];"#, objects, both.clone()),
+        (r#"x = push([{a: 1, b: 2}], {a: "s", b: 3});"#, objects, both.clone()),
+        (
+            r#"x = concat([{a: 1, b: 2}], [{a: "s", b: 3}]);"#,
+            objects,
+            both.clone(),
+        ),
+        (r#"x = [{a: 1, b: 2}] + [{a: "s", b: 3}];"#, objects, both),
+        (r#"x = [[1], ["a"]];"#, "array<array<variant>>", json!([[1], ["a"]])),
+        (r#"x = [1] ?? ["a"];"#, "array<variant>", json!([1])),
+    ];
+    for (body, ty, x) in cases {
+        let plan = ok(vec![code(0, body)]);
+        let DataType::Struct(fields, _) = smeltr::plan::dictionary::record_type(&plan, "tag") else {
+            panic!("a record is an object")
+        };
+        assert_eq!(fields["x"].spell(), ty, "{body}");
+        assert_eq!(run(&plan, &["r"])[0]["x"], x, "{body}");
+    }
+    // The name keeps the type that the two sides meet at, so a later write of text does not fit it.
+    for (one, other, ty) in [
+        ("[1]", r#"["a"]"#, "array<variant>"),
+        ("{a: 1}", r#"{a: "s"}"#, "{a: variant}"),
+    ] {
+        for body in [
+            format!(r#"x = _raw == "r" ? {one} : {other};"#),
+            format!(r#"if (_raw == "r") {{ x = {one}; }} else {{ x = {other}; }}"#),
+        ] {
+            let rows = run(&ok(vec![code(0, &body)]), &["r", "s"]);
+            for (row, value) in rows.iter().zip([one, other]) {
+                assert_eq!(
+                    row["x"],
+                    run(&ok(vec![code(0, &format!("x = {value};"))]), &["r"])[0]["x"],
+                    "{body}"
+                );
+            }
+            let refused = err(vec![code(0, &format!(r#"{body} x = "none";"#))]);
+            assert!(refused.contains(&format!("`x` is {ty}")), "{refused}");
+        }
+    }
+    let sum = r#"let r = [{a: 1, b: 2}, {a: "s", b: 3}]; x = r[1].b + 1;"#;
+    assert_eq!(run(&ok(vec![code(0, sum)]), &["r"])[0]["x"], json!(4));
+    let lacking = r#"let r = [{a: 1, b: 2}, {a: "s", b: 3}]; x = r[0].c;"#;
+    assert!(err(vec![code(0, lacking)]).contains("is not a field"));
+}
+
+/// Each record gives what it gives alone, in a batch whose masks are more than two words long.
+#[test]
+fn a_record_gives_in_a_batch_what_it_gives_alone() {
+    let plan = ok(vec![
+        code(0, &json("n: i64; s: str; xs: array<i64>;")),
+        code(1, "if (n % 7 == 0) drop();"),
+        guarded(2, "n % 3 == 0", code(3, "p = json(s);")),
+        code(
+            4,
+            "let sum = 0; for (let x of xs) { if (x == n % 5) { continue; } sum = sum + x; } total = sum;",
+        ),
+        code(
+            5,
+            r#"try { if (n % 11 == 0) { drop(); } q: i64 = parseInt(s); } catch (e: NaN | CoercionRefused) { q = -n; }
+               finally { done = n; }"#,
+        ),
+        code(6, "if (n % 2 == 0) { half = n / 2; } else { odd = 100 / (n % 5); }"),
+    ]);
+    let docs: Vec<String> = (0..130)
+        .map(|n| {
+            let s = if n % 4 == 0 {
+                n.to_string()
+            } else {
+                format!("{{\\\"k\\\":{n}}}")
+            };
+            format!(r#"{{"n":{n},"s":"{s}","xs":[{},2,3]}}"#, n % 5)
+        })
+        .collect();
+    let docs: Vec<&str> = docs.iter().map(String::as_str).collect();
+    let alone: Vec<Value> = docs.iter().flat_map(|doc| run(&plan, &[doc])).collect();
+    assert_eq!(alone.len(), (0..130).filter(|n| n % 7 != 0 && n % 11 != 0).count());
+    assert_eq!(run(&plan, &docs), alone);
+}
+
 /// A loop takes no trip on a dropped row: a dropped row's long array adds no wave, and an array method no element.
 #[test]
 fn a_loop_takes_no_trip_on_a_dropped_row() {
@@ -864,6 +1021,9 @@ fn a_single_accumulator_loop_folds_without_a_row_barrier() {
             r#"let s = ""; for (let x of xs) { s = s + x; } out = s;"#,
             json!("abc"),
         ),
+    ];
+    // `a_loop_that_gathers_with_and_or_or_folds` tests whether these fold.
+    let gathers: &[(&str, &str, Value)] = &[
         ("[true, null, false]", all, json!(false)),
         ("[true, null, true]", all, json!(false)),
         (
@@ -877,9 +1037,10 @@ fn a_single_accumulator_loop_folds_without_a_row_barrier() {
             json!(true),
         ),
     ];
-    for (xs, body, want) in cases {
+    let cases = cases.iter().map(|case| (true, case));
+    for (folds, (xs, body, want)) in cases.chain(gathers.iter().map(|case| (false, case))) {
         let plan = ok(vec![code(0, &format!("xs = {xs};")), code(1, body)]);
-        assert_eq!(plan.barriers.len(), 0, "{xs} {body}: {:?}", plan.barriers);
+        assert!(!folds || plan.barriers.is_empty(), "{xs} {body}: {:?}", plan.barriers);
         for got in cols(&run(&plan, &["{}", "{}"]), &["out"]) {
             if want.is_f64() {
                 assert_eq!(got[0].as_f64(), want.as_f64(), "{xs} {body}");
@@ -888,6 +1049,36 @@ fn a_single_accumulator_loop_folds_without_a_row_barrier() {
             }
         }
     }
+}
+
+/// A loop that gathers with `&&` or `||` should fold, and none does yet. This test fails on the day that one does. Then
+/// check the fold against what follows, and say in a test that the loop folds.
+///
+/// A fold runs every trip from a start that adds nothing, `true` for `&&` and `false` for `||`.
+/// - `o = o && e` runs `e` only on the trips that start with `o` true, and `o = o || e` only on those that start with
+///   it not true. The fold would run `e` on every trip. The value is the same, but what else `e` does is not. On
+///   `{"xs":["0","z"]}`, `o = o && parseInt(x) > 0;` never reads `"z"`, and the fold would raise `CoercionRefused` on
+///   it. An `e` that calls a function that writes a name would write it on too many trips.
+/// - `o = e && o` and `o = e || o` would give the same values, writes and exceptions. They do not fold because of how
+///   the plan has them. `e && o` is an `if` on `e` that gives `o` or null, and then an `&&` of `e` and that. The pass
+///   takes the `if` for an overwrite, and no kernel folds the `&&` that reads it.
+///
+/// A null `o` reads as false in a trip, and stays null where the loop runs none.
+#[test]
+#[should_panic(expected = "no loop that gathers with `&&` or `||` folds")]
+fn a_loop_that_gathers_with_and_or_or_folds() {
+    let folds = |write: &&str| {
+        let body = format!("let o = b; for (let x of xs) {{ {write} }} out = o;");
+        let plan = ok(vec![code(0, &json("xs: array<str>; b: bool;")), code(1, &body)]);
+        plan.barriers.is_empty()
+    };
+    let writes = [
+        "o = o && parseInt(x) > 0;",
+        "o = o || parseInt(x) > 0;",
+        r#"o = x == "1" && o;"#,
+        r#"o = x == "1" || o;"#,
+    ];
+    assert!(writes.iter().any(folds), "no loop that gathers with `&&` or `||` folds");
 }
 
 /// A body `fold_loops` leaves alone is `Op::Loop`: a declared row barrier that still computes across elements and rows.
@@ -1291,15 +1482,7 @@ fn an_arrow_parameter_is_not_a_field() {
         code(0, &json("items: array<{n: i64, tag: str}>;")),
         code(1, r#"out = items.filter(it => it.n > 1).map(it => it.tag + "!");"#),
     ]);
-    assert!(
-        !plan
-            .tree
-            .leaves()
-            .iter()
-            .any(|(n, _)| n == "it" || n.starts_with("it.")),
-        "{:?}",
-        plan.tree.leaves()
-    );
+    assert!(plan.tree.get("it").is_none(), "{:?}", plan.tree.leaves());
     let doc = r#"{"items":[{"n":1,"tag":"a"},{"n":2,"tag":"b"},{"n":3,"tag":"c"}]}"#;
     assert_eq!(run(&plan, &[doc])[0]["out"], json!(["b!", "c!"]));
 }
@@ -1319,9 +1502,9 @@ fn a_loop_accumulating_a_filtered_length_folds() {
     assert_eq!(run(&plan, &[doc])[0]["out"], json!(3));
 }
 
-/// A local that holds an accumulator's value from before a write is not that accumulator, so the loop runs trip by trip.
+/// A trip may add to the value that an accumulator had before a write, where nothing uses the write.
 #[test]
-fn a_loop_that_adds_to_an_older_value_of_its_accumulator_does_not_fold() {
+fn a_loop_that_adds_to_an_older_value_of_its_accumulator_folds() {
     let plan = ok(vec![
         code(0, &json("xs: array<i64>;")),
         code(
@@ -1329,7 +1512,7 @@ fn a_loop_that_adds_to_an_older_value_of_its_accumulator_does_not_fold() {
             "let n = 0; for (let x of xs) { let t = n; n = n + 100; n = t + x; } out = n;",
         ),
     ]);
-    assert!(!plan.barriers.is_empty());
+    assert!(plan.barriers.is_empty());
     assert_eq!(run(&plan, &[r#"{"xs":[1,2,3]}"#])[0]["out"], json!(6));
 }
 
@@ -1833,7 +2016,7 @@ fn a_function_names_an_arrow_at_any_depth() {
 }
 
 /// `map` and `filter` take any element and give any value: a nested array, an object, a chain of them. A row whose
-/// array is empty or null gives an empty array.
+/// array is empty gives an empty array, and one whose array is null gives null.
 #[test]
 fn map_and_filter_take_and_give_any_value() {
     let plan = ok(vec![
@@ -1862,7 +2045,7 @@ fn map_and_filter_take_and_give_any_value() {
                 ["n2", "n3"]
             ],
             [[], [], []],
-            [[], [], []]
+            [null, null, null]
         ]
     );
 }
@@ -2452,8 +2635,8 @@ fn a_null_typed_result_holds_nothing() {
     );
 }
 
-/// A typed assignment gives a value's null parts the stated type. A declaration gives a bound name no type: it is a
-/// compile error that names the typed assignment.
+/// A typed assignment gives a value's null parts the stated type. A declaration of a bound name takes its value where
+/// it fits, an i64 widening to f64, and is a compile error where it does not.
 #[test]
 fn a_typed_assignment_gives_null_parts_their_type() {
     let plan = ok(vec![code(
@@ -2473,13 +2656,10 @@ fn a_typed_assignment_gives_null_parts_their_type() {
         rows![[[null], [{"a": "s", "b": "t"}]]],
         "an object type's fields meet by name, in any order"
     );
-    let e = err(vec![code(0, "w = [1]; w: array<f64>;")]);
-    assert!(e.contains("`w` is already array<i64>"), "{e}");
+    let plan = ok(vec![code(0, "w = [1]; w: array<f64>;")]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["w"]), rows![[[1.0]]]);
     let e = err(vec![code(0, "x: i64 = null; x: str;")]);
-    assert!(
-        e.contains("`x` is already i64; to change the type of `x` to str, write `x: str = x as str`"),
-        "{e}"
-    );
+    assert!(e.contains("`x` is str, and `x` is i64"), "{e}");
 }
 
 /// `x == null` / `x != null` are a nullness test, the exception to null propagation.
@@ -2561,7 +2741,7 @@ fn a_guarded_loop_writing_by_key_leaves_the_name_null_on_the_rows_it_skips() {
 
 /// A loop writing by key adds its keys to what an open target held, whether a step or a JSON parser declared it open.
 /// A key naming the field `z` writes the field. A row the loop does not run, masked or with an empty array, keeps the
-/// target whole. A closed target, an object literal's or one a parser declared closed, is a compile error.
+/// target whole. A target known to hold no other key, such as an object literal, takes the keys too.
 #[test]
 fn a_loop_writing_by_key_adds_to_what_its_target_held() {
     let docs = [
@@ -2601,7 +2781,7 @@ fn a_loop_writing_by_key_adds_to_what_its_target_held() {
 
 /// A loop writing by key into a field of an object a JSON parser declared adds its keys to that field, which it
 /// declared open, and a field the object lacks is declared open first.
-/// A closed field, a declared one's, is a compile error.
+/// A field of an object literal, which is known to hold no other key, takes the keys too.
 #[test]
 fn a_loop_writing_by_key_adds_to_an_open_field_of_a_declared_object() {
     let steps = |decl: &str, target: &str| {
@@ -2657,14 +2837,14 @@ fn a_loop_writing_by_key_adds_to_an_open_field_of_a_declared_object() {
 }
 
 /// A keyed write in a loop inside another loop carries its keys from trip to trip, on a variant declared open as on a
-/// name declared open. A variant not declared open, or a closed object, is a compile error.
+/// name declared open, a variant not declared, and an object known to hold no other key.
 #[test]
 fn a_keyed_write_in_a_nested_loop_carries_its_keys_from_trip_to_trip() {
     let body = r#"let rows = ["a,b", "c"]; for (let r of rows) { for (let v of split(r, ",")) { t[v] = 1; } }"#;
     let plan = ok(vec![
         pairs(),
         build(1, "o"),
-        code(2, &format!("t: {{...}} = o; {body}")),
+        code(2, &format!("t: {{...}} = o as {{...}}; {body}")),
     ]);
     let doc = pairs_doc(&[("z", json!("0"))], json!({}));
     assert_eq!(
@@ -2702,8 +2882,7 @@ fn a_read_after_a_keyed_write_finds_what_the_row_holds() {
 }
 
 /// A key only the row knows may name any field of the target, so the value meets each field's type by the table: a
-/// row whose key names a field no value of its type fits writes null there, with an exception. A declared closed target
-/// is a compile error.
+/// row whose key names a field no value of its type fits writes null there, with an exception.
 #[test]
 fn a_keyed_write_refuses_a_row_whose_field_the_value_does_not_fit() {
     let write = "for (let p of pairs) { m[p.key] = 5; }";
@@ -2754,7 +2933,7 @@ fn an_object_keeps_its_type() {
         .collect();
     assert_eq!(
         refused,
-        [(1, r#""z", which could not convert to {x: i64} in o.a"#.to_string())]
+        [(1, r#""z", which could not convert to {x: i64, ...} in o.a"#.to_string())]
     );
 }
 
@@ -2763,7 +2942,7 @@ fn an_object_keeps_its_type() {
 fn a_refused_conversion_names_its_field() {
     let plan = ok(vec![
         code(0, JSON),
-        code(1, "x: i64 = $.v; o = {n: 1}; o.n: i64 = $.v;"),
+        code(1, "x: i64 = $.v as i64; o = {n: 1}; o.n: i64 = $.v as i64;"),
     ]);
     let errors = run_scoped_on(&plan, &[r#"{"v": "a"}"#], None);
     let refused: Vec<String> = errors
@@ -2775,8 +2954,8 @@ fn a_refused_conversion_names_its_field() {
     assert_eq!(
         refused,
         [
-            r#""a", which could not convert to i64 in x"#,
-            r#""a", which could not convert to i64 in o.n"#
+            r#"v is "a", which could not convert to i64 in x"#,
+            r#"v is "a", which could not convert to i64 in o.n"#
         ],
         "{:?}",
         errors.entries()
@@ -2904,15 +3083,17 @@ fn a_computed_key_reads_the_record_after_a_json_parse() {
     assert!(e.contains("`$` is the record"), "{e}");
 }
 
-/// A bound object has its value's type, open or closed: a declaration of another type is a compile error that states
-/// that type and names the typed assignment; one of that type restates it and does nothing.
+/// An object type names the keys an object must have, so a declaration of a type a bound object meets restates it and
+/// does nothing, whatever other keys the object has. One that a key does not fit is a compile error naming the key.
 #[test]
 fn a_declaration_of_a_bound_object_states_its_type() {
-    let e = err(vec![code(0, &json("m: {a: i64, ...};")), code(1, "m: {a: i64};")]);
-    let want =
-        "`m` is already {a: i64, ...}; to change the type of `m` to {a: i64}, write `m: {a: i64} = m as {a: i64}`";
-    assert!(e.contains(want), "{e}");
-    for body in ["m: {a: i64, ...};", "m: {a: i64} = m as {a: i64}; m: {a: i64};"] {
+    let e = err(vec![code(0, &json("m: {a: i64, ...};")), code(1, "m: {a: str};")]);
+    assert!(e.contains("`m.a` is str"), "{e}");
+    for body in [
+        "m: {a: i64};",
+        "m: {a: i64, ...};",
+        "m: {a: i64} = m as {a: i64}; m: {a: i64};",
+    ] {
         let plan = ok(vec![code(0, &json("m: {a: i64, ...};")), code(1, body)]);
         let rows = run(&plan, &[r#"{"m":{"a":1}}"#]);
         assert_eq!(rows[0]["m"]["a"], 1, "{body}: {}", rows[0]);
@@ -2973,7 +3154,10 @@ fn a_computed_key_is_one_key() {
 /// a declaration fits it by the table: a value it refuses is null, and the row carries an error.
 #[test]
 fn an_open_object_keeps_each_value_and_a_declared_read_fits_it() {
-    let plan = ok(vec![code(0, &json("m: {...};")), code(1, "let a: i64 = m.a; out = a;")]);
+    let plan = ok(vec![
+        code(0, &json("m: {...};")),
+        code(1, "let a: i64 = m.a as i64; out = a;"),
+    ]);
     let docs = [r#"{"m": {"a": "1", "b": 2}}"#, r#"{"m": {"a": "x"}}"#];
     assert_eq!(
         cols(&run(&plan, &docs), &["m", "out"]),
@@ -3557,8 +3741,8 @@ fn a_code_blocks_locals_are_not_fields() {
         ),
     ]);
     let leaves = plan.tree.leaves();
-    let live: Vec<&str> = leaves.iter().map(|(n, _)| n.as_str()).collect();
-    assert!(!live.iter().any(|n| *n == "r" || *n == "c"), "{live:?}");
+    let live = |name: &str| leaves.iter().any(|(place, _)| *place == name.into());
+    assert!(!live("r") && !live("c"), "{leaves:?}");
     let rows = run(&plan, &[r#"{"rowsOf":[[1,2,3,20,4],[5]]}"#]);
     assert_eq!(rows[0]["total"], 9, "1 and 3 before the break, then 5");
 }
@@ -4043,7 +4227,7 @@ fn refused_constructs_are_compile_errors() {
             code(0, &json("items: array<{k: str, n: i64}>;")),
             code(1, "let acc = 0; for (let t of items) { acc = t; } out = acc;"),
         ],
-        "is i64, and `t` is {k: str, n: i64}; to change the type of `acc`, write `acc := t`",
+        "is i64, and `t` is {k: str, n: i64, ...}; to change the type of `acc`, write `acc := t`",
     )];
     for (steps, kind) in steps {
         let label = format!("{steps:?}");
@@ -4076,6 +4260,190 @@ fn a_pushed_value_meets_the_arrays_element_type() {
         e.contains("is array<i64>, and `push(x, 2.5)` is array<f64>") && e.contains("write `x := push(x, 2.5)`"),
         "{e}"
     );
+}
+
+/// `a[i] = x` and `a = push(a, x)` each assign `x` to the array's element type. Where `x` fits it, they leave the array
+/// one type, and the element they write one value.
+#[test]
+fn an_element_write_and_a_push_leave_the_same_element() {
+    for (array, value, ty, element) in [
+        // An array with no element yet.
+        ("resize([], 1)", "{a: 1}", "array<{a: i64}>", json!({"a": 1})),
+        ("resize([], 1)", "[]", "array<array<null>>", json!([])),
+        // An array of null, and null inside an element.
+        ("[null]", "1", "array<i64>", json!(1)),
+        ("[[]]", "[1]", "array<array<i64>>", json!([1])),
+        (
+            "[{a: null, b: 1.5}]",
+            "{a: 1, b: 2}",
+            "array<{a: i64, b: f64}>",
+            json!({"a": 1, "b": 2.0}),
+        ),
+        // A key the element type lacks.
+        (
+            "[{a: 1}]",
+            "{a: 2, b: \"x\"}",
+            "array<{a: i64, b: str}>",
+            json!({"a": 2, "b": "x"}),
+        ),
+        (
+            "[{a: {b: 1}}]",
+            "{a: {b: 2, c: 3}}",
+            "array<{a: {b: i64, c: i64}}>",
+            json!({"a": {"b": 2, "c": 3}}),
+        ),
+        (
+            "[[{a: 1}]]",
+            "[{a: 2, b: 3}]",
+            "array<array<{a: i64, b: i64}>>",
+            json!([{"a": 2, "b": 3}]),
+        ),
+        // Keys that only the record knows.
+        (
+            "[{a: 1}]",
+            "json(\"{\\\"a\\\": 2, \\\"z\\\": 3}\")",
+            "array<{a: i64, ...}>",
+            json!({"a": 2, "z": 3}),
+        ),
+        // A key of the element type that the value lacks.
+        ("[{a: 1, b: 2}]", "{a: 3}", "array<{a: i64, b: i64}>", json!({"a": 3})),
+        ("[{a: 1}]", "{b: 2}", "array<{a: i64, b: i64}>", json!({"b": 2})),
+    ] {
+        for write in [format!("a[-1] = {value};"), format!("a = push(a, {value});")] {
+            let plan = ok(vec![code(0, &format!("let a = {array}; {write} out = a;"))]);
+            let out = plan.provenance.iter().rfind(|o| o.name() == "out").unwrap();
+            let rows = run(&plan, &["{}"]);
+            let last = rows[0]["out"].as_array().unwrap().last().unwrap();
+            assert_eq!((out.ty.spell().as_ref(), last), (ty, &element), "`{array}`, `{write}`");
+        }
+    }
+}
+
+/// A value written over null inside an element must still fit the rest of the element's type.
+#[test]
+fn an_element_write_over_null_refuses_what_does_not_fit() {
+    for (write, names) in [
+        ("a = [{a: null, b: 1}]; a[0] = {a: 1, b: \"x\"};", "`a[0].b` is i64"),
+        ("a = [[]]; a[0] = 1;", "`a[0]` is array<null>"),
+    ] {
+        let e = err(vec![code(0, write)]);
+        assert!(e.contains(names), "`{write}`: {e}");
+    }
+}
+
+/// A key that `a[i] = x` adds may be one that another element already has, where only the record knows its keys: both
+/// elements keep their value.
+#[test]
+fn an_element_write_keeps_a_key_another_element_has() {
+    for (value, ty, written) in [
+        ("{a: null}", "{a: variant, ...}", json!(null)),
+        ("{tags: []}", "{tags: array<variant>, ...}", json!({"tags": []})),
+        ("{o: {b: 1}}", "{o: {b: i64, ...}, ...}", json!({"o": {"b": 1}})),
+        ("{a: 2}", "{a: i64, ...}", json!({"a": 2})),
+    ] {
+        let write =
+            format!("let r = json(_raw) as {{xs: array<{{...}}>, ...}}; let xs = r.xs; xs[0] = {value}; out = xs;");
+        let plan = ok(vec![code(0, &write)]);
+        let out = plan.provenance.iter().rfind(|o| o.name() == "out").unwrap();
+        assert_eq!(out.ty.spell(), format!("array<{ty}>"), "`{value}`");
+        let other = json!({"a": 5, "tags": ["u"], "o": {"c": 4}});
+        let rows = run(&plan, &[&json!({"xs": [{"a": 1}, other]}).to_string()]);
+        assert_eq!(rows[0]["out"], json!([written, other]), "`{value}`");
+    }
+}
+
+/// Where two objects meet and one is open, a key the open one does not name may still be one it has. Both keep their
+/// value, whichever way they meet.
+#[test]
+fn an_open_object_keeps_a_key_the_other_names() {
+    let o = json!({"a": "x", "z": 1});
+    for (code_, ty, out) in [
+        ("out = [r.o, {a: 2}];", "array<{a: variant, ...}>", json!([o, {"a": 2}])),
+        ("out = [{a: 2}, r.o];", "array<{a: variant, ...}>", json!([{"a": 2}, o])),
+        (
+            "out = [r.n, {a: \"t\"}];",
+            "array<{a: variant, ...}>",
+            json!([{"a": 7}, {"a": "t"}]),
+        ),
+        ("out = [r.o, {a: null}];", "array<{a: variant, ...}>", json!([o, null])),
+        (
+            "out = [r.o, {p: {a: 2}}];",
+            "array<{p: variant, ...}>",
+            json!([o, {"p": {"a": 2}}]),
+        ),
+        (
+            "out = push(r.xs, {a: true});",
+            "array<{a: variant, ...}>",
+            json!([o, {"a": true}]),
+        ),
+        (
+            "out = push(r.xs, {a: null});",
+            "array<{a: variant, ...}>",
+            json!([o, null]),
+        ),
+        (
+            "out = insert(r.xs, 0, {a: 2});",
+            "array<{a: variant, ...}>",
+            json!([{"a": 2}, o]),
+        ),
+        (
+            "out = concat(r.xs, [{a: 2}]);",
+            "array<{a: variant, ...}>",
+            json!([o, {"a": 2}]),
+        ),
+        (
+            "out = r.xs + [{a: null}];",
+            "array<{a: variant, ...}>",
+            json!([o, null]),
+        ),
+        ("out = r.c ? r.xs : [{a: 2}];", "array<{a: variant, ...}>", json!([o])),
+        (
+            "out = r.c ? [{a: null}] : r.xs;",
+            "array<{a: variant, ...}>",
+            json!([null]),
+        ),
+        (
+            "if (r.c) { out = [r.o]; } else { out = [{a: 2}]; }",
+            "array<{a: variant, ...}>",
+            json!([o]),
+        ),
+        ("out = [r.o ?? {a: 2}];", "array<{a: variant, ...}>", json!([o])),
+        ("out = [r.o ?? {a: null}];", "array<{a: variant, ...}>", json!([o])),
+        (
+            "out = entries({x: {a: 2}, y: r.o});",
+            "array<{key: str, value: {a: variant, ...}}>",
+            json!([{"key": "x", "value": {"a": 2}}, {"key": "y", "value": o}]),
+        ),
+    ] {
+        let parsed = "let r = json(_raw) as {c: bool, o: {...}, n: {...}, xs: array<{...}>, ...};";
+        let plan = ok(vec![code(0, &format!("{parsed} {code_}"))]);
+        let made = plan.provenance.iter().rfind(|o| o.name() == "out").unwrap();
+        assert_eq!(made.ty.spell(), ty, "`{code_}`");
+        let rows = run(
+            &plan,
+            &[&json!({"c": true, "o": o, "n": {"a": 7}, "xs": [o]}).to_string()],
+        );
+        assert_eq!(rows[0]["out"], out, "`{code_}`");
+    }
+}
+
+/// An array that a loop pushes to keeps its parsed elements, where the pushed ones name a key that they have with
+/// another type.
+#[test]
+fn a_push_in_a_loop_keeps_a_parsed_element() {
+    let first = json!({"a": "x", "z": 1});
+    for (body, pushed) in [
+        ("out = push(out, {a: i});", vec![json!({"a": 1}), json!({"a": 2})]),
+        ("if (i > 1) { out = push(out, {a: i}); }", vec![json!({"a": 2})]),
+    ] {
+        let code_ = format!(
+            "let r = json(_raw) as {{xs: array<{{...}}>, ...}}; out = r.xs; for (let i of [1, 2]) {{ {body} }}"
+        );
+        let plan = ok(vec![code(0, &code_)]);
+        let rows = run(&plan, &[&json!({"xs": [first]}).to_string()]);
+        let all: Vec<_> = std::iter::once(first.clone()).chain(pushed).collect();
+        assert_eq!(rows[0]["out"], json!(all), "`{body}`");
+    }
 }
 
 /// A pushed `F64` value with no valid row in this batch (`parseFloat` on unparseable text) still makes the array
@@ -4124,11 +4492,6 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
             "let p = 0; let n = 0;",
             "for (let x of xs) { if (x > 2) { p = p + x; } else { n = n + 1; } }",
             "pos = p; neg = n;",
-        ),
-        (
-            "let last = -1; let s = \"\"; let any = false;",
-            "for (let x of xs) { let y = x * 2; if (y > 4) { last = y; s = s + \"y\"; } any = y > 8 || any; }",
-            "last2 = last; s2 = s; any2 = any;",
         ),
         ("let o = [0];", "for (let x of xs) { o = o.push(x); }", "o2 = o;"),
         (
@@ -4184,18 +4547,402 @@ fn an_independent_body_folds_and_answers_as_the_general_loop_does() {
         ("", "out = xs.filter(x => x > 1).map(x => x - 1);", ""),
         ("", "out = groups.map(g => g.xs.filter(x => x > 1));", ""),
     ];
-    for (before, lp, after) in cases {
+    // `a_loop_that_gathers_with_and_or_or_folds` tests whether this folds.
+    let gathers = (
+        "let last = -1; let s = \"\"; let any = false;",
+        "for (let x of xs) { let y = x * 2; if (y > 4) { last = y; s = s + \"y\"; } any = y > 8 || any; }",
+        "last2 = last; s2 = s; any2 = any;",
+    );
+    let cases = cases.into_iter().map(|case| (true, case));
+    for (folds, (before, lp, after)) in cases.chain([(false, gathers)]) {
         let steps = pipeline(vec![
             code(0, &json("xs: array<i64>; groups: array<{xs: array<i64>}>;")),
             code(1, &format!("{before} {lp} {after}")),
         ]);
-        let answers = |plan: Plan, folds: bool| {
-            assert_eq!(plan.barriers.is_empty(), folds, "{lp}");
-            run(&plan, &docs)
-        };
         let meta = smeltr::plan::fields::SourceMeta::KAFKA;
-        let general = answers(smeltr::plan::compile::compile_simple(&steps, &meta).unwrap(), false);
-        assert_eq!(answers(compile(&steps, &meta).unwrap(), true), general, "{lp}");
+        let general = smeltr::plan::compile::compile_simple(&steps, &meta).unwrap();
+        assert!(!general.barriers.is_empty(), "{lp}");
+        let plan = compile(&steps, &meta).unwrap();
+        assert!(!folds || plan.barriers.is_empty(), "{lp}");
+        assert_eq!(run(&plan, &docs), run(&general, &docs), "{lp}");
+    }
+}
+
+/// A loop in a `try` gives the record and the exceptions that the general loop gives, whichever element raises.
+#[test]
+fn a_loop_in_a_try_answers_as_the_general_loop_does() {
+    let docs = [
+        r#"{"xs":["1","b","2"]}"#,
+        r#"{"xs":["b","1","2"]}"#,
+        r#"{"xs":["1","2","b"]}"#,
+        r#"{"xs":["1","2","3"]}"#,
+        r#"{"xs":["b","1","c"]}"#,
+        r#"{"xs":null}"#,
+        r#"{"xs":[]}"#,
+    ];
+    let cases = [
+        (r#"o = ["0"];"#, "o = push(o, x);"),
+        ("o = [0];", "o = push(o, parseInt(x));"),
+        ("o = [0];", "o = push(o, 7, parseInt(x));"),
+        ("o = [0];", "o = push(o, 7); o = push(o, parseInt(x));"),
+        ("o = [0];", "let n = parseInt(x); o = push(o, n);"),
+        (r#"o = "";"#, r#"o = o + (parseInt(x) as str);"#),
+        ("o = 0;", "o = parseInt(x);"),
+        (r#"o = [0]; p = "";"#, "p = p + x; o = push(o, parseInt(x));"),
+        (r#"o = [0]; p = "";"#, "o = push(o, parseInt(x)); p = p + x;"),
+        ("o = [0];", r#"if (x != "1") { o = push(o, parseInt(x)); }"#),
+        ("o = [0];", r#"if (x == "2") { break; } o = push(o, parseInt(x));"#),
+        (
+            "o = [0];",
+            r#"if (x == "1") { continue; } o = push(o, parseInt(x)); o = push(o, 7);"#,
+        ),
+        (
+            "o = [0];",
+            "try { o = push(o, parseInt(x)); } catch { o = push(o, 9); }",
+        ),
+        (
+            "o = [0];",
+            "try { o = push(o, parseInt(x)); } finally { o = push(o, 9); }",
+        ),
+        ("o = 0;", "o = o + parseInt(x);"),
+    ];
+    let ends = [
+        "catch (e) { why = e.message; }",
+        "catch (e) { why = e.message; } finally { done = true; }",
+        "finally { done = true; }",
+    ];
+    let mut differ = Vec::new();
+    for (before, body) in cases {
+        for end in ends {
+            let code_ = format!("{before} try {{ for (let x of xs) {{ {body} }} }} {end}");
+            let steps = pipeline(vec![code(0, &json("xs: array<str>;")), code(1, &code_)]);
+            let meta = smeltr::plan::fields::SourceMeta::KAFKA;
+            let general = smeltr::plan::compile::compile_simple(&steps, &meta).unwrap();
+            assert!(!general.barriers.is_empty(), "{code_}");
+            let plan = compile(&steps, &meta).unwrap();
+            // One batch of every row, then each row alone.
+            let batches = std::iter::once(&docs[..]).chain(docs.chunks(1));
+            for batch in batches {
+                let (got, want) = (run(&plan, batch), run(&general, batch));
+                for ((doc, got), want) in batch.iter().zip(&got).zip(&want) {
+                    if got != want {
+                        differ.push(format!(
+                            "{code_}\n  on {doc} of {} rows\n  optimized {got}\n  general   {want}",
+                            batch.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
+}
+
+/// A `for` over an array folds where each accumulator is left, written over or added to in one way, and read nowhere
+/// else. Folded or not, it gives what the general loop gives. A body folds where its first field is true.
+#[test]
+fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
+    let docs = [
+        // First, so that its second element has the number of another record.
+        r#"{"xs":[1,3],"s":"t","n":9223372036854775807}"#,
+        r#"{"xs":[],"s":"t","n":5,"f":0.5,"a":[9],"b":true}"#,
+        r#"{"xs":[1,3,null,5],"s":"t","n":5,"f":-0.5,"a":[9],"b":true}"#,
+        r#"{"xs":[1,3,null,5]}"#,
+        r#"{"xs":[3,1]}"#,
+        r#"{"xs":[1],"s":"t","n":9223372036854775807,"f":1.7e308,"a":[],"b":false}"#,
+        r#"{"xs":[9223372036854775807,2,3],"n":1,"f":1.7e308}"#,
+        r#"{"xs":null,"n":1}"#,
+    ];
+    let cases = [
+        // Each operation, on a seed that is null on some rows, with elements that add nothing among the others.
+        (true, "let o = a;", "if (x > 1) { o = push(o, x); }"),
+        (true, "let o = a;", "o = push(o, x, 7); if (x == 3) { o = push(o, 8); }"),
+        (true, "let o = s;", r#"if (x != 3) { o = o + "y"; }"#),
+        (true, "let o = s;", "o = o + (x as str);"),
+        (true, "let o = n;", "if (x > 1) { o = o + x; }"),
+        (true, "let o = n;", "if (x > 1) { o = o + 1; } else { o = o + 2; }"),
+        (true, "let o = n;", "if (x > 1) { o = x * o; }"),
+        (true, "let o = f;", "if (x > 1) { o = o + 1.7e308; }"),
+        (true, "let o = -0.0;", "if (x > 1) { o = o + -0.0; }"),
+        (true, "let o = f;", "if (x > 1) { o = o * 2.5; }"),
+        (true, "let o = n;", "o = x;"),
+        (true, "let o = n;", "if (x > 1) { o = x; }"),
+        (true, "let o = b;", "if (x > 1) { o = x > 3; }"),
+        (
+            true,
+            "let o = n;",
+            "if (x == 1) { o = x; } else if (x == 3) { o = -x; }",
+        ),
+        // A trip that ends early.
+        (
+            true,
+            "let o = a; let k = n;",
+            "k = x; if (x == 3) { break; } o = push(o, x);",
+        ),
+        (true, "let o = a;", "if (x == 3) { continue; } o = push(o, x);"),
+        (true, "let o = n;", "if (x == 3) { o = x; break; }"),
+        (true, "let o = n;", "if (x == 1) { continue; } if (x > 3) { o = x; }"),
+        // A `?:` whose condition is a name: another accumulator's, or one from before the loop.
+        (true, "let k = false; let o = n;", "k = x > 1; o = k ? -x : o;"),
+        (true, "let k = b; let o = n;", "o = k ? x : o;"),
+        // A merge that nothing uses, before the write that the trip ends with or after it.
+        (true, "let o = n;", "if (x > 1) { o = x; } o = 7;"),
+        (true, "let o = n;", "let u = o; if (x > 1) { u = x; } o = x;"),
+        (
+            true,
+            "let o = n;",
+            "let t = o; if (x > 1) { o = x; } let u = t; if (x > 3) { u = x; }",
+        ),
+        // In a `try`, a merge that nothing uses, after the one that the trip ends with. It stays where a way through the
+        // trip has no value for it.
+        (
+            true,
+            "let k = s == null; let o = n;",
+            "if (x > 1) { o = x; } try { let p = {}; p.a = o; if (k) { delete(p.a); } } catch { }",
+        ),
+        (
+            true,
+            "let k = s == null; let o = n;",
+            "if (x > 1) { o = x; } try { let p = {b: 7}; if (k) { p = {a: o}; } } catch { }",
+        ),
+        (
+            true,
+            "let k = s == null; let o = n;",
+            "if (x > 1) { o = x; } try { let u = k ? 7 : o; } catch { }",
+        ),
+        // A later trip uses what an earlier one left.
+        (false, "let o = n;", "if (o == null || x > o) { o = x; }"),
+        (false, "let o = a; let k = 0;", "k = k + 1; o = push(o, k);"),
+        (false, "let o = a; let k = a;", "k = push(k, x); o = k;"),
+        (false, "let o = s;", r#"o = "y" + o;"#),
+        // An accumulator changed in two ways.
+        (false, "let o = a;", "o = push(o, x); if (x == 3) { o = [0]; }"),
+        (false, "let o = n;", "o = o + 1; o = o * 2;"),
+        // A number added to twice in a trip.
+        (false, "let o = n;", "o = o + x; o = o + 1;"),
+        // A field taken out by a key that only the record has: one from before the loop, another accumulator's, and one
+        // that raises.
+        (false, "let k = s; let o = {t: 1, u: 2};", "o = omit(o, k);"),
+        (
+            false,
+            r#"let k = ""; let o = {"1": 1, u: 2};"#,
+            "k = x as str; o = omit(o, k);",
+        ),
+        (false, r#"let o = {"5": 1, u: 2};"#, "o = omit(o, (x * n) as str);"),
+        // `&&` and `||`.
+        (false, "let o = b;", "o = x > 1 && o;"),
+        (false, "let o = b;", "if (x > 1) { o = x > 3 || o; }"),
+    ];
+    let mut differ = Vec::new();
+    let parse = "xs: array<i64>; s: str; n: i64; f: f64; a: array<i64>; b: bool;";
+    for (folds, before, body) in cases {
+        let code_ = format!("{before} for (let x of xs) {{ {body} }} out = o;");
+        check_fold(folds, parse, &code_, &docs, &mut differ);
+    }
+    assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
+}
+
+/// An overwrite folds however the ways through a trip meet, in and out of a `try`. It gives what the general loop
+/// gives. A write that raises leaves the name as it was.
+#[test]
+fn an_overwrite_folds_however_the_ways_through_a_trip_meet() {
+    let docs = [
+        r#"{"xs":["1","2","3","4","5"],"n":9}"#,
+        r#"{"xs":["5","z","3"],"n":9}"#,
+        r#"{"xs":["3","z"],"n":9}"#,
+        r#"{"xs":["2","z",null,"1"]}"#,
+        r#"{"xs":["z"],"n":9}"#,
+        r#"{"xs":[],"n":9}"#,
+        r#"{"xs":null}"#,
+    ];
+    let bodies = [
+        r#"if (x != "2") { o = parseInt(x); }"#,
+        r#"if (x != "2") { o = 7; }"#,
+        r#"if (x == "1") { continue; } if (x != "4") { o = parseInt(x); }"#,
+        r#"if (x == "1") { o = 7; } else if (x != "4") { o = parseInt(x); }"#,
+        r#"if (x == "1") { o = parseInt(x); } else if (x == "3") { o = 7; } else { q = 8; }"#,
+        r#"if (x == "1") { o = 7; } else { o = parseInt(x); }"#,
+        r#"if (x != "1") { if (x != "4") { o = parseInt(x); } }"#,
+        r#"if (x == "3") { break; } if (x != "1") { o = parseInt(x); }"#,
+        r#"if (x == "3") { o = parseInt(x); break; } if (x == "2") { o = 7; continue; } q = 8;"#,
+        r#"if (x == "4") { return -1; } if (x == "3") { break; } o = parseInt(x);"#,
+        r#"if (x == "3") { return parseInt(x); } if (x == "5") { o = 7; break; }"#,
+    ];
+    let around = [
+        (true, "for (let x of xs) { BODY }"),
+        (true, "for (let x of xs) { try { BODY } catch { r = push(r, x); } }"),
+        // The `catch` drops what the trip wrote before it raised.
+        (true, "for (let x of xs) { try { BODY } catch { o = 6; } }"),
+        (true, r#"try { for (let x of xs) { BODY } } catch { r = ["caught"]; }"#),
+    ];
+    let parse = "xs: array<str>; n: i64;";
+    let mut differ = Vec::new();
+    for body in bodies {
+        for (folds, around) in around {
+            let code_ = format!(
+                "function f(xs: array<str>, n: i64): i64 {{ let o = n; let q = 0; let r: array<str> = []; {} \
+                 seen = [q, length(r)]; return o; }} out = f(xs, n);",
+                around.replace("BODY", body)
+            );
+            check_fold(folds, parse, &code_, &docs, &mut differ);
+        }
+    }
+    // A name that many nested `if`s write, each of which meets what was there before on two sides.
+    let many: Vec<String> = (0..24)
+        .map(|i| format!(r#"if (x != "{i}") {{ if (x != "5") {{ o = {i}; }} }}"#))
+        .collect();
+    let code_ = format!("let o = n; for (let x of xs) {{ {} }} out = o;", many.join(" "));
+    check_fold(true, parse, &code_, &docs, &mut differ);
+    assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
+}
+
+/// Notes in `differ` where `folds` and `code_` does not fold, and where its answers or the kinds of its exceptions are
+/// not the general loop's.
+fn check_fold(folds: bool, parse: &str, code_: &str, docs: &[&str], differ: &mut Vec<String>) {
+    let steps = pipeline(vec![code(0, &json(parse)), code(1, code_)]);
+    let meta = smeltr::plan::fields::SourceMeta::KAFKA;
+    let general = smeltr::plan::compile::compile_simple(&steps, &meta).unwrap();
+    assert!(!general.barriers.is_empty(), "{code_}");
+    let plan = compile(&steps, &meta).unwrap();
+    if folds && !plan.barriers.is_empty() {
+        differ.push(format!("{code_}\n  does not fold"));
+    }
+    for batch in std::iter::once(docs).chain(docs.chunks(1)) {
+        let (got, want) = (run_kinds(&plan, batch), run_kinds(&general, batch));
+        for ((doc, got), want) in batch.iter().zip(&got).zip(&want) {
+            if got != want {
+                differ.push(format!("{code_}\n  on {doc}\n  folded  {got}\n  general {want}"));
+            }
+        }
+    }
+}
+
+/// A value is computed where something uses it, or uses its exception. It goes where nothing does, and its exception
+/// with it.
+#[test]
+fn a_value_goes_only_where_nothing_uses_it() {
+    let cases: [(&[&str], bool, Value); 16] = [
+        // A later instruction reads it.
+        (&["let u = parseInt(s); out = u ?? 1;"], true, json!(1)),
+        (&["if (parseInt(s) > 1) { out = 1; }"], true, json!(null)),
+        (&["if (parseInt(s) > 1) { drop(); } out = 1;"], true, json!(1)),
+        (
+            &["let t = 0; for (let x of [1, 2]) { t = t + parseInt(s); } out = t;"],
+            true,
+            json!(null),
+        ),
+        // The record has it at the end.
+        (&["out = parseInt(s);"], true, json!(null)),
+        // A step leaves it under a name.
+        (&["out = parseInt(s);", "out = 1;"], true, json!(1)),
+        // A `try` uses its exception.
+        (&["out = 1; try { parseInt(s); } catch { out = 2; }"], false, json!(2)),
+        (&["out = 1; try { parseInt(s); out = 2; } finally { }"], true, json!(1)),
+        (
+            &["out = 1; try { for (let x of [1, 2]) { parseInt(s); } } catch { out = 2; }"],
+            false,
+            json!(2),
+        ),
+        (
+            &["out = 1; for (let x of [1, 2]) { try { let u = x + parseInt(s); } catch { out = 2; } }"],
+            false,
+            json!(2),
+        ),
+        // Nothing uses it.
+        (&["parseInt(s); out = 1;"], false, json!(1)),
+        (&["let u = parseInt(s); out = 1;"], false, json!(1)),
+        (&["let u = parseInt(s); let v = u + 1; out = 1;"], false, json!(1)),
+        (&["out = parseInt(s); out = 1;"], false, json!(1)),
+        (&["out = 1; for (let x of [1, 2]) { parseInt(s); }"], false, json!(1)),
+        (&["out = 1; if (s == \"x\") { let u = parseInt(s); }"], false, json!(1)),
+    ];
+    for (steps, raises, out) in cases {
+        let body = (1..).zip(steps.iter()).map(|(id, body)| code(id, body));
+        let plan = ok(std::iter::once(code(0, &json("s: str;"))).chain(body).collect());
+        let row = &run(&plan, &[r#"{"s":"x"}"#])[0];
+        assert_eq!(
+            (row["smeltr"].is_object(), &row["out"]),
+            (raises, &out),
+            "{steps:?} gave {row}"
+        );
+    }
+}
+
+/// Each row as text, because `-0.0` and `0.0` are equal as numbers. A fold's `Overflow` names its operands by value, and
+/// the general loop's by name, so an exception is its kind.
+fn run_kinds(plan: &Plan, batch: &[&str]) -> Vec<String> {
+    let mut rows = run(plan, batch);
+    for exceptions in rows
+        .iter_mut()
+        .filter_map(|row| row.pointer_mut("/smeltr/exception/exceptions"))
+    {
+        for exception in exceptions.as_array_mut().unwrap() {
+            exception.as_object_mut().unwrap().remove("message");
+        }
+    }
+    rows.iter().map(Value::to_string).collect()
+}
+
+/// `push` gives the array with the value at its end, and the array and the value it was given stay as they were.
+#[test]
+fn a_push_leaves_its_array_and_its_value_as_they_were() {
+    // Three values of each type: two that differ, and a null.
+    let types = [
+        ("i64", "1", "2"),
+        ("str", r#""one""#, r#""""#),
+        ("bool", "true", "false"),
+        ("array<i64>", "[1,2]", "[]"),
+        ("{k: str, n: i64}", r#"{"k":"a","n":1}"#, r#"{"k":"b","n":2}"#),
+    ];
+    for (ty, x, y) in types {
+        let value = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let (one, two) = (value(x), value(y));
+        let parse = json(&format!("a: array<{ty}>; v: {ty}; xs: array<{ty}>;"));
+        let plan = |body: &str| ok(vec![code(0, &parse), code(1, body)]);
+
+        // No row has an array, then one row has.
+        let body = "let once = push(a, v); let twice = push(once, v); o1 = once; o2 = twice; o3 = v; o4 = length(a);";
+        let none = [format!(r#"{{"v":{x}}}"#), format!(r#"{{"v":{y}}}"#), "{}".to_string()];
+        let some = [&none[..], &[format!(r#"{{"v":{y},"a":[{x}]}}"#)]].concat();
+        for docs in [&none[..], &some[..]] {
+            let rows = run(&plan(body), &docs.iter().map(String::as_str).collect::<Vec<_>>());
+            for (row, v) in rows.iter().zip([&one, &two]) {
+                assert_eq!(row["o1"], json!([v]), "{ty}");
+                assert_eq!(row["o2"], json!([v, v]), "{ty}");
+                assert_eq!(&row["o3"], v, "{ty}");
+            }
+            assert_eq!(rows[2]["o1"], json!([null]), "{ty}");
+            if let Some(row) = rows.get(3) {
+                assert_eq!(row["o1"], json!([one, two]), "{ty}");
+                assert_eq!(row["o2"], json!([one, two, two]), "{ty}");
+                assert_eq!(row["o4"], json!(1), "{ty}");
+            }
+        }
+
+        // A loop pushes each element on two arrays, with no array before it, then one. The last loop leaves early.
+        let docs = [
+            format!(r#"{{"xs":[{x},{y}]}}"#),
+            r#"{"xs":[]}"#.to_string(),
+            format!(r#"{{"xs":[{y},null,{x}]}}"#),
+        ];
+        let docs: Vec<&str> = docs.iter().map(String::as_str).collect();
+        let full = [json!([one, two]), json!([]), json!([two, null, one])];
+        let body = format!(
+            "let p: array<{ty}> = []; let q: array<{ty}> = []; for (let x of xs) {{ p = push(p, x); q = push(q, x); }} \
+             let r = p; for (let x of xs) {{ r = push(r, x); }} \
+             let s: array<{ty}> = []; for (let x of xs) {{ s = push(s, x); if (length(xs) == 3) {{ break; }} }} \
+             o1 = p; o2 = q; o3 = r; o4 = s; o5 = xs;"
+        );
+        let plan = plan(&body);
+        for (row, full) in run(&plan, &docs).iter().zip(&full) {
+            let elements = full.as_array().unwrap();
+            let left = if elements.len() == 3 { 1 } else { elements.len() };
+            assert_eq!(&row["o1"], full, "{ty}");
+            assert_eq!(&row["o2"], full, "{ty}");
+            assert_eq!(row["o3"], json!([&elements[..], &elements[..]].concat()), "{ty}");
+            assert_eq!(row["o4"], json!(elements[..left]), "{ty}");
+            assert_eq!(&row["o5"], full, "{ty}");
+        }
     }
 }
 
@@ -4648,7 +5395,7 @@ fn the_operands_ahead_of_a_map_keep_their_types() {
         code(0, &json("xs: array<i64>; a: i64;")),
         code(1, r#"r = a ?? xs.map(x => "f")[0];"#),
     ]);
-    let (_, r) = plan.tree.leaves().into_iter().find(|(n, _)| n == "r").unwrap();
+    let r = plan.tree.leaf("r").unwrap();
     assert_eq!(plan.slot_layout[r], DataType::Variant);
     assert_eq!(
         cols(&run(&plan, &[r#"{"xs":[1],"a":9}"#, r#"{"xs":[1]}"#]), &["r"]),
@@ -5352,13 +6099,13 @@ fn a_spread_of_a_struct_with_a_dotted_field_name_lays_it_down_as_one_key() {
     assert_eq!(rows[0]["t"], json!({"a.b": 1, "c": 2, "d": 4}));
 }
 
-/// A dotted field in an object type names a path: `{a.b: i64, ...}` is `{a: {b: i64, ...}, ...}`, so the object at
-/// `a` keeps its other keys where the type is open and drops them where it is closed.
+/// A dotted field in an object type names a path: `{a.b: i64}` is `{a: {b: i64}}`, and the object at `a` keeps its
+/// other keys.
 #[test]
 fn a_dotted_field_in_an_object_type_is_a_path() {
     let row = r#"{"records":[{"name":"get","extra":{"out":5,"in":2},"x":1}]}"#;
     let plan = ok(vec![
-        code(0, &json("records: array<{name: str, extra.out: i64, ...}>;")),
+        code(0, &json("records: array<{name: str, extra.out: i64}>;")),
         code(1, "n = records[0].extra.out + 1;"),
     ]);
     let rows = run(&plan, &[row]);
@@ -5367,10 +6114,6 @@ fn a_dotted_field_in_an_object_type_is_a_path() {
         rows[0]["records"],
         json!([{"name": "get", "extra": {"out": 5, "in": 2}, "x": 1}])
     );
-
-    let plan = ok(vec![code(0, &json("records: array<{name: str, extra.out: i64}>;"))]);
-    let rows = run(&plan, &[row]);
-    assert_eq!(rows[0]["records"], json!([{"name": "get", "extra": {"out": 5}}]));
 }
 
 /// `!` is Bool: written over the declared object `q`, guarded or not, it is a compile error that names the typed
@@ -5477,7 +6220,10 @@ fn a_string_key_on_a_name_is_one_name_everywhere() {
     let plan = ok(vec![code(0, r#"($)["a"] = 1; b = at($, "a"); c = ($)["a"];"#)]);
     assert_eq!(cols(&run(&plan, &["{}"]), &["a", "b", "c"]), rows![[1, 1, 1]]);
 
-    assert!(err(vec![code(0, r#"labels["k"]: str; labels["k"]: i64;"#)]).contains("is already str"));
+    assert!(
+        err(vec![code(0, r#"labels["k"]: str; labels["k"]: i64;"#)])
+            .contains("`labels.k` is i64, and `labels.k` is str")
+    );
     assert!(err(vec![code(0, "tags[0]: i64;")]).contains("parse error"));
 }
 
@@ -5598,11 +6344,11 @@ fn contradicting_keys_keep_one_and_carry_an_error() {
     assert_eq!(count(&whole, r#"{"o":{"a":1,"a":2}}"#), 1);
     assert_eq!(count(&whole, r#"{"a":1,"a.b":2}"#), 0);
     assert_eq!(count(&whole, r#"{"o":{"a":{"c":1}},"o.a":5}"#), 0);
-    // Inside an array element, and inside a value a declared name takes whole, unless its closed type drops the key.
+    // Inside an array element, and inside a value a declared name takes whole, in a key its type names or another.
     assert_eq!(count(&whole, r#"{"a":[{"k":1,"k":2}]}"#), 1);
     let leaf = ok(vec![code(0, "Object.assign($, json(_raw) as {o: {x: i64}, ...});")]);
     assert_eq!(count(&leaf, r#"{"o":{"x":1,"x":2}}"#), 1);
-    assert_eq!(count(&leaf, r#"{"o":{"x":1,"y":1,"y":2}}"#), 0);
+    assert_eq!(count(&leaf, r#"{"o":{"x":1,"y":1,"y":2}}"#), 1);
     let plan = ok(vec![code(0, JSON_SPLIT)]);
     assert_eq!(count(&plan, r#"{"a":1,"a":2}"#), 1);
     assert_eq!(count(&plan, r#"{"a":1,"a.b":2}"#), 1);
@@ -5655,16 +6401,18 @@ fn a_time_reads_at_any_depth() {
     assert_eq!(rows[0]["xs"][0]["t"], want, "{}", rows[0]);
     assert!(!rows[0]["xs"][0]["d"].is_null(), "{}", rows[0]);
     assert!(rows[0].get("error").is_none(), "{}", rows[0]);
-    let assigned = ok(vec![code(0, &format!("{JSON} r: array<{{t: datetime, ...}}> = xs;"))]);
+    let assigned = ok(vec![code(
+        0,
+        &format!("{JSON} r: array<{{t: datetime, ...}}> = xs as array<{{t: datetime, ...}}>;"),
+    )]);
     let rows = run(&assigned, &[&doc]);
     assert_eq!(rows[0]["r"][0]["t"], want, "{}", rows[0]);
 }
 
-/// Keys contradict only where they are kept: a closed object drops the keys it has no field for unfolded, so they
-/// contradict nothing. Under `splitDots`, a Kubernetes pod's labels, `app` beside `app.kubernetes.io/name`, contradict
-/// only where the labels are kept; read whole, they are two keys and contradict nothing.
+/// Under `splitDots`, a Kubernetes pod's labels, `app` beside `app.kubernetes.io/name`, contradict; read whole, they
+/// are two keys and contradict nothing.
 #[test]
-fn keys_a_closed_object_drops_contradict_nothing() {
+fn keys_contradict_only_where_their_dots_are_split() {
     let count = |plan: &Plan, doc: &str| {
         run_scoped_on(plan, &[doc], None)
             .entries()
@@ -5673,22 +6421,12 @@ fn keys_a_closed_object_drops_contradict_nothing() {
             .count()
     };
     let doc = r#"{"k":{"ns":"shop","labels":{"app":"cart","app.kubernetes.io/name":"cart"}}}"#;
-    let split = |shape: &str| {
-        let call = "json(_raw, {splitDots: true})";
-        ok(vec![code(
-            0,
-            &format!("Object.assign($, {call} as {{k: {shape}, ...}});"),
-        )])
-    };
-    let dropped = split("{ns: str}");
-    assert_eq!(count(&dropped, doc), 0);
     let kept_fields = "k: {ns: str, labels: {...}};";
     let kept = ok(vec![code(0, &json_split(kept_fields))]);
     assert_eq!(count(&kept, doc), 1);
     assert_eq!(count(&ok(vec![code(0, &json(kept_fields))]), doc), 0);
-    // The same keys flattened into the record's own names, under a closed object and an open one.
+    // The same keys flattened into the record's own names.
     let flat = r#"{"k.ns":"shop","k.labels.app":"cart","k.labels.app.kubernetes.io/name":"cart"}"#;
-    assert_eq!(count(&dropped, flat), 0);
     assert_eq!(count(&ok(vec![code(0, JSON_SPLIT)]), flat), 1);
 }
 
@@ -5804,11 +6542,11 @@ fn a_later_parser_keeps_what_its_input_lacks() {
         )
     };
     let earlier = || code(0, &json("o: {a: i64, ...}; inner: str;"));
-    let closed = DataType::Struct(vec![("a".to_string(), DataType::I64)], false);
-    let e = err(vec![earlier(), inner(&[("o", closed)])]);
-    assert!(e.contains("function 1: `o` is already {a: i64, ...}"), "{e}");
-    let open = DataType::Struct(vec![("a".to_string(), DataType::I64)], true);
-    let plan = ok(vec![earlier(), inner(&[("o", open)])]);
+    let wrong = DataType::Struct([("a".to_string(), DataType::Str)].into(), false);
+    let e = err(vec![earlier(), inner(&[("o", wrong)])]);
+    assert!(e.contains("function 1: `o.a` is str"), "{e}");
+    let met = DataType::Struct([("a".to_string(), DataType::I64)].into(), false);
+    let plan = ok(vec![earlier(), inner(&[("o", met)])]);
     let rows = run(
         &plan,
         &[
@@ -5908,20 +6646,18 @@ fn a_parser_writes_into_the_object_it_names() {
         rows[1]
     );
 
-    // A record whose own `app` is text: the text is its `#text`, beside the parsed keys.
+    // A record whose own `app` is no object, text or a number: the parsed object replaces it, and the row is marked.
     let plan = ok(vec![code(0, &json("inner: str;")), into(1, "inner", "app", vec![])]);
-    let text = [r#"{"app":"x","inner":"{\"a\":1}"}"#];
-    assert_eq!(run(&plan, &text)[0]["app"], json!({"#text": "x", "a": 1}));
-    assert!(run_scoped_on(&plan, &text, None).entries().is_empty());
-    // A record whose own `app` is no object and no text: the parsed object replaces it, and the row is marked.
-    let docs = [r#"{"app":7,"inner":"{\"a\":1}"}"#];
-    assert_eq!(run(&plan, &docs)[0]["app"], json!({"a": 1}));
-    let marks: Vec<_> = run_scoped_on(&plan, &docs, None)
-        .entries()
-        .iter()
-        .map(|e| e.kind.label())
-        .collect();
-    assert_eq!(marks, ["CoercionRefused"]);
+    for app in [r#""x""#, "7"] {
+        let docs = [&*format!(r#"{{"app":{app},"inner":"{{\"a\":1}}"}}"#)];
+        assert_eq!(run(&plan, &docs)[0]["app"], json!({"a": 1}), "{app}");
+        let marks: Vec<_> = run_scoped_on(&plan, &docs, None)
+            .entries()
+            .iter()
+            .map(|e| e.kind.label())
+            .collect();
+        assert_eq!(marks, ["CoercionRefused"], "{app}");
+    }
 
     for declared in [vec![], vec![field("ms", DataType::I64)]] {
         let e = err(vec![code(0, &json("app: str;")), into(1, "_raw", "app", declared)]);
@@ -5944,18 +6680,18 @@ fn a_parser_reads_the_datetimes_inside_its_declared_objects_and_arrays() {
     let declared = vec![
         DeclaredField {
             name: "r".to_string(),
-            ty: DataType::Array(Box::new(DataType::Struct(vec![at("at"), at("on")], false))),
+            ty: DataType::Array(Box::new(DataType::Struct([at("at"), at("on")].into(), false))),
             time_source: Some(TimeSource::Each(Box::new(fields(vec![("at", format())])))),
         },
         // As the loader gives an object whose datetime is read automatically.
         DeclaredField {
             name: "a".to_string(),
-            ty: DataType::Struct(vec![at("at")], true),
+            ty: DataType::Struct([at("at")].into(), true),
             time_source: Some(fields(vec![("at", TimeSource::Auto)])),
         },
         DeclaredField {
             name: "o".to_string(),
-            ty: DataType::Struct(vec![at("at")], true),
+            ty: DataType::Struct([at("at")].into(), true),
             time_source: Some(fields(vec![("at", format())])),
         },
     ];
@@ -6002,6 +6738,213 @@ fn a_parser_reads_the_datetimes_inside_its_declared_objects_and_arrays() {
     );
     let plan = ok(vec![code(0, &json("inner: str;")), grok]);
     assert_eq!(run(&plan, &[r#"{"inner":"15/03/2024 07:30"}"#])[0]["ts"], json!(t));
+}
+
+/// A parser reads a date in the format its declaration gives, at the top, inside an object and inside an array of
+/// objects. A date the input lacks writes nothing. One that does not match its format is null, with an exception, and
+/// the values beside it stay.
+#[test]
+fn a_parser_reads_each_formatted_date_where_it_is() {
+    let format = || TimeSource::Format("%d/%m/%Y %H:%M".into());
+    let at = |time| TimeSource::Fields(vec![("at".to_string(), time)]);
+    let object = |keys: &[(&str, DataType)]| {
+        let keys = keys.iter().map(|(key, ty)| (key.to_string(), ty.clone()));
+        DataType::Struct(keys.collect(), false)
+    };
+    let element = object(&[("at", DataType::DateTime), ("e", DataType::I64)]);
+    let declared = [
+        ("ts", DataType::DateTime, format()),
+        ("o", object(&[("at", DataType::DateTime)]), at(format())),
+        (
+            "r",
+            DataType::Array(Box::new(element)),
+            TimeSource::Each(Box::new(at(format()))),
+        ),
+        ("d.at", DataType::DateTime, format()),
+        ("auto", DataType::DateTime, TimeSource::Auto),
+    ];
+    let declared = declared.map(|(name, ty, time)| DeclaredField {
+        name: name.to_string(),
+        ty,
+        time_source: Some(time),
+    });
+    let good = "15/03/2024 07:30";
+    let t = "2024-03-15T07:30:00.000000Z";
+    let auto = "2024-03-15T07:30:00Z";
+    let cases = [
+        (
+            json!({"ts": good, "o": {"at": good, "k": 1}, "r": [{"at": good, "e": 1}, {"at": good}], "d": {"at": good}, "auto": auto}),
+            json!({"ts": t, "o": {"at": t, "k": 1}, "r": [{"at": t, "e": 1}, {"at": t}], "d": {"at": t}, "auto": t}),
+            0,
+        ),
+        (json!({}), json!({}), 0),
+        (
+            json!({"n": 1, "o": {"k": 1}, "r": [{"e": 1}]}),
+            json!({"n": 1, "o": {"k": 1}, "r": [{"e": 1}]}),
+            0,
+        ),
+        (json!({"r": []}), json!({"r": []}), 0),
+        (json!({"ts": "x", "n": 1}), json!({"n": 1}), 1),
+        (json!({"o": {"at": "x", "k": 1}}), json!({"o": {"k": 1}}), 1),
+        (
+            json!({"r": [{"at": "x", "e": 1}, {"at": good}]}),
+            json!({"r": [{"e": 1}, {"at": t}]}),
+            1,
+        ),
+        (json!({"d": {"at": "x", "k": 1}}), json!({"d": {"k": 1}}), 1),
+    ];
+    for into in ["$", "app", "parsed"] {
+        let plan = ok(vec![func(
+            0,
+            FunctionKind::Parser {
+                input: "_raw".to_string(),
+                into: into.to_string(),
+                kind: ParserKind::Json { split_dots: false },
+                declared: declared.to_vec(),
+            },
+        )]);
+        for (input, want, exceptions) in &cases {
+            let doc = input.to_string();
+            let row = run(&plan, &[&doc]).remove(0);
+            let got = if into == "$" { Some(&row) } else { row.get(into) };
+            for key in ["ts", "o", "r", "d", "auto", "n"] {
+                assert_eq!(
+                    got.and_then(|got| got.get(key)),
+                    want.get(key),
+                    "{into}: `{key}` of {doc}"
+                );
+            }
+            assert_eq!(
+                run_scoped_on(&plan, &[&doc], None).entries().len(),
+                *exceptions,
+                "{into}: {doc}"
+            );
+        }
+    }
+}
+
+/// Two parsers in one pipeline each read their own formatted date, at the types each declares.
+#[test]
+fn two_parsers_each_read_their_own_formatted_date() {
+    let parser = |id, input: &str, into: &str, declared: Vec<DeclaredField>| {
+        let kind = ParserKind::Json { split_dots: false };
+        let (input, into) = (input.to_string(), into.to_string());
+        func(
+            id,
+            FunctionKind::Parser {
+                input,
+                into,
+                kind,
+                declared,
+            },
+        )
+    };
+    let field = |name: &str, ty, format: Option<&str>| DeclaredField {
+        name: name.to_string(),
+        ty,
+        time_source: format.map(|f| TimeSource::Format(f.into())),
+    };
+    let plan = ok(vec![
+        parser(
+            0,
+            "_raw",
+            "$",
+            vec![
+                field("ts", DataType::DateTime, Some("%d/%m/%Y %H:%M")),
+                field("inner", DataType::Str, None),
+                field("n", DataType::I64, None),
+            ],
+        ),
+        parser(
+            1,
+            "inner",
+            "app",
+            vec![
+                field("at", DataType::DateTime, Some("%Y-%m-%d")),
+                field("n", DataType::Str, None),
+            ],
+        ),
+    ]);
+    let rows = run(
+        &plan,
+        &[
+            r#"{"ts":"15/03/2024 07:30","n":1,"inner":"{\"at\":\"2024-03-16\",\"n\":2}"}"#,
+            r#"{"ts":"15/03/2024 07:30","n":1,"inner":"{}"}"#,
+            r#"{"n":1,"inner":"{\"at\":\"2024-03-16\"}"}"#,
+        ],
+    );
+    let (ts, at) = ("2024-03-15T07:30:00.000000Z", "2024-03-16T00:00:00.000000Z");
+    assert_eq!((&rows[0]["ts"], &rows[0]["n"]), (&json!(ts), &json!(1)));
+    assert_eq!(rows[0]["app"], json!({"at": at, "n": "2"}));
+    assert_eq!((&rows[1]["ts"], &rows[1]["n"]), (&json!(ts), &json!(1)));
+    assert_eq!(rows[1].get("app").and_then(|app| app.get("at")), None);
+    assert_eq!((rows[2].get("ts"), &rows[2]["n"]), (None, &json!(1)));
+    assert_eq!(rows[2]["app"], json!({"at": at}));
+}
+
+/// A parser with a formatted date writes into a field of any name, one spelled as the step's own local too: one the
+/// record lacks, and one it holds, whose other keys stay. Without brackets, a name with a `"` is none.
+#[test]
+fn a_parser_with_a_formatted_date_writes_into_a_field_named_parsed() {
+    let parser = |id, input: &str, into: &str| {
+        func(
+            id,
+            FunctionKind::Parser {
+                input: input.to_string(),
+                into: into.to_string(),
+                kind: ParserKind::Json { split_dots: false },
+                declared: vec![DeclaredField {
+                    name: "ts".to_string(),
+                    ty: DataType::DateTime,
+                    time_source: Some(TimeSource::Format("%d/%m/%Y %H:%M".into())),
+                }],
+            },
+        )
+    };
+    let parsed = json!({"ts": "15/03/2024 07:30", "n": 1}).to_string();
+    let t = "2024-03-15T07:30:00.000000Z";
+    for (into, key) in [
+        ("#parsed", "#parsed"),
+        ("parsed", "parsed"),
+        (r#"["\"parsed\""]"#, r#""parsed""#),
+    ] {
+        let plan = ok(vec![parser(0, "_raw", into)]);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(run(&plan, &[&parsed])[0][key], json!({"ts": t, "n": 1}), "{into}");
+
+        let plan = ok(vec![code(0, &json("inner: str;")), parser(1, "inner", into)]);
+        let doc = json!({key: {"z": 1}, "inner": parsed}).to_string();
+        assert_eq!(run(&plan, &[&doc])[0][key], json!({"ts": t, "n": 1, "z": 1}), "{into}");
+    }
+    let e = err(vec![parser(0, "_raw", r#""parsed""#)]);
+    assert!(e.contains("in brackets"), "{e}");
+}
+
+/// A parser with a formatted date rebuilds an input of any name, one spelled as the step's own local too.
+#[test]
+fn a_parser_with_a_formatted_date_rebuilds_a_field_named_parsed() {
+    for (input, key) in [("#parsed", "#parsed"), (r#"["\"parsed\""]"#, r#""parsed""#)] {
+        let read = format!("Object.assign($, json(_raw) as {{{}: str}});", json!(key));
+        let parser = FunctionKind::Parser {
+            input: input.to_string(),
+            into: "$".to_string(),
+            kind: ParserKind::KeyValue(smeltr::plan::config::KvConfig {
+                skip: vec!["tz".into()],
+                rebuild: true,
+                ..Default::default()
+            }),
+            declared: vec![DeclaredField {
+                name: "ts".to_string(),
+                ty: DataType::DateTime,
+                time_source: Some(TimeSource::Format("%Y-%m-%d".into())),
+            }],
+        };
+        let plan = ok(vec![code(0, &read), func(1, parser)]);
+        let row = run(&plan, &[&json!({key: "ts=2024-03-15 tz=UTC n=1"}).to_string()]).remove(0);
+        assert_eq!(row[key], "ts=2024-03-15 n=1", "{input}");
+        assert_eq!(row["ts"], "2024-03-15T00:00:00.000000Z", "{input}");
+        assert_eq!((&row["n"], row.get("tz")), (&json!("1"), None), "{input}");
+    }
 }
 
 /// A later parser's declared name replaces what an earlier parser passed through under it, as an assignment does.
@@ -6093,7 +7036,7 @@ fn a_later_parsers_declared_name_replaces_the_paths_declared_under_it() {
     };
     let earlier = || code(0, &json("o: {a: i64, ...}; inner: str;"));
     let e = err(vec![earlier(), inner()]);
-    assert!(e.contains("function 1: `o` is already {a: i64, ...}"), "{e}");
+    assert!(e.contains("function 1: `o` is i64, and `o` is {a: i64, ...}"), "{e}");
     let plan = ok(vec![earlier(), code(2, "o: i64 = null;"), inner()]);
     let rows = run(&plan, &[r#"{"o":{"a":1},"inner":"{\"o\":5}"}"#]);
     assert_eq!(rows[0]["o"], 5);
@@ -6115,7 +7058,7 @@ fn a_later_parsers_declared_name_replaces_the_paths_declared_under_it() {
         code(0, &json("o: {a: i64, ...}; flag: bool; inner: str;")),
         guarded(2, "flag", grok),
     ]);
-    assert!(e.contains("`o` is already {a: i64, ...}"), "{e}");
+    assert!(e.contains("`o` is i64, and `o` is {a: i64, ...}"), "{e}");
 }
 
 /// An array literal with a variant in it, or items whose types do not meet, is an array of variants: each item keeps
@@ -6249,20 +7192,20 @@ fn an_array_of_variants_takes_any_value() {
     assert_eq!(run(&plan, &[doc])[0]["out"], json!(["text", "text"]));
 }
 
-/// A variant put in an array of another type is refused where the name keeps that type.
+/// An array of variants written to a name that is an array of another type converts on each row, element by element.
 #[test]
-fn a_variant_put_in_a_typed_array_is_refused() {
-    for body in [
-        "a = push(a, $.v);",
-        "a = [$.v];",
-        "a = [\"s\", 1];",
-        "for (let x of [1, 2]) { a = push(a, $.v); }",
+fn an_array_of_variants_converts_to_the_type_its_name_keeps() {
+    for (body, want) in [
+        ("a = push(a, $.v);", json!(["5"])),
+        ("a = [$.v];", json!(["5"])),
+        ("a = [\"s\", 1];", json!(["s", "1"])),
+        ("for (let x of [1, 2]) { a = push(a, $.v); }", json!(["5", "5"])),
     ] {
-        let e = err(vec![
+        let plan = ok(vec![
             code(0, JSON),
             code(1, &format!("let a: array<str> = []; {body} out = a;")),
         ]);
-        assert!(e.contains("variant") && e.contains("str"), "{body}: {e}");
+        assert_eq!(run(&plan, &[r#"{"v": 5}"#])[0]["out"], want, "{body}");
     }
 }
 
@@ -6322,17 +7265,6 @@ fn arrays_of_any_element_join() {
     ] {
         let plan = ok(vec![code(0, JSON), code(1, &format!("{body} out = a;"))]);
         assert_eq!(run(&plan, &[doc])[0]["out"], want, "{body}");
-    }
-    // A declared element type still holds.
-    for body in [
-        "a = [1] + [\"s\"];",
-        "a = a + [\"s\"];",
-        "a = concat(a, [\"s\"]);",
-        "a = push(a, \"s\");",
-        "a = insert(a, 0, \"s\");",
-    ] {
-        let e = err(vec![code(0, &format!("let a: array<i64> = [1]; {body} out = a;"))]);
-        assert!(e.contains("array<variant>"), "{body}: {e}");
     }
 }
 
@@ -6462,8 +7394,8 @@ fn a_later_key_replaces_a_copy_below_it() {
 // -- declarations and the coercion table ------------------------------------
 
 /// A parser's declaration coerces the record: a text that is the type's rendering arrives as the type, and a text that
-/// is not is null with the field's own failure. `name: type;` in code types only a name nothing binds and no open
-/// object may hold, so after a JSON parse, whose record is open, it is a compile error of its step.
+/// is not is null with the field's own failure. `name: type;` in code is `name: type = name;`, so after a JSON parse,
+/// whose record is open, it converts the key as the parser's declaration does.
 #[test]
 fn a_declaration_coerces_the_record() {
     let plan = ok(vec![code(0, &json("n: i64;")), code(1, "out = n + 1;")]);
@@ -6477,17 +7409,14 @@ fn a_declaration_coerces_the_record() {
         .map(|a| a.row)
         .collect();
     assert_eq!(refused, vec![1], "{:?}", errors.entries());
-    let e = err(vec![code(0, JSON), code(1, "n: i64; out = n + 1;")]);
-    assert!(
-        e.contains("function 1: `n` may be a key of the record; to give it a type, write `n: i64 = n`"),
-        "{e}"
-    );
+    let in_code = ok(vec![code(0, JSON), code(1, "n: i64; out = n + 1;")]);
+    assert_eq!(cols(&run(&in_code, &docs), &["out"]), rows![[42], [null], [3], [null]]);
 }
 
-/// A declaration states a name's type once, before anything binds it: the name is null, of that type, until a value is
-/// assigned. On a bound name of that type it restates the type and does nothing, so a called pipeline may declare
-/// what its caller writes. Of another type, on a path under a bound name, or on a key an open object may hold, it is a
-/// compile error that names the typed assignment, where one gives the name the declared type.
+/// A declaration, `name: type;`, is `name: type = name;`. Before anything binds the name it is null, of that type,
+/// until a value is assigned. On a bound name whose value fits it restates the type and does nothing, so a called
+/// pipeline may declare what its caller writes, and a key it names under an object joins the object. A value that does
+/// not fit is the compile error of any assignment.
 #[test]
 fn a_declaration_states_a_type_once() {
     let plan = ok(vec![code(0, "n: i64; out = n + 1;")]);
@@ -6497,17 +7426,15 @@ fn a_declaration_states_a_type_once() {
     for (body, want) in [
         (
             "x = 1; x: str;",
-            "`x` is already i64; to change the type of `x` to str, write `x: str = x as str`",
-        ),
-        (
-            "o = {b: 1}; o.a: str;",
-            "`o` is already {b: i64}; to change the type of `o` to {b: i64, a: str}, write `o: {b: i64, a: str} = o as {b: i64, a: str}`",
+            "`x` is str, and `x` is i64; to convert the value, write `x: str = x as str`",
         ),
         ("x = 1; x.a: str;", "`x` is i64 and has no fields"),
     ] {
         let e = err(vec![code(0, body)]);
         assert!(e.contains(want), "{body}: {e}");
     }
+    let plan = ok(vec![code(0, "o = {b: 1}; o.a: str;")]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["o"]), rows![[{"b": 1}]]);
 }
 
 /// A write to a bound leaf keeps the leaf's type (rule 5): the value is coerced to it, a pair the table lacks is a
@@ -6605,13 +7532,13 @@ fn a_variant_takes_a_default_by_presence() {
 }
 
 /// A typed assignment converts a name bound to a variant, by the same table. A refusal is null, and an error on the
-/// row. A declaration on that name is a compile error that points at the assignment.
+/// row. A declaration on that name converts it the same way.
 #[test]
 fn a_typed_assignment_converts_a_bound_variant() {
     let plan = ok(vec![
         pairs(),
         build(1, "m"),
-        code(2, "q = m.o; q: i64 = q; out = q + 1;"),
+        code(2, "q = m.o; q: i64 = q as i64; out = q + 1;"),
     ]);
     let docs = [
         pairs_doc(&[("o", json!("7"))], json!({})),
@@ -6629,16 +7556,13 @@ fn a_typed_assignment_converts_a_bound_variant() {
         "{:?}",
         errors.entries()
     );
-    let e = err(vec![pairs(), build(1, "m"), code(2, "q = m.o; q: i64; out = q + 1;")]);
-    assert!(
-        e.contains("`q` is already variant; to change the type of `q` to i64, write `q: i64 = q as i64`"),
-        "{e}"
-    );
+    let bare = ok(vec![pairs(), build(1, "m"), code(2, "q = m.o; q: i64; out = q + 1;")]);
+    assert_eq!(cols(&run(&bare, &docs), &["out"]), rows![[8], [null]]);
     // A declaration cannot change a type a value already has.
     let e = err(vec![code(0, JSON), code(1, "x = \"5\"; x: i64;")]);
-    assert!(e.contains("already str"), "{e}");
+    assert!(e.contains("`x` is i64, and `x` is str"), "{e}");
     let e = err(vec![code(0, JSON), code(1, "let l = 1; l: str;")]);
-    assert!(e.contains("local"), "{e}");
+    assert!(e.contains("`l` is str, and `l` is i64"), "{e}");
 }
 
 /// `name: type = expr` converts nothing of known type: it widens `i64` to `f64` and takes null, and any other pair
@@ -6968,7 +7892,7 @@ fn a_spread_of_known_objects_has_a_known_shape() {
     for (body, want) in [
         (
             "function g(o: {x: i64, ...}): {x: str, ...} { return {...o}; } s = g(o);",
-            "the return of `g` is {x: str, ...}, and",
+            "`x` of the return of `g` is str, and",
         ),
         ("m = {...n};", "a spread takes an object, not i64"),
     ] {
@@ -7010,11 +7934,11 @@ fn a_returned_object_is_checked_field_by_field() {
     for (body, want) in [
         (
             "function f(n: i64): {x: str} { return {x: n}; } o = f(1);",
-            "the return of `f` is {x: str}, and",
+            "`x` of the return of `f` is str, and",
         ),
         (
             "function f(n: i64): {k: {v: str}} { return {k: {v: n}}; } o = f(1);",
-            "the return of `f` is {k: {v: str}}, and",
+            "`k.v` of the return of `f` is str, and",
         ),
     ] {
         let e = err(vec![code(0, body)]);
@@ -7076,10 +8000,7 @@ fn a_conversion_to_an_object_type_converts_each_variant_leaf() {
     let rows = run(&plan, &[&doc]);
     assert_eq!(cols(&rows, &["out", "kv"]), rows![[3, "2"]]);
     let e = err(vec![code(0, "q = {a: 1}; q: i64;")]);
-    assert!(
-        e.contains("`q` is already {a: i64}; to change the type of `q` to i64"),
-        "{e}"
-    );
+    assert!(e.contains("`q` is i64, and `q` is {a: i64}"), "{e}");
 }
 
 /// An object written over an object replaces it, type and all (O.3-O.7). A variant is no object, so it converts to
@@ -7110,7 +8031,7 @@ fn an_object_keeps_its_type_and_as_converts_a_value() {
     let docs = [r#"{"user": {"a": 7}}"#, r#"{"user": 7}"#];
     assert_eq!(
         cols(&run(&plan, &docs), &["o", "p"]),
-        rows![[{"a": 7}, {"a": 5}], [null, {"a": 5}]]
+        rows![[{"a": 7}, {"a": 5, "z": "y"}], [null, {"a": 5, "z": "y"}]]
     );
     let errors = run_scoped_on(&plan, &docs, None);
     let refused: Vec<(u32, String)> = errors
@@ -7120,7 +8041,10 @@ fn an_object_keeps_its_type_and_as_converts_a_value() {
         .collect();
     assert_eq!(
         refused,
-        [(1, "7, which could not convert to {a: i64} in o".to_string())]
+        [(
+            1,
+            "user is 7, which could not convert to {a: i64, ...} in o".to_string()
+        )]
     );
 }
 
@@ -7152,7 +8076,7 @@ fn a_duration_reads_its_own_text() {
         code(
             2,
             "d: duration = s as duration; back = toString(d); p = parseDuration(s); same = p == d;
-             w = m.w; w: duration = w; secs = countIn(w, \"s\");",
+             w = m.w; w: duration = w as duration; secs = countIn(w, \"s\");",
         ),
     ]);
     let docs = [
@@ -7187,7 +8111,7 @@ fn an_open_conversion_of_a_variant_keeps_the_keys_it_does_not_name() {
     let plan = ok(vec![
         code(0, &json("flag: bool; pairs: array<{key: str, value: str}>;")),
         build(1, "o"),
-        code(2, "q: {a: i64, ...} = o; p = flag ? q : {a: 0};"),
+        code(2, "q: {a: i64, ...} = o as {a: i64, ...}; p = flag ? q : {a: 0};"),
     ]);
     let docs = [
         pairs_doc(&[("a", json!("5")), ("b", json!("1"))], json!({"flag": true})),
@@ -7199,33 +8123,33 @@ fn an_open_conversion_of_a_variant_keeps_the_keys_it_does_not_name() {
     assert_eq!(rows[1]["p"], json!({"a": 0}));
 }
 
-/// A declaration over a variant, `q: {name: str} = q`, gives the keys it names a type and keeps each other key. An `as`
-/// drops them, silently.
+/// A declaration over a variant, `q: {name: str} = q` or `q: {name: str};`, gives the keys it names a type and keeps
+/// each other key, and so does an `as`.
 #[test]
 fn a_declaration_over_a_variant_keeps_the_keys_it_does_not_name() {
     let plan = ok(vec![
         code(0, JSON),
-        code(1, "q = $.user; q: {name: str} = q; c = q as {name: str};"),
+        code(1, "q = $.user; q: {name: str} = q; c = $.user as {name: str};"),
     ]);
     let docs = [r#"{"user": {"name": "ann", "age": 5}}"#, r#"{"user": {"name": "bo"}}"#];
     let rows = run(&plan, &docs);
     assert_eq!(rows[0]["q"], json!({"name": "ann", "age": 5}), "{rows:?}");
-    assert_eq!(rows[0]["c"], json!({"name": "ann"}), "{rows:?}");
+    assert_eq!(rows[0]["c"], json!({"name": "ann", "age": 5}), "{rows:?}");
     assert_eq!(rows[1]["q"], json!({"name": "bo"}), "{rows:?}");
     let errors = run_scoped_on(&plan, &docs, None);
     assert!(errors.entries().is_empty(), "{:?}", errors.entries());
-    let e = err(vec![code(0, JSON), code(1, "q = $.user; q: {name: str};")]);
-    assert!(
-        e.contains("`q` is already variant; to change the type of `q` to {name: str}, write `q: {name: str} = q as {name: str}`"),
-        "{e}"
-    );
+    let bare = ok(vec![code(0, JSON), code(1, "q = $.user; q: {name: str};")]);
+    assert_eq!(run(&bare, &docs)[0]["q"], rows[0]["q"]);
 }
 
 /// A declaration of an object type over a variant converts it: a value that does not fit, a leaf's, a nested
 /// object's or the whole value's, is a refused conversion, an error, and that value is null.
 #[test]
 fn a_variant_that_does_not_fit_its_declaration_is_a_refused_conversion() {
-    let plan = ok(vec![code(0, JSON), code(1, "q = $.v; q: {a: i64, b: {c: i64}} = q;")]);
+    let plan = ok(vec![
+        code(0, JSON),
+        code(1, "q = $.v; q: {a: i64, b: {c: i64}} = q as {a: i64, b: {c: i64}};"),
+    ]);
     let docs = [
         r#"{"v": {"a": "x"}}"#,
         r#"{"v": {"b": 5}}"#,
@@ -7249,9 +8173,9 @@ fn a_variant_that_does_not_fit_its_declaration_is_a_refused_conversion() {
     );
 }
 
-/// A conversion to an object type fills each declared field from a key of the value's unclaimed fields. An open type
-/// keeps the other keys as its unclaimed fields. A closed type drops each other key, silently. A closed value
-/// converted to a closed type with fewer fields drops the rest the same way.
+/// A conversion to an object type fills each field the type names from a key of the value's unclaimed fields, by a
+/// declaration or by `as`, and keeps the other keys as its unclaimed fields. A value whose keys the compiler knows
+/// keeps the keys the type does not name, with their types.
 #[test]
 fn a_conversion_to_an_object_type_takes_its_fields_from_the_unclaimed_keys() {
     let doc = r#"{"pairs":[{"key":"a","value":"x"},{"key":"z","value":"y"}]}"#;
@@ -7271,16 +8195,17 @@ fn a_conversion_to_an_object_type_takes_its_fields_from_the_unclaimed_keys() {
     assert_eq!(rows[0]["o"], json!({"a": "x", "z": "y"}), "{rows:?}");
     assert_eq!(rows[0]["out"], json!("x"), "{rows:?}");
 
-    let closed = plan("o: {a: str} = fromEntries(pairs) as {a: str}; out = o.a;");
-    let rows = run(&closed, &[doc]);
-    assert_eq!(rows[0]["o"], json!({"a": "x"}), "{rows:?}");
+    let converted = plan("o = fromEntries(pairs) as {a: str}; out = o.a;");
+    let rows = run(&converted, &[doc]);
+    assert_eq!(rows[0]["o"], json!({"a": "x", "z": "y"}), "{rows:?}");
     assert_eq!(rows[0]["out"], json!("x"), "{rows:?}");
-    silent(&closed);
+    silent(&converted);
 
-    let narrowed = plan("y = {b: 1, c: 2}; w: {b: i64} = y as {b: i64};");
-    let rows = run(&narrowed, &[doc]);
-    assert_eq!(rows[0]["w"], json!({"b": 1}), "{rows:?}");
-    silent(&narrowed);
+    let known = plan("y = {b: 1, c: 2}; w: {b: i64} = y as {b: i64}; n = w.c + 1;");
+    let rows = run(&known, &[doc]);
+    assert_eq!(rows[0]["w"], json!({"b": 1, "c": 2}), "{rows:?}");
+    assert_eq!(rows[0]["n"], json!(3), "{rows:?}");
+    silent(&known);
 }
 
 /// A declared path's head is written as the record holds it: an object keeps the keys the path does not name. The
@@ -7383,7 +8308,10 @@ fn replacing_the_record_drops_a_field_a_let_hides() {
         ("let y = 0; $ := json(_raw);", rows![[null, 1], [null, 1]]),
         ("if (c) { let y = 0; $ = {z: 1}; }", rows![[null, 1], [7, 1]]),
     ] {
-        let plan = ok(vec![code(0, &format!("{JSON} c: bool = $.c; y = 7;")), code(1, step)]);
+        let plan = ok(vec![
+            code(0, &format!("{JSON} c: bool = $.c as bool; y = 7;")),
+            code(1, step),
+        ]);
         let rows = run(&plan, &[r#"{"c": true, "z": 1}"#, r#"{"c": false, "z": 1}"#]);
         assert_eq!(cols(&rows, &["y", "z"]), want, "{step}");
     }
@@ -7741,8 +8669,8 @@ fn an_object_literal_as_a_value_lays_down_what_it_does_bound_to_a_name() {
     }
 }
 
-/// A path under a variant is typed by converting the variant to an open object holding it, `q: {a: str, ...} = q`, at
-/// any depth. A declaration of the path is a compile error that names that conversion.
+/// A path under a variant is typed by converting the variant to an open object holding it, at any depth: by a
+/// declaration of the path, or by `q: {a: str, ...} = q`.
 #[test]
 fn a_path_under_a_variant_is_converted_not_declared() {
     let docs = [
@@ -7750,32 +8678,23 @@ fn a_path_under_a_variant_is_converted_not_declared() {
         r#"{"user": {"name": 7}}"#,
         r#"{"user": 3}"#,
     ];
-    for (path, ty, to, conversion) in [
-        ("q.name", "str", "{name: str, ...}", "q: {name: str, ...} = q"),
-        (
-            "q.a.b",
-            "i64",
-            "{a: {b: i64, ...}, ...}",
-            "q: {a: {b: i64, ...}, ...} = q",
-        ),
+    for (path, ty, conversion) in [
+        ("q.name", "str", "q: {name: str, ...} = q"),
+        ("q.a.b", "i64", "q: {a: {b: i64, ...}, ...} = q"),
     ] {
-        let e = err(vec![
-            code(0, JSON),
-            code(1, &format!("q = $.user; {path}: {ty}; n = {path};")),
-        ]);
-        let want = format!("`q` is already variant; to change the type of `q` to {to}, write `{conversion} as {to}`");
-        assert!(e.contains(&want), "{path}: {e}");
-        let rows = run(
-            &ok(vec![
-                code(0, JSON),
-                code(1, &format!("q = $.user; {conversion}; n = {path};")),
-            ]),
-            &docs,
-        );
-        assert!(
-            rows[0]["n"] == json!("ann") || rows[0]["n"] == json!(7),
-            "{conversion}: {rows:?}"
-        );
+        for typed in [format!("{path}: {ty}"), conversion.to_string()] {
+            let rows = run(
+                &ok(vec![
+                    code(0, JSON),
+                    code(1, &format!("q = $.user; {typed}; n = {path};")),
+                ]),
+                &docs,
+            );
+            assert!(
+                rows[0]["n"] == json!("ann") || rows[0]["n"] == json!(7),
+                "{typed}: {rows:?}"
+            );
+        }
     }
 }
 
@@ -7809,13 +8728,13 @@ fn a_variant_holds_a_time_a_span_and_bytes_exactly() {
             let kd = "d"; let kt = "t";
             held[kd] = duration(1500, "us");
             held[kt] = parseTime("2024-01-02T03:04:05.123456Z");
-            d = held.d; d: duration = d;
-            t = held.t; t: datetime = t;
+            d = held.d; d: duration = d as duration;
+            t = held.t; t: datetime = t as datetime;
             late = t + d;
             whole = held;
             o: {...} = {};
             o.s = duration(2, "ms");
-            s = o[kd == "d" ? "s" : "x"]; s: duration = s;
+            s = o[kd == "d" ? "s" : "x"]; s: duration = s as duration;
             e = entries(o);
             spans: {...} = null;
             for (let p of pairs) { spans[p.key] = duration(1, "s"); }
@@ -7841,7 +8760,7 @@ fn a_variant_holds_a_time_a_span_and_bytes_exactly() {
     // Bytes that are no text are still bytes.
     let plan = ok(vec![code(
         0,
-        r#"let held: {...} = {}; let k = "b"; held[k] = _raw; b = held.b; b: bytes = b;"#,
+        r#"let held: {...} = {}; let k = "b"; held[k] = _raw; b = held.b; b: bytes = b as bytes;"#,
     )]);
     let mut env = Env::new();
     let mut batch = Batch::new(&plan.slot_layout, 1, 0);
@@ -8090,10 +9009,7 @@ fn a_null_array_has_no_elements_to_loop_over() {
              w = 0; for (let l of n) { if (l > 5) { break; } w = w + 1; }",
         ),
     ]);
-    let docs = [
-        r#"{"bo":false,"xs":[1],"ys":["a","b"]}"#,
-        r#"{"bo":true,"xs":[1,2,3],"ys":["c"]}"#,
-    ];
+    let docs = [r#"{"bo":false,"xs":[1]}"#, r#"{"bo":true,"xs":[1,2,3],"ys":["4"]}"#];
     assert_eq!(
         cols(&run(&plan, &docs), &["c", "p", "w"]),
         rows![[0, [], 0], [3, [1, 2, 3], 3]]
@@ -8107,6 +9023,14 @@ fn a_null_array_has_no_elements_to_loop_over() {
         code(1, "a = bo ? xs : (ys as array<i64>); unroll(a, true);"),
     ]);
     assert_eq!(cols(&run(&plan, &docs), &["a"]), rows![[1], [2], [3]]);
+
+    // `as` gives a value that is no array one element, a null one included, so the null array here has an element under
+    // it.
+    let plan = ok(vec![
+        code(0, &json("y: str;")),
+        code(1, "c = 0; for (let l of y as array<i64>) { c = c + 1; }"),
+    ]);
+    assert_eq!(cols(&run(&plan, &[r#"{}"#, r#"{"y":"4"}"#]), &["c"]), rows![[0], [1]]);
 }
 
 /// A write whose value fails in a `try` never happens: the name keeps what it held, as when the value goes through a

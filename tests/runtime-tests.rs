@@ -872,6 +872,123 @@ fn a_dropped_row_is_delivered_nowhere_and_counted_under_its_function() {
     assert_eq!(counter(&w, "smeltr_route_out_total", &route), Some(1));
 }
 
+/// What the destination and the exceptions' destination each get from `raw` run through `steps` on a route taking
+/// `cond`'s records, and how many exceptions were raised, those of rows delivered nowhere included.
+fn delivered_and_excepted(cond: Option<&str>, steps: &[Step], raw: &[&str]) -> ([Vec<serde_json::Value>; 2], u64) {
+    let routes = answering(
+        OnException::every(deliver(&[DestId::new(1)])),
+        vec![route_cfg(cond, 0, deliver_to(&[DestId::new(0)]))],
+    );
+    let src = FakeSource::new(raw.iter().enumerate().map(|(i, r)| record(r, i as i64, 0)));
+    let mut w = worker_with_unmatched(routes, vec![pipeline(0, steps.to_vec())], &src, Answer::Drop);
+    let dests = [FakeDestination::new(), FakeDestination::new()];
+    for (i, d) in (0..).zip(&dests) {
+        w.add_destination(target(DestId::new(i), d.clone()));
+    }
+    tick(&mut w).unwrap();
+    (
+        dests.map(|d| d.sent().iter().map(|r| body(&r.value)).collect()),
+        counter_total(&w, "smeltr_rows_errored_total"),
+    )
+}
+
+/// A row dropped in a `try` or its `catch` is delivered nowhere, and nor are its exceptions, though its `finally`
+/// would raise on it: the other rows arrive as they do without it.
+#[test]
+fn a_row_dropped_in_a_try_is_delivered_nowhere_whatever_its_finally_raises() {
+    // `dropped` and `kept` each raise two exceptions, one of them a `NaN`, and the `finally` raises on both.
+    let (dropped, kept) = (
+        r#"{"a": 1, "a": 2, "v": NaN}"#,
+        r#"{"a": 1, "a": 2, "v": NaN, "kept": 1}"#,
+    );
+    let finally = "finally { n = 1 / (length(_raw) < 12 ? 1 : 0); }";
+    let in_try = format!("try {{ if (length(_raw) == 26) {{ drop(); }} m = 1; }} {finally}");
+    let in_catch = format!(
+        "try {{ Object.assign($, json(_raw)); }} catch (e: NaN) {{ if (length(_raw) == 26) {{ drop(); }} }} {finally}"
+    );
+    for body in [&in_try, &in_catch] {
+        for steps in [
+            vec![code(0, body)],
+            vec![code(0, &format!("if (length(_raw) < 99) {{ {body} }}"))],
+            vec![if_(0, "length(_raw) < 99", vec![code(1, body)])],
+        ] {
+            let (with, _) = delivered_and_excepted(None, &steps, &[r#"{"b": 1}"#, dropped, kept, r#"{"b": 2}"#]);
+            let (without, _) = delivered_and_excepted(None, &steps, &[r#"{"b": 1}"#, kept, r#"{"b": 2}"#]);
+            assert_eq!(with, without, "{body}");
+            assert_eq!([with[0].len(), with[1].len()], [2, 1], "{body}");
+        }
+    }
+}
+
+/// A loop in a `finally` ends on a row the `try` dropped and runs its body on none but the others, which get what they
+/// get without that row.
+#[test]
+fn a_loop_in_a_finally_runs_its_body_on_no_dropped_row() {
+    let loops = [
+        "let i = 0; while (i < length(_raw)) { i = i + 1; m: i64 = parseInt(_raw); } n = i;",
+        "let i = 0; for (let x of [1, 5, 3]) { m: i64 = parseInt(_raw); if (x > i) { i = x; } } n = i;",
+    ];
+    for (body, n) in loops.into_iter().zip([2, 5]) {
+        let steps = [code(
+            0,
+            &format!("try {{ if (_raw == \"x\") {{ drop(); }} }} finally {{ {body} }}"),
+        )];
+        let ([sent, _], raised) = delivered_and_excepted(None, &steps, &["22", "x", "33"]);
+        assert_eq!(raised, 0, "{body}");
+        assert_eq!(
+            sent.iter().map(|row| row["n"].clone()).collect::<Vec<_>>(),
+            [n, n],
+            "{body}"
+        );
+        let (alone, raised) = delivered_and_excepted(None, &steps, &["x"]);
+        assert_eq!((alone.map(|rows| rows.len()), raised), ([0, 0], 0), "{body}");
+        let (_, raised) = delivered_and_excepted(None, &[code(0, body)], &["x"]);
+        assert!(raised > 0, "without the drop: {body}");
+    }
+}
+
+/// A row that left the pipeline, or that the route never took, raises nothing in a later top-level block.
+#[test]
+fn a_row_outside_the_pipeline_raises_nothing_in_a_later_block() {
+    let blocks = [
+        "if (1 / (length(_raw) - 1) == 1) { a = 1; }",
+        "if (length(_raw) > 0) { n: i64 = parseInt(_raw); }",
+        "try { n: i64 = parseInt(_raw); } finally { a = 1; }",
+        "function f(s: str): i64 { if (s == \"\") { return 0; } return parseInt(s); } n = f(_raw);",
+    ];
+    for block in blocks {
+        let later = [code(1, block)];
+        let dropped = [code(0, r#"if (_raw == "x") drop();"#), code(1, block)];
+        let ([sent, _], raised) = delivered_and_excepted(None, &dropped, &["22", "x", "33"]);
+        assert_eq!((sent.len(), raised), (2, 0), "dropped: {block}");
+        let ([sent, _], raised) = delivered_and_excepted(Some("_raw != \"x\""), &later, &["22", "x", "33"]);
+        assert_eq!((sent.len(), raised), (2, 0), "not taken: {block}");
+        let (_, raised) = delivered_and_excepted(None, &later, &["22", "x", "33"]);
+        assert_eq!(raised, 1, "in the pipeline: {block}");
+    }
+}
+
+/// With every row dropped, the steps that place a row run on none: nothing is delivered.
+#[test]
+fn a_batch_dropped_whole_is_delivered_nowhere() {
+    let steps = [
+        code(0, "drop();"),
+        code(
+            1,
+            r#"__destination.topic = _raw; __destination.id = "i-" + _raw; a = 1; __destination.bloomFilters = ["a"];
+               __destination.tableDescription = "Records of " + _raw;"#,
+        ),
+        code(
+            2,
+            "if (length(_raw) > 0) { __destination.index = _raw; n: i64 = parseInt(_raw); }",
+        ),
+    ];
+    let none: [Vec<serde_json::Value>; 2] = Default::default();
+    assert_eq!(delivered_and_excepted(None, &steps, &["x", "y"]), (none, 0));
+    let ([_, excepted], _) = delivered_and_excepted(None, &steps[1..], &["x", "y"]);
+    assert_eq!(excepted.len(), 2, "without the drop");
+}
+
 /// An `if`'s condition is its own step's work: the calls that check it, and a row error it raises, are counted
 /// under the `if`.
 #[test]
@@ -926,8 +1043,9 @@ fn an_ifs_else_guard_is_counted_under_the_if() {
     let calls = |f: &str| counter(&w, "smeltr_function_calls_total", &[("pipeline", "0"), ("function", f)]);
     assert_eq!(
         calls("2"),
-        Some(6),
-        "the condition, each branch's region, opened and closed, and `one` where the branches meet"
+        Some(8),
+        "the condition, each branch's own condition, each branch's region, opened and closed, and `one` where the \
+         branches meet"
     );
     assert_eq!(calls("0"), None);
     let errored = |f: &str| counter(&w, "smeltr_rows_errored_total", &[("pipeline", "0"), ("function", f)]);
@@ -1622,7 +1740,7 @@ fn a_short_circuit_shields_the_operand_a_row_never_reached() {
 fn a_guarded_parser_shields_the_rows_it_masks() {
     let grok = code(
         1,
-        r#"code: i64 = code; Object.assign($, grok(text, ["%{WORD:code}"]) as {code: i64, ...});"#,
+        r#"code: i64 = code as i64; Object.assign($, grok(text, ["%{WORD:code}"]) as {code: i64, ...});"#,
     );
     let rows = run_rows(
         vec![
@@ -4886,7 +5004,7 @@ fn an_unmatched_row_reaches_a_parquet_destination_as_its_raw_text() {
     let mut on_exception = OnException::default();
     on_exception.answers[ExceptionKind::Unmatched.index()] = deliver(&[DestId::new(0)]);
     let mut topology = compile_topology_with(&routes, &pipelines, on_exception, &metas).expect("topology compiles");
-    let raw = DataType::Struct(vec![("_raw".into(), DataType::Str)], false);
+    let raw = DataType::Struct([("_raw".into(), DataType::Str)].into(), false);
     topology.records.insert(
         DestId::new(0),
         [(smeltr::io::RecordOf::Source(SourceId::new(0)), raw.into())].into(),

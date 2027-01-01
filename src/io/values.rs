@@ -249,11 +249,10 @@ mod json {
     }
 }
 
-/// `values` as a column of `ty`, and the rows whose value could not be `ty`, which are null. An array is built
-/// from its elements and an object from its members, each as its declared type, so `array<int>` is a list of
-/// integers, never a variant. An element that cannot be its type refuses its row's whole array, as the language's
-/// coercion does; a member that cannot be its type is null on its own, and refuses its row. Err names a type, at
-/// any depth, that no column is built as here; nothing is built then.
+/// `values` as a column of `ty`, and the rows that have a value that could not be its type. An array is built from its
+/// elements and an object from its members, each as its declared type, so `array<int>` is a list of integers, never a
+/// variant. An element or a member that cannot be its type is null on its own, and its row is one of those returned. Err
+/// names a type, at any depth, that no column is built as here; nothing is built then.
 pub(crate) fn column(
     pool: &mut crate::core::buffer::BufferPool,
     ty: &DataType,
@@ -492,9 +491,10 @@ pub(crate) fn json_text(json: Encoded, out: &mut Vec<u8>) {
     match variant::read(json) {
         variant::Value::Null => out.extend_from_slice(b"null"),
         variant::Value::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
-        variant::Value::I64(i) | variant::Value::DateTime(i) | variant::Value::Duration(i) => {
+        variant::Value::I64(i) | variant::Value::Duration(i) => {
             out.extend_from_slice(itoa::Buffer::new().format(i).as_bytes())
         }
+        variant::Value::DateTime(t) => crate::format::json::write_iso8601_micros(t, out),
         variant::Value::F64(f) if f.is_finite() => {
             use std::io::Write as _;
             write!(out, "{f:?}").expect("a Vec takes every write")
@@ -618,21 +618,16 @@ fn stored_json(json: Encoded, out: &mut Vec<u8>) {
     }
 }
 
-/// `v` as the source spelled it, for a failed value's note.
+/// `v`, a value that is not of its field's type, as its JSON.
 pub(crate) fn spell(v: &Value) -> String {
+    let (mut encoded, mut text) = (Vec::new(), Vec::new());
+    put_variant(&mut encoded, v);
     match v {
-        Value::Str(s) => s.clone(),
-        Value::Json(j) => {
-            let mut text = Vec::new();
-            json_text(j.get(), &mut text);
-            String::from_utf8(text).expect("JSON is UTF-8")
-        }
-        other => {
-            let mut text = Vec::new();
-            stored(other, &mut text);
-            String::from_utf8(text).expect("a stored value is UTF-8")
-        }
+        // JSON has no number for NaN or an infinity.
+        Value::Float(f) if !f.is_finite() => stored(v, &mut text),
+        _ => json_text(Encoded::check(&encoded), &mut text),
     }
+    String::from_utf8(text).expect("JSON is UTF-8")
 }
 
 /// `v` in `core::variant`'s encoding.

@@ -8,6 +8,7 @@
 //! Binary operators dispatch on the children's *runtime* types, not the `Ir` type: an I64 kernel that overflowed
 //! returns F64 and the parent must pick the F64 kernel.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::core::batch::Batch;
@@ -173,7 +174,7 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
             let (mut vals, mut takes) = (Vec::new(), Vec::new());
             for (cond, value) in arms {
                 let c = eval_on(cond, &open, batch, ctx);
-                let mut take = truthy_rows(c.as_col(), rows);
+                let mut take = truthy_rows(c.as_col(), rows).into_owned();
                 c.release(ctx);
                 for (take, open) in take.iter_mut().zip(&mut open) {
                     *take &= *open;
@@ -282,7 +283,7 @@ fn unclaimed_of(col: &Column, rows: usize, ctx: &mut Ctx) -> Column {
     if col.data_type() != DataType::Variant {
         return Column::empty(DataType::Variant, rows);
     }
-    let (object, _) = convert::coerce_with_refusals(ctx, col, &DataType::Struct(Vec::new(), true));
+    let (object, _) = convert::coerce_with_refusals(ctx, col, &DataType::Struct(Default::default(), true));
     let unclaimed = unclaimed_of(&object, rows, ctx);
     object.reclaim(ctx.pool);
     unclaimed
@@ -307,7 +308,7 @@ fn eval_merge<'a>(layers: &[Layer], batch: &'a Batch, ctx: &mut Ctx, rows: usize
                 let start = ctx.errors.len();
                 for row in 0..rows {
                     if tag::row_encoded(value.as_col(), row).is_some_and(|v| !variant::is_object(v)) {
-                        let to = DataType::Struct(Vec::new(), true);
+                        let to = DataType::Struct(Default::default(), true);
                         ctx.raise(row, ExceptionKind::CoercionRefused { to });
                     }
                 }
@@ -388,7 +389,7 @@ fn eval_object_op(op: ObjectOp, args: &[Ir], ty: &DataType, batch: &Batch, ctx: 
         ObjectOp::Entries | ObjectOp::NestedEntries => {
             let value_ty = match ty {
                 DataType::Array(pair) => match pair.as_ref() {
-                    DataType::Struct(fields, _) => fields.iter().find(|(n, _)| n == "value").map(|(_, t)| t.clone()),
+                    DataType::Struct(fields, _) => fields.get("value").cloned(),
                     _ => None,
                 },
                 _ => None,
@@ -554,10 +555,17 @@ fn name_reads(
     args: &[impl std::borrow::Borrow<Ir>],
     cols: &[&Column],
 ) {
-    let source = |a: &Ir| match a.kind {
-        IrKind::Field(slot) => Some((slot, String::new())),
-        _ => key_read(a).map(|(slot, key)| (slot, key.to_string())),
-    };
+    fn source(a: &Ir) -> Option<(crate::core::id::SlotId, String)> {
+        match &a.kind {
+            IrKind::Field(slot) => Some((*slot, String::new())),
+            // A value converted to a variant is the same value, so it has the name of what was converted.
+            IrKind::Coerce {
+                to: DataType::Variant,
+                value,
+            } => source(value),
+            _ => key_read(a).map(|(slot, key)| (slot, key.to_string())),
+        }
+    }
     let read = |row| {
         (args.iter().zip(cols))
             .map(|(a, c)| Read::of(source(a.borrow()), c, row))
@@ -646,13 +654,13 @@ fn open_rows(prefix: &[Val], op: ShortCircuit, rows: usize) -> Vec<u64> {
         let c = v.as_col();
         let decided = match op {
             ShortCircuit::And => {
-                let mut t = truthy_rows(c, rows);
+                let mut t = truthy_rows(c, rows).into_owned();
                 for w in t.iter_mut() {
                     *w = !*w;
                 }
                 t
             }
-            ShortCircuit::Or => truthy_rows(c, rows),
+            ShortCircuit::Or => truthy_rows(c, rows).into_owned(),
             ShortCircuit::Coalesce => {
                 let mut has = vec![0u64; words];
                 c.mark_present(&mut has);
@@ -668,9 +676,11 @@ fn open_rows(prefix: &[Val], op: ShortCircuit, rows: usize) -> Vec<u64> {
 }
 
 /// Rows where `c` is `true`: a null reads as false, and a column that is not `Bool` is false everywhere.
-fn truthy_rows(c: &Column, rows: usize) -> Vec<u64> {
-    let words = bits::words_for(rows);
-    let mut out = vec![0u64; words];
+pub(crate) fn truthy_rows(c: &Column, rows: usize) -> Cow<'_, [u64]> {
+    let mut out = match c.bool() {
+        Ok(b) if c.constant_value().is_none() && !b.validity.has_nulls() => return b.values.into(),
+        _ => vec![0u64; bits::words_for(rows)],
+    };
     match (c.constant_value(), c.bool()) {
         (Some(Scalar::Bool(true)), _) => bits::fill_valid(&mut out, rows),
         (Some(_), _) => {}
@@ -678,7 +688,7 @@ fn truthy_rows(c: &Column, rows: usize) -> Vec<u64> {
         (None, Err(_)) => {}
     }
     bits::mask_tail(&mut out, rows);
-    out
+    out.into()
 }
 
 /// An operator's operand or a call's argument. A literal is a constant column, not rows: the kernel decides what it
@@ -736,7 +746,7 @@ fn apply_binary(op: BinOp, a: &Column, b: &Column, expected: &DataType, rows: us
         |ctx, ins| {
             // These read an operand of any type, an absent one included, so none waits on a kernel for its types.
             match op {
-                BinOp::Coalesce => return crate::ops::logic::coalesce_n(ctx, ins),
+                BinOp::Coalesce => return crate::ops::logic::coalesce_n(ctx, ins, expected),
                 BinOp::And => return crate::ops::logic::and_n(ctx, ins),
                 BinOp::Or => return crate::ops::logic::or_n(ctx, ins),
                 _ => {}
@@ -784,7 +794,7 @@ fn blend<'a>(mut vals: Vec<Val<'a>>, takes: &[Vec<u64>], ty: &DataType, rows: us
     let takes: Vec<&[u64]> = takes.iter().map(Vec::as_slice).collect();
     let out = match logic::whole(&cols, &takes, ty, rows) {
         Some(at) => vals.swap_remove(at),
-        None => Val::Owned(logic::take_met(ctx, &cols, &takes, rows)),
+        None => Val::Owned(logic::take(ctx, &cols, &takes, ty, rows)),
     };
     for v in vals {
         v.release(ctx);
@@ -964,25 +974,6 @@ mod tests {
             assert_eq!(shares, shared, "case {at}");
             Column::release(out, &mut pool);
         }
-        batch.reclaim(&mut pool);
-    }
-
-    /// A value of another type than the blend's is converted, even when no other operand has a row.
-    #[test]
-    fn a_blend_of_another_type_is_not_shared() {
-        let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
-        let mut layout = raw_layout();
-        layout.extend([DataType::I64, DataType::Variant]);
-        let mut batch = Batch::new(&layout, 2, 0);
-        batch.put(slot(0), Column::alloc(&mut pool, &DataType::I64, 2), &mut pool);
-        let operands = vec![
-            ir(DataType::I64, IrKind::Field(slot(0))),
-            ir(DataType::Variant, IrKind::Field(slot(1))),
-        ];
-        let blend = ir(DataType::Variant, IrKind::CoalesceN(operands));
-        let out = eval_for_slot(&blend, &batch, &mut Ctx::new(&mut pool, &mut errors), false);
-        assert_eq!(out.data_type(), DataType::Variant);
-        Column::release(out, &mut pool);
         batch.reclaim(&mut pool);
     }
 }

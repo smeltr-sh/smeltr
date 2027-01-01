@@ -399,7 +399,6 @@ fn a_skipped_blend_of_null_keeps_the_blends_type() {
 #[derive(Clone)]
 enum Branch {
     I64(&'static [i64]),
-    Str(&'static [&'static str]),
     Absent(DataType),
 }
 
@@ -407,7 +406,6 @@ impl Branch {
     fn ty(&self) -> DataType {
         match self {
             Branch::I64(_) => DataType::I64,
-            Branch::Str(_) => DataType::Str,
             Branch::Absent(t) => t.clone(),
         }
     }
@@ -416,14 +414,13 @@ impl Branch {
 fn put_branch(env: &mut Env, b: &mut Batch, slot: SlotId, br: &Branch) {
     match br {
         Branch::I64(v) => put_i64(env, b, slot, v),
-        Branch::Str(v) => put_str(env, b, slot, v),
         Branch::Absent(t) => b.put(slot, Column::empty(t.clone(), 2), &mut env.pool),
     }
 }
 
 /// `cond ? then : else_` over two rows with `cond` = `[true, false]`, so row 0
 /// takes `then` and row 1 takes `else_`. `node` is the type the compiler gave
-/// the node, which answers only when neither branch carries data.
+/// the node, which is each branch's.
 fn blend(env: &mut Env, then: Branch, else_: Branch, node: DataType) -> Column {
     let (ta, tb) = (then.ty(), else_.ty());
     let mut b = Batch::new(&layout(&[ta.clone(), tb.clone(), DataType::Bool]), 2, 0);
@@ -436,42 +433,16 @@ fn blend(env: &mut Env, then: Branch, else_: Branch, node: DataType) -> Column {
     out
 }
 
-/// The design doc's Language coercion table, asked across a blend's branches rather than one
-/// column's rows: equal types stay, and anything else is a variant. A dynamic slot's type arrives with the data, so
-/// the branches decide -- not the type the compiler pinned on the node.
+/// A blend has the type the compiler gave it, whether or not a side carries data.
 #[test]
-fn a_blend_meets_at_the_coercion_table() {
+fn a_blend_has_the_compilers_type() {
     let mut env = Env::new();
 
-    // single tag -> that type
     let out = blend(&mut env, Branch::I64(&[10, 20]), Branch::I64(&[30, 40]), DataType::I64);
     assert_eq!(out.data_type(), DataType::I64);
     assert_eq!(out.i64().unwrap().values, &[10, 40]);
     out.reclaim(&mut env.pool);
 
-    // anything else -> a variant, whichever side each arrives on: each row keeps its own value
-    use smeltr::format::tag::{Tag, decode};
-    for (then, else_, want) in [
-        (
-            Branch::Str(&["a", "b"]),
-            Branch::I64(&[10, 20]),
-            [Tag::Str("a".into()), Tag::I64(20)],
-        ),
-        (
-            Branch::I64(&[10, 20]),
-            Branch::Str(&["a", "b"]),
-            [Tag::I64(10), Tag::Str("b".into())],
-        ),
-    ] {
-        let out = blend(&mut env, then, else_, DataType::Str);
-        assert_eq!(out.data_type(), DataType::Variant);
-        let v = out.variant().unwrap();
-        assert_eq!([decode(v.get(0)), decode(v.get(1))], want.map(Some));
-        out.reclaim(&mut env.pool);
-    }
-    assert!(env.errors.entries().is_empty(), "nothing is lost, so nothing is noted");
-
-    // no branch carries data -> the type the branches declare
     let out = blend(
         &mut env,
         Branch::Absent(DataType::I64),
@@ -612,18 +583,6 @@ fn put_i64_lists(env: &mut Env, b: &mut Batch, slot: SlotId, rows: &[Option<&[i6
     b.put(slot, col, &mut env.pool);
 }
 
-fn str_lists(env: &mut Env, rows: &[Option<&[&str]>]) -> Column {
-    let flat: Vec<&str> = rows.iter().flatten().flat_map(|r| r.iter().copied()).collect();
-    let mut sb = StrBuilder::new(&mut env.pool, VarType::Str, flat.len());
-    sb.reserve(&mut env.pool, flat.iter().map(|s| s.len()).sum());
-    for s in &flat {
-        sb.push(s.as_bytes());
-    }
-    let child = sb.finish();
-    let lens: Vec<Option<u32>> = rows.iter().map(|r| r.map(|r| r.len() as u32)).collect();
-    list_over(env, child, &lens)
-}
-
 #[test]
 fn a_ternary_over_nested_arrays_blends_per_row() {
     // Two arrays of arrays, and each row takes one side's whole array, its inner arrays included.
@@ -651,40 +610,6 @@ fn a_ternary_over_nested_arrays_blends_per_row() {
     let inner = rows.child.list().unwrap();
     assert_eq!(inner.offsets, &[0, 2, 3, 4, 5]);
     assert_eq!(inner.child.i64().unwrap().values, &[1, 2, 3, 8, 7]);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
-fn a_ternary_over_arrays_whose_elements_cannot_widen_meets_as_a_variant() {
-    // A declared `array<str>` against arrays of arrays: the elements cannot widen, so the whole blend meets as a
-    // variant, as `??` does, each row keeping its own array. Blending the elements alone read a list child as text
-    // and panicked.
-    let mut env = Env::new();
-    let flat = DataType::Array(Box::new(DataType::Str));
-    let mut b = Batch::new(&layout(&[flat.clone(), DataType::I64, DataType::Bool]), 2, 0);
-    let xs = str_lists(&mut env, &[Some(&["a"]), Some(&["b"])]);
-    b.put(A, xs, &mut env.pool);
-    let inner = i64_lists(&mut env, &[Some(&[1, 2]), Some(&[3])]);
-    let d = list_over(&mut env, inner, &[Some(1), Some(1)]);
-    b.put(B, d, &mut env.pool);
-    put_bool(&mut env, &mut b, C, &[true, false]);
-
-    let ir = ternary(
-        flat.clone(),
-        field(C, DataType::Bool),
-        field(A, flat),
-        field(B, DataType::I64),
-    );
-    let out = env.run(&ir, &b);
-    assert_eq!(out.data_type(), DataType::Variant);
-    use smeltr::format::tag::{Tag, decode};
-    let v = out.variant().unwrap();
-    assert_eq!(decode(v.get(0)), Some(Tag::Array(vec![Some(Tag::Str("a".into()))])));
-    assert_eq!(
-        decode(v.get(1)),
-        Some(Tag::Array(vec![Some(Tag::Array(vec![Some(Tag::I64(3))]))]))
-    );
     out.reclaim(&mut env.pool);
     b.reclaim(&mut env.pool);
 }
@@ -823,11 +748,11 @@ fn bare_field_reference_to_a_struct_column_is_deep_copied() {
     // this is what `Column::deep_copy`'s List/Struct arm exists for (before
     // it, this was `unimplemented!()` and this whole test would panic).
     let mut env = Env::new();
-    let struct_ty = DataType::Struct(vec![("x".to_string(), DataType::I64)], false);
+    let struct_ty = DataType::Struct([("x".to_string(), DataType::I64)].into(), false);
     let mut b = Batch::new(&layout(std::slice::from_ref(&struct_ty)), 2, 0);
     let mut inner = Column::alloc(&mut env.pool, &DataType::I64, 2);
     inner.i64_mut().unwrap().values.copy_from_slice(&[1, 2]);
-    let s = Column::struct_from_parts(vec![("x".to_string(), inner)], 2);
+    let s = Column::struct_from_parts([("x".to_string(), inner)].into(), 2);
     b.put(A, s, &mut env.pool);
 
     let out = env.run(&field(A, struct_ty), &b);

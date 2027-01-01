@@ -713,7 +713,7 @@ fn completions_in(
                 .filter_map(|meta| {
                     plan::compile::type_at(p, meta, step, expr.as_ref()?, plan::dot::cut_at(&asked.text, asked.dot))
                 })
-                .reduce(|a, b| plan::dictionary::meet(a, &b))
+                .reduce(|a, b| a.unify(&b))
         }
         DotAt::Source(id) => {
             let source = (system.topology.sources.iter())
@@ -734,7 +734,7 @@ fn completions_in(
             let (compiled, dest) = at_destination(system, id)?;
             (compiled.delivering(dest))
                 .filter_map(|(_, r)| type_in(expr.as_ref()?, &compiled.output_of(r)))
-                .reduce(|a, b| plan::dictionary::meet(a, &b))
+                .reduce(|a, b| a.unify(&b))
         }
     };
     Ok(Completions {
@@ -1241,7 +1241,7 @@ fn suggested_columns<'a>(
     };
     (plan.tree.without_internal().leaves().into_iter())
         .filter(|(_, slot)| matches!(plan.slot_layout[*slot], DataType::Str | DataType::I64))
-        .map(|(name, _)| name)
+        .map(|(place, _)| place.to_string())
         .filter(|name| plan::compile::column_misfit(plan, list, name).is_none() && worth_one(name))
         .collect()
 }
@@ -1310,8 +1310,8 @@ fn touched(plan: &Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>>) -> T
     let rows = batch.rows();
     let mut changed = vec![Vec::new(); rows];
     let written = plan.steps.iter().flat_map(|(step, before, after)| {
-        let was: HashMap<Place, SlotId> = before.tree.places().into_iter().collect();
-        let now = after.places().into_iter();
+        let was: HashMap<Place, SlotId> = before.tree.leaves().into_iter().collect();
+        let now = after.leaves().into_iter();
         now.filter_map(move |(place, slot)| {
             let was = was.get(&place).copied();
             (was != Some(slot)).then_some((*step, before.rows, place, was, slot))
@@ -1341,9 +1341,9 @@ fn touched(plan: &Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>>) -> T
             }
             Some(was) => {
                 // Unclaimed fields serialize as an object's own keys, under no name.
-                let at = match &place {
+                let at = match place {
                     Place::Unclaimed(_) => Place::Unclaimed(String::new()),
-                    Place::Leaf(_) => Place::Leaf("v".to_string()),
+                    Place::Leaf(_) => "v".into(),
                 };
                 let (was, now) = (
                     RecordView::from_places([(at.clone(), was)]),
@@ -1369,7 +1369,7 @@ fn attribute(calls: &HashMap<String, String>, plan: &Plan, touched: Touched, row
         let id = plan.step_ids.get(f)?;
         Some(calls.get(id).unwrap_or(id).clone())
     };
-    let claimed: HashSet<String> = plan.tree.leaves().into_iter().map(|(name, _)| name).collect();
+    let claimed: HashSet<Place> = plan.tree.leaves().into_iter().map(|(place, _)| place).collect();
     for ((row, _), (changed, dropped)) in rows.iter_mut().zip(touched.changed.into_iter().zip(touched.dropped_by)) {
         row.dropped_by = dropped.and_then(step);
         let Some(json) = &row.json else {
@@ -1385,7 +1385,7 @@ fn attribute(calls: &HashMap<String, String>, plan: &Plan, touched: Touched, row
             let at = leaves
                 .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
                 .take_while(|leaf| leaf.starts_with(prefix))
-                .filter(|leaf| under(leaf, prefix) && !(unclaimed && claimed.contains(*leaf)));
+                .filter(|leaf| under(leaf, prefix) && !(unclaimed && claimed.contains(&Place::from(leaf))));
             for leaf in at {
                 let ids = steps.entry(leaf.clone()).or_default();
                 if ids.last() != Some(&id) {
@@ -1640,7 +1640,7 @@ pub fn route_run(resp: &RoutePreview) -> Result<config_file::Run, String> {
         }
     }
     // A document is sent as JSON, so its types are what its JSON says, as a destination reads it.
-    let open = DataType::Struct(Vec::new(), true);
+    let open = DataType::Struct(Default::default(), true);
     let sent = plan::dictionary::with_sample(&open, made.iter().filter_map(|m| m.document.as_ref()));
     let types = plan::dictionary::fields(&sent).into_iter().collect();
     Ok(config_file::Run { made, types })
@@ -1920,7 +1920,7 @@ mod tests {
         let missing = previewed(producing(r#"["login"]"#), &[]).missing;
         let time = missing.iter().find(|m| m.path == "time").unwrap();
         assert_eq!((time.written_as.as_str(), time.schema.as_str()), ("i64", "Login"));
-        assert_eq!(missing.iter().find(|m| m.path == "user").unwrap().written_as, "{...}");
+        assert_eq!(missing.iter().find(|m| m.path == "user").unwrap().written_as, "{}");
         assert_eq!(missing.len(), 2, "{missing:?}");
     }
 
@@ -2203,6 +2203,24 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The step that changed a field is named on a row still in the pipeline after a later step drops another.
+    #[test]
+    fn a_later_drop_leaves_the_steps_of_the_rows_it_keeps() {
+        let steps = r#"{"id":"a","type":"code","body":"x = 1;"},
+            {"id":"b","type":"code","body":"if (_raw == \"b\") { x = 2; }"},
+            {"id":"c","type":"code","body":"if (_raw == \"a\") drop();"},
+            {"id":"d","type":"code","body":"y = x;"},
+            {"id":"e","type":"code","body":"if (_raw == \"c\") drop();"}"#;
+        let rows = attributed(steps, &["a", "b", "c"]).rows;
+        assert_eq!(rows[0].dropped_by.as_deref(), Some("c"));
+        assert_eq!(rows[2].dropped_by.as_deref(), Some("e"));
+        let steps = rows[1].steps.as_ref().expect("row 1 changed");
+        assert_eq!(
+            (&steps["x"], &steps["y"]),
+            (&vec!["a".into(), "b".into()], &vec!["d".into()])
+        );
     }
 
     /// A pipeline's own `__live` is compared with what it held before, as any field is, and never with the pipeline's

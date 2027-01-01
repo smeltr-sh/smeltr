@@ -306,8 +306,8 @@ struct Field {
 /// Payloads decoded into a record's fields: a column for each, in the record's order.
 pub(crate) struct Read {
     pub columns: Vec<crate::core::column::Column>,
-    /// Each value that is not its field's type, null in its column: its row, its field's index, and the value as the
-    /// payload spelled it.
+    /// Each value that is not its field's type, null in its column: its row, its field's index, and the value as its
+    /// JSON.
     pub failed: Vec<(u32, usize, String)>,
     /// Each row whose payload did not read at all, and why. Its every field is null.
     pub unread: Vec<(u32, String)>,
@@ -846,7 +846,7 @@ fn decimal(unscaled: num_bigint::BigInt, precision: usize, scale: usize) -> Resu
     let (sign, point) = (if negative { "-" } else { "" }, if scale == 0 { "" } else { "." });
     let text = format!("{sign}{whole}{point}{fraction}");
     match digits.trim_start_matches('0').len() > precision {
-        true => Err(text),
+        true => Err(format!("\"{text}\"")),
         false => Ok(text),
     }
 }

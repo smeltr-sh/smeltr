@@ -2179,7 +2179,7 @@ mod tests {
     fn a_format_counts_the_columns_a_shredded_file_gained() {
         use crate::format::tag::{self, Tag};
         use crate::io::parquet::{Shredding, columns_codec_bytes};
-        let record = DataType::Struct(vec![("v".into(), DataType::Variant)], false);
+        let record = DataType::Struct([("v".into(), DataType::Variant)].into(), false);
         let schema = Schema::new(&record).unwrap().with_native_variants();
         let options: WriterProperties = Compression::Zstd(3).into();
         let mut pool = crate::core::buffer::BufferPool::default();

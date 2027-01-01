@@ -14,46 +14,67 @@ pub enum Node {
     Object(Object),
 }
 
-/// A slot's place in the tree: the leaf at a name, or the unclaimed fields of the object at a name. `""` is the root.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Object {
+    pub(crate) fields: rpds::RedBlackTreeMapSync<String, Node>,
+    /// The slot of its unclaimed fields: the keys that no field here has, a variant object on each row. `None` where the
+    /// compiler knows every key.
+    pub unclaimed: Option<SlotId>,
+}
+
+/// Where a slot is in the tree: at a name, or as the unclaimed fields of the object at a name. The record's name is
+/// `""`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum Place {
+pub enum Place {
     Leaf(String),
     Unclaimed(String),
 }
 
-impl Place {
-    /// The name the place sits at: the leaf's, or the object's.
-    pub(crate) fn name(&self) -> &str {
-        match self {
-            Place::Leaf(n) | Place::Unclaimed(n) => n,
-        }
-    }
-
-    /// The same place under `prefix`.
-    pub(crate) fn under(&self, prefix: &str) -> Place {
-        match self {
-            Place::Leaf(n) => Place::Leaf(join(prefix, n)),
-            Place::Unclaimed(n) => Place::Unclaimed(join(prefix, n)),
-        }
+impl<T: AsRef<str>> From<T> for Place {
+    fn from(name: T) -> Place {
+        Place::Leaf(name.as_ref().to_string())
     }
 }
 
+impl From<&Place> for Place {
+    fn from(place: &Place) -> Place {
+        place.clone()
+    }
+}
+
+/// For a person to read: a field with the key `...` prints the same as its object's unclaimed fields.
 impl std::fmt::Display for Place {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Place::Leaf(n) => f.write_str(n),
-            Place::Unclaimed(n) => f.write_str(&join(n, "*")),
+            Place::Leaf(name) => f.write_str(name),
+            Place::Unclaimed(object) => f.write_str(&child(object, UNCLAIMED)),
         }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Object {
-    pub(crate) fields: rpds::RedBlackTreeMapSync<String, Node>,
-    /// The keys a spread laid here that no field takes: a variant object per row. An object that has them is open
-    /// (`DataType::Struct`'s second field): a read reaches them, each value a variant, and a write by key puts one
-    /// there. One that has none is closed.
-    pub unclaimed: Option<SlotId>,
+impl Place {
+    /// The name whose value the slot here has: its own, or that of the object whose unclaimed fields it is.
+    pub(crate) fn name(&self) -> &str {
+        let (Place::Leaf(name) | Place::Unclaimed(name)) = self;
+        name
+    }
+
+    /// The names of the objects that the slot here is in, the outermost first.
+    pub(crate) fn objects(&self) -> impl Iterator<Item = &str> {
+        let object = match self {
+            Place::Unclaimed(object) if !object.is_empty() => Some(object.as_str()),
+            _ => None,
+        };
+        ancestors(self.name()).chain(object)
+    }
+
+    /// For a tree that is the object `object` in a bigger tree: this place, as a place in the bigger tree.
+    pub(crate) fn under(&self, object: &str) -> Place {
+        match self {
+            Place::Leaf(name) => Place::Leaf(join(object, name)),
+            Place::Unclaimed(name) => Place::Unclaimed(join(object, name)),
+        }
+    }
 }
 
 /// The root object's name in a pipeline: `$`, as in `$["@timestamp"]`. The tree's own name for it is `""`.
@@ -83,6 +104,12 @@ pub(crate) fn unclaimed_object(entry: &str) -> Option<&str> {
 /// metadata, and every other field whose name starts with `__`.
 pub(crate) fn is_internal(key: &str) -> bool {
     key.starts_with("__")
+}
+
+/// The compile error for a field named `key`, a name that starts with `__` (`is_internal`), which the pipeline's code
+/// sets by a write to the name itself.
+pub(crate) fn reserved(key: &str) -> String {
+    format!("`{key}` is reserved and must be set as `{key} = …`")
 }
 
 /// The object whose fields say where a record goes and how its table is set up.
@@ -241,7 +268,7 @@ pub(crate) fn segments(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
 /// no keys, it is `leaf` itself.
 pub(crate) fn nested<'k>(keys: impl Iterator<Item = Cow<'k, str>>, leaf: DataType, open: bool) -> DataType {
     let keys: Vec<_> = keys.collect();
-    (keys.into_iter().rev()).fold(leaf, |ty, key| DataType::Struct(vec![(key.into_owned(), ty)], open))
+    (keys.into_iter().rev()).fold(leaf, |ty, key| DataType::Struct([(key.into_owned(), ty)].into(), open))
 }
 
 /// The keys of the object `name`, decoded; the root's name is `""`, and it has no keys.
@@ -418,11 +445,14 @@ impl Object {
         Some(at)
     }
 
-    /// The slot of the leaf at `name`.
-    pub fn leaf(&self, name: &str) -> Option<SlotId> {
-        match self.get(name)? {
-            Node::Leaf(slot) => Some(*slot),
-            Node::Object(_) => None,
+    /// The slot at `place`.
+    pub fn leaf(&self, place: impl Into<Place>) -> Option<SlotId> {
+        match place.into() {
+            Place::Unclaimed(object) => self.object(&object)?.unclaimed,
+            Place::Leaf(name) => match self.get(&name)? {
+                Node::Leaf(slot) => Some(*slot),
+                Node::Object(_) => None,
+            },
         }
     }
 
@@ -466,39 +496,32 @@ impl Object {
         node
     }
 
-    /// Put `node` at `name`, making each object on the way. A leaf on the way becomes an object: a write under a leaf
-    /// is refused before it gets here.
-    pub(crate) fn put(&mut self, name: &str, node: Node) {
-        let segs: Vec<Cow<str>> = segments(name).collect();
-        let (last, path) = segs.split_last().expect("a name has a segment");
-        let mut at = self;
-        for seg in path {
-            if !matches!(at.fields.get(seg.as_ref()), Some(Node::Object(_))) {
-                at.fields.insert_mut(seg.to_string(), Node::Object(Object::default()));
+    /// Puts `slot` at `place`, making each object on the way (`make_object`).
+    pub(crate) fn put(&mut self, place: impl Into<Place>, slot: SlotId) {
+        match place.into() {
+            Place::Unclaimed(object) => self.make_object(&object).unclaimed = Some(slot),
+            Place::Leaf(name) => {
+                let (above, key) = parent(&name);
+                let object = self.make_object(above);
+                object.fields.insert_mut(key.into_owned(), Node::Leaf(slot));
             }
-            let Some(Node::Object(o)) = at.fields.get_mut(seg.as_ref()) else {
+        }
+    }
+
+    /// Returns the object at `name`. Makes it, and each object on the way, where there is none. A leaf on the way
+    /// becomes an object: a write under a leaf is refused before it gets here.
+    pub(crate) fn make_object(&mut self, name: &str) -> &mut Object {
+        let mut at = self;
+        for key in object_keys(name) {
+            if !matches!(at.fields.get(key.as_ref()), Some(Node::Object(_))) {
+                at.fields.insert_mut(key.to_string(), Node::Object(Object::default()));
+            }
+            let Some(Node::Object(o)) = at.fields.get_mut(key.as_ref()) else {
                 unreachable!("made an object above")
             };
             at = o;
         }
-        at.fields.insert_mut(last.to_string(), node);
-    }
-
-    /// Puts `slot` at `place`, making each object on the way, the one whose unclaimed fields it is included.
-    pub(crate) fn put_place(&mut self, place: &Place, slot: SlotId) {
-        match place {
-            Place::Leaf(name) => self.put(name, Node::Leaf(slot)),
-            Place::Unclaimed(name) => *self.unclaimed_mut(name) = Some(slot),
-        }
-    }
-
-    /// Where the object `name` binds its unclaimed fields. A name that is no object is made one, with nothing bound
-    /// under it.
-    pub(crate) fn unclaimed_mut(&mut self, name: &str) -> &mut Option<SlotId> {
-        if self.object(name).is_none() {
-            self.put(name, Node::Object(Object::default()));
-        }
-        &mut self.object_mut(name).expect("made above").unclaimed
+        at
     }
 
     /// This object without its top-level fields whose names start with `__` (`is_internal`): the engine's own and the
@@ -511,43 +534,17 @@ impl Object {
         o
     }
 
-    /// Every leaf under this object, with its name, sorted by name.
-    pub fn leaves(&self) -> Vec<(String, SlotId)> {
+    /// Every slot under this object, with its place, sorted by place.
+    pub fn leaves(&self) -> Vec<(Place, SlotId)> {
         let mut out = Vec::new();
-        self.walk("", &mut |name, node| {
-            if let Node::Leaf(slot) = node {
-                out.push((name.to_string(), *slot));
-            }
-        });
+        self.walk("", &mut out);
         out.sort();
-        out
-    }
-
-    /// Every object under this one that holds unclaimed fields, this one included as `""`, with its slot.
-    pub(crate) fn unclaimed_slots(&self) -> Vec<(String, SlotId)> {
-        let mut out: Vec<(String, SlotId)> = self.unclaimed.map(|u| (String::new(), u)).into_iter().collect();
-        self.walk("", &mut |name, node| {
-            if let Node::Object(Object { unclaimed: Some(u), .. }) = node {
-                out.push((name.to_string(), *u));
-            }
-        });
-        out
-    }
-
-    /// Every slot the tree names, by its place: its leaves and its unclaimed fields.
-    pub(crate) fn places(&self) -> Vec<(Place, SlotId)> {
-        let mut out: Vec<(Place, SlotId)> = self.leaves().into_iter().map(|(n, s)| (Place::Leaf(n), s)).collect();
-        out.extend(
-            self.unclaimed_slots()
-                .into_iter()
-                .map(|(n, s)| (Place::Unclaimed(n), s)),
-        );
         out
     }
 
     /// Every slot the tree names.
     pub(crate) fn slots(&self) -> Vec<SlotId> {
-        self.places().into_iter().map(|(_, s)| s).collect()
+        self.leaves().into_iter().map(|(_, s)| s).collect()
     }
 
     /// Every key whose node here is not its node in `other`, of those on the way to `name`, a name under this object.
@@ -566,21 +563,14 @@ impl Object {
         keys
     }
 
-    /// The slot at `place`.
-    pub(crate) fn slot(&self, place: &Place) -> Option<SlotId> {
-        match place {
-            Place::Leaf(n) => self.leaf(n),
-            Place::Unclaimed(n) => self.object(n)?.unclaimed,
-        }
-    }
-
-    /// Visit every node under this object, depth first, with its name.
-    fn walk<'s>(&'s self, prefix: &str, f: &mut impl FnMut(&str, &'s Node)) {
+    /// Adds to `out` every slot under this object, which is at `name`, with its place.
+    fn walk(&self, name: &str, out: &mut Vec<(Place, SlotId)>) {
+        out.extend(self.unclaimed.map(|slot| (Place::Unclaimed(name.to_string()), slot)));
         for (key, node) in &self.fields {
-            let name = child(prefix, key);
-            f(&name, node);
-            if let Node::Object(o) = node {
-                o.walk(&name, f);
+            let name = child(name, key);
+            match node {
+                Node::Leaf(slot) => out.push((Place::Leaf(name), *slot)),
+                Node::Object(o) => o.walk(&name, out),
             }
         }
     }
@@ -594,7 +584,7 @@ mod tests {
     /// type itself.
     #[test]
     fn nested_puts_a_type_at_its_path() {
-        let s = |k: &str, t, open| DataType::Struct(vec![(k.to_string(), t)], open);
+        let s = |k: &str, t, open| DataType::Struct([(k.to_string(), t)].into(), open);
         assert_eq!(nested(object_keys(""), DataType::Str, true), DataType::Str);
         assert_eq!(nested(segments(""), DataType::Str, false), s("", DataType::Str, false));
         assert_eq!(
@@ -611,11 +601,11 @@ mod tests {
     #[test]
     fn a_copy_keeps_the_tree_as_it_was() {
         let mut tree = Object::default();
-        tree.put("a.b", Node::Leaf(SlotId::new(0)));
-        tree.put("c", Node::Leaf(SlotId::new(1)));
+        tree.put("a.b", SlotId::new(0));
+        tree.put("c", SlotId::new(1));
         let copy = tree.clone();
-        tree.put("a.d", Node::Leaf(SlotId::new(2)));
-        tree.put("c.e", Node::Leaf(SlotId::new(3)));
+        tree.put("a.d", SlotId::new(2));
+        tree.put("c.e", SlotId::new(3));
         assert_eq!(tree.take("a.b"), Some(Node::Leaf(SlotId::new(0))));
         assert_eq!(
             tree.leaves(),
@@ -632,9 +622,9 @@ mod tests {
     #[test]
     fn without_internal_leaves_out_the_top_level_internal_fields() {
         let mut tree = Object::default();
-        tree.put("__engine", Node::Leaf(SlotId::new(0)));
-        tree.put("a.__kept", Node::Leaf(SlotId::new(1)));
-        tree.put("b", Node::Leaf(SlotId::new(2)));
+        tree.put("__engine", SlotId::new(0));
+        tree.put("a.__kept", SlotId::new(1));
+        tree.put("b", SlotId::new(2));
         let leaves = tree.without_internal().leaves();
         assert_eq!(
             leaves,

@@ -365,8 +365,8 @@ fn type_error_reports_the_function() {
 fn renaming_onto_a_bound_name_replaces_it() {
     let p = ok(vec![json("a: i64; b: i64;"), code(1, "move(a, b);")]);
     let leaves = p.tree.leaves();
-    let live: Vec<&str> = leaves.iter().map(|(n, _)| n.as_str()).collect();
-    assert!(live.contains(&"b") && !live.contains(&"a"), "{live:?}");
+    let live = |name: &str| leaves.iter().any(|(place, _)| *place == name.into());
+    assert!(live("b") && !live("a"), "{leaves:?}");
     let b = p.tree.leaf("b").unwrap();
     assert_eq!(p.provenance[b].slot, b);
     let parsed = ok(vec![json("a: i64; b: i64;")]);
@@ -518,8 +518,8 @@ fn a_renamed_declared_struct_carries_its_dotted_reads_with_it() {
 fn a_dotted_read_of_a_locally_built_object_reads_its_path() {
     let p = ok(vec![code(1, "obj = {k: 1};"), code(2, "out = obj.k;")]);
     assert!(p.warnings.is_empty(), "{:?}", p.warnings);
-    assert!(p.tree.leaves().iter().any(|(n, _)| n == "obj.k"));
-    assert!(!p.tree.leaves().iter().any(|(n, _)| n == "obj"));
+    assert!(p.tree.leaves().iter().any(|(place, _)| *place == "obj.k".into()));
+    assert!(!p.tree.leaves().iter().any(|(place, _)| *place == "obj".into()));
 }
 
 /// A parser's declared `source.ip` makes `source` an object, and an object keeps its type: a scalar written over it is
@@ -541,7 +541,7 @@ fn a_path_under_a_declared_scalar_is_a_compile_error() {
         json(""),
         code(
             1,
-            r#"host: str = host; Object.assign($, grok(_raw, ["%{GREEDYDATA:host}"]));"#,
+            r#"host: str = host as str; Object.assign($, grok(_raw, ["%{GREEDYDATA:host}"]));"#,
         ),
         code(2, "out = host.name;"),
     ]);
@@ -647,7 +647,7 @@ fn an_undeclared_field_is_refused_where_it_is_read() {
     for (step, read, want) in [
         (1, "is_error = http.status >= 400;", "`http.status` is a variant"),
         (1, r#"is_web = host == "web01";"#, "`host` is a variant"),
-        (2, "if (flag) { y = 1; }", "condition is a variant"),
+        (2, "if (flag) { y = 1; }", "`flag` is a variant"),
     ] {
         let e = err(vec![json(""), code(step, read)]);
         assert_eq!(e.function, Some(FunctionId::new(step)), "{e:?}");
@@ -664,7 +664,7 @@ fn a_variant_is_refused_where_it_is_read() {
     for (step, read, name) in [
         (2, "is_error = m.status >= 400;", "`m.status` is a variant"),
         (2, r#"is_web = m.host == "web01";"#, "`m.host` is a variant"),
-        (3, "if (m.flag) { y = 1; }", "condition is a variant"),
+        (3, "if (m.flag) { y = 1; }", "`m.flag` is a variant"),
     ] {
         let e = err(vec![
             json("pairs: array<{key: str, value: str}>;"),
@@ -823,16 +823,22 @@ fn csv_step(names: &[&str]) -> Step {
     )
 }
 
-/// A parser writes a `__` field the engine does not use, as an Eval may, and a later step reads it.
+/// A parse gives the record its data, and a field whose name starts with `__` is no data: a parser's column of such a
+/// name is refused, whether the engine uses the field or not, and so is a parse in code that captures one.
 #[test]
-fn a_csv_column_writes_an_internal_field_the_engine_does_not_use() {
-    let plan = ok(vec![csv_step(&["id", "__version"]), code(1, "v = __version;")]);
-    let mut env = Env::new();
-    let mut b = raw_batch(&plan, &["7,2.1"], &mut env.pool);
-    let mut rows = env.run_json(&plan, &mut b);
-    rows[0].as_object_mut().expect("an object").remove("_raw");
-    assert_eq!(rows[0], serde_json::json!({"id": "7", "v": "2.1"}));
-    b.reclaim(&mut env.pool);
+fn a_parse_writes_no_field_that_is_set_by_its_own_name() {
+    for name in ["__version", "__source.topic", "__live"] {
+        let e = err(vec![csv_step(&["id", name])]);
+        let field = name.split('.').next().expect("a name has a key");
+        let refusal = format!("`{field}` is reserved and must be set as `{field} = …`");
+        assert!(e.message.contains(&refusal), "{name}: {e:?}");
+    }
+    let e = err(vec![code(0, r#"Object.assign($, grok(_raw, ["%{WORD:__live}"]))"#)]);
+    assert!(
+        e.message
+            .contains("`__live` is reserved and must be set as `__live = …`"),
+        "{e:?}"
+    );
 }
 
 /// A parser inside a function writes a local, which the compiler renames with a temporary's prefix; the reserved-name
@@ -846,14 +852,13 @@ fn a_csv_parse_into_a_local_of_a_function_compiles() {
 }
 
 /// A step may not take the names code may not: the prefixes of the compiler's temporaries are reserved, for a
-/// parser's column and a Rename's target alike. `__live` is a name like any other.
+/// parser's column and a Rename's target alike.
 #[test]
 fn a_step_cannot_take_a_name_code_cannot() {
     for name in ["__inl1", "__loc_x"] {
         let e = err(vec![csv_step(&["id", name])]);
         assert!(e.message.contains("reserves for its own temporaries"), "{name}: {e:?}");
     }
-    ok(vec![csv_step(&["id", "__live"])]);
     let rename = func(
         0,
         FunctionKind::Rename {
@@ -862,12 +867,6 @@ fn a_step_cannot_take_a_name_code_cannot() {
     );
     let e = err(vec![rename]);
     assert!(e.message.contains("reserves for its own temporaries"), "{e:?}");
-}
-
-/// A parser may write a source's metadata, as an Eval may.
-#[test]
-fn a_csv_column_writes_a_source_field() {
-    ok(vec![csv_step(&["id", "__source.topic"])]);
 }
 
 /// A header nothing declares is still a column the parse writes: it is a `str` field, read like any other.

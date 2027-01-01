@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use crate::core::column::DataType;
+use crate::core::column::{DataType, key_type};
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
 use crate::expr::ast::{Expr, ExprKind, PatternSrc, Site, Span, Value};
 use crate::expr::inline::PRELUDE_FUNCTIONS;
@@ -109,8 +109,8 @@ pub struct Scope {
 }
 
 impl SymbolTable {
-    /// Whether the next write may give `name` any type: no write gave it one, or the paths that reach here brought more
-    /// than one.
+    /// Whether the next write may give `name` any type: no write gave it one, or the types that the paths brought here met
+    /// as a variant.
     pub(crate) fn is_free(&self, name: &str) -> bool {
         match self.named(name).1 {
             Some(Node::Leaf(slot)) => *self.type_of(slot) == DataType::Null || self.free.contains(&slot),
@@ -134,15 +134,13 @@ impl SymbolTable {
         // The ingest names sit at their fixed slots, the same ones the batch lays them in -- `_raw` is readable from a
         // `when` for the same reason a route condition can read it.
         for (i, (place, _)) in ingest.iter().enumerate() {
-            if let Place::Leaf(name) = place
-                && root.get(name).is_none()
-            {
-                root.put(name, Node::Leaf(SlotId::at(i)));
+            if matches!(place, Place::Leaf(name) if root.get(name).is_none()) {
+                root.put(place, SlotId::at(i));
             }
         }
         let under = root.clone();
         for (name, slot) in laid {
-            root.put(name, Node::Leaf(*slot));
+            root.put(name, *slot);
         }
         SymbolTable {
             root,
@@ -222,11 +220,6 @@ impl SymbolTable {
         self.root.object(name)
     }
 
-    /// The deepest object on `name`'s path, with its name and the rest of `name` below it.
-    pub(crate) fn deepest<'n>(&self, name: &'n str) -> (&Object, &'n str, &'n str) {
-        self.root.deepest(name)
-    }
-
     /// The leaf a path meets on its way to `name`, with its slot.
     pub(crate) fn leaf_above<'n>(&self, name: &'n str) -> Option<(&'n str, SlotId)> {
         self.root.leaf_above(name)
@@ -234,7 +227,7 @@ impl SymbolTable {
 
     /// The slot at `place`.
     pub(crate) fn slot_of(&self, place: &Place) -> Option<SlotId> {
-        self.root.slot(place)
+        self.root.leaf(place)
     }
 
     /// Makes `name` a local, until `close_scope`.
@@ -319,7 +312,7 @@ impl SymbolTable {
     /// Gives `place` a new version: binds it to a fresh slot of type `ty`. An object's unclaimed fields are always a
     /// variant.
     pub(crate) fn bind_place(&mut self, place: &Place, ty: DataType, origin: Origin) -> SlotId {
-        let slot = self.alloc(place.clone(), ty, origin);
+        let slot = self.alloc(place, ty, origin);
         if self.is_local(place.name()) {
             self.local_slots.insert(slot);
         }
@@ -328,8 +321,8 @@ impl SymbolTable {
     }
 
     /// Put the slot `slot` at `place`, in place of whatever was there: a copy, which moves no data.
-    pub(crate) fn put_place(&mut self, place: &Place, slot: SlotId) {
-        self.root.put_place(place, slot);
+    pub(crate) fn put_place(&mut self, place: impl Into<Place>, slot: SlotId) {
+        self.root.put(place, slot);
     }
 
     /// The type of `slot`.
@@ -344,8 +337,8 @@ impl SymbolTable {
 
     /// A fresh slot of type `ty` for a value of `place`, bound to nothing: what an instruction writes before a write binds
     /// it.
-    pub(crate) fn alloc(&mut self, place: Place, ty: DataType, origin: Origin) -> SlotId {
-        new_slot(&mut self.layout, &mut self.origins, Some(place), ty, origin)
+    pub(crate) fn alloc(&mut self, place: impl Into<Place>, ty: DataType, origin: Origin) -> SlotId {
+        new_slot(&mut self.layout, &mut self.origins, Some(place.into()), ty, origin)
     }
 
     /// A fresh slot for a value the author never named: a mask, or a step on the way to a value.
@@ -363,7 +356,7 @@ impl SymbolTable {
     pub(crate) fn write_refused(&self, name: &str) -> Option<CompileError> {
         let (above, slot) = self.leaf_above(name)?;
         let ty = self.type_of(slot);
-        (!ty.meets(&DataType::Struct(Vec::new(), true)))
+        (!ty.meets(&DataType::Struct(Default::default(), true)))
             .then(|| CompileError::new(None, format!("`{above}` is {} and has no fields", ty.spell())))
     }
 }
@@ -422,11 +415,11 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
             if matches!(ty, DataType::Struct(..))
                 && let Some(call) = ParseCall::of(value) =>
         {
-            call.resolve(&with_other_keys(&DataType::Variant, ty), syms, res)?
+            call.resolve(&assigned_type(&DataType::Variant, ty), syms, res)?
         }
 
         ExprKind::Call { .. } if let Some(call) = ParseCall::of(e) => {
-            call.resolve(&DataType::Struct(Vec::new(), true), syms, res)?
+            call.resolve(&DataType::Struct(Default::default(), true), syms, res)?
         }
 
         ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, e.span)?,
@@ -507,7 +500,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
         ExprKind::Call { name, args } => resolve_call(name, args, e.span, syms, res)?,
         ExprKind::Index { base, index } => resolve_element_access(base, index, e.span, syms, res)?,
         ExprKind::Array(items) => resolve_array(items, e.span, syms, res)?,
-        ExprKind::Object(entries) => resolve_object(entries, false, e.span, syms, res)?,
+        ExprKind::Object(entries) => resolve_object(entries, e.span, syms, res)?,
         ExprKind::Arrow(_) => {
             return Err(CompileError::new(
                 None,
@@ -700,8 +693,9 @@ fn unclaimed_key(key: &Ir, taken: Vec<Ir>, span: Span) -> Ir {
     )
 }
 
-/// `select` leaf by leaf, so that each leaf of an object stays its own column. The object keeps the fields of `else_`,
-/// and null for `then` nulls each of them. `cond` runs once a leaf, so it must be cheap.
+/// `select` leaf by leaf, so that each leaf of an object stays its own column. The object has the keys of both values,
+/// and a key that only one of them has is null where the other is chosen. `cond` runs once for each leaf, so it must be
+/// cheap.
 fn choose(cond: &Ir, then: Ir, else_: Ir, span: Span) -> Ir {
     if !matches!(else_.ty, DataType::Struct(..)) {
         return Ir {
@@ -709,31 +703,14 @@ fn choose(cond: &Ir, then: Ir, else_: Ir, span: Span) -> Ir {
             ..select(vec![(cond.clone(), then)], else_)
         };
     }
-    let null = |ty: &DataType| null_ir(ty.clone(), span);
-    let (mut then_fields, then_unclaimed) = match then.kind {
-        IrKind::Literal(Value::Null) => (Vec::new(), None),
-        _ => object_parts(then),
-    };
-    let DataType::Struct(_, open) = else_.ty.clone() else {
-        unreachable!("an object, matched above")
-    };
-    let (fields, unclaimed) = object_parts(else_);
-    let fields: Vec<(String, Ir)> = fields
-        .into_iter()
-        .map(|(n, e)| {
-            let t = match then_fields.iter().position(|(m, _)| *m == n) {
-                Some(i) => then_fields.swap_remove(i).1,
-                None => null(&e.ty),
-            };
-            let c = choose(cond, t, e, span);
-            (n, c)
-        })
+    let ty = then.ty.clone().unify(&else_.ty);
+    let met = |ir| object_parts(coerce_ir(ir, &ty, span).expect("a type takes what meets it"));
+    let ((then, then_unclaimed), (else_, else_unclaimed)) = (met(then), met(else_));
+    let pick = |then, else_| choose(cond, then, else_, span);
+    let fields = (then.into_iter().zip(else_))
+        .map(|((key, then), (_, else_))| (key, pick(then, else_)))
         .collect();
-    let unclaimed = unclaimed.map(|e| {
-        let t = then_unclaimed.unwrap_or_else(|| null(&DataType::Variant));
-        Box::new(choose(cond, t, e, span))
-    });
-    let ty = DataType::Struct(fields.iter().map(|(n, ir)| (n.clone(), ir.ty.clone())).collect(), open);
+    let unclaimed = (then_unclaimed.zip(else_unclaimed)).map(|(then, else_)| Box::new(pick(then, else_)));
     Ir::new(ty, span, IrKind::Object { fields, unclaimed })
 }
 
@@ -939,7 +916,7 @@ pub(crate) fn describe_expr(e: &Expr) -> String {
 /// convert is null, with an exception. Two types with no conversion between them are a compile error. The keys that
 /// `to` does not name are kept.
 pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
-    let to = &with_other_keys(&ir.ty, to);
+    let to = &assigned_type(&ir.ty, to);
     if ir.ty == *to {
         return Ok(ir);
     }
@@ -947,8 +924,29 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, Compile
         let message = format!("cannot coerce {} to {}", ir.ty.spell(), to.spell());
         return Err(CompileError::new(None, message));
     }
-    let kind = match ir.ty {
-        DataType::Null => IrKind::Literal(Value::Null),
+    let kind = match (&ir.ty, to) {
+        (DataType::Null, _) => IrKind::Literal(Value::Null),
+        // An object converts key by key, each key as a value of its own. A key that only the unclaimed fields may hold
+        // is read from them, and is theirs no longer.
+        (DataType::Struct(..), DataType::Struct(types, open)) if reads_parts(&ir) => {
+            let (mut held, mut unclaimed) = parts_by_key(ir);
+            let mut fields = Vec::with_capacity(types.len());
+            for (key, ty) in types {
+                let value = match (held.remove(key), &unclaimed) {
+                    (Some(value), _) => value,
+                    (None, Some(others)) => {
+                        let value = read_at(DataType::Variant, others.clone(), str_ir(key, span), span);
+                        unclaimed = unclaimed.map(|others| without_key(others, key));
+                        value
+                    }
+                    (None, None) => null_ir(DataType::Null, span),
+                };
+                fields.push((key.clone(), coerce_ir(value, ty, span)?));
+            }
+            // The type may have unclaimed fields where the value has none: they are null.
+            let unclaimed = open.then(|| Box::new(unclaimed.unwrap_or_else(|| null_ir(DataType::Variant, span))));
+            IrKind::Object { fields, unclaimed }
+        }
         _ => IrKind::Coerce {
             to: to.clone(),
             value: Box::new(ir),
@@ -957,78 +955,91 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, Compile
     Ok(Ir::new(to.clone(), span, kind))
 }
 
+/// Whether the object `ir` can be read part by part and still be computed once.
+fn reads_parts(ir: &Ir) -> bool {
+    matches!(ir.kind, IrKind::Object { .. } | IrKind::Literal(_)) || reads_slot(ir)
+}
+
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
 /// refuses a value that does not fit (`fits`). `value` is what the code assigns.
 pub(crate) fn assign_ir(ir: Ir, to: &DataType, site: &Site, value: &Expr) -> Result<Ir, CompileError> {
-    if !fits(&ir.ty, to) {
-        return Err(CompileError::new(None, wrong_type(site, value, &ir.ty, to)));
+    let to = &assigned_type(&ir.ty, to);
+    if let Some((path, from, to)) = misfit(&ir.ty, to) {
+        return Err(CompileError::new(None, wrong_type(site, &path, value, from, to)));
     }
     coerce_ir(ir, to, value.span)
 }
 
-/// The type of a value of type `from` once it is assigned where the type is `to`: each key that `to` names has the type
-/// `to` gives it, and each other key that the value has, or may have, is kept.
-fn with_other_keys(from: &DataType, to: &DataType) -> DataType {
+/// The type of a value of type `from` once it is assigned where the type is `to`. Each key that `to` names has the type
+/// `to` gives it, and each other key that the value has, or may have, is kept. Where `to` is null, as the elements of
+/// `[]` are, the type is the one that the value has there.
+fn assigned_type(from: &DataType, to: &DataType) -> DataType {
     use DataType::*;
     match (from, to) {
-        (Array(from), Array(to)) => Array(Box::new(with_other_keys(from, to))),
-        (Variant, Array(to)) => Array(Box::new(with_other_keys(from, to))),
-        (Variant, Struct(..)) => with_other_keys(&Struct(Vec::new(), true), to),
+        (_, Null) => from.clone(),
+        (Array(from), Array(to)) => Array(Box::new(assigned_type(from, to))),
+        (Variant, Array(to)) => Array(Box::new(assigned_type(from, to))),
+        (Variant, Struct(..)) => assigned_type(&Struct(Default::default(), true), to),
         (Struct(from, from_open), Struct(to, to_open)) => {
-            // A key the value does not name is one of its unclaimed fields, a variant, or is not there at all.
-            let absent = if *from_open { Variant } else { Null };
-            let held = |key: &String| from.iter().find(|(name, _)| name == key).map_or(&absent, |(_, ty)| ty);
-            let named = to.iter().map(|(key, to)| (key.clone(), with_other_keys(held(key), to)));
-            let others = from.iter().filter(|(key, _)| to.iter().all(|(name, _)| name != key));
-            // Sorted by key, as the name tree and an object literal are, so one type has one spelling.
-            let fields: BTreeMap<_, _> = named.chain(others.cloned()).collect();
-            Struct(fields.into_iter().collect(), *from_open || *to_open)
+            let mut fields = from.clone();
+            for (key, to) in to {
+                fields.insert(key.clone(), assigned_type(key_type(from, *from_open, key), to));
+            }
+            Struct(fields, *from_open || *to_open)
         }
         _ => to.clone(),
     }
 }
 
-/// The compile error for `value`, of type `from`, at `site`, which has the type `to`. It says how to convert the value,
-/// where a conversion can give one, and how to change the type, where the site is a name.
-pub(crate) fn wrong_type(site: &Site, value: &Expr, from: &DataType, to: &DataType) -> String {
+/// The compile error for `value` at `site`, where its key path `path`, of type `from`, meets the type `to`: an empty
+/// path is the value itself. It says how to convert the value, where a conversion can give one, and how to change the
+/// type, where the site is a name.
+fn wrong_type(site: &Site, path: &str, value: &Expr, from: &DataType, to: &DataType) -> String {
     let (shown, from_s, to_s) = (describe_expr(value), from.spell(), to.spell());
     let converted = match value.kind {
         ExprKind::Binary { .. } => format!("({shown}) as {to_s}"),
         _ => format!("{shown} as {to_s}"),
     };
-    let (verb, converted, retyped) = match site {
-        Site::Argument { .. } | Site::Return(_) => ("is", Some(converted), None),
-        Site::Declaration(name) => ("is", Some(format!("{name}: {to_s} = {converted}")), None),
-        Site::Element(name) => ("is", Some(format!("{name} = {converted}")), None),
+    let (whole, converted, retyped) = match site {
+        Site::Argument { .. } | Site::Return(_) => (true, Some(converted), None),
+        Site::Declaration(name) => (true, Some(format!("{name}: {to_s} = {converted}")), None),
+        Site::Element(name) => (true, Some(format!("{name} = {converted}")), None),
         Site::Assignment { name, target } => {
-            let whole = name == target;
-            let retyped = format!("; to change the type of `{name}`, write `{target} := {shown}`");
-            let converted = whole.then(|| format!("{name} = {converted}"));
-            (if whole { "is" } else { "makes it" }, converted, Some(retyped))
+            let retyped = format!(
+                "; to change the type of `{}`, write `{target} := {shown}`",
+                tree::join(name, path)
+            );
+            (name == target, Some(format!("{name} = {converted}")), Some(retyped))
         }
     };
+    // Only the whole value has the written expression as its own, to convert.
+    let whole = whole && path.is_empty();
     let converted = converted
-        .filter(|_| coercible(from, to) && !matches!(value.kind, ExprKind::Object(_) | ExprKind::Coerce { .. }))
+        .filter(|_| whole && coercible(from, to))
+        .filter(|_| !matches!(value.kind, ExprKind::Object(_) | ExprKind::Coerce { .. }))
         .map(|converted| format!("; to convert the value, write `{converted}`"));
     let (converted, retyped) = (converted.unwrap_or_default(), retyped.unwrap_or_default());
-    format!("{site} is {to_s}, and `{shown}` {verb} {from_s}{converted}{retyped}")
+    let verb = if whole { "is" } else { "makes it" };
+    format!(
+        "{} is {to_s}, and `{shown}` {verb} {from_s}{converted}{retyped}",
+        site.at(path)
+    )
 }
 
-/// Whether a value of type `from` may be assigned where the type is `to` without an `as`, because nothing in the value
-/// is lost. Any value widens to a variant, and a variant becomes another type only by `as`. An object type gives the
-/// types of the keys it names. It does not say which keys an object has, so an extra key or a missing one is allowed. A
-/// missing key that is one of the value's unclaimed fields is converted on each row, as `as` converts it, because only
-/// a row can tell whether it is there.
-fn fits(from: &DataType, to: &DataType) -> bool {
+/// Where a value of type `from` may not be assigned where the type is `to` without an `as`: the first key path in it
+/// that does not fit, empty for the value itself, and the two types there. `None` where the value fits. The compiler
+/// checks the types it knows, and nothing in such a value may be lost. Only a row knows the type of a variant, so a
+/// variant fits any type and is converted on each row, as `as` converts it. An object type gives the types of the keys
+/// it names. It does not say which keys an object has, so an extra key or a missing one is allowed.
+fn misfit<'t>(from: &'t DataType, to: &'t DataType) -> Option<(String, &'t DataType, &'t DataType)> {
     use DataType::*;
     match (from, to) {
-        (Null, _) | (_, Variant) | (I64, F64) => true,
-        (Array(from), Array(to)) => fits(from, to),
-        (Struct(from_fields, _), Struct(to_fields, _)) => to_fields.iter().all(|(key, to_type)| {
-            let named = from_fields.iter().find(|(name, _)| name == key);
-            named.is_none_or(|(_, from_type)| fits(from_type, to_type))
+        (Null, _) | (Variant, _) | (_, Variant) | (I64, F64) => None,
+        (Array(element), Array(of)) => misfit(element, of).map(|_| (String::new(), from, to)),
+        (Struct(from_fields, _), Struct(to_fields, _)) => to_fields.iter().find_map(|(key, to_type)| {
+            misfit(from_fields.get(key)?, to_type).map(|(path, from, to)| (tree::join(key, &path), from, to))
         }),
-        _ => from == to,
+        _ => (from != to).then(|| (String::new(), from, to)),
     }
 }
 
@@ -1058,14 +1069,12 @@ pub(crate) fn coercible(from: &DataType, to: &DataType) -> bool {
         // The unclaimed fields coerce value by value, each as a variant's would, so they never refuse the pair.
         Struct(fields, _) => match from {
             // Text is the object's `#text`.
-            Str if typed::takes_text(fields.iter().map(|(n, _)| n.as_str())) => {
+            Str if typed::takes_text(fields.keys().map(String::as_str)) => {
                 fields.iter().all(|(name, t)| name != typed::TEXT || coercible(from, t))
             }
-            Struct(have, _) => fields.iter().all(|(name, t)| {
-                have.iter()
-                    .find(|(n, _)| n == name)
-                    .is_none_or(|(_, f)| coercible(f, t))
-            }),
+            Struct(have, _) => fields
+                .iter()
+                .all(|(name, t)| have.get(name).is_none_or(|f| coercible(f, t))),
             _ => false,
         },
     }
@@ -1100,14 +1109,10 @@ fn resolve_set_element(
         let message = format!("`{array}[...] = value` writes a position of an array, and `{array}` is {ty}");
         return Err(CompileError::new(None, message));
     };
-    // `[]` is an array of any type until a write says which.
-    let elem = if holds_null(elem) {
-        elem.unify(&v.ty)
-    } else {
-        (**elem).clone()
-    };
     let site = Site::Element(format!("{}[{}]", describe_expr(array), describe_expr(index)));
-    let v = assign_ir(v, &elem, &site, value)?;
+    let v = assign_ir(v, elem, &site, value)?;
+    let elem = assigned_type(elem, &v.ty);
+    let v = coerce_ir(v, &elem, value.span)?;
     let ty = DataType::Array(Box::new(elem));
     let a = coerce_ir(a, &ty, span)?;
     Ok(Ir::new(
@@ -1195,11 +1200,9 @@ fn resolve_array(
 }
 
 /// Resolves an object literal: a new object that takes `entries` in order. A key replaces all of what is under it, and a
-/// spread lays its object's keys over what is there. `record` says that it is written as the record, whose
-/// `__destination` takes no key of the data.
-pub(crate) fn resolve_object(
+/// spread lays its object's keys over what is there.
+fn resolve_object(
     entries: &[(Option<String>, Expr)],
-    record: bool,
     span: Span,
     syms: &mut SymbolTable,
     res: &mut ResourceBuilder,
@@ -1215,11 +1218,11 @@ pub(crate) fn resolve_object(
             seen.push(key);
             let value = resolve(value, syms, res)?;
             let keys: Vec<Cow<str>> = tree::segments(key).collect();
-            object = put_key(object, "", &keys, value, record, syms)?;
+            object = put_key(object, "", &keys, value, syms)?;
             continue;
         }
-        let mut over = match &value.kind {
-            ExprKind::Object(entries) => resolve_object(entries, record, value.span, syms, res)?,
+        let over = match &value.kind {
+            ExprKind::Object(entries) => resolve_object(entries, value.span, syms, res)?,
             _ => resolve(value, syms, res)?,
         };
         // Each key is read from the value, which must be computed once.
@@ -1228,17 +1231,9 @@ pub(crate) fn resolve_object(
                 "a spread takes a name or an object literal; name the value first, `let v = …; {...v}`".to_string(),
             );
         }
-        // `$` leaves `__destination` out, and a merge into the record reaches it.
-        if record
-            && matches!(&value.kind, ExprKind::Field(name) if name == tree::ROOT)
-            && let Some(Node::Object(o)) = syms.node(tree::DESTINATION)
-        {
-            let destination = object_ir(o, value.span, syms);
-            over = put_key(over, "", &[tree::DESTINATION.into()], destination, record, syms)?;
-        }
         object = match over.ty {
             DataType::Null => object,
-            DataType::Variant | DataType::Struct(..) => lay("", object, over, record, syms)?,
+            DataType::Variant | DataType::Struct(..) => lay("", object, over, syms)?,
             t => return fail(format!("a spread takes an object, not {}", t.spell())),
         };
     }
@@ -1274,14 +1269,7 @@ pub(crate) fn object_ir(o: &Object, span: Span, syms: &SymbolTable) -> Ir {
 /// `object`, which is at `above` in the literal, with `value` at the path `keys` in place of what was there. An object
 /// made on the way has the keys that the unclaimed fields have under its key. A value on the way is a compile error,
 /// because nothing can be written under it, but null gives way.
-fn put_key(
-    object: Ir,
-    above: &str,
-    keys: &[Cow<str>],
-    value: Ir,
-    record: bool,
-    syms: &SymbolTable,
-) -> Result<Ir, CompileError> {
+fn put_key(object: Ir, above: &str, keys: &[Cow<str>], value: Ir, syms: &SymbolTable) -> Result<Ir, CompileError> {
     let (key, below) = keys.split_first().expect("a name has a key");
     let span = object.span;
     let (mut fields, unclaimed) = parts_by_key(object);
@@ -1291,7 +1279,7 @@ fn put_key(
     } else {
         let name = tree::child(above, key);
         let object = match held {
-            None => object_of(unclaimed_at(&unclaimed, key, record, syms)?, span),
+            None => object_of(unclaimed_at(&unclaimed, key, syms)?, span),
             Some(ir) if matches!(ir.kind, IrKind::Object { .. }) => ir,
             Some(ir) if matches!(ir.kind, IrKind::Literal(Value::Null)) => object_of(ir, span),
             Some(_) => {
@@ -1305,7 +1293,7 @@ fn put_key(
                 ));
             }
         };
-        put_key(object, &name, below, value, false, syms)?
+        put_key(object, &name, below, value, syms)?
     };
     fields.insert(key.to_string(), value);
     Ok(make_object(fields, unclaimed, span))
@@ -1313,9 +1301,9 @@ fn put_key(
 
 /// `over` merged over `under`, the value at `key`: each key of `over` that is not null is written there, and where both
 /// are objects their keys are merged the same way. A variant may be an object on some rows, so its keys reach the
-/// fields too. Any other value takes the place of one that is no object. Two known types that have no type in common do
-/// not merge, which is a compile error.
-fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Result<Ir, CompileError> {
+/// fields too. Any other value takes the place of one that is no object. Two types, neither of which fits
+/// the other, do not merge, which is a compile error.
+fn lay(key: &str, under: Ir, mut over: Ir, syms: &SymbolTable) -> Result<Ir, CompileError> {
     let built = |ir: &Ir| matches!(ir.kind, IrKind::Object { .. });
     if over.ty == DataType::Null {
         return Ok(under);
@@ -1323,9 +1311,9 @@ fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Resu
     if under.ty == DataType::Null {
         return Ok(over);
     }
-    let known = |ir: &Ir| ir.ty != DataType::Variant;
     let objects = built(&under) && built(&over);
-    if known(&under) && known(&over) && !objects && under.ty.unify(&over.ty) == DataType::Variant {
+    let fits = |from: &DataType, to: &DataType| misfit(from, to).is_none();
+    if !objects && !fits(&over.ty, &under.ty) && !fits(&under.ty, &over.ty) {
         let of = |ir: &Ir| {
             if built(ir) {
                 "an object".to_string()
@@ -1344,6 +1332,12 @@ fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Resu
         ));
     }
     if !built(&under) {
+        // Converted before it is laid over `under`: a value that does not convert is null here, so the row keeps the
+        // value in `under`.
+        if over.ty == DataType::Variant {
+            let span = over.span;
+            over = coerce_ir(over, &under.ty, span)?;
+        }
         return lay_ir(over, under);
     }
     let span = under.span;
@@ -1359,26 +1353,22 @@ fn lay(key: &str, under: Ir, over: Ir, record: bool, syms: &SymbolTable) -> Resu
     // replaces the field, at the field's type.
     if let Some(keys) = keys.as_ref().filter(|keys| !syms.is_always_null(keys)) {
         for (key, field) in &mut fields {
-            if named.contains_key(key) || !takes(record, key) {
+            if named.contains_key(key) {
                 continue;
             }
             let under = std::mem::replace(field, null_ir(DataType::Null, span));
-            let mut over = key_of(keys, key)?;
-            if !built(&under) && under.ty != DataType::Null {
-                over = coerce_ir(over, &under.ty, Span::default())?;
-            }
-            *field = lay(key, under, over, false, syms)?;
+            *field = lay(key, under, key_of(keys, key)?, syms)?;
         }
     }
     for (key, over) in named {
         let under = match fields.remove(&key) {
             Some(under) => under,
             None => {
-                let under = unclaimed_at(&unclaimed, &key, record, syms)?;
+                let under = unclaimed_at(&unclaimed, &key, syms)?;
                 if built(&over) { object_of(under, span) } else { under }
             }
         };
-        let laid = lay(&key, under, over, false, syms)?;
+        let laid = lay(&key, under, over, syms)?;
         fields.insert(key, laid);
     }
     let unclaimed = match (unclaimed, keys) {
@@ -1430,9 +1420,9 @@ fn key_of(unclaimed: &Ir, key: &str) -> Result<Ir, CompileError> {
 
 /// What an object's unclaimed fields have at `key`: a variant, or null where the compiler knows that they have no such
 /// key.
-fn unclaimed_at(unclaimed: &Option<Ir>, key: &str, record: bool, syms: &SymbolTable) -> Result<Ir, CompileError> {
+fn unclaimed_at(unclaimed: &Option<Ir>, key: &str, syms: &SymbolTable) -> Result<Ir, CompileError> {
     match unclaimed {
-        Some(u) if takes(record, key) && !syms.is_always_null(u) => key_of(u, key),
+        Some(u) if !syms.is_always_null(u) => key_of(u, key),
         _ => Ok(null_ir(DataType::Null, Span::default())),
     }
 }
@@ -1441,11 +1431,6 @@ fn unclaimed_at(unclaimed: &Option<Ir>, key: &str, record: bool, syms: &SymbolTa
 fn object_of(value: Ir, span: Span) -> Ir {
     let unclaimed = (value.ty != DataType::Null).then(|| spread_ir(value));
     make_object(BTreeMap::new(), unclaimed, span)
-}
-
-/// Whether an object, the record or another, takes `key` from data. The record's `__destination` is only the code's.
-fn takes(record: bool, key: &str) -> bool {
-    !(record && tree::is_destination(key))
 }
 
 /// `object_parts`, with the fields by key.
@@ -1494,7 +1479,11 @@ pub(crate) fn null_test(value: Ir, span: Span) -> Ir {
     let kind = match value.kind {
         IrKind::Object { fields, unclaimed } => {
             let parts = fields.into_iter().map(|(_, ir)| ir).chain(unclaimed.map(|ir| *ir));
-            IrKind::AndN(parts.map(|ir| null_test(ir, span)).collect())
+            match parts.map(|ir| null_test(ir, span)).collect::<Vec<_>>() {
+                // All of nothing is null, and the kernel takes the row count from an operand.
+                tests if tests.is_empty() => IrKind::Literal(Value::Bool(true)),
+                tests => IrKind::AndN(tests),
+            }
         }
         _ => IrKind::Call {
             func: StdFunc::IsNull,
@@ -1568,7 +1557,7 @@ pub(crate) fn object_parts(ir: Ir) -> (Vec<(String, Ir)>, Option<Ir>) {
     let (span, open) = (ir.span, *open);
     if matches!(ir.kind, IrKind::Literal(Value::Null)) {
         let fields = types.iter().map(|(key, ty)| (key.clone(), null_ir(ty.clone(), span)));
-        return (fields.collect(), Some(null_ir(DataType::Variant, span)));
+        return (fields.collect(), open.then(|| null_ir(DataType::Variant, span)));
     }
     let fields = types
         .iter()
@@ -1815,28 +1804,13 @@ pub(crate) fn variant_use(hint: Option<&str>) -> String {
     format!("is a variant: give it a type first -- {hint}")
 }
 
-/// Whether `t` is `null` or holds it: an array's element, a struct's field.
-pub(crate) fn holds_null(t: &DataType) -> bool {
-    match t {
-        DataType::Null => true,
-        DataType::Array(e) => holds_null(e),
-        DataType::Struct(fields, _) => fields.iter().any(|(_, t)| holds_null(t)),
-        _ => false,
-    }
-}
-
 /// The types an operator takes its operands as, `a` and `b` their own: the one type they meet at, so an `i64` beside an
-/// `f64` is an `f64` and null takes the other's type. Where they meet at none, an array is taken as an array of variants
-/// and any other value as it is.
+/// `f64` is an `f64` and null takes the other's type. Where they meet at none, each is taken as it is.
 fn operand_types(a: &DataType, b: &DataType) -> (DataType, DataType) {
-    let alone = |ty: &DataType| match ty {
-        DataType::Array(_) => DataType::Array(Box::new(DataType::Variant)),
-        ty => ty.clone(),
-    };
     if !a.meets(b) {
-        return (alone(a), alone(b));
+        return (a.clone(), b.clone());
     }
-    let met = a.unify(b);
+    let met = a.clone().unify(b);
     (met.clone(), met)
 }
 
@@ -1845,7 +1819,7 @@ pub fn binop_result(op: BinOp, a: &DataType, b: &DataType) -> Result<DataType, S
     // `??` treats a null operand as the subject of the test, not a hole, and reads a variant's presence. Its sides
     // meet as a ternary's branches do, and a pair that does not meet is a variant.
     if op == BinOp::Coalesce {
-        return Ok(a.unify(b));
+        return Ok(a.clone().unify(b));
     }
     if *a == DataType::Variant || *b == DataType::Variant {
         return Err(variant_use(None));
@@ -1906,7 +1880,7 @@ pub(crate) fn select(arms: Vec<(Ir, Ir)>, else_: Ir) -> Ir {
 
 /// `value ?? beneath`, at the type the two meet at, as `select`'s is.
 fn coalesce(value: Ir, beneath: Ir) -> Ir {
-    let (ty, span) = (value.ty.unify(&beneath.ty), value.span);
+    let (ty, span) = (value.ty.clone().unify(&beneath.ty), value.span);
     // What is beneath a value that is null on no row is never read.
     if value.ty == ty && is_written_out(&value) {
         return value;
@@ -1936,11 +1910,7 @@ mod tests {
     /// and neither does whether either object is open.
     /// Binds the leaf `name` as step `step` does.
     fn bind(t: &mut SymbolTable, name: &str, ty: DataType, step: u32) -> SlotId {
-        t.bind_place(
-            &Place::Leaf(name.to_string()),
-            ty,
-            Origin::Function(FunctionId::new(step)),
-        )
+        t.bind_place(&name.into(), ty, Origin::Function(FunctionId::new(step)))
     }
 
     #[test]
@@ -1952,17 +1922,19 @@ mod tests {
         for (from_open, to_open) in [(false, false), (false, true), (true, false), (true, true)] {
             let from = object(&[("a", DataType::I64), ("b", DataType::Str)], from_open);
             let widens = object(&[("a", DataType::F64), ("c", DataType::Bool)], to_open);
-            let misfit = object(&[("a", DataType::Bool)], to_open);
-            assert!(fits(&from, &widens));
-            assert!(!fits(&from, &misfit));
-            assert!(fits(&array(&from), &array(&widens)));
-            assert!(!fits(&array(&from), &array(&misfit)));
-            assert!(fits(&object(&[], from_open), &widens));
+            let wrong = object(&[("a", DataType::Bool)], to_open);
+            let at_a = Some(("a".to_string(), &DataType::I64, &DataType::Bool));
+            assert_eq!(misfit(&from, &widens), None);
+            assert_eq!(misfit(&from, &wrong), at_a);
+            assert_eq!(misfit(&array(&from), &array(&widens)), None);
+            let (arrays, of_wrong) = (array(&from), array(&wrong));
+            assert_eq!(misfit(&arrays, &of_wrong), Some((String::new(), &arrays, &of_wrong)));
+            assert_eq!(misfit(&object(&[], from_open), &widens), None);
         }
     }
 
     fn table() -> SymbolTable {
-        let leaf = |name: &str, ty| (Place::Leaf(name.to_string()), ty);
+        let leaf = |name: &str, ty| (name.into(), ty);
         SymbolTable::new(&[
             leaf("live", DataType::Bool),
             leaf("__source.offset", DataType::I64),
@@ -2070,12 +2042,12 @@ mod tests {
         assert_eq!(t.node("source"), Some(&Node::Leaf(slot)));
         let under: Vec<Place> = t
             .root()
-            .places()
+            .leaves()
             .into_iter()
             .map(|(p, _)| p)
             .filter(|p| tree::at_or_under(p.name(), "source"))
             .collect();
-        assert_eq!(under, vec![Place::Leaf("source".into())]);
+        assert_eq!(under, ["source".into()]);
     }
 
     #[test]
@@ -2200,9 +2172,9 @@ mod tests {
         let arr = |e: DataType| DataType::Array(Box::new(e));
         assert_eq!(lower("[[1]]", &mut t).unwrap().ty, arr(arr(DataType::I64)));
         assert_eq!(lower("[[1], [2.5]]", &mut t).unwrap().ty, arr(arr(DataType::F64)));
-        let s = DataType::Struct(vec![("a".into(), arr(DataType::I64))], false);
+        let s = DataType::Struct([("a".into(), arr(DataType::I64))].into(), false);
         assert_eq!(lower("[{a: [1]}]", &mut t).unwrap().ty, arr(s));
-        assert_eq!(lower("[[1], [\"x\"]]", &mut t).unwrap().ty, arr(DataType::Variant));
+        assert_eq!(lower("[[1], [\"x\"]]", &mut t).unwrap().ty, arr(arr(DataType::Variant)));
     }
 
     // ------------------------------------------------------------------

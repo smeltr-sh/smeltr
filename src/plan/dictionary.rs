@@ -16,7 +16,22 @@ pub fn record_type(plan: &Plan, tag_field: &str) -> DataType {
     // A row with an exception not ignored holds the tag there, and any other row what the pipeline left, so the field
     // takes either.
     let tag = tree::nested(tree::segments(tag_field), crate::plan::output::tag_type(), false);
-    meet(object_type(&root, &layout), &tag)
+    let mut record = object_type(&root, &layout);
+    lay(&mut record, &tag);
+    record
+}
+
+/// Lays `tag` over `ty`. A key that `ty` does not name gets the tag's type. A key that it does name gets a type that
+/// takes values of both.
+fn lay(ty: &mut DataType, tag: &DataType) {
+    match (ty, tag) {
+        (DataType::Struct(fields, _), DataType::Struct(more, _)) => {
+            for (key, tag) in more {
+                lay(fields.entry(key.clone()).or_insert(DataType::Null), tag);
+            }
+        }
+        (ty, tag) => *ty = ty.clone().unify(tag),
+    }
 }
 
 /// The record `meta`'s source gives, as one type: what a record no pipeline ran on is written as. An object is open
@@ -26,7 +41,7 @@ pub fn source_record_type(meta: &SourceMeta) -> DataType {
     let mut layout = Slots::new();
     for (entry, ty) in meta.record().iter() {
         let slot = layout.push(ty.clone());
-        root.put_place(&entry.place(), slot);
+        root.put(entry.place(), slot);
     }
     object_type(&root, &layout)
 }
@@ -72,9 +87,9 @@ pub(crate) fn writer(plan: &Plan, keys: &[String]) -> Option<FunctionId> {
 pub fn with_sample<'a>(record: &DataType, rows: impl IntoIterator<Item = &'a serde_json::Value>) -> DataType {
     let mut seen = rows
         .into_iter()
-        .fold(DataType::Null, |acc, row| meet(acc, &json_type(row)));
+        .fold(DataType::Null, |acc, row| acc.unify(&json_type(row)));
     if let DataType::Struct(fields, _) = &mut seen {
-        fields.retain(|(key, _)| !tree::is_internal(key));
+        fields.retain(|key, _| !tree::is_internal(key));
     }
     filled(record, &seen)
 }
@@ -88,29 +103,11 @@ fn json_type(v: &serde_json::Value) -> DataType {
         Value::Number(_) => DataType::F64,
         Value::String(_) => DataType::Str,
         Value::Array(items) => DataType::Array(Box::new(
-            items.iter().fold(DataType::Null, |acc, e| meet(acc, &json_type(e))),
+            items.iter().fold(DataType::Null, |acc, e| acc.unify(&json_type(e))),
         )),
         Value::Object(fields) => {
             DataType::Struct(fields.iter().map(|(k, v)| (k.clone(), json_type(v))).collect(), false)
         }
-    }
-}
-
-/// Where two types meet as the type of a value that is either: `DataType::unify`, except that a disagreement is a
-/// variant at that field alone, so one field's mixed kinds do not take its object's other fields with it.
-pub(crate) fn meet(a: DataType, b: &DataType) -> DataType {
-    match (a, b) {
-        (DataType::Struct(mut fa, oa), DataType::Struct(fb, ob)) => {
-            for (key, y) in fb {
-                match fa.iter_mut().find(|(k, _)| k == key) {
-                    Some((_, x)) => *x = meet(std::mem::replace(x, DataType::Null), y),
-                    None => fa.push((key.clone(), y.clone())),
-                }
-            }
-            DataType::Struct(fa, oa || *ob)
-        }
-        (DataType::Array(x), DataType::Array(y)) => DataType::Array(Box::new(meet(*x, y))),
-        (a, b) => a.unify(b),
     }
 }
 
@@ -119,14 +116,13 @@ fn filled(ty: &DataType, seen: &DataType) -> DataType {
         (DataType::Variant | DataType::Null, _) => seen.clone(),
         (DataType::Array(t), DataType::Array(s)) => DataType::Array(Box::new(filled(t, s))),
         (DataType::Struct(fields, open), DataType::Struct(seen_fields, _)) => {
-            let find = |key: &str| seen_fields.iter().find(|(k, _)| k == key).map(|(_, t)| t);
-            let mut out: Vec<(String, DataType)> = fields
-                .iter()
-                .map(|(key, t)| (key.clone(), find(key).map_or_else(|| t.clone(), |s| filled(t, s))))
-                .collect();
-            if *open {
-                let unnamed = seen_fields.iter().filter(|(k, _)| !fields.iter().any(|(n, _)| n == k));
-                out.extend(unnamed.cloned());
+            let mut out = fields.clone();
+            for (key, seen) in seen_fields {
+                match out.get_mut(key) {
+                    Some(t) => *t = filled(t, seen),
+                    None if *open => _ = out.insert(key.clone(), seen.clone()),
+                    None => {}
+                }
             }
             DataType::Struct(out, *open)
         }
@@ -148,7 +144,7 @@ pub(crate) fn has_field(ty: &DataType, path: &str) -> bool {
     match ty {
         DataType::Array(element) => has_field(element, path),
         DataType::Struct(fields, open) => {
-            let under = |(key, t): &(String, DataType)| match path.strip_prefix(key.as_str()) {
+            let under = |(key, t): (&String, &DataType)| match path.strip_prefix(key.as_str()) {
                 Some("") => true,
                 Some(rest) => rest.strip_prefix('.').is_some_and(|rest| has_field(t, rest)),
                 None => false,
@@ -255,9 +251,9 @@ mod tests {
             fields(&record),
             vec![
                 (r#"["a.b"]"#.to_string(), "str".to_string()),
+                ("tags".to_string(), "array<str>".to_string()),
                 ("url.path".to_string(), "str".to_string()),
                 ("url.*".to_string(), "variant".to_string()),
-                ("tags".to_string(), "array<str>".to_string()),
             ]
         );
     }

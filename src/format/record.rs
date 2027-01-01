@@ -10,7 +10,7 @@ use crate::core::keys::Keys;
 use crate::core::variant;
 use crate::core::variant::Encoded;
 use crate::format::json::write_json_string;
-use crate::plan::tree::{self, Node};
+use crate::plan::tree::{self, Node, Place};
 
 /// The record's tree over one batch. `format::json` writes a row of it as one document; `io::parquet` cuts it into Arrow
 /// columns.
@@ -197,15 +197,11 @@ impl<'a> RecordView<'a> {
 
     /// A record of `fields`, each at its dotted name.
     pub fn from_named(fields: impl IntoIterator<Item = (&'a str, &'a Column)>) -> Self {
-        Self::from_places(
-            fields
-                .into_iter()
-                .map(|(name, col)| (tree::Place::Leaf(name.to_string()), col)),
-        )
+        Self::from_places(fields.into_iter().map(|(name, col)| (name.into(), col)))
     }
 
     /// A record of the column at each place: a field at its dotted name, or the unclaimed fields of the object named.
-    pub(crate) fn from_places(places: impl IntoIterator<Item = (tree::Place, &'a Column)>) -> Self {
+    pub(crate) fn from_places(places: impl IntoIterator<Item = (Place, &'a Column)>) -> Self {
         let mut s = RecordView {
             root: Object::new(Unclaimed::None),
             leaves: Vec::new(),
@@ -214,12 +210,12 @@ impl<'a> RecordView<'a> {
             let segs: Vec<Cow<str>> = tree::object_keys(place.name()).collect();
             let segs: Vec<&str> = segs.iter().map(AsRef::as_ref).collect();
             match place {
-                tree::Place::Unclaimed(_) => {
+                Place::Unclaimed(_) => {
                     if let Ok(v) = col.variant() {
                         s.root.object_at(&segs, false).unclaimed = Unclaimed::Slot(v);
                     }
                 }
-                tree::Place::Leaf(_) => s.root.put(&segs, col, &mut s.leaves, false),
+                Place::Leaf(_) => s.root.put(&segs, col, &mut s.leaves, false),
             }
         }
         s

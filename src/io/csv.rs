@@ -29,8 +29,9 @@ use crate::plan::config::{OtherKeys, Payload};
 /// A route's record as CSV: its header row, and how a row of it is written as a line.
 #[derive(Debug)]
 pub(crate) struct CsvSchema {
-    fields: Vec<(String, DataType)>,
-    open: bool,
+    record: DataType,
+    /// The record as the destination writes it (`written_type`): a column for each leaf, in this order.
+    written: DataType,
     /// Whether an open struct writes its other keys.
     other_keys: bool,
     /// The header row, its line break included.
@@ -42,11 +43,9 @@ impl CsvSchema {
     /// since CSV writes their leaves.
     pub(crate) fn of(record: &DataType, other_keys: &OtherKeys) -> Result<CsvSchema, String> {
         crate::io::parquet::Schema::route(record)?.with_other_keys(other_keys)?;
-        let DataType::Struct(fields, open) = record else {
-            unreachable!("`parquet::Schema::route` takes only a struct")
-        };
+        let written = written_type(record, other_keys)?;
         let mut names = Vec::new();
-        leaf_names(&written_type(record, other_keys)?, "", &mut names);
+        leaf_names(&written, "", &mut names);
         let mut header = Vec::new();
         for (i, name) in names.iter().enumerate() {
             if i > 0 {
@@ -56,8 +55,8 @@ impl CsvSchema {
         }
         header.push(b'\n');
         Ok(CsvSchema {
-            fields: fields.clone(),
-            open: *open,
+            record: record.clone(),
+            written,
             other_keys: matches!(other_keys, OtherKeys::Column(_)),
             header,
         })
@@ -67,14 +66,13 @@ impl CsvSchema {
     /// in text with no year takes its year from `now`.
     pub(crate) fn write(&self, row: RowValue, now: i64) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        let mut first = true;
-        let cells = Cells {
+        let mut cells = Cells {
             now,
             other_keys: self.other_keys,
-            first: &mut first,
+            first: true,
             out: &mut out,
         };
-        cells.of_struct(&self.fields, self.open, Some(row), "")?;
+        cells.write(&self.record, &self.written, Some(row), "")?;
         Ok(out)
     }
 }
@@ -137,43 +135,28 @@ struct Cells<'a> {
     now: i64,
     /// Whether an open struct writes its other keys.
     other_keys: bool,
-    first: &'a mut bool,
+    first: bool,
     out: &'a mut Vec<u8>,
 }
 
 impl Cells<'_> {
-    /// The cells of a struct's leaves. `value` is `None` under a struct that holds no value, and every cell is then
-    /// empty.
-    fn of_struct(
-        mut self,
-        fields: &[(String, DataType)],
-        open: bool,
-        value: Option<RowValue>,
-        path: &str,
-    ) -> Result<(), String> {
-        let members = value.map(|v| v.members(path)).transpose()?.unwrap_or_default();
-        for (name, ty) in fields {
-            let path = at(path, name);
-            let v = members.get(name).filter(|v| v.shows_in_json());
-            match ty {
-                DataType::Struct(inner, inner_open) => Cells {
-                    now: self.now,
-                    other_keys: self.other_keys,
-                    first: &mut *self.first,
-                    out: &mut *self.out,
-                }
-                .of_struct(inner, *inner_open, v, &path)?,
-                _ => {
-                    self.separate();
-                    if let Some(v) = v {
-                        leaf_cell(ty, v, &path, self.now, self.other_keys, self.out)?;
-                    }
-                }
-            }
-        }
-        if open && self.other_keys {
+    /// The cells of the leaves of `ty`, which the destination writes as `written`. `value` is `None` under a struct
+    /// that has no value, and every cell is then empty.
+    fn write(&mut self, ty: &DataType, written: &DataType, value: Option<RowValue>, path: &str) -> Result<(), String> {
+        let (DataType::Struct(fields, _), DataType::Struct(written, _)) = (ty, written) else {
             self.separate();
-            if let Some(rest) = members.rest(fields) {
+            return value.map_or(Ok(()), |v| leaf_cell(ty, v, path, self.now, self.other_keys, self.out));
+        };
+        let members = value.map(|v| v.members(path)).transpose()?.unwrap_or_default();
+        for (name, written) in written {
+            if let Some(ty) = fields.get(name) {
+                let v = members.get(name).filter(|v| v.shows_in_json());
+                self.write(ty, written, v, &at(path, name))?;
+                continue;
+            }
+            // A column that the record does not name gets its other keys.
+            self.separate();
+            if let Some(rest) = members.rest(|key| fields.contains_key(key)) {
                 write_cell(&rest, self.out);
             }
         }
@@ -181,7 +164,7 @@ impl Cells<'_> {
     }
 
     fn separate(&mut self) {
-        if !std::mem::take(self.first) {
+        if !std::mem::take(&mut self.first) {
             self.out.push(b',');
         }
     }
@@ -268,7 +251,7 @@ fn write_json(
             // The unclaimed keys join the struct's own members.
             if *open
                 && other_keys
-                && let Some(rest) = members.rest(fields)
+                && let Some(rest) = members.rest(|key| fields.contains_key(key))
             {
                 if !first {
                     out.push(b',');
@@ -337,6 +320,18 @@ mod tests {
         assert_eq!(header(&record, &OtherKeys::Drop), "n,o.a\n");
     }
 
+    /// The type sorts its fields, the other keys' column included, so the header and each line have that column where
+    /// its name sorts.
+    #[test]
+    fn the_other_keys_cell_is_where_its_name_sorts() {
+        let inner = of(vec![("z", DataType::I64), ("a", DataType::I64)], true);
+        let record = of(vec![("z", DataType::I64), ("o", inner), ("b", DataType::I64)], true);
+        assert_eq!(header(&record, &OtherKeys::default()), "b,o.a,o.rest,o.z,rest,z\n");
+        let json = r#"{"z":6,"new":5,"o":{"z":4,"k":3,"a":2},"b":1}"#;
+        assert_eq!(line(&record, json).unwrap(), r#"1,2,"{""k"":3}",4,"{""new"":5}",6"#);
+        assert_eq!(line(&record, r#"{"z":6}"#).unwrap(), ",,,,,6");
+    }
+
     /// Inside an array's cell, an open struct's other keys join its members unless the destination drops them.
     #[test]
     fn other_keys_inside_an_array_are_dropped_with_the_rest() {
@@ -380,7 +375,7 @@ mod tests {
         let json = r#"{"s":"a,b","e":"","n":5,"o":{"k":"v"}}"#;
         assert_eq!(
             line_with(&record, &OtherKeys::default(), json).unwrap(),
-            r#""a,b","",5,"{""k"":""v""}""#
+            r#""",5,"{""k"":""v""}","a,b""#
         );
     }
 
@@ -438,7 +433,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             String::from_utf8(written).unwrap(),
-            r#","[1.5,null]","[1.0,null]","[{""k"":1},null]","#
+            r#""[1.5,null]",,"[{""k"":1},null]","[1.0,null]","#
         );
     }
 
@@ -464,7 +459,7 @@ mod tests {
             "a":[1,null,2],"o":{"k":"y","extra":1},"more":"m"}"#;
         assert_eq!(
             line(&record, json).unwrap(),
-            r#"true,3,1.5,"x, ""y""","",2026-01-02T03:04:05.000000Z,7,"{""x"":[1,2]}","[1,null,2]",y,"{""extra"":1}",,"{""more"":""m""}""#
+            r#""[1,null,2]",true,7,"",1.5,,3,y,"{""extra"":1}","{""more"":""m""}","x, ""y""",2026-01-02T03:04:05.000000Z,"{""x"":[1,2]}""#
         );
     }
 
@@ -482,7 +477,7 @@ mod tests {
         );
         assert_eq!(
             line(&record, r#"{"list":[{"k":1,"z":true},{"z":2}]}"#).unwrap(),
-            r#",,"[{""k"":1,""z"":true},{""z"":2}]""#
+            r#""[{""k"":1,""z"":true},{""z"":2}]",,"#
         );
     }
 
@@ -498,7 +493,7 @@ mod tests {
             ],
             false,
         );
-        assert_eq!(line(&record, r#"{"i":"5","list":["6"]}"#).unwrap(), "5,,[6]");
+        assert_eq!(line(&record, r#"{"i":"5","list":["6"]}"#).unwrap(), "5,[6],");
         assert_eq!(
             line(&record, r#"{"i":{"a":1}}"#).unwrap_err(),
             r#"i is {"a":1}, which does not convert to i64"#
@@ -556,10 +551,10 @@ mod tests {
             (partition.part, String::from_utf8(line).unwrap())
         };
         assert_eq!(admitted(r#"{"n":1}"#), (0, "1".to_string()));
-        assert_eq!(admitted(r#"{"n":2,"k":5}"#), (1, "2,5".to_string()));
-        assert_eq!(admitted(r#"{"n":3}"#), (1, "3,".to_string()));
+        assert_eq!(admitted(r#"{"n":2,"k":5}"#), (1, "5,2".to_string()));
+        assert_eq!(admitted(r#"{"n":3}"#), (1, ",3".to_string()));
         assert_eq!(format.parts.schema(0).header, b"n\n");
-        assert_eq!(format.parts.schema(1).header, b"n,k\n");
+        assert_eq!(format.parts.schema(1).header, b"k,n\n");
     }
 
     /// A row is admitted only as CSV, and only for a part the format has a header for.

@@ -3,7 +3,7 @@
 //! `&&`, `||` and `!` read null as false (design doc, Language), so none of them yields null. `??` takes the first non-null operand per row. None of these may use `short_circuit_empty`.
 //! Each reads a literal operand as one value.
 
-use super::helpers::{self, One, Operand, Side, side};
+use super::helpers::{One, Operand, Side, side};
 use super::pieces::{self, Piece};
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
@@ -94,17 +94,17 @@ pub fn not_bool(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     out
 }
 
-/// `a ?? b ?? c`: the first non-null operand per row. `winners` decides who takes each row, reading operands until
-/// every row is taken, so a rarely-null `a` barely reads `b`; `take_met` then copies, at the type the operands meet at.
-/// A literal holds a value in every row, so it takes every row still open and ends the read.
-pub fn coalesce_n(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+/// `a ?? b ?? c`, each of type `ty`: the first non-null operand per row. `winners` decides who takes each row, reading
+/// operands until every row is taken, so a rarely-null `a` barely reads `b`; `take` then copies. A literal has a value
+/// in every row, so it takes every row still open and ends the read.
+pub fn coalesce_n(ctx: &mut Ctx, ins: &[&Column], ty: &DataType) -> Column {
     let len = ins[0].len();
     let takes = winners(ins, len);
     let takes: Vec<&[u64]> = takes.iter().map(Vec::as_slice).collect();
-    take_met(ctx, ins, &takes, len)
+    take(ctx, ins, &takes, ty, len)
 }
 
-/// The source that already is the column `take_met` would make: a column of `ty` whose every value is on a row it wins,
+/// The source that already is the column `take` would make: a column of `ty` whose every value is on a row it wins,
 /// and no other source has a value on a row that source wins. The caller uses it as it is and copies nothing. The same
 /// column may be two of the sources.
 pub(crate) fn whole(ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: usize) -> Option<usize> {
@@ -151,11 +151,15 @@ pub(crate) fn winners(ins: &[&Column], len: usize) -> Vec<Vec<u64>> {
 /// does or where that source holds no value there. `c ? a : b` is `take([a, b], [c, !c])`; `a ?? b` is
 /// `take([a, b], [has(a), !has(a)])`. The masks are disjoint.
 ///
-/// A struct is taken per field, under the same masks, so a row is one source's whole struct row. Its fields are every
-/// field any source has; a field a source lacks is null on the rows that source wins. Each field meets at the type its
-/// columns hold (`meet`), so a field held as text beside one held as a variant is taken as a variant, each value as
-/// it is.
-fn take(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: usize) -> Column {
+/// The compiler converts each source to `ty`, so a source is a column of `ty` or unbound. A struct is taken per field,
+/// under the same masks, so a row is one source's whole struct row.
+pub(crate) fn take(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: usize) -> Column {
+    const OF_THE_TYPE: &str = "a source is of the type taken";
+    debug_assert!(
+        ins.iter().all(|c| c.is_unbound() || c.data_type() == *ty),
+        "{ins:?} are not all {}",
+        ty.spell()
+    );
     match ty {
         // A `null` type holds no value: its column is `Empty`, as `build`'s is.
         DataType::Null => Column::empty(DataType::Null, len),
@@ -176,7 +180,7 @@ fn take(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: us
             }
             pieces::build(ctx.pool, ty, &pieces, len)
         }
-        DataType::Struct(_, open) => {
+        DataType::Struct(fields, open) => {
             // An unbound struct has no fields to read, and the rows it wins are null.
             let (cols, takes): (Vec<&Column>, Vec<&[u64]>) = ins
                 .iter()
@@ -184,32 +188,17 @@ fn take(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: us
                 .zip(takes.iter().copied())
                 .filter(|(c, _)| !c.is_unbound())
                 .unzip();
-            let mut names: Vec<String> = Vec::new();
-            for c in &cols {
-                if let DataType::Struct(fields, _) = c.data_type() {
-                    for (name, _) in fields {
-                        if !names.contains(&name) {
-                            names.push(name);
-                        }
-                    }
-                }
-            }
-            let out = names
-                .into_iter()
-                .map(|name| {
-                    let held = cols.iter().find_map(|c| c.field(&name)).expect("listed from a source");
-                    let missing = Column::empty(held.data_type(), len);
-                    let parts: Vec<&Column> = cols.iter().map(|c| c.field(&name).unwrap_or(&missing)).collect();
-                    let field = take_met(ctx, &parts, &takes, len);
-                    (name, field)
+            let out = (fields.iter())
+                .map(|(name, ty)| {
+                    let parts: Vec<&Column> = cols.iter().map(|c| c.field(name).expect(OF_THE_TYPE)).collect();
+                    (name.clone(), take(ctx, &parts, &takes, ty, len))
                 })
                 .collect();
             let unclaimed_fields = open.then(|| {
-                let missing = Column::empty(DataType::Variant, len);
-                let parts: Vec<&Column> = cols.iter().map(|c| c.unclaimed_fields().unwrap_or(&missing)).collect();
+                let parts: Vec<&Column> = cols.iter().map(|c| c.unclaimed_fields().expect(OF_THE_TYPE)).collect();
                 match parts.iter().any(|c| !c.is_unbound()) {
                     true => take(ctx, &parts, &takes, &DataType::Variant, len),
-                    false => missing,
+                    false => Column::empty(DataType::Variant, len),
                 }
             });
             Column::struct_with_unclaimed_fields(out, unclaimed_fields, len)
@@ -217,58 +206,6 @@ fn take(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: us
         DataType::Bool => take_bool(ctx.pool, ins, takes, len),
         _ => take_masked(ctx.pool, ty, ins, takes, len),
     }
-}
-
-/// `take` at the type `ins` meet at, each source not already a variant held as one first where they meet as a
-/// variant.
-pub(crate) fn take_met(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], len: usize) -> Column {
-    let ty = meet(ins);
-    let rendered: Vec<Option<Column>> = ins
-        .iter()
-        .map(|c| {
-            (ty == DataType::Variant && !c.is_unbound() && c.data_type() != DataType::Variant)
-                .then(|| crate::format::tag::to_variant(c, ctx.pool))
-        })
-        .collect();
-    let sources: Vec<&Column> = ins
-        .iter()
-        .zip(&rendered)
-        .map(|(c, r)| r.as_ref().unwrap_or(c))
-        .collect();
-    let out = take(ctx, &sources, takes, &ty, len);
-    drop(sources);
-    for c in rendered.into_iter().flatten() {
-        c.reclaim(ctx.pool);
-    }
-    out
-}
-
-/// The type the columns meet at, from what they hold. Structs meet as a struct, their own fields
-/// met one by one, whatever an unbound column beside them declares. Otherwise a variant anywhere makes a variant, the
-/// bound columns blend, and an unbound column's declared type joins the blend as another value's would. With
-/// nothing bound, the declared types unified.
-fn meet(ins: &[&Column]) -> DataType {
-    let types: Vec<(bool, DataType)> = ins.iter().map(|c| (c.is_unbound(), c.data_type())).collect();
-    let mut bound = types.iter().filter(|(unbound, _)| !unbound).map(|(_, t)| t);
-    if bound.clone().next().is_some() && bound.all(|t| matches!(t, DataType::Struct(..))) {
-        let open = types.iter().any(|(_, t)| matches!(t, DataType::Struct(_, true)));
-        return DataType::Struct(Vec::new(), open);
-    }
-    if types.iter().any(|(_, t)| *t == DataType::Variant) {
-        return DataType::Variant;
-    }
-    let Some(mut ty) = helpers::blend_types(types.iter().filter(|(unbound, _)| !unbound).map(|(_, t)| t.clone()))
-    else {
-        // A `null` literal declares nothing: an unbound array beside it is still an array. Types that do not unify
-        // meet as a variant, as bound ones do.
-        let mut declared = types.iter().map(|(_, t)| t.clone());
-        let first = declared.next().unwrap_or(DataType::Null);
-        return declared.fold(first, |ty, t| t.unify(&ty));
-    };
-    for (_, declared) in types.iter().filter(|(unbound, _)| *unbound) {
-        ty = declared.unify(&ty);
-    }
-    ty
 }
 
 /// A constant `take_varlen` writes in each row it wins. Text is pushed as text, so the column need not check it again.
@@ -289,13 +226,12 @@ fn take_varlen(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, 
     let readers: Vec<Option<Side<'_, SealedRows<'_>, Constant<'_>>>> = ins
         .iter()
         .map(|c| match (c.sealed_rows(), c.constant_value()) {
-            (Ok(_), _) if (var_type == VarType::Variant) != (c.data_type() == DataType::Variant) => None,
             (Ok(r), _) => {
                 let validity = r.rows.validity;
                 Some(Side::Rows(r, validity))
             }
-            (Err(_), Some(Scalar::Str(s))) if var_type != VarType::Variant => Some(Side::One(Constant::Text(s))),
-            (Err(_), Some(Scalar::Bytes(b))) if var_type != VarType::Variant => Some(Side::One(Constant::Bytes(b))),
+            (Err(_), Some(Scalar::Str(s))) => Some(Side::One(Constant::Text(s))),
+            (Err(_), Some(Scalar::Bytes(b))) => Some(Side::One(Constant::Bytes(b))),
             (Err(_), _) => None,
         })
         .collect();
@@ -513,7 +449,7 @@ mod tests {
         let a = text(&mut pool, &[0, 63, 64, 100]);
         let b = text(&mut pool, &[64, 130, 149]);
         let mut ctx = Ctx::new(&mut pool, &mut errors);
-        let out = coalesce_n(&mut ctx, &[&a, &b]);
+        let out = coalesce_n(&mut ctx, &[&a, &b], &DataType::Str);
         let v = out.str().unwrap();
         for row in 0..ROWS {
             let held = [0, 63, 64, 100, 130, 149].contains(&row);
@@ -529,10 +465,21 @@ mod tests {
         }
     }
 
-    /// `whole` names an operand only where `take_met` would make that operand's column, whichever of the 64-row words
+    /// A source of another type than the merge's is a mistake of the compiler's, and a dev build stops on it.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "are not all str")]
+    fn a_source_of_another_type_stops_a_merge() {
+        let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
+        let text = Column::filled(&mut pool, &Scalar::Str("a".into()), 2);
+        let number = Column::filled(&mut pool, &Scalar::I64(1), 2);
+        coalesce_n(&mut Ctx::new(&mut pool, &mut errors), &[&text, &number], &DataType::Str);
+    }
+
+    /// `whole` names an operand only where `take` would make that operand's column, whichever of the 64-row words
     /// has the row that differs.
     #[test]
-    fn whole_names_the_operand_take_met_would_copy() {
+    fn whole_names_the_operand_take_would_copy() {
         const ROWS: usize = 150;
         let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
         let ints = |pool: &mut BufferPool, held: &dyn Fn(usize) -> bool| {
@@ -569,7 +516,7 @@ mod tests {
                 let got = whole(ins, &takes, &DataType::I64, ROWS);
                 assert_eq!(got, want, "case {at}, row {lone}");
                 if let Some(at) = got {
-                    let made = take_met(&mut ctx, ins, &takes, ROWS);
+                    let made = take(&mut ctx, ins, &takes, &DataType::I64, ROWS);
                     for row in 0..ROWS {
                         let value = |c: &Column| c.is_valid(row).then(|| c.i64().unwrap().values[row]);
                         assert_eq!(value(&made), value(ins[at]), "row {row}");

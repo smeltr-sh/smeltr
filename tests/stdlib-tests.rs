@@ -120,8 +120,8 @@ fn typeof_tells_each_records_shape() {
         nothing = typeOf(null);
         empty = typeOf([]);
         switch (typeOf(v)) {
-          case "object": o: {k: i64, ...} = v; got = `object ${o.k}`; break;
-          case "array": a: array<str> = v; got = `array ${a.length()}`; break;
+          case "object": o: {k: i64, ...} = v as {k: i64, ...}; got = `object ${o.k}`; break;
+          case "array": a: array<str> = v as array<str>; got = `array ${a.length()}`; break;
           case "null": got = "nothing"; break;
           default: got = "other";
         }
@@ -1293,7 +1293,7 @@ fn bracket_and_at_are_the_same_call_on_every_receiver() {
     };
     // A JSON parser's `geo` is open, and keeps its type. Converted to a closed type, it has no key but its own.
     let open = || vec![parser(0)];
-    let closed = || vec![parser(0), code(1, "geo: {name: str} = geo as {name: str};")];
+    let closed = || vec![parser(0), code(1, "geo := {name: \"x\"};")];
     let then = |mut steps: Vec<Step>, expr: &str| {
         steps.push(code(u32::try_from(steps.len()).unwrap(), &format!("out = {expr};")));
         steps
@@ -1615,7 +1615,10 @@ fn insert_puts_values_at_a_position_that_counts_from_either_end() {
 #[test]
 fn web_functions_return_objects_end_to_end() {
     let plan = compile_ok(vec![
-        code(0, "Object.assign($, json(_raw)); u: str = u; host: str = host;"),
+        code(
+            0,
+            "Object.assign($, json(_raw)); u: str = u as str; host: str = host as str;",
+        ),
         code(
             1,
             r#"
@@ -1732,7 +1735,7 @@ fn hash_and_text_functions_work_end_to_end() {
 #[test]
 fn parse_user_agent_names_browser_os_and_device() {
     let plan = compile_ok(vec![
-        code(0, "Object.assign($, json(_raw)); ua: str = ua;"),
+        code(0, "Object.assign($, json(_raw)); ua: str = ua as str;"),
         code(1, "agent = parseUserAgent(ua); browser = agent.name;"),
     ]);
     let mut env = Env::new();

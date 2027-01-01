@@ -4,6 +4,7 @@
 use crate::core::column::DataType;
 use crate::core::id::Id;
 use crate::format::encoding::Encoding;
+use crate::plan::tree::Place;
 
 /// What a source's records carry, as fields a pipeline or a route condition may read: the record itself, and the
 /// metadata the source attaches to it.
@@ -80,10 +81,10 @@ impl Entry {
     }
 
     /// Its place in the compiler's name tree.
-    pub(crate) fn place(&self) -> crate::plan::tree::Place {
+    pub(crate) fn place(&self) -> Place {
         match self {
-            Entry::Field(name) => crate::plan::tree::Place::Leaf(name.to_string()),
-            Entry::Unclaimed(object) => crate::plan::tree::Place::Unclaimed(object.to_string()),
+            Entry::Field(name) => name.into(),
+            Entry::Unclaimed(object) => Place::Unclaimed(object.to_string()),
         }
     }
 
@@ -835,11 +836,11 @@ mod tests {
         assert_eq!(
             declared,
             [
+                "destination.geo.city: str",
+                "destination.geo[\"...\"]: variant",
                 "destination.ip: str",
                 "destination.port: i64",
-                "destination.geo.city: str",
-                "destination.geo.*: variant",
-                "labels.*: variant",
+                "labels[\"...\"]: variant",
                 "tags: array<{}>",
             ]
         );
