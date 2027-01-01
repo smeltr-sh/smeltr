@@ -103,7 +103,9 @@ impl Check<'_> {
                         _ => &[],
                     };
                     if let Some(held) = carried.iter().find(|held| {
-                        [held.start, held.end, held.out].iter().any(|&slot| layout[slot] != layout[held.seed])
+                        [held.start, held.end, held.out]
+                            .iter()
+                            .any(|&slot| layout[slot] != layout[held.seed])
                     }) {
                         let (seed, out) = (self.slot(held.seed), self.slot(held.out));
                         return Err(format!("a loop starts with {seed} and ends with {out}"));
@@ -340,7 +342,10 @@ mod tests {
         use crate::core::id::Id;
         use crate::plan::compile::TryStep;
         let step = |id, body: &str| {
-            Step::Function(FunctionConfig::new(FunctionId::new(id), FunctionKind::Code { body: body.into() }))
+            Step::Function(FunctionConfig::new(
+                FunctionId::new(id),
+                FunctionKind::Code { body: body.into() },
+            ))
         };
         let body = "Object.assign($, json(_raw) as {xs: array<i64>, tags: array<str>}); n = 0; m = 0; \
                     for (let x of xs) { n = n + x; } \
@@ -368,7 +373,18 @@ mod tests {
             }
         });
         let text = format!("{:?}", plan.instrs);
-        for op in ["Eval", "Call", "Loop", "ArrayFold", "Unroll", "Begin", "End", "Leave", "Check", "Try"] {
+        for op in [
+            "Eval",
+            "Call",
+            "Loop",
+            "ArrayFold",
+            "Unroll",
+            "Begin",
+            "End",
+            "Leave",
+            "Check",
+            "Try",
+        ] {
             assert!(text.contains(&format!("op: {op}")), "the plan has no {op}");
         }
         assert!(text.contains("SlotId("), "{text}");
@@ -437,7 +453,10 @@ mod tests {
                 assert_eq!(roles.len(), 4, "{held:?}");
                 let mut reads = Vec::new();
                 crate::plan::compile::every_read(&l.body, &mut |slot| reads.push(slot));
-                assert!(reads.contains(&held.start) && !reads.contains(&held.seed), "{held:?} {reads:?}");
+                assert!(
+                    reads.contains(&held.start) && !reads.contains(&held.seed),
+                    "{held:?} {reads:?}"
+                );
             }
         });
         assert_eq!(loops, 1);
