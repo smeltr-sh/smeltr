@@ -203,10 +203,10 @@ null and Smeltr records an exception.
 An `f64` into `i64` must be whole: `2.0` is `2`, and `2.5` refuses, as does a
 value out of `i64`'s range. To round one, write `round(x)`. Text into `i64`
 reads the number, `"007"`, `"+5"` and `"2.0"` alike, by the same rule. An epoch's unit is read from its magnitude; a
-duration's count is micros. Bytes and text convert through base64, and text that is not base64 refuses. One
-element that refuses refuses the record's whole array; a leaf the object lacks
-is null, and a key an open object type does not name is kept as it arrived,
-among the object's unclaimed fields. A closed object type keeps its fields and
+duration's count is micros. Bytes and text convert through base64, and text that is not base64 refuses. An
+element of an array that refuses is null, and the array keeps its other
+elements. A leaf the object lacks is null, and a key an open object type does
+not name is kept as it arrived, among the object's unclaimed fields. A closed object type keeps its fields and
 drops each such key, silently: the type says so.
 
 A blank value under a declared number, bool, datetime or duration is nothing:
