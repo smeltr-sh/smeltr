@@ -917,6 +917,31 @@ fn a_row_dropped_in_a_try_is_delivered_nowhere_whatever_its_finally_raises() {
     }
 }
 
+/// A loop in a `finally` ends on a row the `try` dropped and runs its body on none but the others, which get what they
+/// get without that row.
+#[test]
+fn a_loop_in_a_finally_runs_its_body_on_no_dropped_row() {
+    let loops = [
+        "let i = 0; while (i < length(_raw)) { i = i + 1; m: i64 = parseInt(_raw); } n = i;",
+        "let i = 0; for (let x of [1, 5, 3]) { m: i64 = parseInt(_raw); if (x > i) { i = x; } } n = i;",
+    ];
+    for (body, n) in loops.into_iter().zip([2, 5]) {
+        let steps = [code(
+            0,
+            &format!("try {{ if (_raw == \"x\") {{ drop(); }} }} finally {{ {body} }}"),
+        )];
+        let [sent, excepted] = delivered_and_excepted(None, &steps, &["22", "x", "33"]);
+        assert_eq!(excepted.len(), 0, "{body}");
+        assert_eq!(
+            sent.iter().map(|row| row["n"].clone()).collect::<Vec<_>>(),
+            [n, n],
+            "{body}"
+        );
+        let alone = delivered_and_excepted(None, &steps, &["x"]);
+        assert_eq!(alone.map(|rows| rows.len()), [0, 0], "{body}");
+    }
+}
+
 /// A row that left the pipeline, or that the route never took, raises nothing in a later top-level block.
 #[test]
 fn a_row_outside_the_pipeline_raises_nothing_in_a_later_block() {

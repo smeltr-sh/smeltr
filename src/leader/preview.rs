@@ -2211,9 +2211,11 @@ mod tests {
         let steps = r#"{"id":"a","type":"code","body":"x = 1;"},
             {"id":"b","type":"code","body":"if (_raw == \"b\") { x = 2; }"},
             {"id":"c","type":"code","body":"if (_raw == \"a\") drop();"},
-            {"id":"d","type":"code","body":"y = x;"}"#;
-        let rows = attributed(steps, &["a", "b"]).rows;
+            {"id":"d","type":"code","body":"y = x;"},
+            {"id":"e","type":"code","body":"if (_raw == \"c\") drop();"}"#;
+        let rows = attributed(steps, &["a", "b", "c"]).rows;
         assert_eq!(rows[0].dropped_by.as_deref(), Some("c"));
+        assert_eq!(rows[2].dropped_by.as_deref(), Some("e"));
         let steps = rows[1].steps.as_ref().expect("row 1 changed");
         assert_eq!(
             (&steps["x"], &steps["y"]),

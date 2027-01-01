@@ -677,12 +677,13 @@ fn open_rows(prefix: &[Val], op: ShortCircuit, rows: usize) -> Vec<u64> {
 
 /// Rows where `c` is `true`: a null reads as false, and a column that is not `Bool` is false everywhere.
 pub(crate) fn truthy_rows(c: &Column, rows: usize) -> Cow<'_, [u64]> {
-    let words = bits::words_for(rows);
-    let mut out = vec![0u64; words];
+    let mut out = match c.bool() {
+        Ok(b) if c.constant_value().is_none() && !b.validity.has_nulls() => return b.values.into(),
+        _ => vec![0u64; bits::words_for(rows)],
+    };
     match (c.constant_value(), c.bool()) {
         (Some(Scalar::Bool(true)), _) => bits::fill_valid(&mut out, rows),
         (Some(_), _) => {}
-        (None, Ok(b)) if !b.validity.has_nulls() => return b.values.into(),
         (None, Ok(b)) => bits::and_into(&mut out, b.validity.bits(), b.values, rows),
         (None, Err(_)) => {}
     }
