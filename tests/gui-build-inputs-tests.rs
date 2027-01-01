@@ -106,3 +106,23 @@ fn every_build_of_the_gui_carries_the_website_files_it_imports() {
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
 }
+
+/// `just check` runs `check-frontend` and `website` beside the Rust checks, which embed `gui-frontend/dist` and
+/// `website/leader-docs`. A build that emptied either folder would fail a compile that is reading it.
+#[test]
+fn the_frontend_checks_leave_the_embedded_outputs_alone() {
+    let justfile = read("justfile");
+    for (recipe, output) in [("check-frontend", "--outDir ../target/"), ("website", " -- ../target/")] {
+        let builds: Vec<&str> = justfile
+            .lines()
+            .skip_while(|line| !line.starts_with(&format!("{recipe}:")))
+            .skip(1)
+            .take_while(|line| line.starts_with(' '))
+            .filter(|line| line.contains("run build"))
+            .collect();
+        assert!(!builds.is_empty(), "{recipe} builds nothing");
+        for build in builds {
+            assert!(build.contains(output), "{recipe} builds into the checkout:{build}");
+        }
+    }
+}
