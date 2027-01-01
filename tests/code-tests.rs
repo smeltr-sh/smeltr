@@ -4404,9 +4404,16 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
         (true, "let o = n;", "if (x > 1) { o = x; }"),
         (true, "let o = b;", "if (x > 1) { o = x > 3; }"),
         // A trip that ends early.
-        (true, "let o = a; let k = n;", "k = x; if (x == 3) { break; } o = push(o, x);"),
+        (
+            true,
+            "let o = a; let k = n;",
+            "k = x; if (x == 3) { break; } o = push(o, x);",
+        ),
         (true, "let o = a;", "if (x == 3) { continue; } o = push(o, x);"),
         (true, "let o = n;", "if (x == 3) { o = x; break; }"),
+        // A `?:` whose condition is a name: another accumulator's, or one from before the loop.
+        (true, "let k = false; let o = n;", "k = x > 1; o = k ? -x : o;"),
+        (true, "let k = b; let o = n;", "o = k ? x : o;"),
         // A later trip uses what an earlier one left.
         (false, "let o = n;", "if (o == null || x > o) { o = x; }"),
         (false, "let o = a; let k = 0;", "k = k + 1; o = push(o, k);"),
@@ -4419,7 +4426,11 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
         (false, "let o = n;", "o = o + x; o = o + 1;"),
         (false, "let o = n;", "let t = o; o = o + x; o = t + 1;"),
         // An overwrite by two masks.
-        (false, "let o = n;", "if (x == 1) { o = x; } else if (x == 3) { o = -x; }"),
+        (
+            false,
+            "let o = n;",
+            "if (x == 1) { o = x; } else if (x == 3) { o = -x; }",
+        ),
         // An overwrite that two merges pick.
         (false, "let o = n;", "if (x == 1) { continue; } if (x > 3) { o = x; }"),
         // `&&` and `||`.
@@ -4430,7 +4441,10 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
     // general loop's by name, so an exception is its kind.
     let answers = |plan: &Plan, batch: &[&str]| -> Vec<String> {
         let mut rows = run(plan, batch);
-        for exceptions in rows.iter_mut().filter_map(|row| row.pointer_mut("/smeltr/exception/exceptions")) {
+        for exceptions in rows
+            .iter_mut()
+            .filter_map(|row| row.pointer_mut("/smeltr/exception/exceptions"))
+        {
             for exception in exceptions.as_array_mut().unwrap() {
                 exception.as_object_mut().unwrap().remove("message");
             }
