@@ -1341,9 +1341,9 @@ fn lay(key: &str, under: Ir, mut over: Ir, syms: &SymbolTable) -> Result<Ir, Com
     }
     let span = under.span;
     let (mut fields, unclaimed) = parts_by_key(under);
-    let (named, keys) = match built(&over) {
-        true => parts_by_key(over),
-        false => (
+    let (named, keys) = match over.ty {
+        DataType::Struct(..) => parts_by_key(over),
+        _ => (
             BTreeMap::new(),
             Some(spread_ir(coerce_ir(over, &DataType::Variant, span)?)),
         ),

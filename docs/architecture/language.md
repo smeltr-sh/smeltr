@@ -659,8 +659,7 @@ variant or a scalar is a compile error: convert the variant to an object first,
 
 `Object.assign(p, a)` writes each key of `a` that is not null into `p`, as
 `p.key = value` would. Where both hold an object under a key, it does the same
-with that object's keys. `{...p, ...a}` makes a new object by the same rule,
-except that an `i64` and an `f64` under one key give an `f64`, inside arrays too.
+with that object's keys. `{...p, ...a}` makes a new object by the same rule.
 
 - A key of `p` that has no type takes the type of the value written where no
   record can write null there. Otherwise it is a variant, and a record with a null
