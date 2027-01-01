@@ -1793,7 +1793,7 @@ impl<'p> Compiler<'p> {
             return fail(Some(here.id), tree::reserved(own));
         }
         let taken = |name: &str| self.syms.names_a_local(name) && self.syms.node(name).is_none();
-        match fields.iter().map(|(key, _)| tree::spell(key)).find(|name| taken(name)) {
+        match fields.keys().map(|key| tree::spell(key)).find(|name| taken(name)) {
             Some(local) => fail(
                 Some(here.id),
                 format!(

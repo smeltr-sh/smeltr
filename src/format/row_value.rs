@@ -382,7 +382,7 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
             .filter(|(_, value)| !value.is_null())
             .collect();
         if let Some(Value::Object(entries)) = own.map(variant::read) {
-            let claimed: Keys<&str, ()> = fields.iter().map(|(name, _)| (name.as_str(), ())).collect();
+            let claimed: Keys<&str, ()> = fields.keys().map(|name| (name.as_str(), ())).collect();
             for (key, value) in entries {
                 if claimed.find(key).is_none() && !RowValue::Variant(value).is_null() {
                     members.push((Cow::Borrowed(key), RowValue::Variant(value)));

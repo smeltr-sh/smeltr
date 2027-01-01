@@ -119,7 +119,7 @@ impl DataType {
             (DataType::Variant, _) | (_, DataType::Variant) => Some(DataType::Variant),
             (DataType::Array(x), DataType::Array(y)) => x.meet(y).map(|e| DataType::Array(Box::new(e))),
             (DataType::Struct(fa, oa), DataType::Struct(fb, ob)) => {
-                let fields = (fa.keys().chain(fb.keys()))
+                let fields = (fa.keys().chain(fb.keys().filter(|key| !fa.contains_key(*key))))
                     .map(|key| Some((key.clone(), key_type(fa, *oa, key).meet(key_type(fb, *ob, key))?)))
                     .collect::<Option<_>>()?;
                 Some(DataType::Struct(fields, *oa || *ob))

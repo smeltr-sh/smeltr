@@ -52,6 +52,17 @@ fn unify_reaches_inside_arrays_and_structs() {
     assert!(s.meets(&s2) && !s.meets(&text) && s.meets(&Variant));
 }
 
+/// A key that both structs have is met once, so the work does not double with each level of nesting.
+#[test]
+fn deeply_nested_structs_meet_in_time() {
+    use DataType::*;
+    let nested = |leaf| (0..100).fold(leaf, |t, _| Struct([("k".into(), t)].into(), false));
+    let (ints, floats) = (nested(I64), nested(F64));
+    let (met, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || met.send(ints.unify(&floats) == floats));
+    assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(10)), Ok(true));
+}
+
 /// An open struct may hold a key it does not name, as a variant. A closed one holds null there.
 #[test]
 fn a_key_an_open_struct_does_not_name_unifies_as_a_variant() {

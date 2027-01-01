@@ -1794,7 +1794,7 @@ fn check_properties(ty: &DataType, m: Option<&Value>, path: &str, cov: &mut Cove
         };
         check_mapping(t, properties.get(name), &at, cov)?;
     }
-    let known: BTreeSet<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+    let known: BTreeSet<&str> = fields.keys().map(String::as_str).collect();
     if let Some(extra) = properties.keys().find(|k| !known.contains(k.as_str())) {
         return Err(format!("{path}: maps {extra:?}, which is no field of it"));
     }

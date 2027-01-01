@@ -503,11 +503,7 @@ impl Column {
             Storage::Constant(_) => bits::fill_valid(rows, self.len),
             Storage::Struct(fields, unclaimed) => {
                 let unclaimed = unclaimed.as_deref();
-                fields
-                    .iter()
-                    .map(|(_, f)| f)
-                    .chain(unclaimed)
-                    .for_each(|f| f.mark_present(rows));
+                fields.values().chain(unclaimed).for_each(|f| f.mark_present(rows));
             }
             Storage::VarLen { validity, .. } if let Ok(variants) = self.variant() => {
                 bits::for_each_set(validity.bits(), self.len, |row| {
@@ -707,7 +703,7 @@ impl Column {
                 }
             }
             Storage::Struct(fields, unclaimed) => {
-                for column in fields.iter().map(|(_, c)| c).chain(unclaimed.as_deref()) {
+                for column in fields.values().chain(unclaimed.as_deref()) {
                     column.add_row_sizes(sizes);
                 }
             }

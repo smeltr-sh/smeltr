@@ -300,7 +300,7 @@ pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -
         (T::Str, _) => (stringify(ctx, col), None),
         (T::Array(elem), _) => to_array(ctx, col, elem),
         // Text is the object's `#text`, where the type takes it.
-        (T::Struct(fields, _), T::Str) if takes_text(fields.iter().map(|(name, _)| name.as_str())) => {
+        (T::Struct(fields, _), T::Str) if takes_text(fields.keys().map(String::as_str)) => {
             let text = Column::struct_from_parts([(TEXT.to_string(), col.deep_copy(ctx.pool))].into(), len);
             let out = coerce_with_refusals(ctx, &text, to);
             text.reclaim(ctx.pool);

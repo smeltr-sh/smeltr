@@ -691,7 +691,7 @@ fn value(rng: &mut Rng, t: &DataType) -> M {
         DataType::Variant => M::Variant(rng.pick(&VARIANTS)),
         DataType::Array(element) => M::List((0..rng.below(4)).map(|_| value(rng, element)).collect()),
         DataType::Struct(fields, open) => {
-            let values: Vec<M> = fields.iter().map(|(_, t)| value(rng, t)).collect();
+            let values: Vec<M> = fields.values().map(|t| value(rng, t)).collect();
             let rest = if *open { *rng.pick(&OTHER_KEYS_TEXT) } else { "{}" };
             let object = M::Obj(values, rest.to_string());
             // A batch holds an object with nothing in it as null.
