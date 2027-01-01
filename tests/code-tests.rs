@@ -758,6 +758,31 @@ fn an_object_type_is_one_type_in_any_key_order() {
     assert_eq!(cols(&run(&plan, &["r"]), &["b"]), rows![[[[]]]]);
 }
 
+/// Values of two types that meet as a variant each stay as they are, wherever the paths that give them meet.
+#[test]
+fn values_that_meet_as_a_variant_stay_as_they_are() {
+    let values = [
+        (r#""s""#, "7"),
+        (r#"["s"]"#, "[[1], [2]]"),
+        (r#"{k: "s", n: 1}"#, r#"{k: 7}"#),
+        (r#"{k: "s", n: 1}"#, r#"{k: {d: 7}, m: "t"}"#),
+    ];
+    for (a, b) in values.into_iter().chain(values.map(|(a, b)| (b, a))) {
+        let merges = [
+            format!("x = _raw == \"a\" ? {a} : {b};"),
+            format!("x = (_raw == \"a\" ? {a} : null) ?? {b};"),
+            format!("if (_raw == \"a\") {{ x = {a}; }} else {{ x = {b}; }}"),
+            format!("let y = {b}; for (let v of [1, 2]) {{ if (_raw == \"a\") {{ y := {a}; }} }} x = y;"),
+            format!("let y = {b}; let i = 0; while (i < 2) {{ if (_raw == \"a\") {{ y := {a}; }} i = i + 1; }} x = y;"),
+        ];
+        for body in merges {
+            let rows = run(&ok(vec![code(0, &body)]), &["a", "b"]);
+            let alone = |value: &str| run(&ok(vec![code(0, &format!("x = {value};"))]), &["r"])[0]["x"].clone();
+            assert_eq!([&rows[0]["x"], &rows[1]["x"]], [&alone(a), &alone(b)], "{body}");
+        }
+    }
+}
+
 /// Each record gives what it gives alone, in a batch whose masks are more than two words long.
 #[test]
 fn a_record_gives_in_a_batch_what_it_gives_alone() {
