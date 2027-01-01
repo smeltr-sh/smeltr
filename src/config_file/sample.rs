@@ -486,7 +486,7 @@ mod tests {
         );
         assert_eq!(
             read[1].chunk.failed(),
-            [(1, 0, "true".to_string()), (1, 2, "\"oops\"".to_string())]
+            [(1, 0, r#""true""#.to_string()), (1, 2, r#""\"oops\"""#.to_string())]
         );
     }
 

@@ -113,7 +113,7 @@
   <h2 id="how-it-works">How it works</h2>
   <p>
     Text the format cannot read raises an <a href="#unparsable"><code>Unparsable</code> exception</a
-    >, and a value that does not convert to its type raises <code>UnparsableField</code>. A field
+    >, and a value that does not convert to its type raises <code>CoercionRefused</code>. A field
     you declare has the type you give it. A field you don't declare takes its type from the schemas
     your pipeline produces, and arrives unchanged if none of them lists it.
   </p>
@@ -428,8 +428,8 @@
     </li>
   </ul>
   <p>
-    A value the parser cannot read as its declared type marks the record with an
-    <code>UnparsableField</code> exception, and its field becomes null. Status → Issues warns when production
+    A value the parser cannot read as its declared type marks the record with a
+    <code>CoercionRefused</code> exception, and its field becomes null. Status → Issues warns when production
     stops matching a declared field.
   </p>
   <p>

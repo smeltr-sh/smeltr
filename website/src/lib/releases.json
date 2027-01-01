@@ -71,6 +71,10 @@
             "prs": [1670]
           },
           {
+            "text": "`UnparsableField` and `CoercionRefused` are now one exception kind, `CoercionRefused`. Rename `UnparsableField` in your Code steps.",
+            "prs": [2265]
+          },
+          {
             "text": "Check your pipelines that convert to a closed object type with `as`, such as `hosts as array<{ip: str}>`. The conversion now always drops the fields the type does not name. Before, objects in an array kept them. To keep them, end the type with `...`, as in `{ip: str, ...}`.",
             "prs": [1674]
           },
