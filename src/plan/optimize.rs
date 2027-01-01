@@ -101,9 +101,8 @@ fn fold_loops(plan: &mut Plan) {
 /// How the trips of `l` fold into `held`. `checked` is every slot a `Check` covers. `None` where the loop must run trip
 /// by trip:
 /// - a trip uses what the earlier trips left, other than to keep it, write over it or add to it in one way;
-/// - a trip adds to a number twice, or drops a value it made from the accumulator;
+/// - a trip adds to a number twice, or makes a value from the accumulator that nothing uses;
 /// - another accumulator ends with a value taken from this one;
-/// - the accumulator is an object that a trip writes over;
 /// - adding may raise an exception in a `try`, which ends the later trips.
 fn fold_op(
     l: &Loop,
@@ -128,10 +127,13 @@ fn fold_op(
         let changed = reads.iter().any(|slot| versions[slot].0);
         let (does, now) = match &ir.kind {
             IrKind::Field(slot) => (None, versions[slot].clone()),
+            // The fold evaluates the merge again after the body, when a slot that a condition reads may be gone. So each
+            // condition must be a slot. The merge reads it, so it is still there.
             IrKind::Select { arms, else_ }
                 if let sides = arms.iter().map(|(_, side)| side).chain([&**else_])
                     && let kept = sides.filter(|side| is_version(side)).count()
-                    && kept == reads.len() =>
+                    && kept == reads.len()
+                    && arms.iter().all(|(mask, _)| matches!(mask.kind, IrKind::Field(_))) =>
             {
                 let slot = new_slot(layout, provenance, None, DataType::Bool, Origin::Temp);
                 merges.push((slot, written_by(arms, else_, &versions)));
@@ -160,10 +162,9 @@ fn fold_op(
     if op != FoldOp::Last {
         merges.clear();
     }
-    let over_object = op == FoldOp::Last && matches!(layout[held.start], DataType::Struct(..));
-    // A sum that the trip then drops could raise an exception. The fold would compute it without what the earlier trips
-    // left, and could miss that exception.
-    (unused == HashSet::from([last]) && !escapes && !over_object).then_some(Fold { op, held, merges })
+    // A sum that nothing uses could still raise an exception. The fold would compute it without what the earlier trips
+    // left, and could miss that exception. It can also miss the exception of a sum that only some elements use.
+    (unused == HashSet::from([last]) && !escapes).then_some(Fold { op, held, merges })
 }
 
 /// Whether the side that a merge takes was written in the trip. The answer is the same merge, given for each side

@@ -4514,6 +4514,7 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
         r#"{"xs":[3,1]}"#,
         r#"{"xs":[1],"s":"t","n":9223372036854775807,"f":1.7e308,"a":[],"b":false}"#,
         r#"{"xs":[9223372036854775807,2,3],"n":1,"f":1.7e308}"#,
+        r#"{"xs":[1,3],"s":"t","n":9223372036854775807}"#,
         r#"{"xs":null,"n":1}"#,
     ];
     let cases = [
@@ -4559,6 +4560,11 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
         // A number added to twice in a trip, or added to and dropped.
         (false, "let o = n;", "o = o + x; o = o + 1;"),
         (false, "let o = n;", "let t = o; o = o + x; o = t + 1;"),
+        // A field taken out by a key that only the record has: one from before the loop, another accumulator's, and one
+        // that raises.
+        (false, "let k = s; let o = {t: 1, u: 2};", "o = omit(o, k);"),
+        (false, r#"let k = ""; let o = {"1": 1, u: 2};"#, "k = x as str; o = omit(o, k);"),
+        (false, r#"let o = {"5": 1, u: 2};"#, "o = omit(o, (x * n) as str);"),
         // `&&` and `||`.
         (false, "let o = b;", "o = x > 1 && o;"),
         (false, "let o = b;", "if (x > 1) { o = x > 3 || o; }"),
@@ -4626,8 +4632,8 @@ fn an_overwrite_folds_however_the_ways_through_a_trip_meet() {
     assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
 }
 
-/// Notes in `differ` where `code_` folds and should not, or the other way, and where its answers or the kinds of its
-/// exceptions are not the general loop's.
+/// Notes in `differ` where `folds` and `code_` does not fold, and where its answers or the kinds of its exceptions are
+/// not the general loop's.
 fn check_fold(folds: bool, parse: &str, code_: &str, docs: &[&str], differ: &mut Vec<String>) {
     let steps = pipeline(vec![code(0, &json(parse)), code(1, code_)]);
     let meta = smeltr::plan::fields::SourceMeta::KAFKA;
