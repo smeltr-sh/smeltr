@@ -116,8 +116,11 @@ impl<'f> Place<'f> {
     /// What `row` holds here: the nearest column's value, or where the row holds nothing in it, the value at the
     /// entry's place inside the next. A field's object also takes what the row holds in each column below the field. A
     /// row holds nothing in a column its batch did not have (`config_file::sample_table`). `None` where the row holds
-    /// nothing in any. `Err` is the text of a cell that failed its type, or of a value on the way that holds no field.
-    fn read<'a>(&self, row: &'a CapturedRow) -> Result<Option<std::borrow::Cow<'a, serde_json::Value>>, String> {
+    /// nothing in any. `Err` is a cell that failed its type, or a value on the path that has no field.
+    fn read<'a>(
+        &self,
+        row: &'a CapturedRow,
+    ) -> Result<Option<std::borrow::Cow<'a, serde_json::Value>>, &'a serde_json::Value> {
         use serde_json::Value;
         'column: for (nearest, &(depth, c)) in self.held.iter().enumerate() {
             let mut value = row.values.get(c).unwrap_or(&Value::Null);
@@ -125,8 +128,7 @@ impl<'f> Place<'f> {
                 if nearest > 0 {
                     continue;
                 }
-                // Stored as the source spelled it.
-                return Err(value.as_str().map_or_else(|| value.to_string(), str::to_string));
+                return Err(value);
             }
             for key in &self.keys[depth..] {
                 value = match value {
@@ -135,7 +137,7 @@ impl<'f> Place<'f> {
                         None => continue 'column,
                     },
                     Value::Null => continue 'column,
-                    unfit => return Err(unfit.to_string()),
+                    unfit => return Err(unfit),
                 };
             }
             match (self.entry, value) {
@@ -150,7 +152,7 @@ impl<'f> Place<'f> {
                         return Ok(Some(std::borrow::Cow::Owned(Value::Object(rest))));
                     }
                 }
-                (Entry::Unclaimed(_), unfit) => return Err(unfit.to_string()),
+                (Entry::Unclaimed(_), unfit) => return Err(unfit),
             }
         }
         Ok(self.with_below(RecordObject::new(), row))
@@ -163,7 +165,7 @@ impl<'a> Cells<'a> {
         &self,
         entry: &Entry,
         fields: &[(Entry, DataType)],
-    ) -> Result<Option<std::borrow::Cow<'a, serde_json::Value>>, String> {
+    ) -> Result<Option<std::borrow::Cow<'a, serde_json::Value>>, &'a serde_json::Value> {
         Place::of(self.columns, entry, fields).read(self.row)
     }
 
@@ -204,11 +206,7 @@ impl RecordChunk {
         rows: &[CapturedRow],
     ) -> Result<RecordChunk, String> {
         use crate::io::values::{self, Value};
-        if let Some((name, ty)) = fields
-            .iter()
-            .filter(|(_, ty)| *ty != DataType::Bytes)
-            .find_map(|(name, ty)| Some((name, values::unbuilt(ty)?)))
-        {
+        if let Some((name, ty)) = fields.iter().find_map(|(name, ty)| Some((name, values::unbuilt(ty)?))) {
             return Err(format!(
                 "field `{name}` is declared {}, which a capture cannot hold",
                 ty.spell()
@@ -220,48 +218,26 @@ impl RecordChunk {
         for (i, (entry, ty)) in fields.iter().enumerate() {
             let place = Place::of(columns, entry, fields);
             let cells: Vec<_> = rows.iter().map(|row| place.read(row)).collect();
+            let listed = |row: usize| (place.held.first()).is_some_and(|(_, c)| rows[row].failed.contains(c));
+            let mut refuses = |v| {
+                let (column, refused) =
+                    values::column(&mut pool, ty, &[given(v)]).expect("every field's type was checked");
+                column.reclaim(&mut pool);
+                !refused.is_empty()
+            };
             let read: Vec<Option<&serde_json::Value>> = (cells.iter().enumerate())
                 .map(|(row, cell)| match cell {
                     Ok(value) => value.as_deref(),
-                    Err(text) => {
-                        failed.push((row as u32, i, text.clone()));
+                    // A cell listed as failed is read again, so an array keeps the elements that fit. A cell that
+                    // would convert now is null, because its source refused it.
+                    Err(value) if listed(row) && refuses(value) => Some(*value),
+                    Err(value) => {
+                        failed.push((row as u32, i, value.to_string()));
                         None
                     }
                 })
                 .collect();
-            if *ty == DataType::Bytes {
-                let mut b =
-                    crate::core::column::StrBuilder::new(&mut pool, crate::core::column::VarType::Bytes, read.len());
-                let mut bytes = Vec::new();
-                for (row, v) in read.iter().enumerate() {
-                    bytes.clear();
-                    let text = v.and_then(|v| v.as_str());
-                    match text {
-                        Some(t) if crate::format::bytes_text::BytesForm::Base64.read(t.as_bytes(), &mut bytes) => {
-                            b.push_grow(&mut pool, &bytes)
-                        }
-                        _ => {
-                            if let Some(v) = v {
-                                failed.push((row as u32, i, text.map_or_else(|| v.to_string(), str::to_string)));
-                            }
-                            b.push_null();
-                        }
-                    }
-                }
-                out.push(b.finish());
-                continue;
-            }
-            let given: Vec<Value> = read
-                .iter()
-                .map(|v| match v {
-                    Some(v) => {
-                        let mut encoded = Vec::new();
-                        put_variant(&mut encoded, v);
-                        values::from_variant(crate::core::variant::Encoded::check(&encoded))
-                    }
-                    None => Value::Null,
-                })
-                .collect();
+            let given: Vec<Value> = read.iter().map(|v| v.map_or(Value::Null, given)).collect();
             let (column, refused) = values::column(&mut pool, ty, &given).expect("every field's type was checked");
             for row in refused {
                 let v = read[row].expect("a refused value is present");
@@ -319,6 +295,13 @@ impl RecordChunk {
         }
         self
     }
+}
+
+/// `v` as a source gives it.
+fn given(v: &serde_json::Value) -> crate::io::values::Value {
+    let mut encoded = Vec::new();
+    put_variant(&mut encoded, v);
+    crate::io::values::from_variant(crate::core::variant::Encoded::check(&encoded))
 }
 
 /// `v` in `core::variant`'s encoding.
