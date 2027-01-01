@@ -1523,6 +1523,21 @@ cases! {
         r#"o: {a: str, b: {c: str}, ...} = json(_raw); o.b = null; p = o; c: str = o.b.c ?? "none";"#,
         [r#"{"a": "x", "b": {"c": "y"}}"#],
         Rows(&[(r#"{"o": {"a": "x"}, "p": {"a": "x"}, "c": "none"}"#, None)]);
+    // A number is read as a `datetime` as the text of its digits is: an epoch, or a date without separators.
+    a_number_reads_as_a_datetime_as_its_text_does: "x = json(_raw) as {ts: datetime};",
+        [r#"{"ts": 1710487800}"#, r#"{"ts": "1710487800"}"#, r#"{"ts": 1710487800.5}"#, r#"{"ts": "1710487800.5"}"#, r#"{"ts": 20240315}"#, r#"{"ts": "20240315"}"#],
+        Rows(&[
+            (r#"{"x": {"ts": "2024-03-15T07:30:00.000000Z"}}"#, None), (r#"{"x": {"ts": "2024-03-15T07:30:00.000000Z"}}"#, None),
+            (r#"{"x": {"ts": "2024-03-15T07:30:00.500000Z"}}"#, None), (r#"{"x": {"ts": "2024-03-15T07:30:00.500000Z"}}"#, None),
+            (r#"{"x": {"ts": "2024-03-15T00:00:00.000000Z"}}"#, None), (r#"{"x": {"ts": "2024-03-15T00:00:00.000000Z"}}"#, None),
+        ]);
+    a_number_converts_to_a_datetime_as_its_text_does:
+        "x = json(_raw) as {n: i64, f: f64, s: str}; a = x.n as datetime; b = x.f as datetime; c = x.s as datetime; delete(x);",
+        [r#"{"n": 20240315, "f": 20240315, "s": "20240315"}"#, r#"{"n": 1710487800, "f": 1710487800, "s": "1710487800"}"#],
+        Rows(&[
+            (r#"{"a": "2024-03-15T00:00:00.000000Z", "b": "2024-03-15T00:00:00.000000Z", "c": "2024-03-15T00:00:00.000000Z"}"#, None),
+            (r#"{"a": "2024-03-15T07:30:00.000000Z", "b": "2024-03-15T07:30:00.000000Z", "c": "2024-03-15T07:30:00.000000Z"}"#, None),
+        ]);
     // A date in a format is read by `parseTime`, wherever the text is: `datetime` always reads the common shapes, and no
     // parse takes a format.
     a_date_in_a_format_is_read_by_parse_time:

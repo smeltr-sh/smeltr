@@ -17,7 +17,6 @@ use crate::core::variant::{self, Encoded};
 use crate::format::bytes_text::BytesForm;
 use crate::format::tag::{self, Bytes, Emit, Tag};
 use crate::ops::convert::{parse_bool, parse_f64, parse_i64, read_time, whole_i64};
-use crate::ops::timeparse::parse_epoch_digits;
 use crate::plan::config::TimeSource;
 
 /// The key an object type keeps text under, when text arrives in the object's place.
@@ -766,15 +765,15 @@ pub(crate) fn f64_of(cell: Cell<'_, '_>) -> Option<f64> {
     }
 }
 
-/// A number is an epoch, its unit by magnitude.
+/// A number is read exactly as its digits written as text would be.
 #[inline(always)]
 pub(crate) fn time_of(cell: Cell<'_, '_>, format: Option<&str>, hint: &mut usize, now: i64) -> Option<i64> {
     match cell {
         Cell::Text { text, .. } => read_time(text, format, hint, now),
         Cell::Tag(Tag::Str(s)) => read_time(s, format, hint, now),
         Cell::Tag(Tag::DateTime(x)) => Some(*x),
-        Cell::Tag(Tag::I64(x)) => parse_epoch_digits(&x.to_string()),
-        Cell::Tag(Tag::F64(x)) => parse_epoch_digits(&x.to_string()),
+        Cell::Tag(Tag::I64(x)) => read_time(&x.to_string(), format, hint, now),
+        Cell::Tag(Tag::F64(x)) => read_time(&x.to_string(), format, hint, now),
         _ => None,
     }
 }

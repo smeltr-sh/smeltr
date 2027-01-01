@@ -505,7 +505,7 @@ const COMPACT_CANDIDATES: usize = 3;
 /// seconds, milliseconds, microseconds and nanoseconds whose bound the integer part is below (the module doc). `None`
 /// for anything that is not that shape, and for a count that does not fit in microseconds. Surrounding whitespace is
 /// ignored, as `parseInt` ignores it: a CSV cell often carries the space after its delimiter.
-pub(crate) fn parse_epoch_digits(text: &str) -> Option<i64> {
+fn parse_epoch_digits(text: &str) -> Option<i64> {
     let b = text.trim().as_bytes();
     let mut pos = 0;
     let (negative, whole, frac) = take_count(b, &mut pos)?;
