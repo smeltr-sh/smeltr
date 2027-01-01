@@ -49,6 +49,27 @@ fn unify_reaches_inside_arrays_and_structs() {
     assert!(s.meets(&s2) && !s.meets(&text) && s.meets(&Variant));
 }
 
+/// An open struct may hold a key it does not name, as a variant. A closed one holds null there.
+#[test]
+fn a_key_an_open_struct_does_not_name_unifies_as_a_variant() {
+    use DataType::*;
+    let obj = |fields: &[(&str, DataType)], open| {
+        Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
+    };
+    let named = obj(&[("x", I64)], false);
+    for open in [obj(&[], true), obj(&[("y", Str)], true)] {
+        for met in [open.unify(&named), named.unify(&open)] {
+            let Struct(fields, true) = met else {
+                panic!("{met:?} is not open")
+            };
+            assert!(fields.contains(&("x".into(), Variant)), "{fields:?}");
+        }
+    }
+    let both = obj(&[("x", F64)], true);
+    assert_eq!(both.unify(&named), both);
+    assert_eq!(obj(&[], false).unify(&named), named);
+}
+
 /// A constant answers what it can without rows, refuses what it cannot, and expands from the caller's pool.
 #[test]
 fn a_constant_column_holds_one_value_until_it_is_expanded() {

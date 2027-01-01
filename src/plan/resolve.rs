@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use crate::core::column::DataType;
+use crate::core::column::{DataType, key_type};
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
 use crate::expr::ast::{Expr, ExprKind, PatternSrc, Site, Span, Value};
 use crate::expr::inline::PRELUDE_FUNCTIONS;
@@ -981,10 +981,7 @@ fn assigned_type(from: &DataType, to: &DataType) -> DataType {
         (Variant, Array(to)) => Array(Box::new(assigned_type(from, to))),
         (Variant, Struct(..)) => assigned_type(&Struct(Vec::new(), true), to),
         (Struct(from, from_open), Struct(to, to_open)) => {
-            // A key the value does not name is one of its unclaimed fields, a variant, or is not there at all.
-            let absent = if *from_open { Variant } else { Null };
-            let held = |key: &String| from.iter().find(|(name, _)| name == key).map_or(&absent, |(_, ty)| ty);
-            let named = to.iter().map(|(key, to)| (key.clone(), assigned_type(held(key), to)));
+            let named = (to.iter()).map(|(key, to)| (key.clone(), assigned_type(key_type(from, *from_open, key), to)));
             let others = from.iter().filter(|(key, _)| to.iter().all(|(name, _)| name != key));
             // Sorted by key, as the name tree and an object literal are, so one type has one spelling.
             let fields: BTreeMap<_, _> = named.chain(others.cloned()).collect();

@@ -735,9 +735,10 @@ compile error, as on a closed object, and a write of one, `x[k] = v`, is
 allowed. Once a parse or a key only the record knows lays keys there, a read of
 one is a variant. A write of a new field by name adds that field to a declared
 object type. Two objects meet open where either is, so an object a guard or a
-loop opens on some records is open. `o: {...} = o` converts nothing: each value
-stays as it arrived, and a wrong one is found where a read of it is given a
-type.
+loop opens on some records is open. Where one object names a key and an open
+object does not, the key is a variant, because the open object may have it with
+any value. `o: {...} = o` converts nothing: each value stays as it arrived, and
+a wrong one is found where a read of it is given a type.
 
 `keys(o)` is the object's keys on each record, in the order the encoder writes
 them: each field that has a value, then, if `o` is open, any unclaimed key with
