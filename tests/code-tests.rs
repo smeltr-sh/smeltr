@@ -8315,8 +8315,8 @@ fn a_null_array_has_no_elements_to_loop_over() {
         ),
     ]);
     let docs = [
-        r#"{"bo":false,"xs":[1],"ys":["a","b"]}"#,
-        r#"{"bo":true,"xs":[1,2,3],"ys":["c"]}"#,
+        r#"{"bo":false,"xs":[1]}"#,
+        r#"{"bo":true,"xs":[1,2,3],"ys":["4"]}"#,
     ];
     assert_eq!(
         cols(&run(&plan, &docs), &["c", "p", "w"]),
