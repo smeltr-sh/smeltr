@@ -3701,6 +3701,11 @@ mod tests {
             warnings("a = 1; move(a, b); b = 2"),
             ["`b` is written again before anything reads it"]
         );
+        // A merge writes a key that the code names, converted to its field's type.
+        assert_eq!(
+            warnings("n: i64 = 1; let v = json(_raw); Object.assign($, {n: v.n}); n = 2"),
+            ["`n` is written again before anything reads it"]
+        );
         // A record assigned over a field writes it, null where the record has no such key.
         assert_eq!(
             warnings("x = 1; $ = {y: 2}"),

@@ -1303,7 +1303,7 @@ fn put_key(object: Ir, above: &str, keys: &[Cow<str>], value: Ir, syms: &SymbolT
 /// are objects their keys are merged the same way. A variant may be an object on some rows, so its keys reach the
 /// fields too. Any other value takes the place of one that is no object. Two known types that have no type in common do
 /// not merge, which is a compile error.
-fn lay(key: &str, under: Ir, over: Ir, syms: &SymbolTable) -> Result<Ir, CompileError> {
+fn lay(key: &str, under: Ir, mut over: Ir, syms: &SymbolTable) -> Result<Ir, CompileError> {
     let built = |ir: &Ir| matches!(ir.kind, IrKind::Object { .. });
     if over.ty == DataType::Null {
         return Ok(under);
@@ -1332,6 +1332,12 @@ fn lay(key: &str, under: Ir, over: Ir, syms: &SymbolTable) -> Result<Ir, Compile
         ));
     }
     if !built(&under) {
+        // Converted before it is laid over `under`: a value that does not convert is null here, so the row keeps the
+        // value in `under`.
+        if over.ty == DataType::Variant {
+            let span = over.span;
+            over = coerce_ir(over, &under.ty, span)?;
+        }
         return lay_ir(over, under);
     }
     let span = under.span;
@@ -1351,11 +1357,7 @@ fn lay(key: &str, under: Ir, over: Ir, syms: &SymbolTable) -> Result<Ir, Compile
                 continue;
             }
             let under = std::mem::replace(field, null_ir(DataType::Null, span));
-            let mut over = key_of(keys, key)?;
-            if !built(&under) && under.ty != DataType::Null {
-                over = coerce_ir(over, &under.ty, Span::default())?;
-            }
-            *field = lay(key, under, over, syms)?;
+            *field = lay(key, under, key_of(keys, key)?, syms)?;
         }
     }
     for (key, over) in named {
