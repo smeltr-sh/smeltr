@@ -137,7 +137,7 @@ mod tests {
 
         let mut ctx = Ctx::new(&mut pool, &mut errors);
         let csv = Csv::new(&config, &fields);
-        let every = vec![true; batch.rows()];
+        let every = crate::core::bits::every_row(batch.rows());
         spread::parse_batch(csv, SLOT_RAW, &fields, &[], &every, &mut batch, &mut ctx);
         assert!(errors.is_empty(), "a wide row still parses");
         let written = [SLOT_RAW, fields[0].slot, fields[1].slot];
@@ -172,7 +172,7 @@ mod tests {
 
         let mut ctx = Ctx::new(&mut pool, &mut errors);
         let csv = Csv::new(&config, &fields);
-        let every = vec![true; batch.rows()];
+        let every = crate::core::bits::every_row(batch.rows());
         spread::parse_batch(csv, SLOT_RAW, &fields, &[], &every, &mut batch, &mut ctx);
         assert!(errors.is_empty(), "every row parses");
 

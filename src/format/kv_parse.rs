@@ -150,7 +150,7 @@ mod tests {
 
         let mut ctx = Ctx::new(&mut pool, &mut errors);
         let config = KvConfig::default();
-        let every = vec![true; batch.rows()];
+        let every = crate::core::bits::every_row(batch.rows());
         spread::parse_batch(Kv(&config), SLOT_RAW, &fields, &objects, &every, &mut batch, &mut ctx);
         assert!(errors.is_empty());
         let unclaimed_fields = batch.peek(objects[0].out).variant().unwrap();
@@ -190,7 +190,7 @@ mod tests {
         let mut tally = crate::core::tally::FieldTally::new();
         let mut ctx = Ctx::new(&mut pool, &mut errors).tallying(&mut tally);
         let config = KvConfig::default();
-        let every = vec![true; batch.rows()];
+        let every = crate::core::bits::every_row(batch.rows());
         spread::parse_batch(Kv(&config), SLOT_RAW, &fields, &objects, &every, &mut batch, &mut ctx);
 
         let parses = tally.parses();
@@ -230,7 +230,7 @@ mod tests {
         let mut tally = crate::core::tally::FieldTally::new();
         let mut ctx = Ctx::new(&mut pool, &mut errors).tallying(&mut tally);
         let config = KvConfig::default();
-        let every = vec![true; batch.rows()];
+        let every = crate::core::bits::every_row(batch.rows());
         spread::parse_batch(Kv(&config), SLOT_RAW, &fields, &objects, &every, &mut batch, &mut ctx);
 
         let [parse] = tally.parses() else {

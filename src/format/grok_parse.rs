@@ -158,7 +158,7 @@ mod tests {
 
         let mut ctx = Ctx::new(&mut pool, &mut errors);
         let grok = Grok::new(&matcher, true, &fields);
-        let every = vec![true; batch.rows()];
+        let every = crate::core::bits::every_row(batch.rows());
         spread::parse_batch(grok, SLOT_RAW, &fields, &[], &every, &mut batch, &mut ctx);
         inspect(&plan, &batch);
         batch.reclaim(&mut pool);

@@ -10,6 +10,7 @@ use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::{ById, DestId, Id};
 use crate::core::time::DateTime;
+use crate::expr::eval::truthy_rows;
 use crate::io::forms::Forms;
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::{BatchId, IoError, OwnedRecord, Rejection, RejectionKind, SalvageTarget, SourceRecord};
@@ -940,7 +941,7 @@ impl Transform {
             // route, including the ones a resumed attempt skips -- those matched on the attempt that was refused.
             let mut taken = vec![0u64; bits::words_for(rows)];
             for (_, mask) in &masks {
-                bits::or_assign(&mut taken, mask.bool().expect("a route mask is Bool").values, rows);
+                bits::or_assign(&mut taken, &truthy_rows(mask, rows), rows);
             }
 
             tracing::trace!(
@@ -1013,10 +1014,10 @@ impl Transform {
                 );
                 // The one batch this interval describes for the leader (`runtime::streams::Streams::due`): its Parsers
                 // tally what they produce, which every other batch skips. A batch the route took no row of is not it.
-                let taken_by_route = mask.bool().expect("a route mask is Bool").values;
-                let matched = bits::popcount(taken_by_route) as u64;
+                let taken_by_route = truthy_rows(&mask, rows);
+                let matched = bits::popcount(&taken_by_route) as u64;
                 let mut took = Vec::with_capacity(matched as usize);
-                bits::for_each_set(taken_by_route, rows, |i| took.push(i));
+                bits::for_each_set(&taken_by_route, rows, |i| took.push(i));
                 let matched_bytes: u64 = (decoded.payloads_of(took.into_iter()))
                     .map(|p| slice[p].read_size() as u64)
                     .sum();
