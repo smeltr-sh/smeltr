@@ -84,18 +84,21 @@ impl<'de> serde::de::Visitor<'de> for OnceEach {
 // -- running ----------------------------------------------------------------
 
 /// What `code` gives for each of `input`'s rows it does not drop: the record, and the text of its exceptions. Else its
-/// compile errors. Without the optimizer each record is the same, and has an exception where it has one with it.
+/// compile errors. Without the optimizer each record is the same, and has an exception where it has one with it. It may
+/// have one more, of a value that nothing uses.
 fn run(code: &str, input: &[&str]) -> Result<Vec<(Value, String)>, String> {
     let got = run_as(compile, code, input);
-    let raised = |got: &Result<Vec<(Value, String)>, String>| {
-        (got.clone()).map(|rows| {
-            rows.into_iter()
-                .map(|(row, notes)| (row, !notes.is_empty()))
-                .collect::<Vec<_>>()
-        })
-    };
-    let simple = run_as(compile_simple, code, input);
-    assert_eq!(raised(&got), raised(&simple), "`{code}` without the optimizer");
+    let mut simple = run_as(compile_simple, code, input);
+    if let (Ok(got), Ok(simple)) = (&got, &mut simple)
+        && got.len() == simple.len()
+    {
+        for ((_, notes), (_, simple)) in got.iter().zip(simple) {
+            if notes.is_empty() || !simple.is_empty() {
+                simple.clone_from(notes);
+            }
+        }
+    }
+    assert_eq!(got, simple, "`{code}` without the optimizer");
     got
 }
 
@@ -882,9 +885,9 @@ cases! {
             (r#"{"s": "7", "k": "Unparsable"}"#, None),
             (r#"{"s": "{\"s\": 1}", "m": 1}"#, None),
         ]);
-    a_bare_call_outside_a_try_records_its_exception: r#"s: str; Object.assign($, json(_raw)) parseInt(s); m = 1;"#,
+    a_bare_call_outside_a_try_records_no_exception: r#"s: str; Object.assign($, json(_raw)) parseInt(s); m = 1;"#,
         [r#"{"s": "x"}"#, r#"{"s": "7"}"#],
-        Rows(&[(r#"{"s": "x", "m": 1}"#, Some(r#"s is "x", which could not convert to i64"#)), (r#"{"s": "7", "m": 1}"#, None)]);
+        Rows(&[(r#"{"s": "x", "m": 1}"#, None), (r#"{"s": "7", "m": 1}"#, None)]);
     a_name_deleted_before_the_failure_stays_deleted: r#"s: str; Object.assign($, json(_raw)) try { x = 1; delete(x); n: i64 = parseInt(s); } catch { c = 1; }"#,
         [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "c": 1}"#, None)]);
     each_try_and_catch_keeps_what_it_wrote_before_it_stopped: r#"s: str; Object.assign($, json(_raw)) a: i64 = 0; try { try { a = 1; a = parseInt(s); a = 2; } catch { a = a + 10; a = parseInt(s); a = 3; } } catch { b = a; }"#,
@@ -1275,7 +1278,7 @@ cases! {
     a_typed_write_under_a_value_of_a_known_type_is_refused: "n = 5; n.k := 9;",
         ["{}"], Error(&["`n` is i64 and has no fields"]);
     a_field_written_under_a_variant_has_the_type_of_its_value: "Object.assign($, json(_raw)); q.k = 9; n = q.k + 1; delete(q);",
-        [r#"{"q": [1]}"#], Rows(&[(r#"{"n": 10}"#, Some("could not convert to {...} in q"))]);
+        [r#"{"q": [1]}"#], Rows(&[(r#"{"n": 10}"#, None)]);
     a_guarded_write_under_a_variant_leaves_it_where_it_does_not_run: "f: bool; Object.assign($, json(_raw)); if (f) { q.k = 9; } t = typeOf(q); delete(f);",
         [r#"{"f": false, "q": [1]}"#, r#"{"f": true, "q": [1]}"#, r#"{"f": false, "q": {"z": 1}}"#, r#"{"f": true, "q": {"z": 1}}"#],
         Rows(&[
@@ -2201,11 +2204,11 @@ fn an_exception_in_a_literal_names_its_key() {
     for (target, name) in [("$", "n"), ("o", "o")] {
         case(
             &format!(
-                "s: str; Object.assign($, json(_raw)); o = {{n: 1}}; Object.assign({target}, {{n: parseInt(s)}}); $ = {{o: o}};"
+                "s: str; Object.assign($, json(_raw)); o = {{n: 1}}; Object.assign({target}, {{n: parseInt(s)}});"
             ),
             &[r#"{"s": "x"}"#],
             Rows(&[(
-                r#"{"o": {"n": 1}}"#,
+                r#"{"s": "x", "o": {"n": 1}}"#,
                 Some(&format!(r#"s is "x", which could not convert to i64 in {name}"#)),
             )]),
         );

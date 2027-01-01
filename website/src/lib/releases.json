@@ -192,6 +192,10 @@
             "prs": [2095]
           },
           {
+            "text": "In a Code step, an expression whose value is never used may now be optimized away completely, along with any exception it would raise.",
+            "prs": [2270]
+          },
+          {
             "text": "A pipeline that produces several schemas is now checked against each of them. Before, a field was reported only when it broke every schema.",
             "prs": [2056]
           },

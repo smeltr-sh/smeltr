@@ -1502,9 +1502,9 @@ fn a_loop_accumulating_a_filtered_length_folds() {
     assert_eq!(run(&plan, &[doc])[0]["out"], json!(3));
 }
 
-/// A local that holds an accumulator's value from before a write is not that accumulator, so the loop runs trip by trip.
+/// A trip may add to the value that an accumulator had before a write, where nothing uses the write.
 #[test]
-fn a_loop_that_adds_to_an_older_value_of_its_accumulator_does_not_fold() {
+fn a_loop_that_adds_to_an_older_value_of_its_accumulator_folds() {
     let plan = ok(vec![
         code(0, &json("xs: array<i64>;")),
         code(
@@ -1512,7 +1512,7 @@ fn a_loop_that_adds_to_an_older_value_of_its_accumulator_does_not_fold() {
             "let n = 0; for (let x of xs) { let t = n; n = n + 100; n = t + x; } out = n;",
         ),
     ]);
-    assert!(!plan.barriers.is_empty());
+    assert!(plan.barriers.is_empty());
     assert_eq!(run(&plan, &[r#"{"xs":[1,2,3]}"#])[0]["out"], json!(6));
 }
 
@@ -4673,6 +4673,31 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
         // A `?:` whose condition is a name: another accumulator's, or one from before the loop.
         (true, "let k = false; let o = n;", "k = x > 1; o = k ? -x : o;"),
         (true, "let k = b; let o = n;", "o = k ? x : o;"),
+        // A merge that nothing uses, before the write that the trip ends with or after it.
+        (true, "let o = n;", "if (x > 1) { o = x; } o = 7;"),
+        (true, "let o = n;", "let u = o; if (x > 1) { u = x; } o = x;"),
+        (
+            true,
+            "let o = n;",
+            "let t = o; if (x > 1) { o = x; } let u = t; if (x > 3) { u = x; }",
+        ),
+        // In a `try`, a merge that nothing uses, after the one that the trip ends with. It stays where a way through the
+        // trip has no value for it.
+        (
+            true,
+            "let k = s == null; let o = n;",
+            "if (x > 1) { o = x; } try { let p = {}; p.a = o; if (k) { delete(p.a); } } catch { }",
+        ),
+        (
+            true,
+            "let k = s == null; let o = n;",
+            "if (x > 1) { o = x; } try { let p = {b: 7}; if (k) { p = {a: o}; } } catch { }",
+        ),
+        (
+            true,
+            "let k = s == null; let o = n;",
+            "if (x > 1) { o = x; } try { let u = k ? 7 : o; } catch { }",
+        ),
         // A later trip uses what an earlier one left.
         (false, "let o = n;", "if (o == null || x > o) { o = x; }"),
         (false, "let o = a; let k = 0;", "k = k + 1; o = push(o, k);"),
@@ -4681,9 +4706,8 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
         // An accumulator changed in two ways.
         (false, "let o = a;", "o = push(o, x); if (x == 3) { o = [0]; }"),
         (false, "let o = n;", "o = o + 1; o = o * 2;"),
-        // A number added to twice in a trip, or added to and dropped.
+        // A number added to twice in a trip.
         (false, "let o = n;", "o = o + x; o = o + 1;"),
-        (false, "let o = n;", "let t = o; o = o + x; o = t + 1;"),
         // A field taken out by a key that only the record has: one from before the loop, another accumulator's, and one
         // that raises.
         (false, "let k = s; let o = {t: 1, u: 2};", "o = omit(o, k);"),
@@ -4706,8 +4730,8 @@ fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
     assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
 }
 
-/// An overwrite folds however the ways through a trip meet, in and out of a `try`, unless a trip drops what it wrote.
-/// It gives what the general loop gives. A write that raises leaves the name as it was.
+/// An overwrite folds however the ways through a trip meet, in and out of a `try`. It gives what the general loop
+/// gives. A write that raises leaves the name as it was.
 #[test]
 fn an_overwrite_folds_however_the_ways_through_a_trip_meet() {
     let docs = [
@@ -4736,7 +4760,7 @@ fn an_overwrite_folds_however_the_ways_through_a_trip_meet() {
         (true, "for (let x of xs) { BODY }"),
         (true, "for (let x of xs) { try { BODY } catch { r = push(r, x); } }"),
         // The `catch` drops what the trip wrote before it raised.
-        (false, "for (let x of xs) { try { BODY } catch { o = 6; } }"),
+        (true, "for (let x of xs) { try { BODY } catch { o = 6; } }"),
         (true, r#"try { for (let x of xs) { BODY } } catch { r = ["caught"]; }"#),
     ];
     let parse = "xs: array<str>; n: i64;";
@@ -4778,6 +4802,57 @@ fn check_fold(folds: bool, parse: &str, code_: &str, docs: &[&str], differ: &mut
                 differ.push(format!("{code_}\n  on {doc}\n  folded  {got}\n  general {want}"));
             }
         }
+    }
+}
+
+/// A value is computed where something uses it, or uses its exception. It goes where nothing does, and its exception
+/// with it.
+#[test]
+fn a_value_goes_only_where_nothing_uses_it() {
+    let cases: [(&[&str], bool, Value); 16] = [
+        // A later instruction reads it.
+        (&["let u = parseInt(s); out = u ?? 1;"], true, json!(1)),
+        (&["if (parseInt(s) > 1) { out = 1; }"], true, json!(null)),
+        (&["if (parseInt(s) > 1) { drop(); } out = 1;"], true, json!(1)),
+        (
+            &["let t = 0; for (let x of [1, 2]) { t = t + parseInt(s); } out = t;"],
+            true,
+            json!(null),
+        ),
+        // The record has it at the end.
+        (&["out = parseInt(s);"], true, json!(null)),
+        // A step leaves it under a name.
+        (&["out = parseInt(s);", "out = 1;"], true, json!(1)),
+        // A `try` uses its exception.
+        (&["out = 1; try { parseInt(s); } catch { out = 2; }"], false, json!(2)),
+        (&["out = 1; try { parseInt(s); out = 2; } finally { }"], true, json!(1)),
+        (
+            &["out = 1; try { for (let x of [1, 2]) { parseInt(s); } } catch { out = 2; }"],
+            false,
+            json!(2),
+        ),
+        (
+            &["out = 1; for (let x of [1, 2]) { try { let u = x + parseInt(s); } catch { out = 2; } }"],
+            false,
+            json!(2),
+        ),
+        // Nothing uses it.
+        (&["parseInt(s); out = 1;"], false, json!(1)),
+        (&["let u = parseInt(s); out = 1;"], false, json!(1)),
+        (&["let u = parseInt(s); let v = u + 1; out = 1;"], false, json!(1)),
+        (&["out = parseInt(s); out = 1;"], false, json!(1)),
+        (&["out = 1; for (let x of [1, 2]) { parseInt(s); }"], false, json!(1)),
+        (&["out = 1; if (s == \"x\") { let u = parseInt(s); }"], false, json!(1)),
+    ];
+    for (steps, raises, out) in cases {
+        let body = (1..).zip(steps.iter()).map(|(id, body)| code(id, body));
+        let plan = ok(std::iter::once(code(0, &json("s: str;"))).chain(body).collect());
+        let row = &run(&plan, &[r#"{"s":"x"}"#])[0];
+        assert_eq!(
+            (row["smeltr"].is_object(), &row["out"]),
+            (raises, &out),
+            "{steps:?} gave {row}"
+        );
     }
 }
 

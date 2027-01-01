@@ -1,4 +1,5 @@
-//! Passes over a compiled plan. Each makes it cost less, and none changes what it gives.
+//! Passes over a compiled plan. Each makes it cost less. None changes the plan's results, except that a pass may drop
+//! the exception of a value that the code does not use.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,8 +16,11 @@ use crate::plan::resolve::{Origin, SlotOrigin, new_slot, null_ir, select};
 use crate::plan::tree::{self, Place, at_or_under};
 use crate::plan::verify::verify;
 
-/// Rewrites `plan` to run faster with the same results. The verifier checks the plan after each pass.
+/// Rewrites `plan` to run faster with the same results, except for the exceptions of values that the code does not use.
+/// The verifier checks the plan after each pass.
 pub(crate) fn optimize(plan: &mut Plan) {
+    drop_unread(plan);
+    verify(plan, "drop_unread");
     fold_loops(plan);
     verify(plan, "fold_loops");
     parse_into_columns(plan);
@@ -52,10 +56,57 @@ fn forward_copies(plan: &mut Plan) {
         Use::Read => copied(slot),
         _ => slot,
     });
-    let reads = read_counts(plan);
-    every_body(&mut plan.instrs, &mut |instrs| {
-        instrs.retain(|i| !copies.contains_key(&i.out) || reads.contains_key(&i.out))
+    drop_unread(plan);
+}
+
+/// Drops each expression whose value nothing uses, and the value's exception with it. An exception in a `try` is used,
+/// so there this drops only copies and merges, which raise none.
+fn drop_unread(plan: &mut Plan) {
+    let mut live = plan.held();
+    let checked = checked(&plan.instrs);
+    sweep(&mut plan.instrs, &checked, &mut live);
+    every_instr_mut(&mut plan.instrs, &mut |instr| {
+        if let Op::Check { covers } = &mut instr.op {
+            covers.retain(|slot| live.contains(slot));
+        }
     });
+}
+
+/// Drops what `drop_unread` drops from `instrs`. `live` is the set of slots used after them, and this adds the slots that
+/// they use. It goes backwards, because an instruction reads only what an earlier one wrote.
+fn sweep(instrs: &mut Vec<Instr>, checked: &HashSet<SlotId>, live: &mut HashSet<SlotId>) {
+    for at in (0..instrs.len()).rev() {
+        let instr = &mut instrs[at];
+        if let Op::Eval { ir } = &instr.op
+            && !live.contains(&instr.out)
+            && (joins(ir) || !checked.contains(&instr.out))
+        {
+            instrs.remove(at);
+            continue;
+        }
+        live.insert(instr.out);
+        let covers = match &instr.op {
+            Op::Check { covers } => &covers[..],
+            _ => &[],
+        };
+        instr.uses(&mut |used, slot| {
+            if matches!(used, Use::Read | Use::Take) && !covers.contains(slot) {
+                live.insert(*slot);
+            }
+        });
+        if let Some(body) = instr.body_mut() {
+            sweep(body, checked, live);
+        }
+    }
+}
+
+/// Whether `ir` is a copy, or the merge of the values that paths left where they meet. Neither raises an exception.
+fn joins(ir: &Ir) -> bool {
+    let slot = |ir: &Ir| matches!(ir.kind, IrKind::Field(_));
+    match &ir.kind {
+        IrKind::Select { arms, else_ } => arms.iter().all(|(mask, side)| slot(mask) && slot(side)) && slot(else_),
+        _ => slot(ir),
+    }
 }
 
 /// `f` on `instrs` and on the body of each loop in them.
@@ -101,7 +152,7 @@ fn fold_loops(plan: &mut Plan) {
 /// How the trips of `l` fold into `held`. `checked` is every slot a `Check` covers. `None` where the loop must run trip
 /// by trip:
 /// - a trip uses what the earlier trips left, other than to keep it, write over it or add to it in one way;
-/// - a trip adds to a number twice, or makes a value from the accumulator that nothing uses;
+/// - a trip adds to a number twice;
 /// - another accumulator ends with a value taken from this one;
 /// - adding may raise an exception in a `try`, which ends the later trips.
 fn fold_op(
@@ -114,14 +165,13 @@ fn fold_op(
     // Each slot that has what the earlier trips left: whether this trip has changed it in that slot, and the expression
     // that says whether it did so by writing over it.
     let mut versions = HashMap::from([(held.start, (false, known(false)))]);
-    let (mut unused, mut op, mut merges) = (HashSet::from([held.start]), None, Vec::new());
+    let (mut op, mut merges) = (None, Vec::new());
     for instr in &l.body {
         let mut reads = Vec::new();
         instr.reads(&mut |slot| reads.extend(versions.contains_key(&slot).then_some(slot)));
         if reads.is_empty() || matches!(instr.op, Op::Check { .. }) {
             continue;
         }
-        reads.iter().for_each(|slot| _ = unused.remove(slot));
         let Op::Eval { ir } = &instr.op else { return None };
         let is_version = |ir: &Ir| matches!(ir.kind, IrKind::Field(slot) if versions.contains_key(&slot));
         let changed = reads.iter().any(|slot| versions[slot].0);
@@ -153,20 +203,24 @@ fn fold_op(
         }
         op = does.or(op);
         versions.insert(instr.out, now);
-        unused.insert(instr.out);
     }
-    let (last, op) = match versions.contains_key(&held.end) {
-        true => (held.end, op?),
-        false => (held.start, FoldOp::Last),
+    let (op, merges) = match versions.get(&held.end) {
+        None => (FoldOp::Last, Vec::new()),
+        // The fold takes its last merge to be the one that the trip ends with. In a `try`, a merge that nothing uses may
+        // come after that one.
+        Some((_, written)) if op? == FoldOp::Last => {
+            let end = merges
+                .iter()
+                .position(|(slot, _)| matches!(written.kind, IrKind::Field(at) if at == *slot))?;
+            merges.truncate(end + 1);
+            (FoldOp::Last, merges)
+        }
+        Some(_) => (op?, Vec::new()),
     };
     let escapes = (l.accumulators.iter()).any(|other| other.end != held.end && versions.contains_key(&other.end));
-    if op != FoldOp::Last {
-        merges.clear();
-    }
-    // A sum that nothing uses could still raise an exception. The fold would compute it without what the earlier trips
-    // left, and could miss that exception. It can also miss the exception of a sum that only some elements use. That is
-    // accepted, because the elements where it is missed do not use the sum.
-    (unused == HashSet::from([last]) && !escapes).then_some(Fold { op, held, merges })
+    // The fold can miss the exception of a sum that only some elements use. That is accepted, because the elements where
+    // it is missed do not use the sum.
+    (!escapes).then_some(Fold { op, held, merges })
 }
 
 /// Whether the side that a merge takes was written in the trip. The answer is the same merge, given for each side
