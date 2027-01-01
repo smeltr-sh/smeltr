@@ -147,8 +147,9 @@ pub(crate) fn drop(cond: Option<Expr>) -> Vec<Stmt> {
     .collect()
 }
 
-/// The local that gets what a Parser step's parse returns. No code can write a name with `#`.
-const PARSED: &str = "#parsed";
+/// The local that gets what a Parser step's parse returns. No field has this name: a key that has a `"` is spelled in
+/// brackets.
+const PARSED: &str = "\"parsed\"";
 
 /// `Object.assign(into, json(input) as T)`, and the call each other kind makes, `T` an object of `fields`. Where a
 /// field has a time format, the parse goes to a local first: `T` reads that field as text, and `parseTime` converts it
