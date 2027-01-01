@@ -565,6 +565,14 @@ impl Plan {
         named.flatten().for_each(|slot| *slot = f(Use::Read, *slot));
     }
 
+    /// Every slot that is used outside the instructions: what the record has at the end, and what each step leaves under
+    /// a name, which a preview shows as that step's change.
+    pub(crate) fn held(&self) -> HashSet<SlotId> {
+        let steps = (self.steps.iter())
+            .flat_map(|(_, before, after)| before.tree.slots().into_iter().chain(after.slots()).chain(before.rows));
+        self.tree.slots().into_iter().chain(steps).collect()
+    }
+
     /// The slot that says which record each row came from, by its index in the batch the run began with. It is written
     /// before the first step, so an `Unroll` carries it to every row it makes.
     pub(crate) fn origin_slot(&self) -> SlotId {
@@ -796,7 +804,8 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, CompileErr
     compile_steps(p, meta, false, optimize::optimize)
 }
 
-/// [`compile`] without the optimizer: a slower plan that gives the same records, for a test to compare.
+/// [`compile`] without the optimizer: a slower plan that gives the same records, except for the exceptions of values
+/// that the code does not use. A test compares the two.
 pub fn compile_simple(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, CompileError> {
     compile_steps(p, meta, false, |_| {})
 }
@@ -878,7 +887,7 @@ pub(crate) fn compile_steps(
     let mut seen = HashSet::new();
     plan.warnings.retain(|w| seen.insert(w.clone()));
     verify(&plan, "compiling");
-    // The passes change what a plan costs, never the record it gives.
+    // The passes change what a plan costs, never the record's fields or their types.
     let before = crate::plan::dictionary::record_type(&plan, crate::plan::config::DEFAULT_TAG_FIELD);
     passes(&mut plan);
     if crate::plan::dictionary::record_type(&plan, crate::plan::config::DEFAULT_TAG_FIELD) != before {
@@ -2470,7 +2479,7 @@ impl<'p> Compiler<'p> {
                 target, value, retypes, ..
             } => self.assign(target, value, false, *retypes, here),
             Stmt::Declare { name, ty, name_span } => self.declare(name, ty, *name_span, here),
-            // Computed even though nothing reads the value: an exception in it is raised.
+            // Computed even though nothing reads the value: in a `try`, an exception in it is used.
             Stmt::Expr(e) => {
                 self.answer_cut(e, id);
                 self.expr_ast(e, here).map(|value| _ = self.once(value, None, here))
@@ -2838,7 +2847,7 @@ impl<'p> Compiler<'p> {
     }
 
     /// Compiles `if (cond) { then } else { else_ }`. `what` names the condition in the error where it is not a Bool. A
-    /// condition with no branch still runs, because it may raise an exception.
+    /// condition with no branch is compiled too: in a `try`, an exception in it is used.
     fn if_stmt(&mut self, cond: &Expr, arms: [&[Stmt]; 2], what: &str, here: Here) -> Result<(), CompileError> {
         let Here { guard, id } = here;
         let cond_ir = self.expr_ast(cond, here)?;

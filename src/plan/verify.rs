@@ -19,7 +19,7 @@ use crate::plan::resolve::{binop_result, coercible, is_condition, unop_result};
 /// - A slot is written before anything reads it, and nothing reads it once an instruction reuses or clears it.
 /// - Every expression has the type that its parts make.
 /// - Every region that begins ends, the innermost first.
-/// - Every slot of the record is written.
+/// - Every slot of the record is written, and so is every slot that a step leaves under a name.
 pub(crate) fn verify(plan: &Plan, pass: &str) {
     if cfg!(debug_assertions)
         && let Err(message) = check(plan)
@@ -38,8 +38,11 @@ fn check(plan: &Plan) -> Result<(), String> {
     check.instrs(&plan.instrs, &mut written)?;
     // An unroll clears `__source.bytes` where no step reads it: a destination takes it from the source's record.
     let payload = plan.tree.leaf(SOURCE_BYTES);
-    match (plan.tree.slots().into_iter()).find(|slot| !written.contains(slot) && Some(*slot) != payload) {
-        Some(slot) => Err(format!("the record has {}, which nothing writes", check.slot(slot))),
+    if let Some(slot) = (plan.tree.slots().into_iter()).find(|slot| !written.contains(slot) && Some(*slot) != payload) {
+        return Err(format!("the record has {}, which nothing writes", check.slot(slot)));
+    }
+    match plan.held().into_iter().find(|slot| !check.made.contains(slot)) {
+        Some(slot) => Err(format!("a step leaves {}, which nothing writes", check.slot(slot))),
         None => Ok(()),
     }
 }
@@ -261,7 +264,7 @@ mod tests {
     #[test]
     fn a_broken_plan_is_caught() {
         type Break = fn(&mut Plan);
-        let cases: [(&str, Break, &str); 8] = [
+        let cases: [(&str, Break, &str); 9] = [
             (
                 "a = 1; b = a + 1;",
                 |p| p.instrs.swap(0, 1),
@@ -273,6 +276,15 @@ mod tests {
                 "is written twice",
             ),
             ("a = 1; b = 2;", |p| _ = p.instrs.pop(), "which nothing writes"),
+            (
+                "a = 1;",
+                |p| {
+                    let slot = p.slot_layout.next_id();
+                    p.slot_layout.push(DataType::I64);
+                    p.steps[0].2.put("a", slot);
+                },
+                "a step leaves",
+            ),
             ("a = 1;", |p| p.instrs[0].out_ty = DataType::Str, "is written to"),
             (
                 "if (length(_raw) > 1) { a = 1; }",
