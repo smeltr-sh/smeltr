@@ -3359,18 +3359,29 @@ test('null fields show by default where a destination writes columns, and the ch
     name: 'orders',
     ...pasted([{ _raw: '{"user":"u0","n":1}' }, { _raw: '{"user":"u1","n":2}' }]),
   });
-  await reach('parquet');
+  await api.put(`/api/areas/shared/samples/failing-sample${ON}`, {
+    id: 'failing-sample',
+    name: 'failing',
+    ...pasted([{ _raw: '{"user":"u0","n":"many"}' }]),
+  });
 
   const grid = admin.getByRole('table');
   const column = (name: string) => grid.getByRole('button', { name: new RegExp(`^${name}\\b`) });
   const record = admin.locator('.fields').first();
   const nulls = admin.getByRole('switch', { name: 'Null fields' });
-  const open = async () => {
-    await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
+  const open = async (sample = 'orders-sample') => {
+    await goto(admin, leader, `#/build/pipelines/orders/for/${sample}`);
     await admin.reload();
     await expect(column('n')).toBeVisible();
   };
 
+  // A pipeline that reaches no destination yet shows them too.
+  await open();
+  await expect(column('region')).toBeVisible();
+
+  await reach('parquet');
+  await open('failing-sample');
+  await expect(column('smeltr.exception.pipeline')).toBeVisible();
   await open();
   await expect(column('region')).toBeVisible();
   // The tag of a record's exceptions waits for a record that has one.

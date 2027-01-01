@@ -144,7 +144,10 @@ export function withNulls(record: unknown, declared: Declared | null): unknown {
   if (declared?.kind !== 'struct' || !(isBranch(record) || record === undefined)) return record;
   const out: Record<string, unknown> = { ...record };
   for (const [key, type] of declared.fields)
-    out[key] = type.kind === 'struct' ? withNulls(out[key], type) : (out[key] ?? null);
+    out[key] =
+      type.kind === 'struct' && type.fields.size > 0
+        ? withNulls(out[key], type)
+        : (out[key] ?? null);
   return out;
 }
 

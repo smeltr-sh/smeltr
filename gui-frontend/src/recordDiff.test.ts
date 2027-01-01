@@ -529,6 +529,12 @@ describe('withNulls', () => {
     });
   });
 
+  it('gives an object that declares no field a null, unless the record has it', () => {
+    const open = declaredRecord([['event.*', 'variant']]);
+    expect(withNulls({}, open)).toEqual({ event: null });
+    expect(withNulls({ event: { a: 1 } }, open)).toEqual({ event: { a: 1 } });
+  });
+
   it('leaves a record that did not come out, and one whose type is not known, as they are', () => {
     expect(withNulls(null, declared)).toBeNull();
     const record = { a: 1 };
