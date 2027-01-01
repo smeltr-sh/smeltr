@@ -68,7 +68,7 @@
           },
           {
             "text": "A conversion to an object type now keeps the fields the type does not name.",
-            "prs": [1674]
+            "prs": [2266]
           },
           {
             "text": "Scripts that save a worker group's sources or routes: send `PUT /api/areas/{area}/sources-and-routes`, with any of `sources`, `routes` and `exceptions`. It replaces `/sources`, `/routes` and `/manifest`.",
