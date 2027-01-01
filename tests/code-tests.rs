@@ -758,6 +758,35 @@ fn an_object_type_is_one_type_in_any_key_order() {
     assert_eq!(cols(&run(&plan, &["r"]), &["b"]), rows![[[[]]]]);
 }
 
+/// Where values of two types meet as a variant, each stays as it is, whichever paths give them.
+#[test]
+fn values_that_meet_as_a_variant_stay_as_they_are() {
+    let values = [
+        (r#""s""#, "7"),
+        (r#"["s"]"#, "[[1], [2]]"),
+        (r#"{k: "s", n: 1}"#, r#"{k: 7}"#),
+        (r#"{k: "s", n: 1}"#, r#"{k: {d: 7}, m: "t"}"#),
+    ];
+    for (a, b) in values.into_iter().chain(values.map(|(a, b)| (b, a))) {
+        let alone = |value: &str| run(&ok(vec![code(0, &format!("x = {value};"))]), &["r"])[0]["x"].clone();
+        let merges = [
+            format!("x = _raw == \"a\" ? {a} : {b};"),
+            format!("x = (_raw == \"a\" ? {a} : null) ?? {b};"),
+            format!("if (_raw == \"a\") {{ x = {a}; }} else {{ x = {b}; }}"),
+            format!("let y = {b}; for (let v of [1, 2]) {{ if (_raw == \"a\") {{ y := {a}; }} }} x = y;"),
+            format!("let y = {b}; let i = 0; while (i < 2) {{ if (_raw == \"a\") {{ y := {a}; }} i = i + 1; }} x = y;"),
+        ];
+        // A write that a later write in the same trip replaces leaves nothing, whatever its type.
+        let overwritten = format!("let y = {a}; for (let v of [1, 2]) {{ y := {b}; y := {a}; }} x = y;");
+        let rows = run(&ok(vec![code(0, &overwritten)]), &["r"]);
+        assert_eq!(rows[0]["x"], alone(a), "{overwritten}");
+        for body in merges {
+            let rows = run(&ok(vec![code(0, &body)]), &["a", "b"]);
+            assert_eq!([&rows[0]["x"], &rows[1]["x"]], [&alone(a), &alone(b)], "{body}");
+        }
+    }
+}
+
 /// Each record gives what it gives alone, in a batch whose masks are more than two words long.
 #[test]
 fn a_record_gives_in_a_batch_what_it_gives_alone() {
