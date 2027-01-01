@@ -94,7 +94,7 @@
     pauseRun: PauseRun | null;
     /** The whole pipeline's types, each side. */
     declared: { before: Declared | null; after: Declared | null };
-    /** Whether null fields show until the reader chooses. */
+    /** Whether null fields show while the reader has not chosen. */
     nullsByDefault: boolean;
     /** Why Lock this as a test is off, or empty while it is on. */
     lockBlocked: string;

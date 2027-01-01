@@ -72,7 +72,7 @@
     /** Each field by its whole path, rather than nested. */
     fullPaths?: boolean;
     showTypes?: boolean;
-    /** Whether the fields that are null and held no value before are listed. */
+    /** Whether the fields that are null and had no value before are listed. */
     nulls?: boolean;
     /** The steps that touched a field on this record, in the order they ran,
      * each with its number in the step list. Without it no step is shown. */

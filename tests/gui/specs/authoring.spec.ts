@@ -3319,8 +3319,9 @@ test('A3: a field names the steps that touched it, a step card counts what it dr
   await expect(head).not.toContainText('i64');
 });
 
-// A null field's column is kept where it is written as columns and left out of JSON, so the preview shows null fields
-// by where the pipeline's records go, until the reader chooses. A field that a step empties shows either way.
+// A destination that writes columns keeps a null field's column, and JSON leaves the field out. So the preview shows
+// null fields by where the pipeline's records go, until the reader chooses. A field that a step empties shows either
+// way.
 test('null fields show by default where a destination writes columns, and the choice is kept', async ({
   admin,
   leader,

@@ -412,7 +412,7 @@ function gone(n: DiffNode): boolean {
   return n.kind === 'leaf' ? n.leaf!.state === 'removed' : n.children.every(gone);
 }
 
-/** Whether every field of `n` is null, and held no value before the step. */
+/** Whether every field of `n` is null, and had no value before the step. */
 function empty(n: DiffNode): boolean {
   return n.kind === 'leaf'
     ? n.leaf!.after === null && n.leaf!.state === 'unchanged'

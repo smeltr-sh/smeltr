@@ -132,7 +132,7 @@
   }: {
     /** The rows, or none before there is anything to show. */
     rows: GridRow[] | null;
-    /** Whether null fields show until the reader chooses. */
+    /** Whether null fields show while the reader has not chosen. */
     nullsByDefault?: boolean;
     /** Whether the reader has chosen a sample. Until then only the Fields menu of what the steps
      * declare is drawn. */
@@ -235,7 +235,7 @@
     return m.after.has(path) ? m.after.get(path) : m.before.get(path);
   }
 
-  // How many records have a value in each field, after. A field with values only before is here with a count of 0,
+  // How many records have a value in each field after the step. A field with values only before is here with a count of 0,
   // and a field that is null on every row is not here.
   let fieldCounts = $derived.by(() => {
     const counts = new Map<string, number>();
@@ -293,8 +293,9 @@
   // records shown; a choice does not. A field under a `__`
   // key is internal, smeltr's own and never delivered, so it starts hidden,
   // and an unfolded row shows it only while its column is shown. So do the
-  // fields that are null on every row while null fields are off, and the
-  // exception's always.
+  // fields that are null on every row, while null fields are off. The
+  // exception tag's fields that are null on every row start hidden even when
+  // null fields are on.
   const DEFAULT_FIELDS = 50;
   const startsHidden = (path: string) =>
     isInternal(path) ||
