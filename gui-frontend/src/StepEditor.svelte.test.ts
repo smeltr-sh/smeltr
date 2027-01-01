@@ -109,7 +109,6 @@ it("edits a grok capture's object fields in the step itself", () => {
           name: 'user',
           ty: {
             kind: 'object',
-            open: false,
             fields: [{ name: 'id', ty: { kind: 'named', name: 'i64' } }],
           },
         },
@@ -131,7 +130,6 @@ it("edits a grok capture's object fields in the step itself", () => {
   const step = steps[0];
   expect(step.type === 'parser' && step.declared[0].ty).toEqual({
     kind: 'object',
-    open: false,
     fields: [
       { name: 'id', ty: { kind: 'named', name: 'i64' } },
       { name: 'team', ty: { kind: 'named', name: 'str' } },

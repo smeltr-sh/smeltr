@@ -467,7 +467,7 @@ pub fn record(i: u64, at: &Clock) -> String {
 // -- the pipeline -------------------------------------------------------------
 
 /// The element's fields the document reads, declared once for every event.
-/// The struct is open, so the rest of each event rides along unclaimed.
+/// The rest of each event rides along unclaimed.
 /// `eventTime` is text here: a datetime is declared only at a parser's top
 /// level, so the mapping converts it.
 fn parse_step() -> Value {
@@ -476,10 +476,10 @@ fn parse_step() -> Value {
         "id": "delivery", "type": "parser", "input": "_raw", "kind": {"type": "json"},
         "declared": [{
             "name": "Records",
-            "type": {"type": "array", "of": {"type": "struct", "open": true, "fields": [
+            "type": {"type": "array", "of": {"type": "struct", "fields": [
                 s("eventTime"), s("eventName"), s("eventSource"), s("awsRegion"),
                 s("sourceIPAddress"), s("recipientAccountId"), s("errorCode"),
-                {"name": "userIdentity", "type": {"type": "struct", "open": true, "fields": [s("type"), s("arn")]}},
+                {"name": "userIdentity", "type": {"type": "struct", "fields": [s("type"), s("arn")]}},
             ]}},
         }],
     })

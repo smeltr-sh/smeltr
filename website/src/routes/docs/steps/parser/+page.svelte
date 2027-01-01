@@ -129,11 +129,10 @@
     <code>{'{"status":200,}'}</code>; it does not support other JSON5 extensions.
   </p>
   <p>
-    Fields you do not declare pass through to the output. Nested fields use dots:
-    <code>event.dataset</code> is the field <code>dataset</code> inside the object
-    <code>event</code>. To declare an object, choose the type <code>object</code> and list its
-    fields. A closed object keeps only the fields you list and drops its other fields; turn on
-    <strong>open</strong> to keep them.
+    Fields you do not declare pass through to the output, including those inside a declared object.
+    Nested fields use dots: <code>event.dataset</code> is the field <code>dataset</code> inside the
+    object <code>event</code>. To declare an object, choose the type <code>object</code> and list its
+    fields.
   </p>
 
   <h3 id="xml-elements">XML elements</h3>
@@ -169,19 +168,10 @@
     objects.
   </p>
   <ul>
-    <li>
-      Declare an element as an object, such as <code>Event.System.EventID</code> here, if some
-      records give it attributes. Its text is the field <code>#text</code>, even where the element
-      holds only text.
-    </li>
-    <li>
-      A type such as <code>i64</code> or <code>str</code> takes the element's text. Where the element
-      has attributes, the field is null, with an exception.
-    </li>
+    <li>In an object, always list <code>#text</code>. It is the element's text.</li>
     <li>
       Declare <code>Event.EventData.Data</code> as an array if you need every entry, even when some events
-      have only one. If you declare a single value and the element repeats, the field is null, with an
-      exception.
+      have only one.
     </li>
   </ul>
   <StepExample example={examples.xmlDeclared} />

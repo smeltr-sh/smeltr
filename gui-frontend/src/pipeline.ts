@@ -16,8 +16,8 @@ export type DataTypeSpec =
   /** A declared datetime: `format` is the `parseTime` format its text arrives in, or empty for auto-detect. */
   | { kind: 'datetime'; format: string }
   | { kind: 'array'; of: DataTypeSpec }
-  /** An open object's unclaimed fields are each a variant a step can read; a closed object's pass through, and no step reads them. */
-  | { kind: 'object'; fields: FieldSpec[]; open: boolean };
+  /** An object type names some fields. Each other key of the object stays with it, as a variant a step can read. */
+  | { kind: 'object'; fields: FieldSpec[] };
 
 /** What a parser can pin a field to. `datetime` is not here: it carries the
  * format its text is read in. `duration` and `bytes` are not
@@ -75,7 +75,7 @@ export function typeKey(ty: DataTypeSpec): TypeKey {
  * back, and an array keeps its element when switched to an array of arrays. */
 export function withTypeKey(ty: DataTypeSpec, key: TypeKey): DataTypeSpec {
   if (key === typeKey(ty)) return ty;
-  const object = objectOf(ty) ?? { kind: 'object', fields: [], open: false };
+  const object = objectOf(ty) ?? { kind: 'object', fields: [] };
   if (key === 'skip') return { kind: 'skip' };
   // Auto-detect is where the author lands.
   if (key === 'datetime') return { kind: 'datetime', format: '' };
@@ -348,12 +348,10 @@ export function dataTypeDto(ty: DataTypeSpec): unknown {
   if (ty.kind === 'datetime')
     return ty.format ? { type: 'datetime', format: ty.format } : 'datetime';
   if (ty.kind === 'array') return { type: 'array', of: dataTypeDto(ty.of) };
-  const struct = {
+  return {
     type: 'struct',
     fields: ty.fields.map((f) => ({ name: f.name, type: dataTypeDto(f.ty) })),
   };
-  // A closed object is written without the key, as the loader reads its absence.
-  return ty.open ? { ...struct, open: true } : struct;
 }
 
 /** `quote` is `Option<u8>` on the wire and the loader requires exactly one
@@ -870,14 +868,12 @@ export function dtoToDataType(dto: unknown, where: string): DataTypeSpec {
   }
   if (o.type === 'array') return { kind: 'array', of: nestedType(o.of, `${where}[]`) };
   if (o.type === 'struct') {
-    if (o.open !== undefined && typeof o.open !== 'boolean')
-      throw new PipelineJsonError(`${where}: expected "open" to be true or false`);
     const fields = arr(o, 'fields', where).map((raw) => {
       const f = rec(raw, where);
       const name = str(f, 'name', where);
       return { name, ty: nestedType(f.type, `${where}.${name}`) };
     });
-    return { kind: 'object', fields, open: o.open === true };
+    return { kind: 'object', fields };
   }
   throw new PipelineJsonError(`${where}: unknown type ${JSON.stringify(o.type)}`);
 }

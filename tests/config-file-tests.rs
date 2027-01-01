@@ -468,8 +468,8 @@ fn two_parses_of_many_keys_keep_every_key() {
 }
 
 /// A record's keys cost time in their number, however many there are. Every place that finds one key among an
-/// object's keys is here, 200,000 keys deep: the keys nothing claims at the top and in an object, an open declared
-/// object's keys it does not name, a second parse's keys laid over the first's, a spread, and `fromEntries`. A scan per
+/// object's keys is here, 200,000 keys deep: the keys nothing claims at the top and in an object, the keys
+/// a declared object does not name, a second parse's keys laid over the first's, a spread, and `fromEntries`. A scan per
 /// key takes tens of minutes; one pass takes seconds.
 #[test]
 fn a_record_of_many_keys_parses_and_writes_in_time_linear_in_them() {
@@ -480,10 +480,10 @@ fn a_record_of_many_keys_parses_and_writes_in_time_linear_in_them() {
         "steps": [
           { "id": "outer", "type": "parser", "input": "_raw", "kind": { "type": "json" },
             "declared": [
-              { "name": "d", "type": { "type": "struct", "fields": [ { "name": "a", "type": "i64" } ], "open": true } },
+              { "name": "d", "type": { "type": "struct", "fields": [ { "name": "a", "type": "i64" } ] } },
               { "name": "ks", "type": { "type": "array", "of": "str" } },
               { "name": "body", "type": "str" },
-              { "name": "h", "type": { "type": "struct", "fields": [], "open": true } }
+              { "name": "h", "type": { "type": "struct", "fields": [] } }
             ] },
           { "id": "inner", "type": "parser", "input": "body", "kind": { "type": "json" } },
           { "id": "build", "type": "code",

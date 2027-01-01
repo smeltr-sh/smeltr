@@ -509,22 +509,21 @@ describe('declared types inside objects and arrays', () => {
     { name: 'n', type: 'i64' },
   ];
   // The aws-cloudtrail demo's shape: an array of objects whose fields hold objects, an array of arrays and an array
-  // of open objects.
+  // of objects.
   const deep: DataTypeSpec = {
     kind: 'array',
     of: {
       kind: 'object',
-      open: false,
       fields: [
         { name: 'eventName', ty: named('str') },
         {
           name: 'userIdentity',
-          ty: { kind: 'object', open: true, fields: [{ name: 'arn', ty: named('str') }] },
+          ty: { kind: 'object', fields: [{ name: 'arn', ty: named('str') }] },
         },
         { name: 'grid', ty: { kind: 'array', of: { kind: 'array', of: named('i64') } } },
         {
           name: 'resources',
-          ty: { kind: 'array', of: { kind: 'object', open: true, fields } },
+          ty: { kind: 'array', of: { kind: 'object', fields } },
         },
       ],
     },
@@ -537,18 +536,18 @@ describe('declared types inside objects and arrays', () => {
         { name: 'eventName', type: 'str' },
         {
           name: 'userIdentity',
-          type: { type: 'struct', fields: [{ name: 'arn', type: 'str' }], open: true },
+          type: { type: 'struct', fields: [{ name: 'arn', type: 'str' }] },
         },
         { name: 'grid', type: { type: 'array', of: { type: 'array', of: 'i64' } } },
         {
           name: 'resources',
-          type: { type: 'array', of: { type: 'struct', fields: wireFields, open: true } },
+          type: { type: 'array', of: { type: 'struct', fields: wireFields } },
         },
       ],
     },
   };
 
-  it('writes each level as the loader reads it, a closed object without open', () => {
+  it('writes each level as the loader reads it', () => {
     const out = stepToDto(parser({ declared: [{ name: 'Records', ty: deep }] }));
     expect((out as { declared: { type: unknown }[] }).declared[0].type).toEqual(deepWire);
   });
@@ -558,19 +557,18 @@ describe('declared types inside objects and arrays', () => {
     expect(back.type === 'parser' && back.declared[0].ty).toEqual(deep);
   });
 
-  it('reads an object with no fields, open or closed', () => {
-    for (const [dto, open] of [
-      [{ type: 'struct', fields: [] }, false],
-      [{ type: 'struct', fields: [], open: false }, false],
-      [{ type: 'struct', fields: [], open: true }, true],
-    ] as const) {
-      const back = parsePipelineDtoJson(pipelineDeclaring(dto)).steps[0];
-      expect(back.type === 'parser' && back.declared[0].ty).toEqual({
-        kind: 'object',
-        fields: [],
-        open,
-      });
+  it('leaves out the `open` a pipeline saved by 1.5.0 gives an object', () => {
+    const wire = { type: 'struct', fields: wireFields };
+    for (const open of [true, false]) {
+      const back = parsePipelineDtoJson(pipelineDeclaring({ ...wire, open })).steps[0];
+      expect(back.type === 'parser' && back.declared[0].ty).toEqual({ kind: 'object', fields });
+      expect((stepToDto(back) as { declared: { type: unknown }[] }).declared[0].type).toEqual(wire);
     }
+  });
+
+  it('reads an object with no fields', () => {
+    const back = parsePipelineDtoJson(pipelineDeclaring({ type: 'struct', fields: [] })).steps[0];
+    expect(back.type === 'parser' && back.declared[0].ty).toEqual({ kind: 'object', fields: [] });
   });
 
   it('refuses what the loader refuses inside an array or object, rather than reading it as something else', () => {
@@ -580,7 +578,6 @@ describe('declared types inside objects and arrays', () => {
         /sites\.gap: "skip" can be declared only on a parser's own field, not inside an array or object/,
       ],
       [{ type: 'array', of: 'skip' }, /sites\[\]: "skip" can be declared only/],
-      [{ type: 'struct', fields: [], open: 'yes' }, /expected "open" to be true or false/],
       [{ type: 'tuple', of: 'str' }, /unknown type "tuple"/],
     ] as const) {
       expect(() => parsePipelineDtoJson(pipelineDeclaring(dto))).toThrow(error);
@@ -592,7 +589,7 @@ describe('declared types inside objects and arrays', () => {
     expect(typeKey({ kind: 'array', of: { kind: 'array', of: named('str') } })).toBe(
       'array of arrays',
     );
-    const object: DataTypeSpec = { kind: 'object', fields, open: true };
+    const object: DataTypeSpec = { kind: 'object', fields };
     expect(withTypeKey(object, 'array of objects')).toEqual({ kind: 'array', of: object });
     expect(withTypeKey({ kind: 'array', of: object }, 'object')).toEqual(object);
     expect(withTypeKey({ kind: 'array', of: named('bool') }, 'array of arrays')).toEqual({
@@ -620,7 +617,6 @@ describe('declared types inside objects and arrays', () => {
       kind: 'array',
       of: {
         kind: 'object',
-        open: false,
         fields: [
           { name: 'eventTime', ty: at('%d/%m/%Y %H:%M') },
           { name: 'seen', ty: { kind: 'array', of: at('') } },
