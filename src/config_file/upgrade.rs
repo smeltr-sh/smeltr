@@ -3,7 +3,10 @@
 //! version, in order. A step leaves what is already current as it is.
 
 use super::CURRENT_VERSION;
+use super::dto::AnswerDto;
+use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// The oldest `"version"` this build reads.
 pub(super) const OLDEST_VERSION: u32 = 1;
@@ -79,6 +82,16 @@ pub(super) fn file(file: &mut Value) {
         lookup_tables(version, written);
     }
     file["version"] = CURRENT_VERSION.into();
+}
+
+/// Reads the kinds an `exceptions` setting answers. What 1.5.0 called `UnparsableField` is now a
+/// `CoercionRefused`, so its answer is read as `CoercionRefused`'s, unless the setting answers `CoercionRefused` too.
+pub(super) fn kinds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, AnswerDto>, D::Error> {
+    let mut kinds = BTreeMap::deserialize(d)?;
+    if let Some(answer) = kinds.remove("UnparsableField") {
+        kinds.entry("CoercionRefused".to_string()).or_insert(answer);
+    }
+    Ok(kinds)
 }
 
 /// Brings a pipeline to the current version. A pipeline's file names no version, so each upgrade finds what it changes
@@ -502,5 +515,41 @@ mod tests {
         let mut read = current.clone();
         pipeline(&mut read);
         assert_eq!(read, current);
+    }
+
+    /// A whole file 1.5.0 wrote that names `UnparsableField` in the group's answers and in a route's loads, and answers
+    /// `CoercionRefused` with each. Where a setting names both kinds, `CoercionRefused` keeps its own answer.
+    #[test]
+    fn a_file_that_answers_unparsable_field_answers_coercion_refused() {
+        use crate::plan::config::Answer;
+        let refused = crate::core::error::ExceptionKind::KINDS
+            .iter()
+            .position(|(kind, _)| *kind == "CoercionRefused")
+            .unwrap();
+        for (kinds, answer) in [
+            (json!({"UnparsableField": "drop"}), Answer::Drop),
+            (
+                json!({"CoercionRefused": "ignore", "UnparsableField": "drop"}),
+                Answer::Ignore,
+            ),
+        ] {
+            let exceptions = json!({"kinds": kinds});
+            let load = |group: Value, route: Value| {
+                let file = json!({"version": 6, "exceptions": group,
+                    "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
+                    "destinations": [{"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i"}],
+                    "pipelines": [{"id": "p", "name": "p", "steps": []}],
+                    "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["es"]}],
+                        "exceptions": route}]});
+                crate::config_file::load_str(&file.to_string()).unwrap_or_else(|e| panic!("{kinds}: {e}"))
+            };
+            let of_group = load(exceptions.clone(), json!({}));
+            assert_eq!(of_group.topology.on_exception.answers[refused], answer, "{kinds}");
+            let of_route = load(json!({}), exceptions.clone());
+            assert_eq!(
+                of_route.topology.routes[0].on_exception.answers[refused], answer,
+                "{kinds}"
+            );
+        }
     }
 }

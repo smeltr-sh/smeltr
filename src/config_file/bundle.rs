@@ -1283,6 +1283,38 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A group 1.5.0 stored that names `UnparsableField` loads, from its `system.json` and its `routes.json`, in the
+    /// strict read and the lenient one. What is shown and saved next names `CoercionRefused`.
+    #[test]
+    fn a_stored_group_that_answers_unparsable_field_loads() {
+        let dir = temp_dir("unparsable-field");
+        let exceptions = r#""exceptions":{"kinds":{"UnparsableField":"drop"}}"#;
+        std::fs::create_dir_all(dir.join("pipelines")).unwrap();
+        for (path, text) in [
+            ("system.json", format!(r#"{{"version":6,{exceptions}}}"#)),
+            ("sources.json", format!("[{}]", metrics_source("orders"))),
+            (
+                "destinations.json",
+                r#"[{"id":"es","type":"elasticsearch","url":"http://es:9200","defaultIndex":"i"}]"#.to_string(),
+            ),
+            ("pipelines/p.json", r#"{"id":"p","name":"p","steps":[]}"#.to_string()),
+            (
+                "routes.json",
+                format!(r#"[{{"id":"r","source":"orders","pipeline":"p","deliver":[{{"to":["es"]}}],{exceptions}}}]"#),
+            ),
+        ] {
+            std::fs::write(dir.join(path), text).unwrap();
+        }
+        let system = load_bundle_dir(&dir).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(system.topology.routes.len(), 1);
+        let raw = read_raw_from(&mut DirFileSet { root: &dir });
+        assert!(raw.unreadable.is_empty(), "{:?}", raw.unreadable);
+        let now = serde_json::json!({"kinds": {"CoercionRefused": "drop"}});
+        assert_eq!(serde_json::to_value(&raw.file.on_exception).unwrap(), now);
+        assert_eq!(serde_json::to_value(&raw.file.routes[0].on_exception).unwrap(), now);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The lenient read brings a version 2 bundle's destinations to this version, as the deployment's read does.
     #[test]
     fn a_lenient_read_upgrades_an_older_bundle_s_destinations() {

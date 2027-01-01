@@ -112,9 +112,9 @@ fn a_decimal_reads_exactly() {
 /// size without spelling it.
 #[test]
 fn a_decimal_past_its_precision_is_refused() {
-    assert_eq!(text(&[0x30, 0x39], 4, 2).unwrap_err(), "123.45");
+    assert_eq!(text(&[0x30, 0x39], 4, 2).unwrap_err(), r#""123.45""#);
     assert_eq!(text(&[0x30, 0x39], 5, 2).unwrap(), "123.45");
-    assert_eq!(text(&[0xcf, 0xc7], 4, 0).unwrap_err(), "-12345");
+    assert_eq!(text(&[0xcf, 0xc7], 4, 0).unwrap_err(), r#""-12345""#);
     let long = vec![0x7f; 1 << 20];
     assert_eq!(text(&long, MAX_PRECISION, 0).unwrap_err(), "a decimal of 8388607 bits");
 }
@@ -158,7 +158,7 @@ fn a_decimal_past_its_precision_fails_its_field() {
     let price = |unscaled: [u8; 2]| frame(id, &[&[0x04][..], &unscaled, &[0x0e]].concat());
     let read = read(&reader, &meta, &[price([0x04, 0xd2]), price([0x30, 0x39])]);
     assert!(read.unread.is_empty());
-    assert_eq!(read.failed, [(1, 0, "123.45".to_string())]);
+    assert_eq!(read.failed, [(1, 0, r#""123.45""#.to_string())]);
     assert_eq!(
         rows(&meta, read),
         [
@@ -289,7 +289,7 @@ fn a_payload_that_does_not_read_is_a_row_of_nulls_with_the_reason() {
     let read = read(&reader, &meta, &payloads);
     let unread = |row: u32| read.unread.iter().find(|(r, _)| *r == row).map(|(_, why)| why.as_str());
     assert_eq!(unread(0), None);
-    assert_eq!(read.failed, [(0, 0, "seven".to_string())], "not its field's type");
+    assert_eq!(read.failed, [(0, 0, r#""seven""#.to_string())], "not its field's type");
     assert!(unread(1).unwrap().contains("0x7b"));
     assert!(unread(2).unwrap().contains("Schema not found"), "{:?}", unread(2));
     assert!(unread(3).unwrap().contains("no record"));
@@ -1220,7 +1220,7 @@ fn decimal_fuzz() {
                 return Err(format!("{text} {spelled}: failed {failed:?}, not by its size"));
             }
         } else if digits.len() > held_to {
-            if failed != [spelled.clone()] {
+            if failed != [format!("\"{spelled}\"")] {
                 return Err(format!("{text} {spelled}: failed {failed:?}, not as its text"));
             }
         } else {

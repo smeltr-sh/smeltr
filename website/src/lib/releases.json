@@ -67,6 +67,10 @@
             "prs": [1670]
           },
           {
+            "text": "`UnparsableField` and `CoercionRefused` are now one exception kind, `CoercionRefused`. Rename `UnparsableField` in your Code steps.",
+            "prs": [2265]
+          },
+          {
             "text": "A conversion to an object type now keeps the fields the type does not name.",
             "prs": [2266]
           },
