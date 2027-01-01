@@ -1116,7 +1116,9 @@ fn resolve_set_element(
     };
     let site = Site::Element(format!("{}[{}]", describe_expr(array), describe_expr(index)));
     let v = assign_ir(v, elem, &site, value)?;
-    let ty = DataType::Array(Box::new(v.ty.clone()));
+    let elem = assigned_type(elem, &v.ty);
+    let v = coerce_ir(v, &elem, value.span)?;
+    let ty = DataType::Array(Box::new(elem));
     let a = coerce_ir(a, &ty, span)?;
     Ok(Ir::new(
         ty,

@@ -4116,6 +4116,13 @@ fn an_element_write_and_a_push_leave_the_same_element() {
             "array<array<{a: i64, b: i64}>>",
             json!([{"a": 2, "b": 3}]),
         ),
+        // Keys that only the record knows.
+        (
+            "[{a: 1}]",
+            "json(\"{\\\"a\\\": 2, \\\"z\\\": 3}\")",
+            "array<{a: i64, ...}>",
+            json!({"a": 2, "z": 3}),
+        ),
         // A key of the element type that the value lacks.
         ("[{a: 1, b: 2}]", "{a: 3}", "array<{a: i64, b: i64}>", json!({"a": 3})),
         ("[{a: 1}]", "{b: 2}", "array<{a: i64, b: i64}>", json!({"b": 2})),
@@ -4127,6 +4134,39 @@ fn an_element_write_and_a_push_leave_the_same_element() {
             let last = rows[0]["out"].as_array().unwrap().last().unwrap();
             assert_eq!((out.ty.spell().as_ref(), last), (ty, &element), "`{array}`, `{write}`");
         }
+    }
+}
+
+/// A value written over null inside an element must still fit the rest of the element's type.
+#[test]
+fn an_element_write_over_null_refuses_what_does_not_fit() {
+    for (write, names) in [
+        ("a = [{a: null, b: 1}]; a[0] = {a: 1, b: \"x\"};", "`a[0].b` is i64"),
+        ("a = [[]]; a[0] = 1;", "`a[0]` is array<null>"),
+    ] {
+        let e = err(vec![code(0, write)]);
+        assert!(e.contains(names), "`{write}`: {e}");
+    }
+}
+
+/// A key that `a[i] = x` adds may be one that another element already has, where only the record knows its keys: both
+/// elements keep their value.
+#[test]
+fn an_element_write_keeps_a_key_another_element_has() {
+    for (value, ty, written) in [
+        ("{a: null}", "{a: variant, ...}", json!(null)),
+        ("{tags: []}", "{tags: array<variant>, ...}", json!({"tags": []})),
+        ("{o: {b: 1}}", "{o: {b: i64, ...}, ...}", json!({"o": {"b": 1}})),
+        ("{a: 2}", "{a: i64, ...}", json!({"a": 2})),
+    ] {
+        let write =
+            format!("let r = json(_raw) as {{xs: array<{{...}}>, ...}}; let xs = r.xs; xs[0] = {value}; out = xs;");
+        let plan = ok(vec![code(0, &write)]);
+        let out = plan.provenance.iter().rfind(|o| o.name() == "out").unwrap();
+        assert_eq!(out.ty.spell(), format!("array<{ty}>"), "`{value}`");
+        let other = json!({"a": 5, "tags": ["u"], "o": {"c": 4}});
+        let rows = run(&plan, &[&json!({"xs": [{"a": 1}, other]}).to_string()]);
+        assert_eq!(rows[0]["out"], json!([written, other]), "`{value}`");
     }
 }
 
