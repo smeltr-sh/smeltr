@@ -4106,6 +4106,96 @@ fn a_pushed_value_meets_the_arrays_element_type() {
     );
 }
 
+/// `a[i] = x` and `a = push(a, x)` each assign `x` to the array's element type. Where `x` fits it, they leave the array
+/// one type, and the element they write one value.
+#[test]
+fn an_element_write_and_a_push_leave_the_same_element() {
+    for (array, value, ty, element) in [
+        // An array with no element yet.
+        ("resize([], 1)", "{a: 1}", "array<{a: i64}>", json!({"a": 1})),
+        ("resize([], 1)", "[]", "array<array<null>>", json!([])),
+        // An array of null, and null inside an element.
+        ("[null]", "1", "array<i64>", json!(1)),
+        ("[[]]", "[1]", "array<array<i64>>", json!([1])),
+        (
+            "[{a: null, b: 1.5}]",
+            "{a: 1, b: 2}",
+            "array<{a: i64, b: f64}>",
+            json!({"a": 1, "b": 2.0}),
+        ),
+        // A key the element type lacks.
+        (
+            "[{a: 1}]",
+            "{a: 2, b: \"x\"}",
+            "array<{a: i64, b: str}>",
+            json!({"a": 2, "b": "x"}),
+        ),
+        (
+            "[{a: {b: 1}}]",
+            "{a: {b: 2, c: 3}}",
+            "array<{a: {b: i64, c: i64}}>",
+            json!({"a": {"b": 2, "c": 3}}),
+        ),
+        (
+            "[[{a: 1}]]",
+            "[{a: 2, b: 3}]",
+            "array<array<{a: i64, b: i64}>>",
+            json!([{"a": 2, "b": 3}]),
+        ),
+        // Keys that only the record knows.
+        (
+            "[{a: 1}]",
+            "json(\"{\\\"a\\\": 2, \\\"z\\\": 3}\")",
+            "array<{a: i64, ...}>",
+            json!({"a": 2, "z": 3}),
+        ),
+        // A key of the element type that the value lacks.
+        ("[{a: 1, b: 2}]", "{a: 3}", "array<{a: i64, b: i64}>", json!({"a": 3})),
+        ("[{a: 1}]", "{b: 2}", "array<{a: i64, b: i64}>", json!({"b": 2})),
+    ] {
+        for write in [format!("a[-1] = {value};"), format!("a = push(a, {value});")] {
+            let plan = ok(vec![code(0, &format!("let a = {array}; {write} out = a;"))]);
+            let out = plan.provenance.iter().rfind(|o| o.name() == "out").unwrap();
+            let rows = run(&plan, &["{}"]);
+            let last = rows[0]["out"].as_array().unwrap().last().unwrap();
+            assert_eq!((out.ty.spell().as_ref(), last), (ty, &element), "`{array}`, `{write}`");
+        }
+    }
+}
+
+/// A value written over null inside an element must still fit the rest of the element's type.
+#[test]
+fn an_element_write_over_null_refuses_what_does_not_fit() {
+    for (write, names) in [
+        ("a = [{a: null, b: 1}]; a[0] = {a: 1, b: \"x\"};", "`a[0].b` is i64"),
+        ("a = [[]]; a[0] = 1;", "`a[0]` is array<null>"),
+    ] {
+        let e = err(vec![code(0, write)]);
+        assert!(e.contains(names), "`{write}`: {e}");
+    }
+}
+
+/// A key that `a[i] = x` adds may be one that another element already has, where only the record knows its keys: both
+/// elements keep their value.
+#[test]
+fn an_element_write_keeps_a_key_another_element_has() {
+    for (value, ty, written) in [
+        ("{a: null}", "{a: variant, ...}", json!(null)),
+        ("{tags: []}", "{tags: array<variant>, ...}", json!({"tags": []})),
+        ("{o: {b: 1}}", "{o: {b: i64, ...}, ...}", json!({"o": {"b": 1}})),
+        ("{a: 2}", "{a: i64, ...}", json!({"a": 2})),
+    ] {
+        let write =
+            format!("let r = json(_raw) as {{xs: array<{{...}}>, ...}}; let xs = r.xs; xs[0] = {value}; out = xs;");
+        let plan = ok(vec![code(0, &write)]);
+        let out = plan.provenance.iter().rfind(|o| o.name() == "out").unwrap();
+        assert_eq!(out.ty.spell(), format!("array<{ty}>"), "`{value}`");
+        let other = json!({"a": 5, "tags": ["u"], "o": {"c": 4}});
+        let rows = run(&plan, &[&json!({"xs": [{"a": 1}, other]}).to_string()]);
+        assert_eq!(rows[0]["out"], json!([written, other]), "`{value}`");
+    }
+}
+
 /// A pushed `F64` value with no valid row in this batch (`parseFloat` on unparseable text) still makes the array
 /// `array<f64>`: the type is the compiler's, not the batch's.
 #[test]
