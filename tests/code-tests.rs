@@ -717,6 +717,47 @@ fn a_dropped_row_raises_nothing_in_a_later_step() {
     assert_eq!((errored("2"), errored("3")), (None, None));
 }
 
+/// An object type is one type whatever order its keys are written in, so objects that name their keys in different
+/// orders meet inside an array. The same holds for a declared type and a function's result.
+#[test]
+fn an_object_type_is_one_type_in_any_key_order() {
+    let both = json!([{"b": 1}, {"a": 2}]);
+    let cases = [
+        ("x = push([{b: 1}], {a: 2});", both.clone()),
+        ("x = [{b: 1}, {a: 2}];", both.clone()),
+        ("x = [{b: 1}] + [{a: 2}];", both.clone()),
+        ("x = concat([{b: 1}], [{a: 2}]);", both),
+        ("x = insert([{b: 1}], 0, {a: 2});", json!([{"a": 2}, {"b": 1}])),
+        ("x = [{b: 1}] ?? [{a: 2}];", json!([{"b": 1}])),
+        ("x = [{b: null} ?? {a: 2}];", json!([{"a": 2}])),
+        (r#"x = _raw == "r" ? [{b: 1}] : [{a: 2}];"#, json!([{"b": 1}])),
+        (
+            r#"if (_raw == "r") { x = [{b: 1}]; } else { x = [{a: 2}]; }"#,
+            json!([{"b": 1}]),
+        ),
+        (
+            "let a: array<{z: i64, a: i64}> = [{z: 1, a: 2}]; x = [a];",
+            json!([[{"a": 2, "z": 1}]]),
+        ),
+        (
+            "let a: array<{z: i64, a: i64}> = null; x = a ?? [{z: 3}];",
+            json!([{"z": 3}]),
+        ),
+        (
+            "let a: array<{z: i64, a: i64}> = null; x = push(a, {z: 1, a: 2});",
+            json!([{"a": 2, "z": 1}]),
+        ),
+        (r#"x = [registeredDomain("www.example.co.uk")].length();"#, json!(1)),
+        (r#"x = [parseUrl("http://h:8/p?q=1")][0].port;"#, json!(8)),
+        (r#"x = [parseUserAgent("x")].length();"#, json!(1)),
+    ];
+    for (body, x) in cases {
+        assert_eq!(run(&ok(vec![code(0, body)]), &["r"])[0]["x"], x, "{body}");
+    }
+    let plan = ok(vec![code(0, "a: array<{z: i64, a: i64}> = []; b = [a];")]);
+    assert_eq!(cols(&run(&plan, &["r"]), &["b"]), rows![[[[]]]]);
+}
+
 /// Each record gives what it gives alone, in a batch whose masks are more than two words long.
 #[test]
 fn a_record_gives_in_a_batch_what_it_gives_alone() {

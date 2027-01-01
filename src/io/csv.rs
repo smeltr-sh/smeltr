@@ -337,6 +337,18 @@ mod tests {
         assert_eq!(header(&record, &OtherKeys::Drop), "n,o.a\n");
     }
 
+    /// The type sorts its fields, the other keys' column included, so the header and each line have that column where
+    /// its name sorts.
+    #[test]
+    fn the_other_keys_cell_is_where_its_name_sorts() {
+        let inner = of(vec![("z", DataType::I64), ("a", DataType::I64)], true);
+        let record = of(vec![("z", DataType::I64), ("o", inner), ("b", DataType::I64)], true);
+        assert_eq!(header(&record, &OtherKeys::default()), "b,o.a,o.rest,o.z,rest,z\n");
+        let json = r#"{"z":6,"new":5,"o":{"z":4,"k":3,"a":2},"b":1}"#;
+        assert_eq!(line(&record, json).unwrap(), r#"1,2,"{""k"":3}",4,"{""new"":5}",6"#);
+        assert_eq!(line(&record, r#"{"z":6}"#).unwrap(), ",,,,,6");
+    }
+
     /// Inside an array's cell, an open struct's other keys join its members unless the destination drops them.
     #[test]
     fn other_keys_inside_an_array_are_dropped_with_the_rest() {

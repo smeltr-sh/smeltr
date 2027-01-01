@@ -310,6 +310,21 @@ mod tests {
         assert!(RowSchema::of(&ty, &OtherKeys::default()).unwrap_err().contains("`a b`"));
     }
 
+    /// The type sorts its fields, the other keys' field included, so the schema and the bytes have that field where its
+    /// name sorts.
+    #[test]
+    fn the_other_keys_field_is_where_its_name_sorts() {
+        let ty = of(vec![("z", DataType::I64), ("a", DataType::I64)], true);
+        assert_eq!(
+            written(&ty, r#"{"z":3,"new":2,"a":1}"#).unwrap(),
+            record(vec![
+                ("a", some(Avro::Long(1))),
+                ("rest", some(Avro::String(r#"{"new":2}"#.into()))),
+                ("z", some(Avro::Long(3))),
+            ])
+        );
+    }
+
     /// An open struct's other keys are written under the column the setting names, or not at all.
     #[test]
     fn other_keys_are_written_as_their_setting_says() {
