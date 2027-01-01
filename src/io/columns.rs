@@ -238,8 +238,8 @@ impl SourceMeta {
         (noted, writer)
     }
 
-    /// Notes row `row`'s payload that did not read, and why, or each value of its that is not its field's type, by
-    /// the field's index, as the payload spelled it.
+    /// Notes row `row`'s payload that could not be read, and why, or each value of its that is not its field's type, by
+    /// the field's index, as its JSON.
     pub(super) fn note_read<'v>(
         &self,
         noted: &mut Vec<Noted>,

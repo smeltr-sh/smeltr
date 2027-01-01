@@ -584,8 +584,8 @@ pub struct RecordChunk {
     columns: Vec<Column>,
     /// The `__source` fields its source read, each by name.
     source: Vec<SourceColumn>,
-    /// Each value that is not its field's type, null in its column: its row, its field's index, and the value as the
-    /// source spelled it, in ascending row order.
+    /// Each value that is not its field's type, null in its column: its row, its field's index, and the value as its
+    /// JSON, in ascending row order.
     failed: Vec<(u32, usize, String)>,
     /// Where its buffers go back to: the thread's that built it, if one did.
     home: Option<Arc<Home>>,
@@ -727,7 +727,7 @@ impl RecordChunk {
         }
     }
 
-    /// Each value that is not its field's type: its row, its field's index, and the value as the source spelled it.
+    /// Each value that is not its field's type: its row, its field's index, and the value as its JSON.
     pub fn failed(&self) -> &[(u32, usize, String)] {
         &self.failed
     }
