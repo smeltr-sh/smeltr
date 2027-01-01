@@ -4508,13 +4508,14 @@ fn a_loop_in_a_try_answers_as_the_general_loop_does() {
 #[test]
 fn a_loop_folds_where_its_trips_meet_only_in_its_accumulators() {
     let docs = [
+        // First, so that its second element has the number of another record.
+        r#"{"xs":[1,3],"s":"t","n":9223372036854775807}"#,
         r#"{"xs":[],"s":"t","n":5,"f":0.5,"a":[9],"b":true}"#,
         r#"{"xs":[1,3,null,5],"s":"t","n":5,"f":-0.5,"a":[9],"b":true}"#,
         r#"{"xs":[1,3,null,5]}"#,
         r#"{"xs":[3,1]}"#,
         r#"{"xs":[1],"s":"t","n":9223372036854775807,"f":1.7e308,"a":[],"b":false}"#,
         r#"{"xs":[9223372036854775807,2,3],"n":1,"f":1.7e308}"#,
-        r#"{"xs":[1,3],"s":"t","n":9223372036854775807}"#,
         r#"{"xs":null,"n":1}"#,
     ];
     let cases = [

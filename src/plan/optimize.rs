@@ -127,8 +127,9 @@ fn fold_op(
         let changed = reads.iter().any(|slot| versions[slot].0);
         let (does, now) = match &ir.kind {
             IrKind::Field(slot) => (None, versions[slot].clone()),
-            // The fold evaluates the merge again after the body, when a slot that a condition reads may be gone. So each
-            // condition must be a slot. The merge reads it, so it is still there.
+            // Where paths meet, each condition is the mask of a region. The trip writes it, and it is still there after
+            // the body. Any other condition may read a slot that is gone by then, or raise its exception again on the
+            // wrong row.
             IrKind::Select { arms, else_ }
                 if let sides = arms.iter().map(|(_, side)| side).chain([&**else_])
                     && let kept = sides.filter(|side| is_version(side)).count()
