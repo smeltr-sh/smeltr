@@ -16,19 +16,25 @@ set shell := ["cmd.exe", "/c"]
 
 # The vendored C (krb5, SASL, librdkafka, AWS-LC) is written for C17, and GCC 15 defaults to C23. krb5 also promotes
 # warnings to errors, and a newer glibc raises one of them; WARN_CFLAGS stops the promotion. Linux only: Windows
-# builds with MSVC, and macOS's clang defaults to C17. The Dockerfile's builder sets the same two.
-export CFLAGS := env("CFLAGS", if os() == "linux" { "-std=gnu17" } else { "" })
-export WARN_CFLAGS := env("WARN_CFLAGS", if os() == "linux" { "-Wall" } else { "" })
+# builds with MSVC, and macOS's clang defaults to C17. Elsewhere `just` leaves both unset, because Cargo rebuilds
+# AWS-LC when CFLAGS goes from unset to empty. The Dockerfile's builder sets the same two.
+[linux]
+export CFLAGS := env("CFLAGS", "-std=gnu17")
+[linux]
+export WARN_CFLAGS := env("WARN_CFLAGS", "-Wall")
 
 # ISA-L builds on Windows with nmake, from the MSVC environment `tools/msvc-env.ps1` sets, so every recipe runs in it
 # as though from a Developer PowerShell. That environment includes VSCMD_ARG_TGT_ARCH, so a `just` that a recipe runs
-# finds it set and does not enter it again. Elsewhere each of PATH, INCLUDE, LIB, LIBPATH and VSCMD_ARG_TGT_ARCH keeps
-# its value, or is empty where it had none.
+# finds it set and does not enter it again. Cargo rebuilds AWS-LC when INCLUDE, EXTERNAL_INCLUDE, LIBPATH or
+# VCINSTALLDIR changes, so `just` gives recipes the values that a shell has after the script. Elsewhere each of the
+# variables below keeps its value, or is empty where it had none.
 msvc := if os_family() == "windows" { `powershell -NoProfile -ExecutionPolicy Bypass -File tools\msvc-env.ps1 print` } else { "" }
 export PATH := if msvc == "" { env("PATH") } else { replace_regex(msvc, '(?s)^PATH=([^\r\n]*).*', '$1') }
 export INCLUDE := if msvc == "" { env("INCLUDE", "") } else { replace_regex(msvc, '(?s).*\nINCLUDE=([^\r\n]*).*', '$1') }
+export EXTERNAL_INCLUDE := if msvc == "" { env("EXTERNAL_INCLUDE", "") } else { replace_regex(msvc, '(?s).*\nEXTERNAL_INCLUDE=([^\r\n]*).*', '$1') }
 export LIB := if msvc == "" { env("LIB", "") } else { replace_regex(msvc, '(?s).*\nLIB=([^\r\n]*).*', '$1') }
 export LIBPATH := if msvc == "" { env("LIBPATH", "") } else { replace_regex(msvc, '(?s).*\nLIBPATH=([^\r\n]*).*', '$1') }
+export VCINSTALLDIR := if msvc == "" { env("VCINSTALLDIR", "") } else { replace_regex(msvc, '(?s).*\nVCINSTALLDIR=([^\r\n]*).*', '$1') }
 export VSCMD_ARG_TGT_ARCH := if msvc == "" { env("VSCMD_ARG_TGT_ARCH", "") } else { replace_regex(msvc, '(?s).*\nVSCMD_ARG_TGT_ARCH=([^\r\n]*).*', '$1') }
 
 [private]
@@ -231,7 +237,7 @@ image-tests image="smeltr:latest": need-docker kerberos-up tls-up
     export SMELTR_TEST_IMAGE={{image}} SMELTR_TEST_SOURCE="$PWD" SMELTR_TEST_DIR="$PWD/target/image-tests" \
         "CARGO_TARGET_$(uname -m | tr a-z A-Z)_UNKNOWN_LINUX_GNU_RUNNER=$PWD/tools/image-test-runner.sh" \
       && run="cargo nextest run --archive-file target/image-tests/tests.tar.zst --workspace-remap . --extract-to target/image-tests/archive --extract-overwrite" \
-      && $run -E 'not test(/^(bench_log|sbom)_tests::/)' \
+      && $run -E 'not test(/^(bench_log|justfile|sbom)_tests::/)' \
       && set -a && . /tmp/krb/env && . /tmp/smeltr-tls/env && set +a \
       && KRB5CCNAME=MEMORY:smeltr SMELTR_KINIT_RAN=/tmp/krb/kinit-ran SMELTR_LIVE_TESTS=required \
         $run -E 'test(/^kerberos_tests::/) | test(/^kafka_tls_tests::/)'
@@ -318,7 +324,6 @@ fmt-check: need-rust
 # The Rust tests but the fuzzers that `filter`, a nextest filter, picks: `check` names them. A change to a fuzzer
 # alone picks none, and passes.
 [private]
-[env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
 [env("TMPDIR", check_tmp / "check-tests")]
 [env("TMP", check_tmp / "check-tests")]
@@ -329,7 +334,6 @@ check-tests filter: need-nextest stable fips-dll (fresh-tmp "check-tests")
 # The store steps since the last release that stop an older build opening the store, printed last so a person sees them.
 # It never fails.
 [private]
-[env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
 breaking-steps: need-nextest fips-dll
     cargo nextest run --workspace --lib --run-ignored only --cargo-quiet --show-progress none --status-level none --final-status-level none --success-output final -E "binary_id(=smeltr) & test(=releases::breaking_steps)"
@@ -409,17 +413,14 @@ profiling := "--test record-cost --test logs-cost --test memory-budget-cost --te
 clippy_target := env("CARGO_TARGET_DIR", justfile_directory() / "target") / "clippy"
 
 [private]
-[env("SMELTR_NO_GUI", "1")]
 [env("CARGO_TARGET_DIR", clippy_target)]
 clippy: stable
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy {{profiling}} -- -D warnings
 
 # fmt and the Rust tests but the fuzzers, fastest-failing first. Then the language
-# cases not built yet, reported but never failing the check. No test needs
-# the GUI, and `check-frontend` builds it, so the binary embeds none.
+# cases not built yet, reported but never failing the check.
 [private]
-[env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
 [env("TMPDIR", check_tmp / "check-rust")]
 [env("TMP", check_tmp / "check-rust")]
@@ -439,7 +440,6 @@ check-fuzz: fuzz-crate fuzz-gui fuzz-journey fuzz-pipeline fuzz-demo
 # The crate's offline fuzzers. One that fails does not stop the others, so a run reports every failure.
 # `SMELTR_FUZZ_ROUND=n` runs seeds no other round does.
 [doc("The crate's offline fuzzers.")]
-[env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
 [env("TMPDIR", check_tmp / "fuzz-crate")]
 [env("TMP", check_tmp / "fuzz-crate")]
@@ -557,7 +557,8 @@ api-examples: need-rust
     cargo test --test integration gate_tests::the_references_examples_are_what_a_leader_answers
 
 # The build prerenders every route, so a broken internal link fails here.
-# `npm ci`, as `check-frontend` installs.
+# `npm ci`, as `check-frontend` installs. The leader's docs go to `target/leader-docs-check`. The build
+# empties the folder it writes, and the Rust checks alongside embed `website/leader-docs`.
 
 # The public site: prettier, svelte-check and the prerendering build.
 [private]
@@ -565,7 +566,7 @@ website: need-node
     npm --prefix website ci
     npm --prefix website run format:check
     npm --prefix website run check
-    npm --prefix website run build
+    npm --prefix website run build -- ../target/leader-docs-check/
 
 # `--wait` blocks on tests/live/compose.live.yaml's healthchecks. The fixture topics
 # need four partitions each; an auto-created topic gets one. These recipes
@@ -648,7 +649,6 @@ check-live: check-all live-tests
 [env("SOCKET_SENDER_TEST_IMAGE", "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7")]
 [env("S2S_FORWARDER_TEST_IMAGE", "splunk/universalforwarder:10.6.2.5@sha256:fb73808011a463088931cf4766d8986e587737fd60bc3f68cf0a4ce1202a3c63")]
 [env("SMELTR_LIVE_TESTS", "required")]
-[env("SMELTR_NO_GUI", "1")]
 live-tests: need-docker
     #!/usr/bin/env bash
     # Built before the services start: compiling the crate's unit tests takes about 9 GB, and a runner has 16 GB for

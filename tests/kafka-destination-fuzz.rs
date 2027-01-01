@@ -1097,7 +1097,6 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         Undelivered::GoesAgain,
     )
     .map_err(fail)?;
-    drop(d);
     // A row the failed request refused is held nowhere.
     let mut held = sent;
     if failed == Some(true) {
@@ -1121,6 +1120,9 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     let lossy = (retried || failed.is_some()) && c.delivery.acks() == Acks::None;
     let expect = (!lossy).then(|| held.iter().flatten().filter(|s| s.topic.is_some()).count());
     let read = read_back(&bootstrap, &[DEFAULT_TOPIC, OTHER_TOPIC], &marker, expect).map_err(fail)?;
+    // Kept open until its rows are read: the mock broker answers every request, even with `acks: none`, and on a closed
+    // connection that answer fails and it drops the requests it has not read.
+    drop(d);
     // An idempotent producer's own retries write each row once.
     let repeats = retried && c.delivery != KafkaDelivery::Idempotent;
     check_held(&held, &read, lossy, repeats).map_err(fail)?;
