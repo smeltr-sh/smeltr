@@ -114,7 +114,7 @@ export function fieldAt(
   after: Map<string, unknown>,
   path: string,
 ): FieldLeaf | undefined {
-  const side = (of: Map<string, unknown>) => ({ has: of.has(path), value: of.get(path) });
+  const side = (of: Map<string, unknown>) => ({ has: of.has(path), value: of.get(path) ?? null });
   const [b, a] = [side(before), side(after)];
   return b.has || a.has ? leafOf(path, b, a) : undefined;
 }
@@ -124,7 +124,7 @@ export function fieldAt(
 function leafOf(path: string, b: Omit<Side, 'declared'>, a: Omit<Side, 'declared'>): FieldLeaf {
   const leaf: FieldLeaf = { path, state: 'changed' };
   if (!a.has) leaf.state = 'removed';
-  else if (sameValue(b.value ?? null, a.value)) leaf.state = 'unchanged';
+  else if (sameValue(b.value, a.value)) leaf.state = 'unchanged';
   else if (!b.has) leaf.state = 'added';
   if (b.has) leaf.before = b.value;
   if (a.has) leaf.after = a.value;
@@ -143,11 +143,13 @@ export function diffRecords(before: unknown, after: unknown): FieldLeaf[] {
 export function withNulls(record: unknown, declared: Declared | null): unknown {
   if (declared?.kind !== 'struct' || !(isBranch(record) || record === undefined)) return record;
   const out: Record<string, unknown> = { ...record };
-  for (const [key, type] of declared.fields)
+  for (const [key, type] of declared.fields) {
+    // Only its own key, since a field may have the name of something that every object inherits, such as
+    // `constructor`.
+    const value = Object.hasOwn(out, key) ? out[key] : undefined;
     out[key] =
-      type.kind === 'struct' && type.fields.size > 0
-        ? withNulls(out[key], type)
-        : (out[key] ?? null);
+      type.kind === 'struct' && type.fields.size > 0 ? withNulls(value, type) : (value ?? null);
+  }
   return out;
 }
 
@@ -342,10 +344,12 @@ function sideAt(side: Side, key: string | number): Side {
     side.has &&
     (typeof key === 'number'
       ? key < (side.value as unknown[]).length
-      : key in (side.value as object));
+      : Object.hasOwn(side.value as object, key));
   return {
     has,
-    value: has ? v[key as never] : undefined,
+    // A field that is not there reads as a null (`leafOf`), and an element that is not there reads as nothing, so
+    // an element added as a null is a change.
+    value: has ? v[key as never] : typeof key === 'number' ? undefined : null,
     declared: declaredChild(side.declared, typeof key === 'number' ? null : key),
   };
 }

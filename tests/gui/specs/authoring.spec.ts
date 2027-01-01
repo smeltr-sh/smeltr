@@ -3373,6 +3373,8 @@ test('null fields show by default where a destination writes columns, and the ch
     await goto(admin, leader, `#/build/pipelines/orders/for/${sample}`);
     await admin.reload();
     await expect(column('n')).toBeVisible();
+    // Whether null fields show depends on the destinations only once the leader has said what the pipeline reaches.
+    await expect(admin.getByText('Connections', { exact: true })).toBeVisible();
   };
 
   // A pipeline that reaches no destination yet shows them too.

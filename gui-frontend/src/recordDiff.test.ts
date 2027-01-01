@@ -507,6 +507,14 @@ describe('liftOut', () => {
   });
 });
 
+describe('a null that is only now there', () => {
+  it('is no change as a field, and is one as an element of an array', () => {
+    expect(diffTree({ a: 1 }, { a: 1, b: null }).marks.added).toBe(0);
+    expect(diffTree(undefined, { b: null }).marks.added).toBe(0);
+    expect(diffTree({ a: [1] }, { a: [1, null] }).marks.added).toBe(1);
+  });
+});
+
 describe('withNulls', () => {
   const declared = declaredRecord([
     ['host', 'str'],
@@ -533,6 +541,13 @@ describe('withNulls', () => {
     const open = declaredRecord([['event.*', 'variant']]);
     expect(withNulls({}, open)).toEqual({ event: null });
     expect(withNulls({ event: { a: 1 } }, open)).toEqual({ event: { a: 1 } });
+  });
+
+  it('gives a null to a field named as what every object inherits', () => {
+    const inherited = declaredRecord([['constructor', 'str']]);
+    expect(Object.entries(withNulls({}, inherited) as object)).toEqual([['constructor', null]]);
+    expect(diffTree({}, withNulls({}, inherited)).marks.changed).toBe(0);
+    expect(diffTree({ a: 1 }, { a: 1, constructor: null }).marks.changed).toBe(0);
   });
 
   it('leaves a record that did not come out, and one whose type is not known, as they are', () => {
