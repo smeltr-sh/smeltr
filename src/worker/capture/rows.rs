@@ -190,6 +190,7 @@ fn internal_columns(plan: &crate::plan::compile::Plan) -> Vec<(CaptureColumn, cr
     plan.tree
         .leaves()
         .into_iter()
+        .map(|(place, slot)| (place.to_string(), slot))
         .filter(|(name, _)| name.starts_with("__") && !crate::heartbeat::DESTINATION_COLUMNS.contains(&name.as_str()))
         .map(|(name, slot)| {
             let ty = plan.slot_layout[slot].spell();
