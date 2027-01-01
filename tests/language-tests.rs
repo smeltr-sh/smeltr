@@ -1552,6 +1552,18 @@ cases! {
         r#"x = json(_raw) as {r: array<{at: str}>}; ats = map(x.r, e => parseTime(e.at, "%d/%m/%Y %H:%M")); delete(x);"#,
         [r#"{"r": [{"at": "15/03/2024 07:30"}, {"at": "16/03/2024 07:30"}]}"#],
         Rows(&[(r#"{"ats": ["2024-03-15T07:30:00.000000Z", "2024-03-16T07:30:00.000000Z"]}"#, None)]);
+    a_throw_stops_its_row_before_the_next_statement: r#"Object.assign($, json(_raw) as {s: str, t: str}); try { try { a = parseInt(s); } catch (e) { throw e; n = parseInt(t); } } catch (f) { m = f.message; }"#,
+        [r#"{"s": "x", "t": "y"}"#],
+        Rows(&[(r#"{"s": "x", "t": "y", "m": "s is \"x\", which could not convert to i64 in a"}"#, None)]);
+    an_exception_no_catch_took_stops_its_row_before_the_next_statement: r#"Object.assign($, json(_raw) as {s: str, t: str}); try { try { a = parseInt(s); } catch (e: Overflow) { a = 0; } n = parseInt(t); } catch (f) { m = f.message; }"#,
+        [r#"{"s": "x", "t": "y"}"#, r#"{"s": "1", "t": "y"}"#],
+        Rows(&[(r#"{"s": "x", "t": "y", "m": "s is \"x\", which could not convert to i64 in a"}"#, None), (r#"{"s": "1", "t": "y", "a": 1, "m": "t is \"y\", which could not convert to i64 in n"}"#, None)]);
+    a_row_that_raised_in_a_bare_call_does_not_enter_a_nested_try: r#"Object.assign($, json(_raw) as {s: str}); try { json(s); try { n = 1; } finally { f = 1; } } catch { m = true; }"#,
+        [r#"{"s": "{"}"#, r#"{"s": "{}"}"#],
+        Rows(&[(r#"{"s": "{", "m": true}"#, None), (r#"{"s": "{}", "n": 1, "f": 1}"#, None)]);
+    a_row_whose_for_array_raised_takes_no_trip: r#"Object.assign($, json(_raw) as {s: str}); n = 0; try { for (let x of [1, parseInt(s)]) { n = 5; } } catch { m = true; }"#,
+        [r#"{"s": "x"}"#, r#"{"s": "1"}"#],
+        Rows(&[(r#"{"s": "x", "n": 0, "m": true}"#, None), (r#"{"s": "1", "n": 5}"#, None)]);
     a_push_of_two_values_in_a_loop_adds_both: "Object.assign($, json(_raw) as {xs: array<i64>}); out = []; for (let x of xs) { out = push(out, x, x + 1); }",
         [r#"{"xs": [1, 5]}"#], Rows(&[(r#"{"xs": [1, 5], "out": [1, 2, 5, 6]}"#, None)]);
     a_push_whose_second_value_raises_in_a_loop_adds_a_null_there:

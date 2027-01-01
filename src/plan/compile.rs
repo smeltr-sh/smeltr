@@ -2393,6 +2393,7 @@ impl<'p> Compiler<'p> {
                 scopes.push(self.syms.open_scope(name));
             }
             self.statement(stmt, here)?;
+            self.check(id);
         }
         for scope in scopes.iter().rev() {
             self.syms.close_scope(scope);
@@ -2735,6 +2736,7 @@ impl<'p> Compiler<'p> {
         id: FunctionId,
         f: impl FnOnce(&mut Self) -> Result<(), CompileError>,
     ) -> Result<(Vec<Instr>, Accumulators), CompileError> {
+        self.check(id);
         let start = self.path(None);
         let mut accumulators = Accumulators::default();
         let mut body = self.compile_isolated(|c| {
