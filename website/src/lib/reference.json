@@ -645,7 +645,7 @@
             {
               "given": ["msg = parseBytes(\"01000361626350000268693fc000007a7a\", \"hex\")"],
               "expr": "msg.unpack({version: \"u8\", len: \"u16\", host: \"str(len)\", port: \"u16 little\", tag: \"str(u8)\", temp: \"f32\", rest: \"bytes\"})",
-              "result": "{\"version\": 1, \"len\": 3, \"host\": \"abc\", \"port\": 80, \"tag\": \"hi\", \"temp\": 1.5, \"rest\": \"eno=\"}"
+              "result": "{\"host\": \"abc\", \"len\": 3, \"port\": 80, \"rest\": \"eno=\", \"tag\": \"hi\", \"temp\": 1.5, \"version\": 1}"
             },
             {
               "expr": "parseBytes(\"0100ffff\", \"hex\").unpack({a: \"u16\", b: \"i16\"}, {order: \"little\"})",
