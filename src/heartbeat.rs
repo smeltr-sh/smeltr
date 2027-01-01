@@ -1347,8 +1347,8 @@ pub struct CaptureColumn {
 pub struct CapturedRow {
     /// One per column, in column order. A field the row does not have is null.
     pub values: Vec<serde_json::Value>,
-    /// The columns whose value is not their type: the value is the text as the source spelled it, and the pipeline
-    /// read it as a field-parse failure.
+    /// The columns whose value is not of their type, each value as the source read it. The pipeline read null with an
+    /// exception in place of the value. In an array, it read null only for each element that did not convert.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<usize>,
     /// The worker that sent the row. Set by the leader, which folds every worker's batches into one capture.

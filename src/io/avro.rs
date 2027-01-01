@@ -306,9 +306,9 @@ struct Field {
 /// Payloads decoded into a record's fields: a column for each, in the record's order.
 pub(crate) struct Read {
     pub columns: Vec<crate::core::column::Column>,
-    /// Each value that is not its field's type, null in its column: its row, its field's index, and the value as the
-    /// payload spelled it.
-    pub failed: Vec<(u32, usize, String)>,
+    /// Each value that is not of its field's type, null in its column: its row, its field's index, and the value
+    /// itself.
+    pub failed: Vec<(u32, usize, serde_json::Value)>,
     /// Each row whose payload did not read at all, and why. Its every field is null.
     pub unread: Vec<(u32, String)>,
     /// The writer's schema of the last payload that read: what a capture of the source declares from.
@@ -370,7 +370,7 @@ pub(crate) fn decode<'p>(
         failed.extend(
             refused
                 .into_iter()
-                .map(|row| (row as u32, f, values::spell(&values[row]))),
+                .map(|row| (row as u32, f, values::as_json(&values[row]))),
         );
         built.push(column);
     }
@@ -385,13 +385,13 @@ pub(crate) fn decode<'p>(
 
 /// The record's fields of one payload, in their order, and the id of the schema it was read with. A field that is
 /// itself a decimal is held to its precision; a decimal nested in an object, to `MAX_PRECISION`. Err is a field that
-/// sits under a value that is no object, with that value as JSON text.
+/// sits under a value that is no object, with that value.
 fn read_one<'s>(
     fields: &[Field],
     schemas: &'s HashMap<SchemaId, Result<Arc<Parsed>, String>>,
     payload: &[u8],
     readers: &mut HashMap<SchemaId, Result<(GenericDatumReader<'s>, NamesRef<'s>), String>>,
-) -> Result<(SchemaId, Vec<Result<Value, String>>), String> {
+) -> Result<(SchemaId, Vec<Result<Value, serde_json::Value>>), String> {
     let (id, mut body) = unframe(payload)?;
     let reader = readers.entry(id).or_insert_with(|| {
         let parsed = match schemas.get(&id) {
@@ -424,13 +424,13 @@ fn read_one<'s>(
             false => match held {
                 Ok(Some((value, schema))) => match unwrapped(value, schema, names) {
                     (Avro::Decimal(d), Schema::Decimal(s)) => {
-                        decimal(d.clone().into(), s.precision, s.scale).map(Value::Str)
+                        Ok(Value::Str(decimal(d.clone().into(), s.precision, s.scale)?))
                     }
-                    _ => to_value(value, schema, names),
+                    _ => Ok(to_value(value, schema, names)?),
                 },
                 Ok(None) => Ok(Value::Null),
                 Err((below, value, schema)) => {
-                    values::at(&to_value(value, schema, names)?, below).map_err(values::spell)
+                    values::at(&to_value(value, schema, names)?, below).map_err(values::as_json)
                 }
             },
         }
@@ -475,7 +475,12 @@ fn stack() -> usize {
 
 /// The members of the object at `keys` that no field of the record claims by its key there, as one object; `held` is
 /// what `member` found at `keys`. Null where there are none.
-fn unclaimed(fields: &[Field], keys: &[String], held: Held<'_, '_, '_>, names: &NamesRef<'_>) -> Result<Value, String> {
+fn unclaimed(
+    fields: &[Field],
+    keys: &[String],
+    held: Held<'_, '_, '_>,
+    names: &NamesRef<'_>,
+) -> Result<Value, serde_json::Value> {
     let claimed = |name: &str| {
         let under = |f: &&Field| f.keys.len() > keys.len() && f.keys.starts_with(keys);
         fields.iter().filter(under).any(|f| f.keys[keys.len()] == name)
@@ -485,13 +490,13 @@ fn unclaimed(fields: &[Field], keys: &[String], held: Held<'_, '_, '_>, names: &
         Ok(None) => return Ok(Value::Null),
         Err((below, value, schema)) => {
             let object = to_value(value, schema, names)?;
-            let object = values::at(&object, below).map_err(values::spell)?;
-            return values::rest(&object, claimed).map_err(values::spell);
+            let object = values::at(&object, below).map_err(values::as_json)?;
+            return values::rest(&object, claimed).map_err(values::as_json);
         }
     };
     // A map, or any other value that reads as an object, is an object from here on.
     let (Avro::Record(members), Schema::Record(record)) = (value, schema) else {
-        return values::rest(&to_value(value, schema, names)?, claimed).map_err(values::spell);
+        return values::rest(&to_value(value, schema, names)?, claimed).map_err(values::as_json);
     };
     let mut out = Vec::new();
     let open = variant::begin_object(&mut out);

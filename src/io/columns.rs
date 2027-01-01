@@ -239,17 +239,17 @@ impl SourceMeta {
     }
 
     /// Notes row `row`'s payload that did not read, and why, or each value of its that is not its field's type, by
-    /// the field's index, as the payload spelled it.
+    /// the field's index.
     pub(super) fn note_read<'v>(
         &self,
         noted: &mut Vec<Noted>,
         row: u32,
         unread: Option<&str>,
-        failed: impl Iterator<Item = (usize, &'v String)>,
+        failed: impl Iterator<Item = (usize, &'v serde_json::Value)>,
     ) {
         // A payload that did not read has no field of its own to blame, so its record's first holds it.
         if let Some(why) = unread {
-            noted.push((row, record_slot(0), ExceptionKind::Unparsable, Some(why.to_string())));
+            noted.push((row, record_slot(0), ExceptionKind::Unparsable, Some(why.into())));
             return;
         }
         for (field, value) in failed {
@@ -266,8 +266,9 @@ pub(super) fn record_slot(field: usize) -> crate::core::id::SlotId {
     crate::core::id::SlotId::at(crate::core::batch::PREFIX_SLOTS + field)
 }
 
-/// What decoding could not take as it came: the row, the slot, the kind of exception, and the value as read.
-pub type Noted = (u32, crate::core::id::SlotId, ExceptionKind, Option<String>);
+/// What decoding could not take as it came: the row, the slot, the kind of exception, and the value as read, or why the
+/// payload could not be read.
+pub type Noted = (u32, crate::core::id::SlotId, ExceptionKind, Option<serde_json::Value>);
 
 /// A batch's records as columns, decoded once. Routing reads them, each route's batch takes its own, and whatever
 /// shows a record as it arrived reads it here.
@@ -808,7 +809,7 @@ mod tests {
         let [(0, _, ExceptionKind::Unparsable, Some(why))] = &decoded.noted[..] else {
             panic!("{:?}", decoded.noted)
         };
-        assert!(why.contains("schema 7"), "{why}");
+        assert!(why.as_str().unwrap().contains("schema 7"), "{why}");
         decoded.batch.reclaim(&mut pool);
     }
 
@@ -837,7 +838,7 @@ mod tests {
             .read_table(&pasted_from(&[(&good, &fields), (&bad, &fields)]))
             .unwrap();
         let chunk = &records[1].chunk;
-        assert_eq!(chunk.failed(), &[(1, 0, "true".to_string())]);
+        assert_eq!(chunk.failed(), &[(1, 0, true.into())]);
         assert_eq!(
             meta.record_object(&records[0]),
             object(serde_json::json!({"id": 1, "at": "2026-10-10T00:00:00.000000Z"}))
@@ -868,7 +869,7 @@ mod tests {
         let records = listed.read_table(&marked).unwrap();
         assert_eq!(
             records[0].chunk.failed(),
-            &[(0, 0, r#"{"a":1}"#.to_string()), (0, 1, "true".to_string())]
+            &[(0, 0, r#"{"a":1}"#.into()), (0, 1, "true".into())]
         );
 
         let nested = SourceMeta::KAFKA
@@ -895,7 +896,7 @@ mod tests {
         let records = nested.read_table(&pasted_from(&[(&flat, &fields)])).unwrap();
         assert_eq!(
             records[0].chunk.failed(),
-            &[(0, 0, r#""ann""#.to_string())],
+            &[(0, 0, "ann".into())],
             "a field under a value that is no object fails with that value"
         );
     }
@@ -938,7 +939,7 @@ mod tests {
         );
         assert_eq!(
             records[1].chunk.failed(),
-            &[(1, 0, r#"[1,"x"]"#.to_string()), (1, 2, r#""never""#.to_string())]
+            &[(1, 0, serde_json::json!([1, "x"])), (1, 2, "never".into())]
         );
         assert_eq!(
             meta.record_object(&records[1]),
@@ -1198,9 +1199,9 @@ mod tests {
             [
                 (
                     0,
-                    Some("an export is sent as text/plain, which is none OTLP takes".to_string())
+                    Some("an export is sent as text/plain, which is none OTLP takes".into())
                 ),
-                (1, Some("an export is sent with no content type".to_string())),
+                (1, Some("an export is sent with no content type".into())),
             ]
         );
         decoded.batch.reclaim(&mut pool);

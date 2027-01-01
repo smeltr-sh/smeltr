@@ -674,9 +674,14 @@ fn run_plan(
         raw.read = vec![Read::new(Some((SLOT_RAW, String::new())), None)];
     }
     for (row, slot, kind, value) in noted {
+        let text = value.map(|value| match (&kind, value) {
+            // Why a payload could not be read is a sentence, not a value.
+            (ExceptionKind::Unparsable, serde_json::Value::String(why)) => why,
+            (_, value) => value.to_string(),
+        });
         let at = ctx.errors.raise(row as usize, None, Some(slot), kind);
-        if value.is_some() {
-            at.read = vec![Read::new(Some((slot, String::new())), value)];
+        if text.is_some() {
+            at.read = vec![Read::new(Some((slot, String::new())), text)];
         }
     }
     exec::run_scoped(plan, &mut batch, mask, &mut ctx, Some(metrics));

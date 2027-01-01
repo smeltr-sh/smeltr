@@ -350,8 +350,8 @@ pub(crate) fn chunk(fields: &[(String, DataType)], columns: Vec<Vec<Value>>) -> 
                 (held.iter().enumerate())
                     .map(|(row, value)| {
                         let leaf = match (at(value, keys), unclaimed) {
-                            (Ok(object), true) => rest(&object, claimed).map_err(spell),
-                            (leaf, _) => leaf.map_err(spell),
+                            (Ok(object), true) => rest(&object, claimed).map_err(as_json),
+                            (leaf, _) => leaf.map_err(as_json),
                         };
                         leaf.unwrap_or_else(|unfit| {
                             failed.push((row as u32, f, unfit));
@@ -362,7 +362,7 @@ pub(crate) fn chunk(fields: &[(String, DataType)], columns: Vec<Vec<Value>>) -> 
             };
             let (column, refused) =
                 column(&mut pool, ty, &values).expect("the caller refuses a type no column is built as");
-            failed.extend(refused.into_iter().map(|row| (row as u32, f, spell(&values[row]))));
+            failed.extend(refused.into_iter().map(|row| (row as u32, f, as_json(&values[row]))));
             out.push(column);
         }
     }
@@ -389,15 +389,25 @@ pub(crate) fn object_key(v: &Value) -> String {
     if let Value::Str(s) = v {
         return s.clone();
     }
+    json_of(v).map_or_else(|| spell(v), |json| crate::format::json::as_string(&json).into_owned())
+}
+
+/// `v`'s JSON, as a record writes it. `None` where a record writes none: a null, a NaN, an infinity, or an object with
+/// nothing in it.
+fn json_of(v: &Value) -> Option<Vec<u8>> {
     let (mut encoded, mut json) = (Vec::new(), Vec::new());
     put_variant(&mut encoded, v);
     // SAFETY: each value's text is a `String` or `Encoded`, so all of it is UTF-8.
     let encoded = unsafe { EncodedBuf::unchecked(encoded) };
-    match crate::format::json::write_variant(encoded.get(), &mut json) {
-        true => crate::format::json::as_string(&json).into_owned(),
-        // JSON has no text for NaN or an infinity.
-        false => spell(v),
-    }
+    crate::format::json::write_variant(encoded.get(), &mut json).then_some(json)
+}
+
+/// `v`, a value that is not its field's type, as JSON: as a record writes it, or its text where a record writes none.
+pub(crate) fn as_json(v: &Value) -> serde_json::Value {
+    json_of(v).map_or_else(
+        || spell(v).into(),
+        |json| serde_json::from_slice(&json).expect("a record's JSON"),
+    )
 }
 
 /// The members of `object`, an object in `core::variant`'s encoding, whose key `claimed` does not take, as an object
@@ -617,8 +627,8 @@ fn stored_json(json: Encoded, out: &mut Vec<u8>) {
     }
 }
 
-/// `v` as the source spelled it, for a failed value's note.
-pub(crate) fn spell(v: &Value) -> String {
+/// `v` as text, where a record writes no JSON of it.
+fn spell(v: &Value) -> String {
     match v {
         Value::Str(s) => s.clone(),
         Value::Json(j) => {

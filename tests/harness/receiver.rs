@@ -446,7 +446,8 @@ pub fn undecoded(source: &mut Box<dyn Source>, meta: &SourceMeta) -> String {
         (decoded.noted.iter()).find_map(|(_, _, kind, why)| (*kind == ExceptionKind::Unparsable).then(|| why.clone()));
     decoded.batch.reclaim(&mut pool);
     commit(source, &payloads);
-    why.flatten().expect("a request that does not decode")
+    let why = why.flatten().expect("a request that does not decode");
+    why.as_str().expect("a reason is text").to_string()
 }
 
 /// Whether a receiver has panicked. A panic on a receiver's threads drops a connection and fails no test by itself.

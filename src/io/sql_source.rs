@@ -2597,7 +2597,7 @@ mod tests {
         let records = poll(&mut s, 10);
         let chunk = &records[0].chunk;
         assert!(!chunk.column(1).is_valid(0));
-        assert_eq!(chunk.failed(), [(0, 1, r#"{"a":1}"#.to_string())]);
+        assert_eq!(chunk.failed(), [(0, 1, serde_json::json!({"a": 1}))]);
     }
 
     /// An open object keeps the keys of its column's value that it declares no field for, and a value that is not an
@@ -2633,7 +2633,7 @@ mod tests {
             serde_json::json!({"id": 1, "owner": {"name": "ann", "age": 4, "home": {"city": "Oslo"}}})
         );
         assert_eq!(row(1), serde_json::json!({"id": 2}));
-        let noted = r#""ann""#.to_string();
+        let noted = serde_json::json!("ann");
         assert_eq!(records[0].chunk.failed(), [(1, 1, noted.clone()), (1, 2, noted)]);
     }
 

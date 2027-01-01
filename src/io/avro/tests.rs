@@ -158,7 +158,7 @@ fn a_decimal_past_its_precision_fails_its_field() {
     let price = |unscaled: [u8; 2]| frame(id, &[&[0x04][..], &unscaled, &[0x0e]].concat());
     let read = read(&reader, &meta, &[price([0x04, 0xd2]), price([0x30, 0x39])]);
     assert!(read.unread.is_empty());
-    assert_eq!(read.failed, [(1, 0, "123.45".to_string())]);
+    assert_eq!(read.failed, [(1, 0, "123.45".into())]);
     assert_eq!(
         rows(&meta, read),
         [
@@ -289,7 +289,7 @@ fn a_payload_that_does_not_read_is_a_row_of_nulls_with_the_reason() {
     let read = read(&reader, &meta, &payloads);
     let unread = |row: u32| read.unread.iter().find(|(r, _)| *r == row).map(|(_, why)| why.as_str());
     assert_eq!(unread(0), None);
-    assert_eq!(read.failed, [(0, 0, "seven".to_string())], "not its field's type");
+    assert_eq!(read.failed, [(0, 0, "seven".into())], "not its field's type");
     assert!(unread(1).unwrap().contains("0x7b"));
     assert!(unread(2).unwrap().contains("Schema not found"), "{:?}", unread(2));
     assert!(unread(3).unwrap().contains("no record"));
@@ -1213,14 +1213,14 @@ fn decimal_fuzz() {
         let bits = unscaled.bits();
         // A field's own decimal is held to its precision, a nested one to `MAX_PRECISION`.
         let held_to = if nested { MAX_PRECISION } else { precision };
-        let failed: Vec<String> = read.failed.iter().map(|(_, _, v)| v.clone()).collect();
+        let failed: Vec<serde_json::Value> = read.failed.iter().map(|(_, _, v)| v.clone()).collect();
         let row = rows(&meta, read).remove(0);
         if bits > 4 * held_to as u64 {
             if failed != [format!("a decimal of {bits} bits")] {
                 return Err(format!("{text} {spelled}: failed {failed:?}, not by its size"));
             }
         } else if digits.len() > held_to {
-            if failed != [spelled.clone()] {
+            if failed != [spelled.as_str()] {
                 return Err(format!("{text} {spelled}: failed {failed:?}, not as its text"));
             }
         } else {
