@@ -1900,7 +1900,7 @@ mod tests {
             record: &DataType,
             config: &DeltaDestinationConfig,
         ) -> Result<DeltaCommitter, IoError> {
-            let root = Location::parse("s3://b/tbl").unwrap();
+            let root = Location::parse(&config.table.location).unwrap();
             let mut committer = DeltaCommitter::open(self.log(), root, record, config)?;
             committer.list();
             Ok(committer)
