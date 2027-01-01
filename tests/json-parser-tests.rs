@@ -1185,7 +1185,10 @@ fn split_dots_under_a_declared_field_reads_as_the_whole_object_does() {
             (json, r#"{"o.a":{"b":1,"c.d":2}}"#, nested),
         ] {
             let read = |parse: &str, text: &str| {
-                let plan = compile_ok(vec![code(0, &format!("Object.assign($, {parse} as {{o: {ty}, ...}});"))]);
+                let plan = compile_ok(vec![code(
+                    0,
+                    &format!("Object.assign($, {parse} as {{o: {ty}, ...}});"),
+                )]);
                 let mut env = Env::new();
                 let mut row = env.run_raw(&plan, &[text]).remove(0);
                 row.as_object_mut().unwrap().remove("_raw");
