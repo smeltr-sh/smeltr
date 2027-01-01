@@ -873,7 +873,14 @@ pub(crate) fn compile_steps(
     let mut seen = HashSet::new();
     plan.warnings.retain(|w| seen.insert(w.clone()));
     verify(&plan, "compiling");
+    // The passes change what a plan costs, never the record it gives.
+    let before = crate::plan::dictionary::record_type(&plan, crate::plan::config::DEFAULT_TAG_FIELD);
     passes(&mut plan);
+    if crate::plan::dictionary::record_type(&plan, crate::plan::config::DEFAULT_TAG_FIELD) != before {
+        let why = "This is a bug in Smeltr, not a mistake in your pipeline. Please report it: an internal optimization \
+                   changed the pipeline's record fields or types.";
+        return fail(None, why);
+    }
     let mut instrs = std::mem::take(&mut plan.instrs);
     let mut names = None;
     name_tries(&mut instrs, &mut || {
@@ -2464,10 +2471,10 @@ impl<'p> Compiler<'p> {
                 target, value, retypes, ..
             } => self.assign(target, value, false, *retypes, here),
             Stmt::Declare { name, ty, name_span } => self.declare(name, ty, *name_span, here),
-            // Checked, then discarded: there are no side effects.
+            // Computed even though nothing reads the value: an exception in it is raised.
             Stmt::Expr(e) => {
                 self.answer_cut(e, id);
-                self.expr_ast(e, here).map(|_| ())
+                self.expr_ast(e, here).map(|value| _ = self.once(value, None, here))
             }
             // A computed key writes a position of an array, or a key of an open object. A literal key is a name the
             // parser folds into the target.
@@ -3563,6 +3570,20 @@ mod tests {
              from the record's other fields -- `_raw: str = _raw;`"
         );
         assert!(error("Object.assign($, json(f)); x = z.trim()").starts_with("`z` is a variant"));
+    }
+
+    /// A pass that changes the type of a field of the record is a compile error.
+    #[test]
+    fn a_pass_that_changes_the_record_is_refused() {
+        let compiled = |passes| compile_steps(&code_pipeline("a = 1; b = 2;"), &SourceMeta::KAFKA, false, passes);
+        assert!(compiled(|_| {}).is_ok());
+        let refused = compiled(|plan| {
+            let slot = plan.tree.leaf("b").expect("the record has `b`");
+            plan.slot_layout[slot] = DataType::Str;
+        });
+        let why = "This is a bug in Smeltr, not a mistake in your pipeline. Please report it: an internal optimization \
+                   changed the pipeline's record fields or types.";
+        assert_eq!(refused.err().map(|e| e.message), Some(why.into()));
     }
 
     /// The tag field is typed where the record writer puts it: a quoted key is one key, dots and all.

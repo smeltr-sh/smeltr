@@ -830,6 +830,18 @@ cases! {
 
     a_try_stops_at_its_first_failure: r#"s: str; Object.assign($, json(_raw)) n: i64 = null as i64; m: str = null as str; k: i64 = null as i64; try { n = parseInt(s); m = `${s}!`; } catch { m = "bad"; } k = parseInt(s);"#,
         [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "m": "bad"}"#, Some(r#"s is "x", which could not convert to i64 in k"#))]);
+    a_bare_call_that_raises_runs_the_catch: r#"s: str; Object.assign($, json(_raw)) try { parseInt(s); m = 1; } catch (e) { k = e.kind; }"#,
+        [r#"{"s": "x"}"#, r#"{"s": "7"}"#], Rows(&[(r#"{"s": "x", "k": "CoercionRefused"}"#, None), (r#"{"s": "7", "m": 1}"#, None)]);
+    a_bare_parse_that_raises_runs_the_catch: r#"s: str; Object.assign($, json(_raw)) try { json(s); m = 1; } catch (e) { k = e.kind; }"#,
+        [r#"{"s": "x"}"#, r#"{"s": "7"}"#, r#"{"s": "{\"s\": 1}"}"#],
+        Rows(&[
+            (r#"{"s": "x", "k": "Unparsable"}"#, None),
+            (r#"{"s": "7", "k": "Unparsable"}"#, None),
+            (r#"{"s": "{\"s\": 1}", "m": 1}"#, None),
+        ]);
+    a_bare_call_outside_a_try_records_its_exception: r#"s: str; Object.assign($, json(_raw)) parseInt(s); m = 1;"#,
+        [r#"{"s": "x"}"#, r#"{"s": "7"}"#],
+        Rows(&[(r#"{"s": "x", "m": 1}"#, Some(r#"s is "x", which could not convert to i64"#)), (r#"{"s": "7", "m": 1}"#, None)]);
     a_name_deleted_before_the_failure_stays_deleted: r#"s: str; Object.assign($, json(_raw)) try { x = 1; delete(x); n: i64 = parseInt(s); } catch { c = 1; }"#,
         [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "c": 1}"#, None)]);
     each_try_and_catch_keeps_what_it_wrote_before_it_stopped: r#"s: str; Object.assign($, json(_raw)) a: i64 = 0; try { try { a = 1; a = parseInt(s); a = 2; } catch { a = a + 10; a = parseInt(s); a = 3; } } catch { b = a; }"#,
