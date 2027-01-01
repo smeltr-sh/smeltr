@@ -376,7 +376,7 @@ pub fn destination(
     let committer = Box::new(ObjectsCommitter {
         extension: extension(&config.format, config.compression),
     });
-    let bucket = Target::new(layout, None, store, committer, config.max_object_bytes);
+    let bucket = Target::new(layout, store, committer, config.max_object_bytes);
     let attributes = attributes(
         content_type(&config.format, config.compression),
         config.storage_class.as_deref(),

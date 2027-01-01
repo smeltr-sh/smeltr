@@ -25,9 +25,9 @@ use std::time::{Duration, Instant};
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded, Value};
 use crate::format::row_value::RowValue;
-use crate::io::OwnedRecord;
 use crate::io::files::{FileRow, Partition, Refused, admit_line};
 use crate::io::parquet::{OTHER_KEYS, at};
+use crate::io::{IoError, OwnedRecord};
 use crate::plan::config::{OtherKeys, Payload};
 use crate::sync::Mutex;
 
@@ -115,8 +115,9 @@ const RETRY_REFUSED: Duration = Duration::from_secs(5 * 60);
 pub(crate) struct Widening<T> {
     record: DataType,
     seen: Seen,
-    /// Built from the record widened by `seen`; Err where it cannot be written, which the next new key may change.
-    current: Result<Arc<T>, String>,
+    /// Built from the record widened by `seen`; Err where it cannot be written, which the next new key may change, or
+    /// where the build still waits.
+    current: Result<Arc<T>, Refused>,
     /// How many times it has widened.
     version: usize,
     /// Each set of new keys a build refused. A row whose new keys include every key of a set is refused again
@@ -134,7 +135,7 @@ struct Refusal {
 
 impl<T> Widening<T> {
     /// `record` before any key arrives, built by `build`.
-    pub(crate) fn new(record: &DataType, build: impl FnOnce(&DataType) -> Result<T, String>) -> Widening<T> {
+    pub(crate) fn new(record: &DataType, build: impl FnOnce(&DataType) -> Result<T, Refused>) -> Widening<T> {
         let seen = Seen::default();
         Widening {
             current: build(&widened(record, &seen)).map(Arc::new),
@@ -146,7 +147,7 @@ impl<T> Widening<T> {
     }
 
     /// The record's schema as it is now, and how many times it has widened.
-    pub(crate) fn current(&self) -> Result<(usize, Arc<T>), String> {
+    pub(crate) fn current(&self) -> Result<(usize, Arc<T>), Refused> {
         (self.current.clone()).map(|schema| (self.version, schema))
     }
 
@@ -166,8 +167,8 @@ impl<T> Widening<T> {
                 new.push((path.to_string(), key.to_string()));
             }
         }
-        if new.is_empty() {
-            return Ok(self.current()?);
+        if new.is_empty() && !matches!(self.current, Err(Refused::Waits(_))) {
+            return self.current();
         }
         let now = Instant::now();
         self.refused.retain(|r| now < r.until);
@@ -176,15 +177,10 @@ impl<T> Widening<T> {
         }
         let schema = match build(&widened(&self.record, &seen)) {
             Ok(schema) => Arc::new(schema),
-            Err(Refused::Waits) => return Err(Refused::Waits),
+            Err(waits @ Refused::Waits(_)) => return Err(waits),
             Err(why) => {
-                // `Unfit` is about the table, so it applies to every new key.
-                let keys = match why {
-                    Refused::Unfit(_) => Vec::new(),
-                    _ => new,
-                };
                 self.refused.push(Refusal {
-                    keys,
+                    keys: new,
                     why: why.clone(),
                     until: now + RETRY_REFUSED,
                 });
@@ -207,7 +203,7 @@ pub(crate) struct Parts<T> {
 
 struct Held<T> {
     /// Every part's schema, or why its record type cannot be written yet.
-    schemas: Vec<Result<Arc<T>, String>>,
+    schemas: Vec<Result<Arc<T>, Refused>>,
     /// Each record type's widening and the part its rows go to now; `None` for a destination that widens nothing.
     types: Vec<Option<(Widening<T>, usize)>>,
 }
@@ -217,7 +213,7 @@ impl<T> Parts<T> {
     pub(crate) fn new(
         records: &[&DataType],
         widens: bool,
-        mut build: impl FnMut(&DataType) -> Result<T, String>,
+        mut build: impl FnMut(&DataType) -> Result<T, Refused>,
     ) -> Parts<T> {
         let mut schemas = Vec::with_capacity(records.len());
         let mut types = Vec::with_capacity(records.len());
@@ -255,11 +251,11 @@ impl<T> Parts<T> {
     }
 
     /// Part `part`'s schema. Err where its record type cannot be written yet, or no such part exists.
-    pub(crate) fn schema(&self, part: usize) -> Result<Arc<T>, String> {
+    pub(crate) fn schema(&self, part: usize) -> Result<Arc<T>, Refused> {
         let held = self.held.lock();
         match held.schemas.get(part) {
             Some(schema) => schema.clone(),
-            None => Err(format!("there is no part {part}, of {} parts", held.schemas.len())),
+            None => Err(format!("there is no part {part}, of {} parts", held.schemas.len()).into()),
         }
     }
 
@@ -289,22 +285,32 @@ impl<T> Parts<T> {
         Ok((*part, schema))
     }
 
+    /// The part a row of record type `record` is written to, and its schema, as `place` gives them once no key of
+    /// `keys` is new. Err is `Refused::Waits` when one is.
+    pub(crate) fn current(&self, record: usize, keys: &[(String, String)]) -> Result<(usize, Arc<T>), Refused> {
+        let waits = "there is no column yet for a key of the row";
+        self.place(record, keys, |_| Err(Refused::Waits(waits.to_string())))
+    }
+
     /// Widens record type `record` by `keys`, so that `place` takes a row with them, or says why it cannot. `build`
-    /// may wait on the network: rows are placed meanwhile. Only one call at a time.
+    /// may wait on the network: rows are placed meanwhile. Only one call at a time. Err is what `build` still waits
+    /// for.
     pub(crate) fn widen(
         &self,
         record: usize,
         keys: &[(String, String)],
         build: impl FnOnce(&DataType) -> Result<T, Refused>,
-    ) {
+    ) -> Result<(), IoError> {
         let mut wider = None;
         let _ = self.place(record, keys, |widened| {
             wider = Some(widened.clone());
-            Err(Refused::Waits)
+            Err(Refused::Waits(String::new()))
         });
-        if let Some(wider) = wider {
-            let built = build(&wider);
-            let _ = self.place(record, keys, |_| built);
+        let Some(wider) = wider else { return Ok(()) };
+        let built = build(&wider);
+        match self.place(record, keys, |_| built) {
+            Err(Refused::Waits(why)) => Err(IoError::transient(why)),
+            _ => Ok(()),
         }
     }
 }
@@ -349,8 +355,8 @@ impl<T> RowParts<T> {
     ) -> Result<RowParts<T>, String> {
         let each = *other_keys == OtherKeys::Each;
         let parts = Parts::new(records, each, |record| match each && writes_nothing(record) {
-            true => Err(NOTHING.to_string()),
-            false => build(record, other_keys),
+            true => Err(NOTHING.to_string().into()),
+            false => Ok(build(record, other_keys)?),
         });
         // A record type with no field writes once its first key arrives.
         for (part, record) in records.iter().enumerate() {
@@ -488,6 +494,23 @@ mod tests {
         assert_eq!(found, [("", "z"), ("o", "m"), ("l[]", "e"), ("l[]", "f")]);
     }
 
+    /// A first build that waits is made again. One that refuses is not, and its refusal keeps its kind.
+    #[test]
+    fn a_first_build_that_waits_is_made_again_for_the_next_row() {
+        let record = st(&[("a", DataType::Str)], true);
+        let waits = || Refused::Waits("away".to_string());
+        let mut widening = Widening::new(&record, |_| Err(waits()));
+        assert_eq!(widening.take([], |_| Err(waits())), Err(waits()));
+        assert_eq!(
+            widening.take([], |ty| Ok(ty.clone())),
+            Ok((1, Arc::new(record.clone())))
+        );
+
+        let unfit = Refused::Unfit("changed".to_string());
+        let mut widening = Widening::<DataType>::new(&record, |_| Err(unfit.clone()));
+        assert_eq!(widening.take([], |ty| Ok(ty.clone())), Err(unfit));
+    }
+
     /// A refused key is refused again without a build, alone or with other new keys, until `RETRY_REFUSED` has passed.
     #[test]
     fn a_widening_builds_each_new_key_once_and_a_refused_key_is_built_again_only_after_the_retry_time() {
@@ -502,7 +525,7 @@ mod tests {
                 ty => Ok(ty.clone()),
             }
         };
-        let mut widening = Widening::new(&record, |ty| build(ty).map_err(String::from));
+        let mut widening = Widening::new(&record, build);
         assert_eq!(widening.current().unwrap(), (0, Arc::new(record.clone())));
         let (version, ty) = widening.take([("", "z")], build).unwrap();
         assert_eq!(

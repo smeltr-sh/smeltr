@@ -380,7 +380,7 @@ impl Catalog {
             .map_err(Unanswered::into_error)?;
         match reply.status {
             200 => self.keep_table_token(parse("the table", &reply)?).map(Some),
-            404 => Ok(None),
+            404 if error_of(&reply).is_object() => Ok(None),
             _ => Err(refused(&format!("loading the table {table:?}"), &reply)),
         }
     }
@@ -668,22 +668,30 @@ fn client_credentials(uri: &str, auth: &Auth, agent: &ureq::Agent, timeout: Dura
 /// Reads an answer the catalog gave as `what`.
 fn parse<T: serde::de::DeserializeOwned>(what: &str, reply: &Reply) -> Result<T, IoError> {
     serde_json::from_slice(&reply.body)
-        .map_err(|e| IoError::transient(format!("the catalog answered {what} unreadably: {e}")))
+        .map_err(|e| IoError::transient(format!("failed to parse response for {what}: {e}")))
 }
 
-/// The catalog refused `what`: its status, and the reason its error model gives, or the start of its answer.
+/// The error model in `reply`, null when it has none.
+fn error_of(reply: &Reply) -> Value {
+    let mut answer: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
+    answer.get_mut("error").map(Value::take).unwrap_or_default()
+}
+
+/// The catalog refused `what`: its status, and the reason its error model gives, or the start of its answer. A 404
+/// without an error model is transient, so the caller tries again: a proxy can answer this way while the catalog behind
+/// it is down.
 fn refused(what: &str, reply: &Reply) -> IoError {
-    let answer: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
-    let error = &answer["error"];
+    let error = error_of(reply);
     let why = match (error["type"].as_str(), error["message"].as_str()) {
         (Some(kind), Some(message)) => format!("{kind}: {message}"),
         (None, Some(message)) => message.to_string(),
         _ => crate::io::http::said(&reply.body),
     };
-    IoError::of_status(
-        reply.status,
-        format!("the catalog refused {what} ({}): {why}", reply.status),
-    )
+    let message = format!("the catalog refused {what} ({}): {why}", reply.status);
+    if reply.status == 404 && !error.is_object() {
+        return IoError::transient(message);
+    }
+    IoError::of_status(reply.status, message)
 }
 
 /// The base `from` moves to when the catalog overrides its `uri` with `to`. Held to what a redirect is held to: a
@@ -691,7 +699,7 @@ fn refused(what: &str, reply: &Reply) -> IoError {
 fn moved_base(from: &str, to: &str) -> Result<String, IoError> {
     let Some(url) = crate::config_file::web_url(to) else {
         return Err(IoError::transient(format!(
-            "the catalog moves its base to {to:?}, which is not a whole http:// or https:// URL"
+            "the catalog moved its base to {to:?}, which is not a valid HTTP or HTTPS URL"
         )));
     };
     if from.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) && url.scheme() != "https" {
@@ -1039,6 +1047,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_404_with_the_catalogs_error_says_that_a_table_is_missing() {
+        let missing = json!({"error": {"message": "no", "type": "NoSuchTableException", "code": 404}}).to_string();
+        for not_the_catalogs in ["<html>404 Not Found</html>", "", r#"{"message": "Not Found"}"#, "[]"] {
+            let (url, _) = serve(vec![
+                config("p"),
+                (404, not_the_catalogs.into()),
+                (404, missing.clone()),
+            ]);
+            let mut catalog = catalog_of(&url);
+            let away = catalog.load_table(&ns(), "logs").unwrap_err();
+            assert!(!away.is_rejection(), "{away}");
+            assert!(catalog.load_table(&ns(), "logs").unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn credentials_are_asked_for_where_the_catalog_serves_them() {
         let creds = json!({"storage-credentials": [{"prefix": "s3://b", "config": {"k": "v"}}]}).to_string();
         let (url, seen) = serve(vec![config("p"), ok(&creds), (404, "{}".into())]);
@@ -1069,7 +1093,7 @@ mod tests {
         assert!(refused("https://a", "HTTP://b").contains("from https to"));
         for to in ["ftp://b", "b/base", "", "http://"] {
             assert!(
-                refused("http://a", to).contains("not a whole http:// or https:// URL"),
+                refused("http://a", to).contains("not a valid HTTP or HTTPS URL"),
                 "{to}"
             );
         }

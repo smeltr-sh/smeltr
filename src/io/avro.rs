@@ -40,6 +40,7 @@ use crate::core::time::DateTime;
 use crate::core::variant::{self, Encoded};
 use crate::format::row_value::RowValue;
 use crate::io::IoError;
+use crate::io::files::Refused;
 use crate::io::other_keys::{self, Widening};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AvroRead, AvroWrite, RecordOf, Records, Tls};
@@ -985,7 +986,7 @@ impl AvroWriter {
         let row = Encoded::check(value);
         let keys = other_keys::keys_of(record, row);
         let keys = keys.iter().map(|(p, k)| (p.as_str(), k.as_str()));
-        let (version, schema) = widening.take(keys, |w| Ok(schema_of_widened(w)?))?;
+        let (version, schema) = widening.take(keys, schema_of_widened)?;
         let written = schema.write(RowValue::Variant(row), DateTime::now().as_micros())?;
         let at = *places
             .entry(version)
@@ -1043,10 +1044,10 @@ fn place(texts: &mut Vec<String>, text: &str) -> usize {
 }
 
 /// The schema of a route's record widened by its keys (`OtherKeys::Each`); Err for a record that writes nothing yet.
-fn schema_of_widened(widened: &DataType) -> Result<row::RowSchema, String> {
+fn schema_of_widened(widened: &DataType) -> Result<row::RowSchema, Refused> {
     match other_keys::writes_nothing(widened) {
-        true => Err(other_keys::NOTHING.to_string()),
-        false => row::RowSchema::of(widened, &OtherKeys::Each),
+        true => Err(other_keys::NOTHING.to_string().into()),
+        false => Ok(row::RowSchema::of(widened, &OtherKeys::Each)?),
     }
 }
 

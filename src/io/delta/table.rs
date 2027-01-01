@@ -45,7 +45,7 @@ use crate::core::column::DataType;
 use crate::io::compact::longest_name;
 use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, ParquetFormat, Partition,
-    Partitioner, Refused, Reopen, Retry, Tables, Target, Writes,
+    Partitioner, Refused, Retry, Tables, Target, Writes,
 };
 use crate::io::iceberg::manifest::truncate_string;
 use crate::io::objects::Location;
@@ -217,13 +217,6 @@ fn target(
         .unwrap_or(config.max_object_bytes);
     committer.list();
     let committer = Arc::new(Mutex::new(committer));
-    let reopen: Reopen = Box::new({
-        let (table, record, config) = (committer.clone(), record.clone(), config.clone());
-        move || {
-            table.lock().reopen()?;
-            layout(&table, &record, &config)
-        }
-    });
     let layout = layout(&committer, record, config).map_err(refused)?;
     committer.lock().describe(&written.schemas);
     let ask: Ask = Box::new({
@@ -234,7 +227,7 @@ fn target(
             format.set_options(held.options(), Some(held.order.clone()));
         }
     });
-    Ok(Target::new(layout, Some(reopen), store, Box::new(committer), file_bytes).asking(ask))
+    Ok(Target::new(layout, store, Box::new(committer), file_bytes).asking(ask))
 }
 
 /// How `record`'s rows become files of the table `table` holds, as `table` last read it.
@@ -246,7 +239,6 @@ fn layout(
     let options = table.lock().options();
     let format: Arc<dyn FileFormat> = match config.other_keys {
         OtherKeys::Each => {
-            table.lock().widen(record)?;
             let table = table.clone();
             let widen = move |_: usize, widened: &DataType| table.lock().widen(widened);
             Arc::new(ParquetFormat::widening(&[record], Box::new(widen), options.clone()))
@@ -399,7 +391,7 @@ struct DeltaCommitter {
     tried: Vec<String>,
     txn_version: i64,
     /// Why the files this destination writes do not fit the table as last read: every commit is refused as `Unfit`
-    /// until the table is reopened.
+    /// until the table is opened again.
     unfit: Option<String>,
     /// The table, listed for this worker's maintenance. None before it is listed.
     maintained: Option<Listed>,
@@ -636,15 +628,6 @@ impl DeltaCommitter {
         })
     }
 
-    /// Reads the table as it is now, for the files written from now on, as `open` does: created when it is missing. Err
-    /// when this writer cannot write it.
-    fn reopen(&mut self) -> Result<(), String> {
-        let (log, root) = (self.log.clone(), self.root.clone());
-        *self = DeltaCommitter::open(log, root, &self.record, &self.config).map_err(|e| e.to_string())?;
-        self.list();
-        Ok(())
-    }
-
     /// Gives the table the comment its rows give it, and each column the description `schemas` give its field, when
     /// `evolve schema` lets the destination change the table. A comment that is already there stays.
     fn describe(&mut self, schemas: &[Arc<crate::schema::Schema>]) {
@@ -787,10 +770,11 @@ impl DeltaCommitter {
     }
 
     /// The schema that files of the record widened by its keys (`OtherKeys::Each`) are written with, once the table
-    /// holds a column for each key. Err when the table no longer fits the files, or cannot take a key's column.
+    /// holds a column for each key. Err when the table no longer fits the files, cannot take a key's column, or cannot
+    /// be read yet.
     fn widen(&mut self, widened: &DataType) -> Result<parquet::Schema, Refused> {
         let arrow = written(&self.record, widened, &self.config.other_keys)?.named().clone();
-        self.advance().map_err(Refused::Unfit)?;
+        self.advance().map_err(Refused::Waits)?;
         if let Some(why) = &self.unfit {
             return Err(Refused::Unfit(why.clone()));
         }
@@ -2569,6 +2553,16 @@ mod tests {
         assert_eq!(action(&actions, "commitInfo").get("tags"), None);
     }
 
+    impl DeltaCommitter {
+        /// Opens the table again.
+        pub(super) fn reopen(&mut self) -> Result<(), String> {
+            let (log, root) = (self.log.clone(), self.root.clone());
+            *self = DeltaCommitter::open(log, root, &self.record, &self.config).map_err(|e| e.to_string())?;
+            self.list();
+            Ok(())
+        }
+    }
+
     /// A table of `record`'s columns and the identity column `id`, of `metadata` and nullable as `nullable` says,
     /// partitioned by `partition_by`.
     fn identity_table(record: &DataType, partition_by: &[&str], nullable: bool, metadata: Value) -> Table {
@@ -2627,9 +2621,9 @@ mod tests {
         let mut committer = table.open(&record, &[]).unwrap();
         let schema = committer.file_schema().unwrap();
         let rows = host_rows(&schema, 3);
-        assert_eq!(schema.admit(&rows[0]), Err(Refused::Waits));
+        assert!(matches!(schema.admit(&rows[0]), Err(Refused::Waits(_))));
         assert!(table.commit(1).is_none(), "admitting a row does not write the log");
-        schema.prepare(0);
+        schema.prepare(0).unwrap();
         for row in &rows {
             schema.admit(row).unwrap();
         }
@@ -2678,7 +2672,7 @@ mod tests {
         for _ in 0..claims {
             schema.admit(&rows[0]).unwrap();
         }
-        schema.prepare(0);
+        schema.prepare(0).unwrap();
         assert!(table.commit(3).is_none(), "values are left, so `prepare` reserves none");
         committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
         assert_eq!(
@@ -2696,7 +2690,7 @@ mod tests {
         let committer = table.open(&record, &[]).unwrap();
         let schema = committer.file_schema().unwrap();
         let row = host_rows(&schema, 1).pop().unwrap();
-        schema.prepare(ROWS);
+        schema.prepare(ROWS).unwrap();
         for _ in 0..ROWS {
             schema.admit(&row).unwrap();
         }
@@ -2713,7 +2707,7 @@ mod tests {
             .unwrap()
             .with_computed(committer.sequences.computed(&committer.schema));
         let rows = host_rows(&schema, 3);
-        schema.prepare(0);
+        schema.prepare(0).unwrap();
         schema.admit(&rows[0]).unwrap();
         schema.admit(&rows[1]).unwrap();
         let refused = schema.admit(&rows[2]).unwrap_err();
@@ -2726,6 +2720,57 @@ mod tests {
             json!(i64::MAX)
         );
         assert!(table.commit(2).is_none());
+    }
+
+    /// Under `each`, opening a table reads its log a second time, for the schema of its files.
+    #[test]
+    fn a_log_that_is_away_or_moved_on_while_the_table_opens_refuses_no_row() {
+        let record = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let table = Table::new();
+        let log = Log::new(
+            objects::Objects {
+                stall_after: Duration::from_millis(100),
+                ..table.log().objects().clone()
+            },
+            "tbl",
+        );
+        let config = DeltaDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&[])
+        };
+        let root = Location::parse("s3://b/tbl").unwrap();
+        let committer = Arc::new(Mutex::new(DeltaCommitter::open(log, root, &record, &config).unwrap()));
+        let row = OwnedRecord {
+            columns: host_rows(&parquet::Schema::route(&record).unwrap(), 1).pop(),
+            ..Default::default()
+        };
+        let partition = Partition {
+            table: None,
+            part: 0,
+            path: Vec::new(),
+            values: Vec::new(),
+        };
+
+        // A commit that cannot be read, as while the store is away.
+        table.put(1, &[json!("unreadable")]);
+        let open = layout(&committer, &record, &config).unwrap();
+        let admit = |open: &Layout| open.format.admit(&row, &mut partition.clone()).map(|_| ());
+        assert!(matches!(admit(&open), Err(Refused::Waits(_))));
+        assert!(!open.format.prepare(&row, &partition, 1).unwrap_err().is_rejection());
+        let readable = json!({"commitInfo": {}}).to_string();
+        table.log().put(&commit_name(1), readable.into_bytes()).unwrap();
+        open.format.prepare(&row, &partition, 1).unwrap();
+        assert_eq!(admit(&open), Ok(()));
+
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        meta["partitionColumns"] = json!(["host"]);
+        table.put(2, &[json!({"metaData": meta})]);
+        let open = layout(&committer, &record, &config).unwrap();
+        let moved_on = admit(&open);
+        assert!(
+            matches!(&moved_on, Err(Refused::Unfit(why)) if why.contains("partitioning")),
+            "{moved_on:?}"
+        );
     }
 
     #[test]
@@ -2759,17 +2804,16 @@ mod tests {
         for _ in 0..10_000 {
             table.arm(Fault::Dropped);
         }
-        assert_eq!(open.format.admit(&row, &mut partition).map(|_| ()), Err(Refused::Waits));
-        open.format.prepare(&row, &partition, 1);
-        let down = open.format.admit(&row, &mut partition).map(|_| ());
+        let waits = |partition: &mut Partition| matches!(open.format.admit(&row, partition), Err(Refused::Waits(_)));
+        assert!(waits(&mut partition));
+        let down = open.format.prepare(&row, &partition, 1);
         assert!(
-            matches!(&down, Err(Refused::Unfit(why)) if why.contains("no identity values could be reserved")),
+            matches!(&down, Err(e) if !e.is_rejection() && e.message.contains("no identity values could be reserved")),
             "{down:?}"
         );
         table.store.faults.lock().clear();
-        committer.lock().reopen().unwrap();
-        let open = layout(&committer, &record, &config(&[])).unwrap();
-        open.format.prepare(&row, &partition, 1);
+        assert!(waits(&mut partition), "an outage is not remembered");
+        open.format.prepare(&row, &partition, 1).unwrap();
         assert!(open.format.admit(&row, &mut partition).is_ok(), "the store is back");
 
         // Another writer changes the column before a row needs a value.
@@ -2779,7 +2823,7 @@ mod tests {
         let schema = meta["schemaString"].as_str().unwrap();
         meta["schemaString"] = json!(schema.replace("\"delta.identity.step\":1", "\"delta.identity.step\":3"));
         table.put(2, &[json!({"metaData": meta})]);
-        open.format.prepare(&row, &partition, 1);
+        open.format.prepare(&row, &partition, 1).unwrap();
         let changed = open.format.admit(&row, &mut partition).map(|_| ());
         assert!(
             matches!(&changed, Err(Refused::Unfit(why)) if why.contains("changed the identity column id")),
@@ -2787,7 +2831,7 @@ mod tests {
         );
         committer.lock().reopen().unwrap();
         let open = layout(&committer, &record, &config(&[])).unwrap();
-        open.format.prepare(&row, &partition, 1);
+        open.format.prepare(&row, &partition, 1).unwrap();
         assert!(
             open.format.admit(&row, &mut partition).is_ok(),
             "the table is read again"
@@ -3147,7 +3191,7 @@ mod tests {
         }
         let refused = committer.widen(&widened).unwrap_err();
         assert!(
-            matches!(&refused, Refused::Unfit(why) if why.contains("could not be committed")),
+            matches!(&refused, Refused::Waits(why) if why.contains("could not be committed")),
             "{refused:?}"
         );
 
@@ -3221,33 +3265,6 @@ mod tests {
             table.commit(2).is_none(),
             "neither the key's column nor the open files are committed"
         );
-    }
-
-    #[test]
-    fn a_layout_is_not_given_for_a_table_its_record_does_not_fit_until_it_is_read_again() {
-        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
-        let table = defaults_table(&route, &[], &[defaulted("n", "long", true, "1")]);
-        let committer = Arc::new(Mutex::new(table.open_with(&route, &[], &OtherKeys::Each).unwrap()));
-        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
-        let schema = meta["schemaString"]
-            .as_str()
-            .unwrap()
-            .replace("\"CURRENT_DEFAULT\":\"1\"", "\"CURRENT_DEFAULT\":\"2\"");
-        meta["schemaString"] = json!(schema);
-        table.put(1, &[json!({"metaData": meta})]);
-        let config = DeltaDestinationConfig {
-            other_keys: OtherKeys::Each,
-            ..config(&[])
-        };
-
-        let refused = layout(&committer, &route, &config).map(|_| ());
-
-        assert!(
-            matches!(&refused, Err(why) if why.contains("changed the default of a column")),
-            "{refused:?}"
-        );
-        committer.lock().reopen().unwrap();
-        assert!(layout(&committer, &route, &config).is_ok());
     }
 
     #[test]
@@ -4589,7 +4606,7 @@ mod tests {
     }
 
     /// Another writer turns the table's shredding on and off between this writer's files. A file is shredded only while
-    /// the table asks for it, and one written before a change is refused until the table is reopened. Compaction
+    /// the table asks for it, and one written before a change is refused until the table is opened again. Compaction
     /// shreds as the table then asks, and every row holds the variant it was given.
     #[test]
     fn variant_shredding_fuzz_files_are_shredded_only_while_the_table_asks() {

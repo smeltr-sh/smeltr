@@ -611,21 +611,15 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
             destination.finish();
         }
         give_up_borrowed(queue, name, &mut again);
-        let (mut failed_sends, waits) = {
+        let failed_sends = {
             let mut ledger = queue.ledger.lock();
             if ledger.pacer.is_none()
                 && let Some(&floor) = queue.paced.get()
             {
                 ledger.pacer = Some(Pacer::new(floor, queue, metrics, id));
             }
-            (std::mem::take(&mut ledger.failed), std::mem::take(&mut ledger.waits))
+            std::mem::take(&mut ledger.failed)
         };
-        for delivery_unit in waits {
-            match destination.prepare(&delivery_unit.rows) {
-                Ok(()) => hand_over(queue, &**destination, delivery_unit),
-                Err(e) => failed_sends.push((delivery_unit, e)),
-            }
-        }
         // A hand-over that failed is this thread's to answer for.
         if !failed_sends.is_empty() {
             for (delivery_unit, e) in failed_sends {
@@ -732,7 +726,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                 if failures {
                     cut_off = false;
                 }
-                let failing = failing(&ledger.owed, &again);
+                let failing = undelivered(&mut ledger, &mut again).any(|u| u.retry.is_some());
                 drop(ledger);
                 if any_delivered {
                     // The destination is up, if not yet for every delivery unit.
@@ -778,7 +772,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
         note_open(metrics, id, destination.open_bytes(), &mut open_reported);
         let mut ledger = queue.ledger.lock();
         if queue.holds_refusals.load(Ordering::Relaxed) {
-            note_kept(metrics, id, &ledger, &again, &mut kept_reported);
+            note_kept(metrics, id, undelivered(&mut ledger, &mut again), &mut kept_reported);
         }
         if let Some(captures) = queue.captures.get() {
             let keeps = kept_reported.is_some_and(|kept| kept > 0);
@@ -787,16 +781,24 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                 holding = Some(captures.holding(HeldAt::Destination(name.to_string())));
             }
             if keeps {
-                let delivery_units = again
-                    .iter_mut()
-                    .map(|(_, u)| u)
-                    .chain(ledger.owed.values_mut().map(|o| &mut o.delivery_unit));
-                show_held(captures, name, delivery_units);
+                show_held(captures, name, undelivered(&mut ledger, &mut again));
             } else {
                 holding = None;
             }
         }
+        let mut waits = std::mem::take(&mut ledger.waits).into_iter();
         drop(ledger);
+        for delivery_unit in &mut waits {
+            match destination.prepare(&delivery_unit.rows) {
+                Ok(()) => hand_over(queue, &**destination, delivery_unit),
+                Err(e) => {
+                    queue.ledger.lock().failed.push((delivery_unit, e));
+                    break;
+                }
+            }
+        }
+        // Each failure may have taken long, so the destination is polled before the next delivery unit is prepared.
+        again.extend(waits.map(|delivery_unit| (Instant::now(), delivery_unit)));
         // Until a delivery unit is next due to be handed over again, or a hand-over leaves work here.
         let due = again
             .iter()
@@ -1036,9 +1038,16 @@ fn failed(mut delivery_unit: DeliveryUnit) -> (Instant, DeliveryUnit) {
     (Instant::now() + retry, delivery_unit)
 }
 
-/// Whether a delivery unit that was not delivered is still out or waiting to be sent again.
-fn failing(owner: &HashMap<BatchId, Owed>, again: &[(Instant, DeliveryUnit)]) -> bool {
-    owner.values().any(|o| o.delivery_unit.retry.is_some()) || again.iter().any(|(_, u)| u.retry.is_some())
+/// Every delivery unit handed over and not yet delivered, wherever it waits, except one whose hand-over has not
+/// returned.
+fn undelivered<'a>(
+    ledger: &'a mut Ledger,
+    again: &'a mut [(Instant, DeliveryUnit)],
+) -> impl Iterator<Item = &'a mut DeliveryUnit> {
+    let sent = ledger.owed.values_mut().map(|o| &mut o.delivery_unit);
+    let failed = ledger.failed.iter_mut().map(|(u, _)| u);
+    let again = again.iter_mut().map(|(_, u)| u);
+    sent.chain(failed).chain(&mut ledger.waits).chain(again)
 }
 
 /// Take every sent-but-unacknowledged batch back to be sent again. The pacing model is told of each, so it no longer
@@ -1189,24 +1198,18 @@ fn note_open(metrics: &MetricsHandle, id: DestId, now: Option<usize>, reported: 
 /// Publish how many rows the destination refused and keeps, wherever each is: waiting to be handed over again, or
 /// handed over. The leader reads it to know which workers a capture at this destination has held rows
 /// to wait for.
-fn note_kept(
+fn note_kept<'a>(
     metrics: &MetricsHandle,
     id: DestId,
-    ledger: &Ledger,
-    again: &[(Instant, DeliveryUnit)],
+    delivery_units: impl Iterator<Item = &'a mut DeliveryUnit>,
     reported: &mut Option<u64>,
 ) {
     // A DLQ's carrier stands for its riders too: each is a row of its own.
-    let held = |u: &DeliveryUnit| match u.held {
+    let held = |u: &mut DeliveryUnit| match u.held {
         Some(_) => u.rows.iter().map(OwnedRecord::rows).sum(),
         None => 0,
     };
-    let kept = again
-        .iter()
-        .map(|(_, u)| u)
-        .chain(ledger.owed.values().map(|o| &o.delivery_unit))
-        .map(held)
-        .sum::<u64>();
+    let kept = delivery_units.map(held).sum::<u64>();
     if *reported == Some(kept) {
         return;
     }
