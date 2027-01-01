@@ -81,6 +81,11 @@ no infinite or NaN `f64`: an infinity is an `Overflow`, a NaN, as `(-8) ** 0.5`
 gives, a `NaN`, and a literal too large for a float is a compile error. A
 `datetime` or `duration` operand yields the type its operator says.
 
+Smeltr may leave out a value that the code does not use, and that value's
+exception with it. The code uses a value that is in a field when its step ends,
+and a value that a used value or a `drop()` depends on. It uses every exception
+that is raised in a `try`.
+
 `+` takes two texts, two numbers, two arrays, a `datetime` and a `duration`, or
 two `duration`s; `str + i64` is a compile error. Text from a number is a
 template literal or `toString()`; a number from text is `parseInt()` or
@@ -507,7 +512,6 @@ too:
   writes over it
 - a second sum or product of one number in a trip, as in `n = n + x + 1`
 - a sum or product of a number in a `try`, where it may raise
-- a `catch` that writes over what the trip wrote
 - a name gathered with `&&` or `||`
 
 Every call is inlined; recursion is accepted only as a tail call of a declared
