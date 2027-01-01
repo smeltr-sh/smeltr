@@ -2493,8 +2493,7 @@ impl<'p> Compiler<'p> {
                 if self.in_loop() {
                     return fail(
                         Some(id),
-                        "`drop()` cannot appear inside a loop: it drops the row, which no trip owns; set a flag \
-                         in the loop and `if (flag) drop()` after it",
+                        "`drop()` cannot appear inside a loop; set a flag in the loop and `if (flag) drop()` after it",
                     );
                 }
                 self.leave(Region::Pipeline, here)
