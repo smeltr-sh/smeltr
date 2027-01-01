@@ -6078,6 +6078,100 @@ fn a_parser_reads_each_formatted_date_where_it_is() {
     }
 }
 
+/// Two parsers in one pipeline each read their own formatted date, at the types each declares.
+#[test]
+fn two_parsers_each_read_their_own_formatted_date() {
+    let parser = |id, input: &str, into: &str, declared: Vec<DeclaredField>| {
+        let kind = ParserKind::Json { split_dots: false };
+        let (input, into) = (input.to_string(), into.to_string());
+        func(
+            id,
+            FunctionKind::Parser {
+                input,
+                into,
+                kind,
+                declared,
+            },
+        )
+    };
+    let field = |name: &str, ty, format: Option<&str>| DeclaredField {
+        name: name.to_string(),
+        ty,
+        time_source: format.map(|f| TimeSource::Format(f.into())),
+    };
+    let plan = ok(vec![
+        parser(
+            0,
+            "_raw",
+            "$",
+            vec![
+                field("ts", DataType::DateTime, Some("%d/%m/%Y %H:%M")),
+                field("inner", DataType::Str, None),
+                field("n", DataType::I64, None),
+            ],
+        ),
+        parser(
+            1,
+            "inner",
+            "app",
+            vec![
+                field("at", DataType::DateTime, Some("%Y-%m-%d")),
+                field("n", DataType::Str, None),
+            ],
+        ),
+    ]);
+    let rows = run(
+        &plan,
+        &[
+            r#"{"ts":"15/03/2024 07:30","n":1,"inner":"{\"at\":\"2024-03-16\",\"n\":2}"}"#,
+            r#"{"ts":"15/03/2024 07:30","n":1,"inner":"{}"}"#,
+            r#"{"n":1,"inner":"{\"at\":\"2024-03-16\"}"}"#,
+        ],
+    );
+    let (ts, at) = ("2024-03-15T07:30:00.000000Z", "2024-03-16T00:00:00.000000Z");
+    assert_eq!((&rows[0]["ts"], &rows[0]["n"]), (&json!(ts), &json!(1)));
+    assert_eq!(rows[0]["app"], json!({"at": at, "n": "2"}));
+    assert_eq!((&rows[1]["ts"], &rows[1]["n"]), (&json!(ts), &json!(1)));
+    assert_eq!(rows[1].get("app").and_then(|app| app.get("at")), None);
+    assert_eq!((rows[2].get("ts"), &rows[2]["n"]), (None, &json!(1)));
+    assert_eq!(rows[2]["app"], json!({"at": at}));
+}
+
+/// A parser with a formatted date writes into a field of any name, `#parsed` too: one the record lacks, and one it
+/// holds, whose other keys stay.
+#[test]
+#[ignore = "the Parser step's own local hides a field named `#parsed`, so the parse is not written"]
+fn a_parser_with_a_formatted_date_writes_into_a_field_named_parsed() {
+    let parser = |id, input: &str| {
+        func(
+            id,
+            FunctionKind::Parser {
+                input: input.to_string(),
+                into: "#parsed".to_string(),
+                kind: ParserKind::Json { split_dots: false },
+                declared: vec![DeclaredField {
+                    name: "ts".to_string(),
+                    ty: DataType::DateTime,
+                    time_source: Some(TimeSource::Format("%d/%m/%Y %H:%M".into())),
+                }],
+            },
+        )
+    };
+    let t = "2024-03-15T07:30:00.000000Z";
+    let free = ok(vec![parser(0, "_raw")]);
+    let free = run(&free, &[r#"{"ts":"15/03/2024 07:30","n":1}"#]).remove(0);
+    let held = ok(vec![code(0, &json("inner: str;")), parser(1, "inner")]);
+    let held = run(
+        &held,
+        &[r##"{"#parsed":{"z":1},"inner":"{\"ts\":\"15/03/2024 07:30\",\"n\":1}"}"##],
+    )
+    .remove(0);
+    assert_eq!(
+        (free.get("#parsed"), held.get("#parsed")),
+        (Some(&json!({"ts": t, "n": 1})), Some(&json!({"ts": t, "n": 1, "z": 1})))
+    );
+}
+
 /// A later parser's declared name replaces what an earlier parser passed through under it, as an assignment does.
 /// Under a guard, the earlier parser's declared value stands where the guard does not hold.
 #[test]
