@@ -2137,6 +2137,7 @@ fn a_merge_keeps_the_old_value_where_the_new_one_is_refused() {
         "{n: v.t, b: v.t, o: {p: v.t}}",
         "{n: 5}, {n: t, b: t, o: {p: t}}",
         "w",
+        "z",
     ];
     let declared = "{n: i64, b: bool, o: {p: i64}} = {n: 1, b: true, o: {p: 2}}";
     let fields = "n: i64 = 1; b: bool = true; o: {p: i64} = {p: 2};";
@@ -2147,7 +2148,7 @@ fn a_merge_keeps_the_old_value_where_the_new_one_is_refused() {
             let n = if source.starts_with("{n: 5}") { 5 } else { 1 };
             let code = format!(
                 "let v = json(_raw); let t = v.t; let f = true; let w = {{}}; w.n = t; w.b = t; w.o = {{p: t}}; \
-                 {made} {merge} $ = {{r: {result}}};"
+                 let z: variant = {{n: t, b: t, o: {{p: t}}}}; {made} {merge} $ = {{r: {result}}};"
             );
             case(
                 &code,
@@ -2174,6 +2175,14 @@ fn a_merge_keeps_the_old_value_where_the_new_one_is_refused() {
                 ]),
             );
         }
+    }
+    // A new object made of two is made as a merge is.
+    for a in ["{n: v.n}", "v"] {
+        case(
+            &format!("let v = json(_raw); let p = {{n: 1}}; let a = {a}; let q = {{...p, ...a}}; $ = {{n: q.n}};"),
+            &[r#"{"n": "bad"}"#, r#"{"n": "2"}"#],
+            Rows(&[(r#"{"n": 1}"#, Some("could not convert to i64")), (r#"{"n": 2}"#, None)]),
+        );
     }
     // A `try` still undoes the whole write.
     case(

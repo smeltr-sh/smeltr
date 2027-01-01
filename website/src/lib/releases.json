@@ -461,6 +461,10 @@
           {
             "text": "An `if` or loop that writes with such a key no longer changes the records it skips.",
             "prs": [2200]
+          },
+          {
+            "text": "When `Object.assign` cannot convert a value to its field's type, the field now keeps its old value.",
+            "prs": [2268]
           }
         ]
       },

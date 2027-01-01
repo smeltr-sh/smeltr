@@ -1335,7 +1335,8 @@ fn lay(key: &str, under: Ir, mut over: Ir, syms: &SymbolTable) -> Result<Ir, Com
         // Converted before it is laid over `under`: a value that does not convert is null here, so the row keeps the
         // value in `under`.
         if over.ty == DataType::Variant {
-            over = coerce_ir(over, &under.ty, Span::default())?;
+            let span = over.span;
+            over = coerce_ir(over, &under.ty, span)?;
         }
         return lay_ir(over, under);
     }
