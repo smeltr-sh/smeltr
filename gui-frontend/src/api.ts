@@ -3249,8 +3249,8 @@ export interface CaptureBatchDto {
   rows: CapturedRowDto[];
 }
 
-/** A record a capture holds, to show, and the worker that sent it. A value that failed its type is as its source
- * spelled it, its column named in `failed`; a record a block holds says why under `__exception.message`. */
+/** A record a capture holds, to show, and the worker that sent it. A value that is not of its field's type is kept as
+ * its source read it, its column named in `failed`; a record a block holds says why under `__exception.message`. */
 export interface HeldRecord {
   worker?: string;
   record: SampleRecordDto;

@@ -49,8 +49,8 @@ pub(crate) fn noted_by_row(decoded: &DecodedBatch) -> Vec<Vec<&Noted>> {
     by_row
 }
 
-/// Row `row` of `decoded` as a row of `source_columns(meta)`: its fields from its record object, a value that failed
-/// its type as the source spelled it, then its `__source` fields from `source`, the row's `__source` object. `noted`
+/// Row `row` of `decoded` as a row of `source_columns(meta)`: its fields from its record object, a value that is not
+/// of its field's type as it was read, then its `__source` fields from `source`, the row's `__source` object. `noted`
 /// is what decoding noted against the row.
 pub(crate) fn source_row(
     meta: &SourceMeta,
@@ -66,7 +66,9 @@ pub(crate) fn source_row(
     for (_, slot, _, original) in noted {
         let field = slot.index().checked_sub(crate::core::batch::PREFIX_SLOTS);
         if let (Some(field), Some(original)) = (field.filter(|field| *field < values.len()), original) {
-            values[field] = serde_json::Value::String(original.clone());
+            // Text that is not JSON stays text: the reason a payload could not be read, or a value nested deeper than
+            // `serde_json` reads.
+            values[field] = serde_json::from_str(original).unwrap_or_else(|_| original.as_str().into());
             failed.push(field);
         }
     }
@@ -449,9 +451,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A row a typed source could not read as its type is captured as the source spelled it, and marked failed.
+    /// A value a typed source could not read as its type is captured as it was read, and marked failed.
     #[test]
-    fn a_value_that_failed_its_type_is_captured_as_spelled() {
+    fn a_value_that_failed_its_type_is_captured_as_read() {
         let meta = SourceMeta::KAFKA
             .declaring(vec![("id".into(), DataType::I64), ("name".into(), DataType::Str)])
             .unwrap();
@@ -461,9 +463,126 @@ pub(crate) mod tests {
         let records = meta.read_table(&pasted_from(&[(&stored[0], &none)])).unwrap();
 
         let row = first_row(&meta, &records);
-        assert_eq!(&row.values[..2], [serde_json::json!("true"), serde_json::json!("ann")]);
+        assert_eq!(&row.values[..2], [serde_json::json!(true), serde_json::json!("ann")]);
         assert_eq!(row.failed, [0]);
         assert_eq!(source_columns(&meta)[0].ty, "i64");
+    }
+
+    /// A value that failed its type is captured as itself, and the capture reads back as its source read it: the same
+    /// record, and the same values failed.
+    #[test]
+    fn a_value_that_failed_its_type_reads_back_as_its_source_read_it() {
+        use crate::io::values::{Value, chunk, json};
+        let ints = || DataType::Array(Box::new(DataType::I64));
+        let object = || json(br#"{"a":[2],"b":1}"#).unwrap();
+        // An object that holds a time as an Avro record does, which no JSON text gives.
+        let at_and_n = || {
+            use crate::core::variant;
+            let mut held = Vec::new();
+            let open = variant::begin_object(&mut held);
+            variant::put_key(&mut held, "at");
+            variant::put_datetime(&mut held, 0);
+            variant::put_key(&mut held, "n");
+            variant::put_str(&mut held, "x");
+            variant::end(&mut held, open, 2);
+            Value::Json(variant::Encoded::check(&held).into())
+        };
+        let cases = [
+            (
+                ints(),
+                Value::Array(vec![Value::Int(1), Value::Str("x".into())]),
+                serde_json::json!([1, "x"]),
+            ),
+            (
+                ints(),
+                Value::Array(vec![json(b"{}").unwrap(), Value::Null, Value::Int(1)]),
+                serde_json::json!([{}, null, 1]),
+            ),
+            (
+                DataType::Array(Box::new(DataType::Struct(
+                    vec![("at".to_string(), DataType::Str), ("n".to_string(), DataType::I64)],
+                    false,
+                ))),
+                Value::Array(vec![at_and_n()]),
+                serde_json::json!([{"at": "1970-01-01T00:00:00.000000Z", "n": "x"}]),
+            ),
+            (ints(), Value::Str("x".into()), serde_json::json!("x")),
+            (DataType::I64, Value::Str("x".into()), serde_json::json!("x")),
+            (DataType::I64, Value::Bool(true), serde_json::json!(true)),
+            (DataType::Bool, Value::Int(7), serde_json::json!(7)),
+            (
+                DataType::I64,
+                Value::Float(f64::NAN),
+                serde_json::json!({"float": "NaN"}),
+            ),
+            (DataType::I64, object(), serde_json::json!({"a": [2], "b": 1})),
+            (
+                DataType::Bool,
+                Value::Time(0),
+                serde_json::json!("1970-01-01T00:00:00.000000Z"),
+            ),
+        ];
+        for (ty, sent, cell) in cases {
+            let fields = vec![("v".to_string(), ty)];
+            let meta = SourceMeta::KAFKA.declaring(fields.clone()).unwrap();
+            let live = chunk(&fields, vec![vec![sent.clone()]]).into_records();
+            let row = first_row(&meta, &live);
+            assert_eq!((&row.values[0], &row.failed[..]), (&cell, &[0][..]), "{sent:?}");
+
+            let captured = crate::heartbeat::CaptureBatch {
+                columns: source_columns(&meta),
+                rows: vec![row],
+            };
+            let read = meta.read_table(&captured).unwrap();
+            assert_eq!(meta.record_object(&read[0]), meta.record_object(&live[0]), "{sent:?}");
+            assert_eq!(read[0].chunk.failed(), live[0].chunk.failed(), "{sent:?}");
+        }
+    }
+
+    /// A value nested deeper than `serde_json` reads is captured as its text, and is still failed when read back.
+    #[test]
+    fn a_failed_value_nested_too_deep_for_json_is_captured_as_text() {
+        use crate::io::values::{Value, chunk};
+        let deep = (0..200).fold(Value::Int(1), |held, _| Value::Array(vec![held]));
+        let fields = vec![("v".to_string(), DataType::I64)];
+        let meta = SourceMeta::KAFKA.declaring(fields.clone()).unwrap();
+        let live = chunk(&fields, vec![vec![deep]]).into_records();
+        let row = first_row(&meta, &live);
+        let text = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        assert_eq!((&row.values[0], &row.failed[..]), (&text.into(), &[0][..]));
+        let captured = crate::heartbeat::CaptureBatch {
+            columns: source_columns(&meta),
+            rows: vec![row],
+        };
+        let read = meta.read_table(&captured).unwrap();
+        assert_eq!(read[0].chunk.failed().len(), 1);
+        assert!(meta.record_object(&read[0]).is_empty());
+    }
+
+    /// A sample saved by an earlier release holds each failed value as text, and still loads: the value is failed, and
+    /// null, though its text would convert.
+    #[test]
+    fn a_sample_that_holds_a_failed_value_as_text_still_loads() {
+        for (ty, text, read_as) in [
+            ("i64", "7", serde_json::json!({})),
+            ("i64", r#"{"bool":true}"#, serde_json::json!({})),
+            ("str", r#"{"a":1}"#, serde_json::json!({})),
+            ("array<i64>", r#"[1,"x"]"#, serde_json::json!({"v": [null]})),
+            ("bytes", "true", serde_json::json!({})),
+        ] {
+            let sample = crate::heartbeat::CaptureBatch {
+                columns: columns(&[("v", ty)]),
+                rows: vec![CapturedRow {
+                    values: vec![text.into()],
+                    failed: vec![0],
+                    worker: None,
+                }],
+            };
+            let meta = SourceMeta::of_columns(&sample.columns).unwrap();
+            let read = meta.read_table(&sample).unwrap();
+            assert_eq!(meta.record_object(&read[0]), object(read_as), "{text} as {ty}");
+            assert_eq!(read[0].chunk.failed().len(), 1, "{text} as {ty}");
+        }
     }
 
     /// A source that declares an object is captured by its leaves, an open object's other keys as one column, and the
