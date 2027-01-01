@@ -856,20 +856,6 @@ impl<'d> Spread<'d> {
     }
 }
 
-/// Whether each row is selected by `guard` and kept by `live` (`Instr::live`); a missing one selects every row. A
-/// parser visits only these: a row it skips lays nothing, so its unclaimed fields stay as they were and its fields are
-/// null. The guard's blend discards that null, and the serializer never reads a dropped row.
-pub(crate) fn selected(batch: &Batch, guard: Option<SlotId>, live: Option<SlotId>) -> Vec<bool> {
-    let mut rows = vec![true; batch.rows()];
-    for mask in [guard, live].into_iter().flatten() {
-        let mask = batch.peek(mask).bool().expect("a guard is Bool");
-        for (r, keep) in rows.iter_mut().enumerate() {
-            *keep &= mask.validity.is_valid(r) && bits::get_row(mask.values, r);
-        }
-    }
-    rows
-}
-
 /// One format's reading of a row into a `Spread`. A scanner is made once per batch, which is where its format's
 /// per-batch setup goes.
 pub(crate) trait Scanner {
@@ -904,7 +890,7 @@ pub(crate) fn parse_batch<S: Scanner>(
     input_slot: SlotId,
     outputs: &[Output],
     objects: &[ParseObject],
-    taken: &[bool],
+    taken: &[u64],
     batch: &mut Batch,
     ctx: &mut Ctx,
 ) {
@@ -914,11 +900,11 @@ pub(crate) fn parse_batch<S: Scanner>(
     let collapsed = {
         let mut spread = Spread::new(rows, outputs, objects, scanner.split_dots(), ctx);
         spread.sniffs = S::SNIFFS;
-        spread.read = taken.iter().filter(|&&l| l).count();
+        spread.read = bits::popcount(taken);
         let input = batch.peek(input_slot);
         let mut scratch = S::Scratch::default();
         let start = ctx.errors.len();
-        for row in (0..rows).filter(|&r| taken[r]) {
+        for row in (0..rows).filter(|&r| bits::get_row(taken, r)) {
             if scanner.scan(input, row, &mut scratch, &mut spread, ctx.pool) == Some(false) {
                 let kind = ExceptionKind::Unparsable;
                 // The record is spelled only where it did not parse: a repair names its source alone.

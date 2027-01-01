@@ -6,6 +6,7 @@ use crate::core::ctx::Ctx;
 use crate::core::error::ErrorSink;
 use crate::core::id::SlotId;
 use crate::core::time::DateTime;
+use crate::expr::eval::truthy_rows;
 use crate::format::json::scalar_text;
 use crate::plan::compile::Plan;
 use crate::topology::CompiledRoute;
@@ -43,11 +44,10 @@ pub(crate) fn copy_for_captures(
                 ctx.patterns = &f.patterns;
                 crate::expr::eval::eval(&f.ir, batch, &mut ctx)
             });
-            let kept = |row: usize| match &keep {
+            let taken = keep.as_ref().map(|mask| truthy_rows(mask, batch.rows()));
+            let kept = |row: usize| match &taken {
                 None => true,
-                Some(mask) => mask
-                    .bool()
-                    .is_ok_and(|b| b.validity.is_valid(row) && bits::get_row(b.values, row)),
+                Some(taken) => bits::get_row(taken, row),
             };
             let mut copied = Vec::new();
             let mut bytes = 0;

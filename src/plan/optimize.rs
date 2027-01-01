@@ -126,7 +126,7 @@ fn fold_loop(
                 if may_raise && checked.contains(&instr.out) {
                     return None;
                 }
-                let mask = instr.guard?;
+                let mask = instr.guard;
                 for value in values {
                     let ty = value.ty.clone();
                     let slot = new_slot(layout, provenance, place.clone(), ty.clone(), origin.clone());

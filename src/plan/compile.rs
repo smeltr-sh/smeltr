@@ -87,9 +87,7 @@ macro_rules! slot_uses {
     ($name:ident, $ir:ident $(, $mut:tt)?) => {
         pub(crate) fn $name(&$($mut)? self, f: &mut impl FnMut(Use, &$($mut)? SlotId)) {
             f(Use::Write, &$($mut)? self.out);
-            if let Some(guard) = &$($mut)? self.guard {
-                f(Use::Read, guard);
-            }
+            f(Use::Read, &$($mut)? self.guard);
             for (before, after) in &$($mut)? self.exits {
                 f(Use::Read, before);
                 f(Use::Write, after);
@@ -139,7 +137,7 @@ macro_rules! slot_uses {
                         f(Use::Write, left);
                     }
                 }
-                Op::Begin { mask: Some(slot), .. } | Op::End { mask: slot } | Op::Unroll { array: slot, .. } => {
+                Op::Begin { mask: slot, .. } | Op::End { mask: slot } | Op::Unroll { array: slot, .. } => {
                     f(Use::Read, slot)
                 }
                 Op::Try(TryStep::Throw { caught, .. }) => f(Use::Read, caught),
@@ -148,7 +146,7 @@ macro_rules! slot_uses {
                         f(Use::Read, slot);
                     }
                 }
-                Op::Begin { mask: None, .. } | Op::Leave { .. } | Op::Try(_) => {}
+                Op::Leave { .. } | Op::Try(_) => {}
             }
         }
     };
@@ -203,9 +201,9 @@ pub struct Instr {
     pub op: Op,
     pub out: SlotId,
     pub out_ty: DataType,
-    /// The rows this instruction is for, every row where there is none. What it gives on the others is nothing anything
-    /// may use, and what it notes there is retracted after it (`plan::exec::retract_masked`).
-    pub(crate) guard: Option<SlotId>,
+    /// The mask of the rows this instruction is for. Nothing may use what it gives on the other rows, and what it notes
+    /// on them is retracted after it (`plan::exec::run_instr`).
+    pub(crate) guard: SlotId,
     /// The rows that leave by this instruction, a `Leave` or a `Check`, leave these regions: each one's mask before
     /// and after, the innermost first, where the one after is the one before without the rows. A region further out
     /// loses them in its own mask.
@@ -222,7 +220,7 @@ pub struct Instr {
 
 impl Instr {
     /// An instruction as the compiler emits it, before `liveness` says what its slots allow.
-    pub(crate) fn new(op: Op, out: SlotId, out_ty: DataType, guard: Option<SlotId>, function: FunctionId) -> Instr {
+    pub(crate) fn new(op: Op, out: SlotId, out_ty: DataType, guard: SlotId, function: FunctionId) -> Instr {
         Instr {
             op,
             out,
@@ -358,11 +356,11 @@ pub enum Op {
         array: SlotId,
         clear: Vec<SlotId>,
     },
-    /// Opens a region on the rows `mask` selects, every row without one, and writes its mask: the guard of what the
-    /// region holds, whose bits clear as rows leave it.
+    /// Opens a region on the rows `mask` selects, and writes its mask: the guard of the instructions in the region,
+    /// whose bits clear as rows leave it.
     Begin {
         region: Region,
-        mask: Option<SlotId>,
+        mask: SlotId,
     },
     /// Closes the innermost region, `mask` its mask's slot.
     End {
@@ -601,11 +599,14 @@ pub(crate) enum Rows {
     Of(SlotId),
 }
 
+/// The rows still in the pipeline.
+const LIVE: Rows = Rows::In(SLOT_LIVE);
+
 /// Where the compiler is emitting: the rows what it emits runs on, as `Instr::guard`, and the function it belongs to,
 /// as `Instr::function`. A function that opens a region of its own takes the guard around it apart, as `outer`.
 #[derive(Clone, Copy)]
 pub(crate) struct Here {
-    pub(crate) guard: Option<Rows>,
+    pub(crate) guard: Rows,
     pub(crate) id: FunctionId,
 }
 
@@ -700,7 +701,7 @@ pub(crate) fn type_at(
     });
     let mut c = Compiler::new(p, &ingest, Some(probe.clone()));
     // An error after the question leaves its answer.
-    let _ = c.block(&p.body, None);
+    let _ = c.block(&p.body, LIVE);
     probe.found.take()
 }
 
@@ -776,7 +777,7 @@ impl<'p> Compiler<'p> {
     fn answer(&self, probe: &Probe, expr: &Expr) {
         let mut syms = self.syms.clone();
         let here = Here {
-            guard: None,
+            guard: LIVE,
             id: probe.step,
         };
         let mut res = ResourceBuilder {
@@ -817,7 +818,7 @@ pub(crate) fn compile_steps(
     let ingest = ingest_fields(meta);
     let mut c = Compiler::new(p, &ingest, None);
 
-    if let Err(error) = c.block(&p.body, None) {
+    if let Err(error) = c.block(&p.body, LIVE) {
         tracing::trace!(name: "compile_failed", target: "pipelines", %error, "a pipeline did not compile");
         return Err(error);
     }
@@ -1209,20 +1210,17 @@ fn node_type(syms: &SymbolTable, node: &Node) -> DataType {
 }
 
 /// The mask of the rows that `outer` selects and on which `inner` is true. It is false where either is false or null.
-pub(crate) fn guard_ir(outer: Option<SlotId>, inner: Ir) -> Ir {
+pub(crate) fn guard_ir(outer: SlotId, inner: Ir) -> Ir {
     let span = inner.span;
-    let ir = match outer {
-        None => inner,
-        Some(o) => Ir::new(
-            DataType::Bool,
-            span,
-            IrKind::Binary {
-                op: BinOp::And,
-                lhs: Box::new(Ir::new(DataType::Bool, span, IrKind::Field(o))),
-                rhs: Box::new(inner),
-            },
-        ),
-    };
+    let ir = Ir::new(
+        DataType::Bool,
+        span,
+        IrKind::Binary {
+            op: BinOp::And,
+            lhs: Box::new(Ir::new(DataType::Bool, span, IrKind::Field(outer))),
+            rhs: Box::new(inner),
+        },
+    );
     flatten(is_true(ir))
 }
 
@@ -1521,7 +1519,7 @@ impl Compiler<'_> {
             flatten(whole?),
             &DataType::Variant,
             true,
-            Here { guard: None, id },
+            Here { guard: LIVE, id },
         );
         Ok(())
     }
@@ -1547,7 +1545,7 @@ impl<'p> Compiler<'p> {
             grok_patterns: self.grok_patterns,
             step: self.parser.clone(),
             here,
-            rows: here.guard.map(|rows| self.now(rows)),
+            rows: self.now(here.guard),
             instrs: Vec::new(),
         }
     }
@@ -1567,9 +1565,9 @@ impl<'p> Compiler<'p> {
         ir.map(flatten).map_err(|e| e.of(here.id))
     }
 
-    /// Adds an instruction that runs on every row.
+    /// Adds an instruction for every row still in the pipeline.
     fn emit(&mut self, op: Op, out: SlotId, out_ty: DataType, function: FunctionId) {
-        self.push(Instr::new(op, out, out_ty, None, function));
+        self.emit_under(LIVE, op, out, out_ty, function);
     }
 
     /// Parses and resolves the expression `src` of step `f`, a condition or a filter, which calls no parse or lookup.
@@ -1604,10 +1602,9 @@ impl<'p> Compiler<'p> {
     }
 
     /// Adds an instruction for only the rows of `reach`, computed ahead of the guarded expression that reads it. It may
-    /// still run on every row, and an exception it raises outside `reach` is taken back (`plan::exec::retract_masked`).
-    fn emit_under(&mut self, reach: Option<Rows>, op: Op, out: SlotId, out_ty: DataType, f: FunctionId) {
-        let reach = reach.map(|mask| self.now(mask));
-        self.push(Instr::new(op, out, out_ty, reach, f));
+    /// still run on every row, and an exception it raises outside `reach` is taken back (`plan::exec::run_instr`).
+    fn emit_under(&mut self, reach: Rows, op: Op, out: SlotId, out_ty: DataType, f: FunctionId) {
+        self.push(Instr::new(op, out, out_ty, self.now(reach), f));
     }
 
     /// The mask of `rows` now: for the rows in a region, what the last instruction to take rows from it wrote.
@@ -1919,7 +1916,7 @@ impl<'p> Compiler<'p> {
     fn exit(&mut self, to: usize, name: &str, here: Here) {
         let path = Path {
             name: name.to_string(),
-            ..self.path(here.guard)
+            ..self.path(Some(here.guard))
         };
         self.exits.push((to, path));
     }
@@ -2020,10 +2017,10 @@ impl<'p> Compiler<'p> {
         here: Here,
     ) -> Result<(), CompileError> {
         let Here { guard, id } = here;
-        let entered = guard.map(|g| self.as_now(g));
+        let entered = self.as_now(guard);
         let left = self.exits.len();
         let mask = self.begin(Region::Block, guard, None, id);
-        self.try_catch(body, catches, Here { guard: Some(mask), id })?;
+        self.try_catch(body, catches, Here { guard: mask, id })?;
         let (around, goes_on) = (self.gather(left), self.reached);
         self.end(mask, id)?;
         self.region(Region::Try { catches: false }, entered, None, finally, id)?;
@@ -2046,7 +2043,7 @@ impl<'p> Compiler<'p> {
             catches: !catches.is_empty(),
         };
         let mut mask = self.begin(try_, guard, None, id);
-        self.code_block(body, Here { guard: Some(mask), id })?;
+        self.code_block(body, Here { guard: mask, id })?;
         let ended = self.reached.then(|| self.path(Some(mask)));
         self.reached = false;
         let throws = |catch: &[Stmt]| Stmt::any(catch, &|_| true, &mut |s| matches!(s, Stmt::Throw(_)));
@@ -2086,7 +2083,7 @@ impl<'p> Compiler<'p> {
             let taken = negate(null_test(field_ir(kind, span, &self.syms), span));
             // The rows the `Throw` gives back to, though the `catch` may clear `guard` with a `continue`, a `return` or
             // an exception.
-            let took = guard.filter(|_| typed).map(|g| self.as_now(g));
+            let took = self.as_now(guard);
             // Only a `catch` that is alone and takes every kind runs on every row that stopped.
             let stopped = (typed || catches.len() > 1).then(|| self.path(None));
             let mask = self.begin(Region::Block, guard, Some(taken), id);
@@ -2097,20 +2094,14 @@ impl<'p> Compiler<'p> {
                 self.syms.put_place(format!("{v}.message"), text);
                 scope
             });
-            self.code_block(
-                catch,
-                Here {
-                    guard: Some(mask),
-                    ..here
-                },
-            )?;
+            self.code_block(catch, Here { guard: mask, ..here })?;
             if let Some(scope) = scope {
                 self.syms.close_scope(&scope);
                 self.catch_scopes.pop();
             }
             self.end(mask, id)?;
             let caught = self.reached.then(|| self.path(Some(mask)));
-            self.join(stopped.into_iter().chain(caught), Here { guard: None, id })?;
+            self.join(stopped.into_iter().chain(caught), Here { guard: LIVE, id })?;
             let (caught, handled) = (text, kinds);
             rest = typed.then_some((took, Op::Try(TryStep::Throw { caught, handled })));
         }
@@ -2119,7 +2110,7 @@ impl<'p> Compiler<'p> {
             self.emit_under(took, op, out, DataType::Bool, id);
         }
         let stopped = self.reached.then(|| self.path(None));
-        self.join(stopped.into_iter().chain(ended), Here { guard: None, id })?;
+        self.join(stopped.into_iter().chain(ended), Here { guard: LIVE, id })?;
         self.reached &= reached;
         Ok(())
     }
@@ -2161,14 +2152,14 @@ impl<'p> Compiler<'p> {
 
     /// Opens `region`, which rows can leave early, on the rows of `outer` where `cond` is true. Gives its mask, the
     /// guard for what is compiled inside it.
-    fn begin(&mut self, region: Region, outer: Option<Rows>, cond: Option<Ir>, id: FunctionId) -> Rows {
-        let outer = outer.map(|mask| self.now(mask));
+    fn begin(&mut self, region: Region, outer: Rows, cond: Option<Ir>, id: FunctionId) -> Rows {
+        let outer = self.now(outer);
         let tests = cond.is_some();
         let mask = match cond {
             Some(cond) => {
                 let slot = self.syms.temp(DataType::Bool, Origin::Temp);
-                self.computed(guard_ir(outer, cond), slot, Here { guard: None, id });
-                Some(slot)
+                self.computed(guard_ir(outer, cond), slot, Here { guard: LIVE, id });
+                slot
             }
             None => outer,
         };
@@ -2181,7 +2172,13 @@ impl<'p> Compiler<'p> {
             self.check(id);
         }
         if matches!(region, Region::Try { .. } | Region::Loop) {
-            self.note_written("", Here { guard: Some(Rows::In(slot)), id });
+            self.note_written(
+                "",
+                Here {
+                    guard: Rows::In(slot),
+                    id,
+                },
+            );
         }
         Rows::In(slot)
     }
@@ -2201,7 +2198,7 @@ impl<'p> Compiler<'p> {
             let ended = self.reached.then(|| self.path(Some(mask)));
             self.join(
                 left.into_iter().map(|(_, path)| path).chain(ended),
-                Here { guard: None, id },
+                Here { guard: LIVE, id },
             )?;
         }
         Ok(())
@@ -2211,13 +2208,13 @@ impl<'p> Compiler<'p> {
     fn region(
         &mut self,
         region: Region,
-        outer: Option<Rows>,
+        outer: Rows,
         cond: Option<Ir>,
         stmts: &[Stmt],
         id: FunctionId,
     ) -> Result<(), CompileError> {
         let mask = self.begin(region, outer, cond, id);
-        self.code_block(stmts, Here { guard: Some(mask), id })?;
+        self.code_block(stmts, Here { guard: mask, id })?;
         self.end(mask, id)
     }
 
@@ -2253,7 +2250,7 @@ impl<'p> Compiler<'p> {
         if let (Some(to), false) = (to, self.unchecked.is_empty()) {
             let covers = std::mem::take(&mut self.unchecked);
             let out = self.syms.temp(DataType::Bool, Origin::Temp);
-            let mut check = Instr::new(Op::Check { covers }, out, DataType::Bool, None, id);
+            let mut check = Instr::new(Op::Check { covers }, out, DataType::Bool, self.now(LIVE), id);
             check.exits = self.exits(to);
             self.instrs.push(check);
         }
@@ -2266,7 +2263,7 @@ impl<'p> Compiler<'p> {
             self.outward.push(to);
         }
         let out = self.syms.temp(DataType::Bool, Origin::Temp);
-        let mut leave = Instr::new(Op::Leave { to }, out, DataType::Bool, Some(self.now(rows)), id);
+        let mut leave = Instr::new(Op::Leave { to }, out, DataType::Bool, self.now(rows), id);
         leave.exits = self.exits(region);
         self.push(leave);
     }
@@ -2275,8 +2272,8 @@ impl<'p> Compiler<'p> {
     /// out to the nearest `to`.
     fn leave(&mut self, to: Region, here: Here) -> Result<(), CompileError> {
         let Here { guard, id } = here;
-        match (guard, self.regions.iter().rposition(|region| *region == to)) {
-            (Some(rows), Some(region)) => {
+        match self.regions.iter().rposition(|region| *region == to) {
+            Some(region) => {
                 debug_assert!(
                     self.unchecked.is_empty(),
                     "a leave computes nothing, and the statement before it ended with a `check`"
@@ -2286,9 +2283,9 @@ impl<'p> Compiler<'p> {
                     self.exit(region, "", here);
                     self.reached = false;
                 }
-                self.emit_leave(to, region, rows, id);
+                self.emit_leave(to, region, guard, id);
             }
-            _ => {
+            None => {
                 let word = if to == Region::Trip { "continue" } else { "break" };
                 return fail(Some(id), format!("`{word}` is only valid inside a loop"));
             }
@@ -2306,15 +2303,15 @@ impl<'p> Compiler<'p> {
         id: FunctionId,
     ) -> Result<(SlotId, Vec<usize>), CompileError> {
         let left = self.exits.len();
-        let stay = self.begin(Region::Loop, None, None, id);
-        self.region(Region::Trip, Some(stay), None, body, id)?;
+        let stay = self.begin(Region::Loop, LIVE, None, id);
+        self.region(Region::Trip, stay, None, body, id)?;
         if let Some((cond, next)) = test {
-            self.code_block(next, Here { guard: Some(stay), id })?;
+            self.code_block(next, Here { guard: stay, id })?;
             let leave = [Stmt::Leave {
                 to: Region::Loop,
                 span: cond.span,
             }];
-            self.if_stmt(cond, [&[], &leave], WHILE_CONDITION, Here { guard: Some(stay), id })?;
+            self.if_stmt(cond, [&[], &leave], WHILE_CONDITION, Here { guard: stay, id })?;
         }
         let around = self.gather(left);
         self.end(stay, id)?;
@@ -2337,7 +2334,7 @@ impl<'p> Compiler<'p> {
     /// Carries out `unroll(field, keep_parent_fields)`: each element of the array `field` gets a row of its own, on
     /// which `field` is the element.
     fn unroll(&mut self, field: &str, keep_parent_fields: bool, here: Here) -> Result<(), CompileError> {
-        let Here { guard, id } = here;
+        let Here { id, .. } = here;
         // It would renumber the rows that the `try`'s exceptions are on.
         if self.in_try() {
             return fail(
@@ -2346,7 +2343,7 @@ impl<'p> Compiler<'p> {
                  `try` catches are counted by row. Unroll before the `try`",
             );
         }
-        if guard.is_some() || self.in_loop() {
+        if self.regions.len() > 1 {
             return fail(
                 Some(id),
                 "Unroll cannot appear inside a conditional or a loop: it changes how many rows there are, and a \
@@ -2447,10 +2444,7 @@ impl<'p> Compiler<'p> {
                 let cond_ir = self.expr_ast(cond, here)?;
                 let cond_ir = self.condition(cond_ir, WHILE_CONDITION, id)?;
                 self.branches(guard, cond_ir, [true, false], id, |c, _, mask| {
-                    let taken = Here {
-                        guard: Some(mask),
-                        ..here
-                    };
+                    let taken = Here { guard: mask, ..here };
                     c.settle_loop(id, |c| c.while_loop(cond, body, next, taken))
                 })
             }
@@ -2503,9 +2497,7 @@ impl<'p> Compiler<'p> {
                          in the loop and `if (flag) drop()` after it",
                     );
                 }
-                // Unguarded, every row still in the pipeline leaves it.
-                let rows = guard.unwrap_or(Rows::In(SLOT_LIVE));
-                self.leave(Region::Pipeline, Here { guard: Some(rows), id })
+                self.leave(Region::Pipeline, here)
             }
             Stmt::Unroll { field, keep, .. } => self.unroll(field, *keep, here),
             Stmt::Throw(e) => self.throw(e, here),
@@ -2549,7 +2541,7 @@ impl<'p> Compiler<'p> {
 
     /// Gives `place`, before a loop, the type that what it has and `ty`, what a trip leaves there, meet at.
     fn start_as(&mut self, place: &Place, ty: &DataType, free: bool, id: FunctionId) -> Result<(), CompileError> {
-        let here = Here { guard: None, id };
+        let here = Here { guard: LIVE, id };
         match place {
             // A trip reads what the trip before it wrote, so what was null before the loop may hold a value in it.
             Place::Unclaimed(_) => {
@@ -2622,8 +2614,7 @@ impl<'p> Compiler<'p> {
             Some(held) => (held.out, self.syms.type_of(held.out).clone()),
             None => (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool),
         };
-        let entered = guard.filter(|_| !around.is_empty() || self.in_try());
-        let entered = entered.map(|g| self.as_now(g));
+        let entered = self.as_now(guard);
         let left = compiled.left.clone();
         self.emit_under(guard, Op::Loop(compiled), out, out_ty, id);
         self.note_written("", Here { guard: entered, id });
@@ -2779,7 +2770,7 @@ impl<'p> Compiler<'p> {
                 // Each accumulator fills a slot of its own.
                 let taken = |s: &SlotId| *s < first || accumulators.1.iter().any(|held| held.out == *s);
                 if !matches!(now.kind, IrKind::Field(s) if now.ty == ty && !taken(&s)) {
-                    c.bind_version(&place, now, &ty, free, Here { guard: None, id });
+                    c.bind_version(&place, now, &ty, free, Here { guard: LIVE, id });
                 }
                 let now = c.syms.slot_of(&place).expect("bound above");
                 if free {
@@ -2809,7 +2800,7 @@ impl<'p> Compiler<'p> {
     /// that take it, and the paths are merged after. A row whose condition is null or no Bool takes the `else`.
     fn branches(
         &mut self,
-        outer: Option<Rows>,
+        outer: Rows,
         cond: Ir,
         arms: [bool; 2],
         f: FunctionId,
@@ -2858,18 +2849,12 @@ impl<'p> Compiler<'p> {
         }
         let present = [!arms[0].is_empty() || arms[1].is_empty(), !arms[1].is_empty()];
         self.branches(guard, cond_ir, present, id, |c, arm, mask| {
-            c.code_block(
-                arms[arm],
-                Here {
-                    guard: Some(mask),
-                    ..here
-                },
-            )
+            c.code_block(arms[arm], Here { guard: mask, ..here })
         })
     }
 
     /// Compiles the steps of a pipeline or of an `If` step in order, on the rows `guard` selects.
-    fn block(&mut self, body: &[Step], guard: Option<Rows>) -> Result<(), CompileError> {
+    fn block(&mut self, body: &[Step], guard: Rows) -> Result<(), CompileError> {
         for step in body {
             match step {
                 Step::If { id, cond, then, else_ } => {
@@ -2877,7 +2862,7 @@ impl<'p> Compiler<'p> {
                     let cond = self.step_condition(cond, "an `if` condition", "condition", *id)?;
                     let arms = [then, else_];
                     self.branches(guard, cond, [true, !else_.is_empty()], *id, |c, arm, mask| {
-                        c.block(arms[arm], Some(mask))
+                        c.block(arms[arm], mask)
                     })?;
                 }
                 Step::Function(f) => {
@@ -2894,7 +2879,7 @@ impl<'p> Compiler<'p> {
                             e.field.get_or_insert(field);
                         }
                     };
-                    let before = self.path(guard);
+                    let before = self.path(Some(guard));
                     self.placed(at_text, |c| {
                         let mut after = Vec::new();
                         let mut run = |c: &mut Self, guard| {
@@ -2905,7 +2890,7 @@ impl<'p> Compiler<'p> {
                         match filter {
                             None => run(c, guard)?,
                             Some(cond) => {
-                                c.branches(guard, cond, [true, false], f.id, |c, _, mask| run(c, Some(mask)))?;
+                                c.branches(guard, cond, [true, false], f.id, |c, _, mask| run(c, mask))?;
                             }
                         }
                         c.code_block(&after, Here { guard, id: f.id })

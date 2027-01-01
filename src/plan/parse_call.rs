@@ -362,8 +362,8 @@ pub(crate) struct Calls<'p> {
     pub(crate) step: ParserStep<'p>,
     /// Where the expression is.
     pub(crate) here: Here,
-    /// The mask of the rows it is for, every row where there is none.
-    pub(crate) rows: Option<SlotId>,
+    /// The mask of the rows it is for.
+    pub(crate) rows: SlotId,
     /// What runs before the expression.
     pub(crate) instrs: Vec<Instr>,
 }
