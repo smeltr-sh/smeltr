@@ -2128,7 +2128,11 @@ impl<'de> Deserialize<'de> for PipelineDto {
 pub struct OnExceptionDto {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub categories: BTreeMap<String, AnswerDto>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "super::upgrade::kinds",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub kinds: BTreeMap<String, AnswerDto>,
     #[serde(default, rename = "tagField", skip_serializing_if = "Option::is_none")]
     pub tag_field: Option<String>,
