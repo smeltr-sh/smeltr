@@ -717,6 +717,40 @@ fn a_dropped_row_raises_nothing_in_a_later_step() {
     assert_eq!((errored("2"), errored("3")), (None, None));
 }
 
+/// Each record gives what it gives alone, in a batch whose masks are more than two words long.
+#[test]
+fn a_record_gives_in_a_batch_what_it_gives_alone() {
+    let plan = ok(vec![
+        code(0, &json("n: i64; s: str; xs: array<i64>;")),
+        code(1, "if (n % 7 == 0) drop();"),
+        guarded(2, "n % 3 == 0", code(3, "p = json(s);")),
+        code(
+            4,
+            "let sum = 0; for (let x of xs) { if (x == n % 5) { continue; } sum = sum + x; } total = sum;",
+        ),
+        code(
+            5,
+            r#"try { if (n % 11 == 0) { drop(); } q: i64 = parseInt(s); } catch (e: NaN | CoercionRefused) { q = -n; }
+               finally { done = n; }"#,
+        ),
+        code(6, "if (n % 2 == 0) { half = n / 2; } else { odd = 100 / (n % 5); }"),
+    ]);
+    let docs: Vec<String> = (0..130)
+        .map(|n| {
+            let s = if n % 4 == 0 {
+                n.to_string()
+            } else {
+                format!("{{\\\"k\\\":{n}}}")
+            };
+            format!(r#"{{"n":{n},"s":"{s}","xs":[{},2,3]}}"#, n % 5)
+        })
+        .collect();
+    let docs: Vec<&str> = docs.iter().map(String::as_str).collect();
+    let alone: Vec<Value> = docs.iter().flat_map(|doc| run(&plan, &[doc])).collect();
+    assert_eq!(alone.len(), (0..130).filter(|n| n % 7 != 0 && n % 11 != 0).count());
+    assert_eq!(run(&plan, &docs), alone);
+}
+
 /// A loop takes no trip on a dropped row: a dropped row's long array adds no wave, and an array method no element.
 #[test]
 fn a_loop_takes_no_trip_on_a_dropped_row() {

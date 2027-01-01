@@ -9,6 +9,7 @@ use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind, Read};
 use crate::core::id::DestId;
 use crate::core::time::DateTime;
+use crate::expr::eval::truthy_rows;
 use crate::format::record::RecordView;
 use crate::io::forms::Forms;
 use crate::io::parquet::{self, Chunk, Columns};
@@ -395,7 +396,7 @@ pub(crate) fn run_and_encode(
     let entries = &errors.entries()[err_start..];
     // A row the pipeline itself dropped is not this setting's to answer for.
     let (answers, marked) = {
-        let live = batch.peek(SLOT_LIVE).bool().unwrap();
+        let live = truthy_rows(batch.peek(SLOT_LIVE), rows);
         answer_rows(entries, on_exception, &live, rows, &slot_names, &plan.step_ids)
     };
     let raised = err_start..errors.len();
@@ -433,13 +434,13 @@ pub(crate) fn run_and_encode(
         })
         .collect();
     // Rules are additive; a null condition does not match.
+    let taken_by: Vec<_> = (rule_masks.iter())
+        .map(|mask| mask.as_ref().map(|mask| truthy_rows(mask, rows)))
+        .collect();
     let rules_take = |row: usize, into: &mut Vec<DestId>| {
-        for (rule, matched) in route.deliver.iter().zip(&rule_masks) {
+        for (rule, matched) in route.deliver.iter().zip(&taken_by) {
             let hit = match matched {
-                Some(m) => match m.bool() {
-                    Ok(b) => b.validity.is_valid(row) && bits::get_row(b.values, row),
-                    Err(_) => false,
-                },
+                Some(taken) => bits::get_row(taken, row),
                 None => true,
             };
             if hit {
@@ -447,8 +448,8 @@ pub(crate) fn run_and_encode(
             }
         }
     };
-    let live = batch.peek(SLOT_LIVE).bool().unwrap();
-    let is_live = |row: usize| live.validity.is_valid(row) && bits::get_row(live.values, row);
+    let live = truthy_rows(batch.peek(SLOT_LIVE), rows);
+    let is_live = |row: usize| bits::get_row(&live, row);
     let origin = batch.peek(plan.origin_slot()).i64().unwrap().values;
     // A row no rule takes meets the route's `Unmatched` answer. Under block nothing of the run is sent, so that is
     // decided before any row is written.

@@ -11,7 +11,7 @@ use crate::core::ctx::{Ctx, OpenRegion};
 use crate::core::error::{ExceptionKind, Read};
 use crate::core::id::{FunctionId, SlotId, Slots};
 use crate::expr::ast::Region;
-use crate::expr::eval::eval_for_slot;
+use crate::expr::eval::{eval_for_slot, truthy_rows};
 use crate::format::{csv_parse, grok_parse, json_parse, kv_parse, spread, xml_scan};
 use crate::lookup;
 use crate::metrics::MetricsHandle;
@@ -93,10 +93,7 @@ pub fn run_scoped<'a>(
     let closed = ctx.regions.pop().flatten().expect("the pipeline's region closes last");
     debug_assert_eq!(closed.region, Region::Pipeline);
     // The rows still in the pipeline are the batch's live rows from here.
-    if closed.mask != SLOT_LIVE {
-        let live = batch.take_dead(closed.mask);
-        batch.put(SLOT_LIVE, live, ctx.pool);
-    }
+    batch.put(SLOT_LIVE, batch.share(closed.mask).clone(), ctx.pool);
     if let Some(m) = metrics {
         record_error_metrics(m, pipeline, ctx.errors, own_start);
     }
@@ -109,12 +106,13 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
     if let Some(dead) = instr.reuse {
         Column::release(batch.take_dead(dead), ctx.pool);
     }
-    if let Some(written) = skipped(instr, batch) {
-        // Every reader takes the prior on every row: a null of the slot's type is all it needs.
-        for slot in written.into_iter().filter(|s| instr.exits.iter().all(|(_, after)| after != s)) {
-            batch.put(slot, Column::empty(layout[slot].clone(), batch.rows()), ctx.pool);
-        }
-        return;
+    // Held apart from the batch, which the instruction writes.
+    let guard = batch.share(instr.guard).clone();
+    let taken = truthy_rows(&guard, batch.rows());
+    if matches!(instr.op, Op::Eval { .. } | Op::Call { .. }) && !bits::any_set(&taken, batch.rows()) {
+        // What it writes is read only on the rows its guard takes, so a null of the slot's type is all a reader needs.
+        instr.writes(&mut |slot| batch.put(slot, Column::empty(layout[slot].clone(), batch.rows()), ctx.pool));
+        return Column::release(guard, ctx.pool);
     }
     let err_start = ctx.errors.len();
     match &instr.op {
@@ -123,7 +121,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             batch.put(instr.out, col, ctx.pool);
         }
         Op::Call { input, outputs, call } => {
-            let (input, taken) = (*input, taken(instr, batch, ctx));
+            let input = *input;
             match call {
                 Call::Parse { kind, matcher, objects } => match kind {
                     ParserKind::Json { split_dots } => {
@@ -156,15 +154,16 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
                 }
             }
         }
-        Op::Loop(l) => run_loop(layout, l, batch, ctx, &taken(instr, batch, ctx), scope),
-        Op::ArrayFold(l) => run_array_fold(layout, l, batch, ctx, &taken(instr, batch, ctx), scope),
-        Op::Unroll { array, clear } => run_unroll(*array, clear, instr.out, batch, layout, ctx),
+        Op::Loop(l) => run_loop(layout, l, batch, ctx, &taken, scope),
+        Op::ArrayFold(l) => run_array_fold(layout, l, batch, ctx, &taken, scope),
+        Op::Unroll { array, clear } => {
+            run_unroll(*array, clear, instr.out, batch, layout, &taken, ctx);
+            // It raises nothing, and it numbered the rows afresh, so `taken` no longer matches the rows that the
+            // exceptions are on.
+            return Column::release(guard, ctx.pool);
+        }
         Op::Begin { region, mask } => {
-            let col = match mask {
-                Some(mask) => batch.share(*mask).clone(),
-                None => all_true(ctx.pool, batch.rows()).into(),
-            };
-            batch.put(instr.out, col, ctx.pool);
+            batch.put(instr.out, batch.share(*mask).clone(), ctx.pool);
             if matches!(region, Region::Try { .. }) && !in_try(ctx) {
                 ctx.raised.clear();
             }
@@ -182,21 +181,25 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
         // Their rows leave below.
         Op::Leave { .. } | Op::Check { .. } => {}
         Op::Try(TryStep::Throw { caught, handled }) => {
-            let live = taken(instr, batch, ctx);
             if let Some((_, kept)) = ctx.caught.iter_mut().find(|(s, _)| s == caught) {
                 // Taken once: a row a second `throw` reaches has nothing left to raise.
-                let (thrown, rest): (Vec<_>, _) = std::mem::take(kept).into_iter().partition(|a| live[a.row as usize]);
+                let (thrown, rest): (Vec<_>, _) = std::mem::take(kept)
+                    .into_iter()
+                    .partition(|a| bits::get_row(&taken, a.row as usize));
                 *kept = rest;
                 ctx.errors
                     .extend(thrown.into_iter().filter(|a| !handled.contains(&a.kind.index())));
             }
         }
         Op::Try(step) => {
-            let col = run_try(step, instr.out, &taken(instr, batch, ctx), batch, ctx);
+            let col = run_try(step, instr.out, &taken, batch, ctx);
             batch.put(instr.out, col, ctx.pool);
         }
     }
-    retract_masked(instr, err_start, batch, ctx);
+    // The instruction ran on every row, and what it noted on a row its guard leaves out does not belong to the row
+    // (design doc, Columnar data model).
+    ctx.errors
+        .retract_from(err_start, |row| bits::get_row(&taken, row as usize));
     if ctx.errors.len() > err_start && in_try(ctx) {
         ctx.raised.resize(batch.rows(), false);
         for a in ctx.errors.entries()[err_start..].iter().filter(|a| a.kind.caught()) {
@@ -206,14 +209,12 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
     let to = match instr.op {
         Op::Leave { to } => Some(to),
         Op::Check { .. } => None,
-        _ => return,
+        _ => return Column::release(guard, ctx.pool),
     };
     let mut leaving: Vec<u32> = match to {
-        // A row a `drop()` took before has left already, so no `Leave` takes it again.
-        Some(_) => {
-            let taken = taken(instr, batch, ctx);
-            (0..batch.rows() as u32).filter(|&r| taken[r as usize]).collect()
-        }
+        Some(_) => (0..batch.rows() as u32)
+            .filter(|&r| bits::get_row(&taken, r as usize))
+            .collect(),
         None => (0..)
             .zip(ctx.raised.drain(..))
             .filter_map(|(row, raised)| raised.then_some(row))
@@ -238,9 +239,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
         debug_assert_eq!(open.mask, before);
         let mut mask = all_true(ctx.pool, batch.rows());
         let bits = mask.bool_mut().expect("allocated as Bool").values;
-        for row in 0..batch.rows() {
-            bits::set_row(bits, row, is_set(batch.peek(before), row));
-        }
+        bits.copy_from_slice(&truthy_rows(batch.peek(before), batch.rows()));
         for &row in &leaving {
             bits::set_row(bits, row as usize, false);
         }
@@ -250,6 +249,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
     if let Some(to) = to {
         leave_wave(ctx, &leaving, to);
     }
+    Column::release(guard, ctx.pool);
 }
 
 /// Whether a `try` is open, around this batch or around the loop whose wave it is.
@@ -278,14 +278,16 @@ fn incr_per_function(metrics: &MetricsHandle, pipeline: &str, function: Function
 
 /// One step of a `try`, writing `out`. The mark is the error sink's length when the `try` began: the exceptions since it
 /// are the body's, since nothing before the mark is retracted while the body runs.
-fn run_try(step: &TryStep, out: SlotId, live: &[bool], batch: &Batch, ctx: &mut Ctx) -> Column {
+fn run_try(step: &TryStep, out: SlotId, live: &[u64], batch: &Batch, ctx: &mut Ctx) -> Column {
     let rows = batch.rows();
     // The innermost `try` this batch runs, which the step is inside.
     let mark = (ctx.regions.iter().rev().map_while(|r| *r))
         .find(|r| matches!(r.region, Region::Try { .. }))
         .expect("a `try` is open")
         .mark;
-    let entries = ctx.errors.entries()[mark..].iter().filter(|a| live[a.row as usize]);
+    let entries = ctx.errors.entries()[mark..]
+        .iter()
+        .filter(|a| bits::get_row(live, a.row as usize));
     match step {
         TryStep::Kind { kinds, .. } => {
             let mut firsts = vec![None; rows];
@@ -410,55 +412,6 @@ fn convert_text(ctx: &mut Ctx, text: &Column, ty: &DataType, time_source: Option
     }
 }
 
-/// What an instruction under a guard noted on a masked row is not the row's: the instruction ran on every row, and
-/// the row never takes its result (design doc, Columnar data model). Retracted after the instruction, from `start`,
-/// the sink's length before it.
-fn retract_masked(instr: &Instr, start: usize, batch: &Batch, ctx: &mut Ctx) {
-    if ctx.errors.len() > start {
-        let taken = taken(instr, batch, ctx);
-        ctx.errors.retract_from(start, |row| taken[row as usize]);
-    }
-}
-
-/// Whether each row of `batch` is one `instr` is for: its guard selects the row, and the row is still in the pipeline.
-fn taken(instr: &Instr, batch: &Batch, ctx: &Ctx) -> Vec<bool> {
-    spread::selected(batch, instr.guard, pipeline_mask(ctx))
-}
-
-/// The slots `instr`, an `Eval` or a call, writes where its guard takes no row of `batch`. What either writes is read
-/// only on the rows its guard takes, by a merge that keeps the prior elsewhere, so it is not computed. `None` where it
-/// runs.
-fn skipped(instr: &Instr, batch: &Batch) -> Option<Vec<SlotId>> {
-    if !matches!(instr.op, Op::Eval { .. } | Op::Call { .. }) {
-        return None;
-    }
-    let mut written = Vec::new();
-    instr.writes(&mut |slot| written.push(slot));
-    let g = batch.peek(instr.guard?).bool().ok()?;
-    let rows = batch.rows();
-    let words = bits::words_for(rows);
-    let mut taken = vec![0u64; words];
-    bits::and_into(&mut taken, g.validity.bits(), g.values, rows);
-    (bits::popcount(&taken) == 0).then_some(written)
-}
-
-/// The pipeline's mask where `ctx` runs the pipeline's own batch. `None` in a loop's wave, whose rows are its own.
-fn pipeline_mask(ctx: &Ctx) -> Option<SlotId> {
-    let pipeline = ctx.regions.first().copied().flatten()?;
-    ctx.regions.iter().all(Option::is_some).then_some(pipeline.mask)
-}
-
-/// Whether `row` is selected by `guard` (`None` selects every row).
-fn row_is_live(batch: &Batch, guard: Option<SlotId>, row: usize) -> bool {
-    guard.is_none_or(|g| is_set(batch.peek(g), row))
-}
-
-/// Whether the Bool column `col` is true at `row`.
-fn is_set(col: &Column, row: usize) -> bool {
-    let b = col.bool().unwrap();
-    b.validity.is_valid(row) && bits::get_row(b.values, row)
-}
-
 /// `smeltr_rows_errored_total{pipeline,function,kind}` over the exceptions added since `err_start`, grouped so a batch of
 /// one exception costs one write.
 fn record_error_metrics(
@@ -498,14 +451,14 @@ fn run_loop(
     spec: &Loop,
     batch: &mut Batch,
     ctx: &mut Ctx,
-    taken: &[bool],
+    taken: &[u64],
     scope: MetricsScope,
 ) {
     let rows = batch.rows();
     // `run_wave` overwrites `ctx.function` per nested instruction.
     let function = ctx.function;
 
-    let live: Vec<u32> = (0..rows as u32).filter(|&r| taken[r as usize]).collect();
+    let live: Vec<u32> = (0..rows as u32).filter(|&r| bits::get_row(taken, r as usize)).collect();
     let rows_out = live.len() as u64;
     // Each row's element count, where the loop walks an array.
     let lens: Option<Vec<u32>> = spec.array.map(|(array, _)| {
@@ -579,14 +532,16 @@ fn run_loop(
         leaving.extend(left.into_iter().map(|(i, to)| (active[i as usize], to)));
 
         // Read before the accumulators are taken.
-        let stayed = spread::selected(&wave, Some(spec.stay), None);
+        let stayed = wave.share(spec.stay).clone();
         let results: Vec<_> = spec.accumulators.iter().map(|held| wave.take_dead(held.end)).collect();
         wave.reclaim(ctx.pool);
         cur = results.into_iter().map(|c| Column::owned(c, ctx.pool)).collect();
         trips += 1;
 
+        let stays = truthy_rows(&stayed, n);
         let (keep, stopping): (Vec<u32>, Vec<u32>) =
-            (0..n as u32).partition(|&i| more(active[i as usize], trips) && stayed[i as usize]);
+            (0..n as u32).partition(|&i| more(active[i as usize], trips) && bits::get_row(&stays, i as usize));
+        Column::release(stayed, ctx.pool);
         if !stopping.is_empty() {
             record_exits(&stopping, &active, &mut cur, &mut chunks, &mut src_of_row, ctx);
             let compacted: Vec<Column> = cur.iter().map(|c| c.gather(ctx.pool, &keep)).collect();
@@ -757,7 +712,7 @@ fn explode_array(
     array: SlotId,
     element_slot: SlotId,
     referenced: &[SlotId],
-    taken: &[bool],
+    taken: &[u64],
     ctx: &mut Ctx,
 ) -> (Batch, Vec<u32>, Vec<u32>) {
     let rows = batch.rows();
@@ -775,7 +730,7 @@ fn explode_array(
     let mut element_row: Vec<u32> = Vec::new();
     let mut element_idx: Vec<u32> = Vec::new();
     for row in 0..rows {
-        if holds(row) && taken[row] {
+        if holds(row) && bits::get_row(taken, row) {
             for i in array_offsets[row]..array_offsets[row + 1] {
                 element_row.push(row as u32);
                 element_idx.push(i);
@@ -790,7 +745,7 @@ fn explode_array(
         exploded.put(slot, col, ctx.pool);
     }
     let elem_col = match list {
-        Some(list) if !taken.contains(&false) && !list.validity.has_nulls() => list.child.deep_copy(ctx.pool),
+        Some(list) if bits::all_set(taken, rows) && !list.validity.has_nulls() => list.child.deep_copy(ctx.pool),
         Some(list) => list.child.gather(ctx.pool, &element_idx),
         None => Column::empty(element_ty, 0),
     };
@@ -800,7 +755,7 @@ fn explode_array(
 }
 
 /// `Op::Unroll`: replace the batch with one row per element of `array`, via `Batch::gather`. A row that is dropped, or
-/// whose array is empty or absent, contributes no rows. An unroll never sits under a guard.
+/// whose array is empty or absent, contributes no rows. An unroll's guard is always the pipeline's own mask.
 ///
 /// The `clear` slots, `array` among them unless a field still holds it, are released before the gather: duplicating an N-element array (or `_raw`)
 /// into each of its N output rows is quadratic in the fan-out of one record.
@@ -810,6 +765,7 @@ fn run_unroll(
     out: SlotId,
     batch: &mut Batch,
     layout: &Slots<DataType>,
+    taken: &[u64],
     ctx: &mut Ctx,
 ) {
     // The rows are numbered afresh, so a step's drops after this cannot be noted against the rows before it.
@@ -823,12 +779,10 @@ fn run_unroll(
     let offsets: Vec<u32> = list.as_ref().map_or(vec![0; rows + 1], |l| l.offsets.to_vec());
     let null_row = |row: usize| list.as_ref().is_some_and(|l| !l.validity.is_valid(row));
 
-    let is_live_row = |row: usize| row_is_live(batch, pipeline_mask(ctx), row);
-
     let mut survivors: Vec<u32> = Vec::new();
     let element_row: Vec<u32> = (0..rows)
         .flat_map(|row| {
-            let (s, e) = if is_live_row(row) && !null_row(row) {
+            let (s, e) = if bits::get_row(taken, row) && !null_row(row) {
                 (offsets[row] as usize, offsets[row + 1] as usize)
             } else {
                 (0, 0)
@@ -876,7 +830,7 @@ fn run_array_fold(
     spec: &ArrayFold,
     batch: &mut Batch,
     ctx: &mut Ctx,
-    taken: &[bool],
+    taken: &[u64],
     scope: MetricsScope,
 ) {
     use crate::plan::compile::FoldOp;
