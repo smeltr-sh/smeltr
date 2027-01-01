@@ -191,8 +191,8 @@ and the record carries an exception.
 ```
 
 If a field sometimes contains one value and sometimes a list, declare it as an
-array. For example, with `array<i64>`, the string `"7"` becomes `[7]`. Each
-item must convert to the declared type.
+array. For example, with `array<i64>`, the string `"7"` becomes `[7]`. An
+element that does not convert is null, and the record carries an exception.
 
 If a field can contain either text or an object, declare it as an object with a
 `#text` field. Declare `#text` as `str` to keep the text or as `i64` to convert
