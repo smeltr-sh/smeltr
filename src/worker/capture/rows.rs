@@ -475,6 +475,18 @@ pub(crate) mod tests {
         use crate::io::values::{Value, chunk, json};
         let ints = || DataType::Array(Box::new(DataType::I64));
         let object = || json(br#"{"a":[2],"b":1}"#).unwrap();
+        // An object that holds a time as an Avro record does, which no JSON text gives.
+        let at_and_n = || {
+            use crate::core::variant;
+            let mut held = Vec::new();
+            let open = variant::begin_object(&mut held);
+            variant::put_key(&mut held, "at");
+            variant::put_datetime(&mut held, 0);
+            variant::put_key(&mut held, "n");
+            variant::put_str(&mut held, "x");
+            variant::end(&mut held, open, 2);
+            Value::Json(variant::Encoded::check(&held).into())
+        };
         let cases = [
             (
                 ints(),
@@ -487,9 +499,12 @@ pub(crate) mod tests {
                 serde_json::json!([{}, null, 1]),
             ),
             (
-                ints(),
-                Value::Array(vec![Value::Float(f64::NAN), Value::Int(1)]),
-                serde_json::json!([{"float": "NaN"}, 1]),
+                DataType::Array(Box::new(DataType::Struct(
+                    vec![("at".to_string(), DataType::Str), ("n".to_string(), DataType::I64)],
+                    false,
+                ))),
+                Value::Array(vec![at_and_n()]),
+                serde_json::json!([{"at": "1970-01-01T00:00:00.000000Z", "n": "x"}]),
             ),
             (ints(), Value::Str("x".into()), serde_json::json!("x")),
             (DataType::I64, Value::Str("x".into()), serde_json::json!("x")),
