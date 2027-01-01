@@ -4796,6 +4796,27 @@ fn an_overwrite_folds_however_the_ways_through_a_trip_meet() {
     assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
 }
 
+/// A sum that overflows in a `try` leaves the name as it was, and the trips go on or stop as the `catch` says. The
+/// answers and the exceptions are the general loop's.
+#[test]
+fn a_sum_that_overflows_in_a_try_answers_as_the_general_loop_does() {
+    let docs = [
+        r#"{"xs":[1,1,9223372036854775807],"n":9223372036854775806}"#,
+        r#"{"xs":[1,2,-5],"n":9223372036854775806}"#,
+        r#"{"xs":[1,2],"n":3}"#,
+        r#"{"xs":[],"n":3}"#,
+    ];
+    let mut differ = Vec::new();
+    for code_ in [
+        "let o = n; for (let x of xs) { try { o = o + x; } catch { } } out = o;",
+        "let o = n; let c = 0; for (let x of xs) { try { o = o + x; } catch { c = x; } } out = o; last = c;",
+        "let o = n; let c = 0; try { for (let x of xs) { o = o + x; c = x; } } catch { } out = o; last = c;",
+    ] {
+        check_fold(false, "xs: array<i64>; n: i64;", code_, &docs, &mut differ);
+    }
+    assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.join("\n"));
+}
+
 /// Notes in `differ` where `folds` and `code_` does not fold, and where its answers or the kinds of its exceptions are
 /// not the general loop's.
 fn check_fold(folds: bool, parse: &str, code_: &str, docs: &[&str], differ: &mut Vec<String>) {
