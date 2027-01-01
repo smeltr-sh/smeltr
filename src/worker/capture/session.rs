@@ -4,6 +4,7 @@ use crate::core::column::DataType;
 use crate::core::ctx::Ctx;
 use crate::core::error::ErrorSink;
 use crate::expr::eval::eval;
+use crate::expr::eval::truthy_rows;
 use crate::expr::ir::{Ir, flatten};
 use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureEnd, CaptureInvitation, CaptureReport, CapturedRow};
 use crate::io::{DecodedBatch, SourceRecord};
@@ -80,11 +81,7 @@ impl Filter {
             let mut ctx = Ctx::new(&mut pool, &mut errors);
             ctx.patterns = &self.patterns;
             let mask = eval(ir, batch, &mut ctx);
-            if let Ok(b) = mask.bool() {
-                for (row, k) in keep.iter_mut().enumerate() {
-                    *k = b.validity.is_valid(row) && bits::get_row(b.values, row);
-                }
-            }
+            bits::for_each_set(&truthy_rows(&mask, rows), rows, |row| keep[row] = true);
             mask.reclaim(&mut pool);
         }
         keep

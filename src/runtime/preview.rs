@@ -6,6 +6,7 @@ use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::DestId;
 use crate::core::time::DateTime;
+use crate::expr::eval::truthy_rows;
 use crate::io::SourceRecord;
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
@@ -181,10 +182,7 @@ pub(crate) fn preview_routes_at(
             while let Some((route_idx, mask)) = masks.next() {
                 // Read the mask before it is handed on: it is what says a route *matched*, which a route whose
                 // pipeline then dropped the record would otherwise have no way to report.
-                let matched = mask
-                    .bool()
-                    .map(|b| (0..decoded.rows()).any(|i| b.validity.is_valid(i) && bits::get_row(b.values, i)))
-                    .unwrap_or(false);
+                let matched = bits::any_set(&truthy_rows(&mask, decoded.rows()), decoded.rows());
                 if matched {
                     entry.matched.push(route_idx);
                 }
