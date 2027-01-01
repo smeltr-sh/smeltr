@@ -112,7 +112,6 @@ fn fold_op(
     layout: &mut Slots<DataType>,
     provenance: &mut Slots<SlotOrigin>,
 ) -> Option<Fold> {
-    let known = |wrote: bool| Ir::new(DataType::Bool, Span::default(), IrKind::Literal(Value::Bool(wrote)));
     // Each slot that has what the earlier trips left: whether this trip has changed it in that slot, and the expression
     // that says whether it did so by writing over it.
     let mut versions = HashMap::from([(held.start, (false, known(false)))]);
@@ -125,33 +124,22 @@ fn fold_op(
         }
         reads.iter().for_each(|slot| _ = unused.remove(slot));
         let Op::Eval { ir } = &instr.op else { return None };
-        let version = |ir: &Ir| match ir.kind {
-            IrKind::Field(slot) => versions.get(&slot),
-            _ => None,
-        };
+        let is_version = |ir: &Ir| matches!(ir.kind, IrKind::Field(slot) if versions.contains_key(&slot));
         let changed = reads.iter().any(|slot| versions[slot].0);
         let (does, now) = match &ir.kind {
             IrKind::Field(slot) => (None, versions[slot].clone()),
             IrKind::Select { arms, else_ }
                 if let sides = arms.iter().map(|(_, side)| side).chain([&**else_])
-                    && let kept = sides.filter(|side| version(side).is_some()).count()
+                    && let kept = sides.filter(|side| is_version(side)).count()
                     && kept == reads.len() =>
             {
-                if kept > arms.len() && op != Some(FoldOp::Last) {
-                    (None, (changed, known(false)))
-                } else {
-                    // The same merge, given whether each side was written in place of the side's value, says whether
-                    // the side it takes was written. Its result gets a slot, because two later merges may both read it.
-                    let wrote = |side: &Ir| version(side).map_or_else(|| known(true), |(_, wrote)| wrote.clone());
-                    let arms = arms.iter().map(|(mask, side)| (mask.clone(), wrote(side)));
-                    let merge = select(arms.collect(), wrote(else_));
-                    let slot = new_slot(layout, provenance, None, DataType::Bool, Origin::Temp);
-                    merges.push((slot, merge));
-                    let now = Ir::new(DataType::Bool, Span::default(), IrKind::Field(slot));
-                    (Some(FoldOp::Last), (true, now))
-                }
+                let slot = new_slot(layout, provenance, None, DataType::Bool, Origin::Temp);
+                merges.push((slot, written_by(arms, else_, &versions)));
+                let written = Ir::new(DataType::Bool, Span::default(), IrKind::Field(slot));
+                let writes = kept <= arms.len();
+                (writes.then_some(FoldOp::Last), (changed || writes, written))
             }
-            _ if reads.len() == 1 => (Some(added_to(&|ir| version(ir).is_some(), ir)?), (true, known(false))),
+            _ if reads.len() == 1 => (Some(added_to(&is_version, ir)?), (true, known(false))),
             _ => return None,
         };
         // A trip adds to a number once. A second sum would be computed without what the earlier trips left, so its
@@ -169,10 +157,30 @@ fn fold_op(
         false => (held.start, FoldOp::Last),
     };
     let escapes = (l.accumulators.iter()).any(|other| other.end != held.end && versions.contains_key(&other.end));
+    if op != FoldOp::Last {
+        merges.clear();
+    }
     let over_object = op == FoldOp::Last && matches!(layout[held.start], DataType::Struct(..));
     // A sum that the trip then drops could raise an exception. The fold would compute it without what the earlier trips
     // left, and could miss that exception.
     (unused == HashSet::from([last]) && !escapes && !over_object).then_some(Fold { op, held, merges })
+}
+
+/// Whether the side that a merge takes was written in the trip. The answer is the same merge, given for each side
+/// whether it was written in place of its value. A side that is not a version of the accumulator is a value that the
+/// trip wrote.
+fn written_by(arms: &[(Ir, Ir)], else_: &Ir, versions: &HashMap<SlotId, (bool, Ir)>) -> Ir {
+    let written = |side: &Ir| match side.kind {
+        IrKind::Field(slot) if let Some((_, written)) = versions.get(&slot) => written.clone(),
+        _ => known(true),
+    };
+    let arms = arms.iter().map(|(mask, side)| (mask.clone(), written(side)));
+    select(arms.collect(), written(else_))
+}
+
+/// The same answer on every row.
+fn known(answer: bool) -> Ir {
+    Ir::new(DataType::Bool, Span::default(), IrKind::Literal(Value::Bool(answer)))
 }
 
 /// How `ir` adds to the accumulator version it reads. It reads only one, which `is_version` selects. `None` where no
