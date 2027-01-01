@@ -1,5 +1,7 @@
 //! The types a column holds: the storage types, the compile-time `DataType`, and how types meet.
 
+use std::collections::BTreeMap;
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -51,7 +53,7 @@ pub enum DataType {
     Array(Box<DataType>),
     /// An object: its named fields, and whether it is open, `{a: i64, ...}`: it may have unclaimed fields, and a read
     /// reaches them, each value a variant. A closed object has none.
-    Struct(Vec<(String, DataType)>, bool),
+    Struct(BTreeMap<String, DataType>, bool),
     /// A value whose shape only the row knows: the language's variant. Its column holds one encoded value per row
     /// (`core::variant`).
     Variant,
@@ -117,9 +119,8 @@ impl DataType {
             (DataType::Variant, _) | (_, DataType::Variant) => Some(DataType::Variant),
             (DataType::Array(x), DataType::Array(y)) => x.meet(y).map(|e| DataType::Array(Box::new(e))),
             (DataType::Struct(fa, oa), DataType::Struct(fb, ob)) => {
-                let added = fb.iter().filter(|(key, _)| fa.iter().all(|(name, _)| name != key));
-                let fields = (fa.iter().chain(added))
-                    .map(|(key, _)| Some((key.clone(), key_type(fa, *oa, key).meet(key_type(fb, *ob, key))?)))
+                let fields = (fa.keys().chain(fb.keys().filter(|key| !fa.contains_key(*key))))
+                    .map(|key| Some((key.clone(), key_type(fa, *oa, key).meet(key_type(fb, *ob, key))?)))
                     .collect::<Option<_>>()?;
                 Some(DataType::Struct(fields, *oa || *ob))
             }
@@ -172,9 +173,9 @@ impl DataType {
 
 /// The type of what an object with these `fields` has at `key`. A key that no field names is a variant where the object
 /// is `open`, since the object may have it among its unclaimed fields, and null where it is closed.
-pub(crate) fn key_type<'t>(fields: &'t [(String, DataType)], open: bool, key: &str) -> &'t DataType {
+pub(crate) fn key_type<'t>(fields: &'t BTreeMap<String, DataType>, open: bool, key: &str) -> &'t DataType {
     let absent = if open { &DataType::Variant } else { &DataType::Null };
-    fields.iter().find(|(name, _)| name == key).map_or(absent, |(_, ty)| ty)
+    fields.get(key).unwrap_or(absent)
 }
 
 impl From<FixedType> for DataType {

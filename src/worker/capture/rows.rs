@@ -500,7 +500,7 @@ pub(crate) mod tests {
             ),
             (
                 DataType::Array(Box::new(DataType::Struct(
-                    vec![("at".to_string(), DataType::Str), ("n".to_string(), DataType::I64)],
+                    [("at".to_string(), DataType::Str), ("n".to_string(), DataType::I64)].into(),
                     false,
                 ))),
                 Value::Array(vec![at_and_n()]),
@@ -589,7 +589,7 @@ pub(crate) mod tests {
     /// capture saved as a sample reads back as the record it was.
     #[test]
     fn a_declared_object_is_captured_by_its_leaves_and_reads_back() {
-        let home = DataType::Struct(vec![("city".into(), DataType::Str)], true);
+        let home = DataType::Struct([("city".into(), DataType::Str)].into(), true);
         let meta = SourceMeta::KAFKA
             .declaring(vec![("id".into(), DataType::I64), ("home".into(), home)])
             .unwrap();
@@ -669,7 +669,7 @@ pub(crate) mod tests {
     /// An open record's keys its pipeline does not declare go in one column, as one object.
     #[test]
     fn an_open_record_s_unclaimed_keys_are_one_column() {
-        let written = written_fields(&DataType::Struct(vec![("b".to_string(), DataType::Str)], true));
+        let written = written_fields(&DataType::Struct([("b".to_string(), DataType::Str)].into(), true));
         let row = |v: serde_json::Value| finished_row(object(v), &written, &[], Vec::new()).1;
         assert_eq!(
             row(serde_json::json!({"b": "x", "c": true})).values,
@@ -696,19 +696,19 @@ pub(crate) mod tests {
     /// fields one more, and an object written with nothing in it holds whatever keys it has.
     #[test]
     fn a_written_record_is_its_leaves_and_each_open_object_s_unclaimed_fields() {
-        let user = DataType::Struct(vec![("name".into(), DataType::Str)], true);
-        let fields = vec![
+        let user = DataType::Struct([("name".into(), DataType::Str)].into(), true);
+        let fields = std::collections::BTreeMap::from([
             ("a".into(), DataType::I64),
             ("user".into(), user),
-            ("made".into(), DataType::Struct(Vec::new(), false)),
+            ("made".into(), DataType::Struct(Default::default(), false)),
             ("x.y".into(), DataType::Str),
-        ];
+        ]);
         let written = DataType::Struct(fields.clone(), false);
         let names =
             |record: &DataType| -> Vec<String> { record_columns(&written_fields(record)).map(|c| c.name).collect() };
         assert_eq!(
             names(&written),
-            ["a", "user.name", "user....", "made....", r#"["x.y"]"#]
+            ["a", "made....", "user.name", "user....", r#"["x.y"]"#]
         );
         let open = DataType::Struct(fields.clone(), true);
         assert_eq!(names(&open).last().map(String::as_str), Some(UNCLAIMED));
@@ -721,9 +721,9 @@ pub(crate) mod tests {
             row.values,
             [
                 serde_json::json!(1),
+                serde_json::json!({"k": true}),
                 "ann".into(),
                 serde_json::json!({"age": 3}),
-                serde_json::json!({"k": true}),
                 "z".into()
             ]
         );

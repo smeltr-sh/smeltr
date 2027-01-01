@@ -769,7 +769,7 @@ fn json_bytes_and_odd_types_arrive_as_their_declared_types() {
             DataType::Str
         } else {
             DataType::Struct(
-                vec![("at".into(), DataType::DateTime), ("name".into(), DataType::Str)],
+                [("at".into(), DataType::DateTime), ("name".into(), DataType::Str)].into(),
                 false,
             )
         };

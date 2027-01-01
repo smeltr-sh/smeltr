@@ -836,10 +836,10 @@ mod tests {
         assert_eq!(
             declared,
             [
-                "destination.ip: str",
-                "destination.port: i64",
                 "destination.geo.city: str",
                 "destination.geo[\"...\"]: variant",
+                "destination.ip: str",
+                "destination.port: i64",
                 "labels[\"...\"]: variant",
                 "tags: array<{}>",
             ]

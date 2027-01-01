@@ -1640,7 +1640,7 @@ pub fn route_run(resp: &RoutePreview) -> Result<config_file::Run, String> {
         }
     }
     // A document is sent as JSON, so its types are what its JSON says, as a destination reads it.
-    let open = DataType::Struct(Vec::new(), true);
+    let open = DataType::Struct(Default::default(), true);
     let sent = plan::dictionary::with_sample(&open, made.iter().filter_map(|m| m.document.as_ref()));
     let types = plan::dictionary::fields(&sent).into_iter().collect();
     Ok(config_file::Run { made, types })

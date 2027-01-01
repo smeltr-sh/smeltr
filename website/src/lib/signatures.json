@@ -458,13 +458,13 @@
   "parseUrl": [
     {
       "params": "(str)",
-      "result": "{domain: str, fragment: str, path: str, extension: str, port: i64, query: str, scheme: str, user_info: str, username: str, password: str}"
+      "result": "{domain: str, extension: str, fragment: str, password: str, path: str, port: i64, query: str, scheme: str, user_info: str, username: str}"
     }
   ],
   "parseUserAgent": [
     {
       "params": "(str)",
-      "result": "{name: str, version: str, os: {name: str, version: str, full: str}, device: {name: str}}"
+      "result": "{device: {name: str}, name: str, os: {full: str, name: str, version: str}, version: str}"
     }
   ],
   "push": [
@@ -502,7 +502,7 @@
   "registeredDomain": [
     {
       "params": "(str)",
-      "result": "{domain: str, registered_domain: str, top_level_domain: str, subdomain: str}"
+      "result": "{domain: str, registered_domain: str, subdomain: str, top_level_domain: str}"
     }
   ],
   "remove": [

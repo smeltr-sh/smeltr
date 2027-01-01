@@ -74,7 +74,7 @@ pub fn with_sample<'a>(record: &DataType, rows: impl IntoIterator<Item = &'a ser
         .into_iter()
         .fold(DataType::Null, |acc, row| meet(acc, &json_type(row)));
     if let DataType::Struct(fields, _) = &mut seen {
-        fields.retain(|(key, _)| !tree::is_internal(key));
+        fields.retain(|key, _| !tree::is_internal(key));
     }
     filled(record, &seen)
 }
@@ -102,10 +102,8 @@ pub(crate) fn meet(a: DataType, b: &DataType) -> DataType {
     match (a, b) {
         (DataType::Struct(mut fa, oa), DataType::Struct(fb, ob)) => {
             for (key, y) in fb {
-                match fa.iter_mut().find(|(k, _)| k == key) {
-                    Some((_, x)) => *x = meet(std::mem::replace(x, DataType::Null), y),
-                    None => fa.push((key.clone(), y.clone())),
-                }
+                let x = fa.entry(key.clone()).or_insert(DataType::Null);
+                *x = meet(std::mem::replace(x, DataType::Null), y);
             }
             DataType::Struct(fa, oa || *ob)
         }
@@ -119,14 +117,13 @@ fn filled(ty: &DataType, seen: &DataType) -> DataType {
         (DataType::Variant | DataType::Null, _) => seen.clone(),
         (DataType::Array(t), DataType::Array(s)) => DataType::Array(Box::new(filled(t, s))),
         (DataType::Struct(fields, open), DataType::Struct(seen_fields, _)) => {
-            let find = |key: &str| seen_fields.iter().find(|(k, _)| k == key).map(|(_, t)| t);
-            let mut out: Vec<(String, DataType)> = fields
-                .iter()
-                .map(|(key, t)| (key.clone(), find(key).map_or_else(|| t.clone(), |s| filled(t, s))))
-                .collect();
-            if *open {
-                let unnamed = seen_fields.iter().filter(|(k, _)| !fields.iter().any(|(n, _)| n == k));
-                out.extend(unnamed.cloned());
+            let mut out = fields.clone();
+            for (key, seen) in seen_fields {
+                match out.get_mut(key) {
+                    Some(t) => *t = filled(t, seen),
+                    None if *open => _ = out.insert(key.clone(), seen.clone()),
+                    None => {}
+                }
             }
             DataType::Struct(out, *open)
         }
@@ -148,7 +145,7 @@ pub(crate) fn has_field(ty: &DataType, path: &str) -> bool {
     match ty {
         DataType::Array(element) => has_field(element, path),
         DataType::Struct(fields, open) => {
-            let under = |(key, t): &(String, DataType)| match path.strip_prefix(key.as_str()) {
+            let under = |(key, t): (&String, &DataType)| match path.strip_prefix(key.as_str()) {
                 Some("") => true,
                 Some(rest) => rest.strip_prefix('.').is_some_and(|rest| has_field(t, rest)),
                 None => false,
@@ -255,9 +252,9 @@ mod tests {
             fields(&record),
             vec![
                 (r#"["a.b"]"#.to_string(), "str".to_string()),
+                ("tags".to_string(), "array<str>".to_string()),
                 ("url.path".to_string(), "str".to_string()),
                 ("url.*".to_string(), "variant".to_string()),
-                ("tags".to_string(), "array<str>".to_string()),
             ]
         );
     }

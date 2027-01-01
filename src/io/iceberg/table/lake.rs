@@ -48,7 +48,7 @@ pub(crate) struct Lake {
 }
 
 impl Lake {
-    /// A table of the columns `id` and `body`, of format version `format_version`.
+    /// A table of the columns `body` and `id`, of format version `format_version`.
     pub(crate) fn new(format_version: u8) -> Lake {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
@@ -93,7 +93,7 @@ impl Lake {
     /// Writes a data file of a row for each of `ids`, whose body names it.
     pub(crate) fn rows(&self, ids: &[i64]) -> DataFileEntry {
         let body = StringArray::from_iter_values(ids.iter().map(|id| format!("row {id}")));
-        let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(ids.to_vec())), Arc::new(body)];
+        let columns: Vec<ArrayRef> = vec![Arc::new(body), Arc::new(Int64Array::from(ids.to_vec()))];
         let columns = RecordBatch::try_new(Arc::new(self.columns().project(&[0, 1]).unwrap()), columns);
         self.file(&columns.unwrap())
     }

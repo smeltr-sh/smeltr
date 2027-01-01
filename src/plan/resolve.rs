@@ -356,7 +356,7 @@ impl SymbolTable {
     pub(crate) fn write_refused(&self, name: &str) -> Option<CompileError> {
         let (above, slot) = self.leaf_above(name)?;
         let ty = self.type_of(slot);
-        (!ty.meets(&DataType::Struct(Vec::new(), true)))
+        (!ty.meets(&DataType::Struct(Default::default(), true)))
             .then(|| CompileError::new(None, format!("`{above}` is {} and has no fields", ty.spell())))
     }
 }
@@ -419,7 +419,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
         }
 
         ExprKind::Call { .. } if let Some(call) = ParseCall::of(e) => {
-            call.resolve(&DataType::Struct(Vec::new(), true), syms, res)?
+            call.resolve(&DataType::Struct(Default::default(), true), syms, res)?
         }
 
         ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, e.span)?,
@@ -979,13 +979,13 @@ fn assigned_type(from: &DataType, to: &DataType) -> DataType {
         (_, Null) => from.clone(),
         (Array(from), Array(to)) => Array(Box::new(assigned_type(from, to))),
         (Variant, Array(to)) => Array(Box::new(assigned_type(from, to))),
-        (Variant, Struct(..)) => assigned_type(&Struct(Vec::new(), true), to),
+        (Variant, Struct(..)) => assigned_type(&Struct(Default::default(), true), to),
         (Struct(from, from_open), Struct(to, to_open)) => {
-            let named = (to.iter()).map(|(key, to)| (key.clone(), assigned_type(key_type(from, *from_open, key), to)));
-            let others = from.iter().filter(|(key, _)| to.iter().all(|(name, _)| name != key));
-            // Sorted by key, as the name tree and an object literal are, so one type has one spelling.
-            let fields: BTreeMap<_, _> = named.chain(others.cloned()).collect();
-            Struct(fields.into_iter().collect(), *from_open || *to_open)
+            let mut fields = from.clone();
+            for (key, to) in to {
+                fields.insert(key.clone(), assigned_type(key_type(from, *from_open, key), to));
+            }
+            Struct(fields, *from_open || *to_open)
         }
         _ => to.clone(),
     }
@@ -1037,8 +1037,7 @@ fn misfit<'t>(from: &'t DataType, to: &'t DataType) -> Option<(String, &'t DataT
         (Null, _) | (Variant, _) | (_, Variant) | (I64, F64) => None,
         (Array(element), Array(of)) => misfit(element, of).map(|_| (String::new(), from, to)),
         (Struct(from_fields, _), Struct(to_fields, _)) => to_fields.iter().find_map(|(key, to_type)| {
-            let (_, from_type) = from_fields.iter().find(|(name, _)| name == key)?;
-            misfit(from_type, to_type).map(|(path, from, to)| (tree::join(key, &path), from, to))
+            misfit(from_fields.get(key)?, to_type).map(|(path, from, to)| (tree::join(key, &path), from, to))
         }),
         _ => (from != to).then(|| (String::new(), from, to)),
     }
@@ -1070,14 +1069,12 @@ pub(crate) fn coercible(from: &DataType, to: &DataType) -> bool {
         // The unclaimed fields coerce value by value, each as a variant's would, so they never refuse the pair.
         Struct(fields, _) => match from {
             // Text is the object's `#text`.
-            Str if typed::takes_text(fields.iter().map(|(n, _)| n.as_str())) => {
+            Str if typed::takes_text(fields.keys().map(String::as_str)) => {
                 fields.iter().all(|(name, t)| name != typed::TEXT || coercible(from, t))
             }
-            Struct(have, _) => fields.iter().all(|(name, t)| {
-                have.iter()
-                    .find(|(n, _)| n == name)
-                    .is_none_or(|(_, f)| coercible(f, t))
-            }),
+            Struct(have, _) => fields
+                .iter()
+                .all(|(name, t)| have.get(name).is_none_or(|f| coercible(f, t))),
             _ => false,
         },
     }
@@ -2178,7 +2175,7 @@ mod tests {
         let arr = |e: DataType| DataType::Array(Box::new(e));
         assert_eq!(lower("[[1]]", &mut t).unwrap().ty, arr(arr(DataType::I64)));
         assert_eq!(lower("[[1], [2.5]]", &mut t).unwrap().ty, arr(arr(DataType::F64)));
-        let s = DataType::Struct(vec![("a".into(), arr(DataType::I64))], false);
+        let s = DataType::Struct([("a".into(), arr(DataType::I64))].into(), false);
         assert_eq!(lower("[{a: [1]}]", &mut t).unwrap().ty, arr(s));
         assert_eq!(lower("[[1], [\"x\"]]", &mut t).unwrap().ty, arr(DataType::Variant));
     }

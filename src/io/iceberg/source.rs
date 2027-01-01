@@ -632,8 +632,8 @@ mod tests {
         columns.push(Arc::new(last_updated()));
         let ids = rows.iter().map(|(id, _)| *id);
         let values: Vec<ArrayRef> = vec![
-            Arc::new(Int64Array::from_iter_values(ids.clone())),
-            Arc::new(StringArray::from_iter_values(ids.map(|id| format!("row {id}")))),
+            Arc::new(StringArray::from_iter_values(ids.clone().map(|id| format!("row {id}")))),
+            Arc::new(Int64Array::from_iter_values(ids)),
             Arc::new(rows.iter().map(|(_, version)| *version).collect::<Int64Array>()),
         ];
         lake.file(&RecordBatch::try_new(Arc::new(ArrowSchema::new(columns)), values).unwrap())
@@ -844,7 +844,7 @@ mod tests {
         lake.append(&[1]);
         lake.change(|table| {
             let schema = &mut table.schemas[0];
-            schema.fields[0].name = "key".to_string();
+            schema.fields[1].name = "key".to_string();
             schema.fields.extend(
                 serde_json::from_value::<Schema>(json!({"type": "struct", "schema-id": 0, "fields": [
                     {"id": 9, "name": "level", "required": false, "type": "string", "initial-default": "info"}]}))
@@ -862,8 +862,8 @@ mod tests {
         assert_eq!(
             described,
             [
-                ("key", "long", DataType::I64),
                 ("body", "string", DataType::Str),
+                ("key", "long", DataType::I64),
                 ("level", "string", DataType::Str)
             ]
         );
@@ -894,7 +894,7 @@ mod tests {
         }
         lake.change(|table| {
             table.format_version = 2;
-            table.schemas[0].fields.pop();
+            table.schemas[0].fields.remove(0);
         });
         let why = refused(&lake);
         assert!(why.contains("the table has no column \"body\""), "{why}");

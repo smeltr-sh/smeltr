@@ -51,6 +51,10 @@
             "prs": [2261]
           },
           {
+            "text": "Read Smeltr's CSV files by column name, not position. Smeltr now writes the columns sorted by name, so `rest`, the column for an open object's other keys, is no longer last.",
+            "prs": [2263]
+          },
+          {
             "text": "Check that everything that reads what Smeltr writes accepts the new default compression. This changes only destinations that set no `compression`. Kafka now uses zstd, and so do Parquet files in S3, GCS, Azure Blob and SFTP. Elasticsearch, Splunk HEC and OTLP now use gzip. To go back, set `compression` after the upgrade: `gzip` for the Parquet files, `none` for the others.",
             "prs": [1672]
           },

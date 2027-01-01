@@ -229,7 +229,7 @@ fn a_step_declaring_an_array_of_objects_takes_a_lone_element() {
     use smeltr::core::column::DataType;
     use smeltr::core::id::FunctionId;
     use smeltr::plan::config::{DeclaredField, FunctionConfig, FunctionKind, ParserKind, Step, TimeSource};
-    let at = DataType::Struct(vec![("at".into(), DataType::DateTime)], true);
+    let at = DataType::Struct([("at".into(), DataType::DateTime)].into(), true);
     let step = Step::Function(FunctionConfig::new(
         FunctionId::new(0),
         FunctionKind::Parser {

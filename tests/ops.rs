@@ -967,23 +967,25 @@ fn coalesce_takes_the_first_struct_row() {
     // A struct row holds a value when any leaf does. The winner's whole row is taken, its null fields included.
     let mut p = BufferPool::new();
     let s = Column::struct_from_parts(
-        vec![
+        [
             ("x".to_string(), opt_i64_col(&mut p, &[Some(1), None, None, None])),
             (
                 "y".to_string(),
                 opt_str_col(&mut p, &[Some("a"), Some("b"), None, None]),
             ),
-        ],
+        ]
+        .into(),
         4,
     );
     let t = Column::struct_from_parts(
-        vec![
+        [
             ("x".to_string(), opt_i64_col(&mut p, &[Some(9), Some(2), Some(3), None])),
             (
                 "y".to_string(),
                 opt_str_col(&mut p, &[Some("z"), Some("q"), None, None]),
             ),
-        ],
+        ]
+        .into(),
         4,
     );
     let (out, _) = run(&mut p, logic::coalesce_n, &[&s, &t]);
@@ -995,17 +997,19 @@ fn coalesce_takes_the_first_struct_row() {
 
     // A field the winner never had is null in the rows it wins.
     let u = Column::struct_from_parts(
-        vec![
+        [
             ("x".to_string(), Column::empty(DataType::I64, 2)),
             ("y".to_string(), opt_str_col(&mut p, &[Some("a"), None])),
-        ],
+        ]
+        .into(),
         2,
     );
     let v = Column::struct_from_parts(
-        vec![
+        [
             ("x".to_string(), opt_i64_col(&mut p, &[Some(1), Some(2)])),
             ("y".to_string(), opt_str_col(&mut p, &[Some("p"), Some("q")])),
-        ],
+        ]
+        .into(),
         2,
     );
     let (out2, _) = run(&mut p, logic::coalesce_n, &[&u, &v]);
@@ -1030,10 +1034,11 @@ fn coalesce_and_ternary_meet_a_struct_field_as_its_columns_hold_it() {
     let mut p = BufferPool::new();
     let a = |p: &mut BufferPool| {
         Column::struct_from_parts(
-            vec![
+            [
                 ("k".to_string(), opt_str_col(p, &[None, Some("x")])),
                 ("n".to_string(), opt_i64_col(p, &[None, Some(1)])),
-            ],
+            ]
+            .into(),
             2,
         )
     };
@@ -1041,7 +1046,7 @@ fn coalesce_and_ternary_meet_a_struct_field_as_its_columns_hold_it() {
         let ints = i64_col(p, &[5, 6]);
         let k = smeltr::format::tag::to_variant(&ints, p);
         ints.reclaim(p);
-        Column::struct_from_parts(vec![("k".to_string(), k)], 2)
+        Column::struct_from_parts([("k".to_string(), k)].into(), 2)
     };
 
     let (ca, cb) = (a(&mut p), b(&mut p));
@@ -1110,17 +1115,19 @@ fn coalesce_over_structs_gathers_an_array_field() {
     let mut s_tags = arr_col(&mut p, &[&["a"], &["x"]]);
     s_tags.validity_mut().unwrap().set_valid(1, false);
     let s = Column::struct_from_parts(
-        vec![
+        [
             ("tags".to_string(), s_tags),
             ("n".to_string(), opt_i64_col(&mut p, &[Some(1), None])),
-        ],
+        ]
+        .into(),
         2,
     );
     let t = Column::struct_from_parts(
-        vec![
+        [
             ("tags".to_string(), arr_col(&mut p, &[&["p"], &["q", "r"]])),
             ("n".to_string(), opt_i64_col(&mut p, &[Some(8), Some(9)])),
-        ],
+        ]
+        .into(),
         2,
     );
     let (out, _) = run(&mut p, logic::coalesce_n, &[&s, &t]);
@@ -1176,12 +1183,15 @@ fn an_all_empty_array_column_has_an_unbound_child_and_still_gathers() {
 #[test]
 fn coalesce_keeps_an_f64_field_and_an_f64_element_type() {
     let mut p = BufferPool::new();
-    let s = Column::struct_from_parts(vec![("n".to_string(), opt_f64_col(&mut p, &[Some(1.0), None]))], 2);
-    let t = Column::struct_from_parts(vec![("n".to_string(), opt_f64_col(&mut p, &[Some(9.0), Some(2.5)]))], 2);
+    let s = Column::struct_from_parts([("n".to_string(), opt_f64_col(&mut p, &[Some(1.0), None]))].into(), 2);
+    let t = Column::struct_from_parts(
+        [("n".to_string(), opt_f64_col(&mut p, &[Some(9.0), Some(2.5)]))].into(),
+        2,
+    );
     let (out, kinds) = run(&mut p, logic::coalesce_n, &[&s, &t]);
     assert_eq!(
         out.data_type(),
-        DataType::Struct(vec![("n".to_string(), DataType::F64)], false)
+        DataType::Struct([("n".to_string(), DataType::F64)].into(), false)
     );
     assert_eq!(read_f64s(out.field("n").unwrap()), vec![Some(1.0), Some(2.5)]);
     assert!(kinds.is_empty(), "no coercion: {kinds:?}");

@@ -2620,7 +2620,7 @@ mod tests {
             ("id".to_string(), DataType::I64),
             (
                 "owner".to_string(),
-                DataType::Struct(vec![("name".into(), DataType::Str)], true),
+                DataType::Struct([("name".into(), DataType::Str)].into(), true),
             ),
         ]);
         let meta = crate::plan::fields::SourceMeta::POSTGRES
@@ -2653,7 +2653,7 @@ mod tests {
         );
         let mut s = source(&driver, by_id(), 100);
         let owner = DataType::Struct(
-            vec![("age".into(), DataType::I64), ("name".into(), DataType::Str)],
+            [("age".into(), DataType::I64), ("name".into(), DataType::Str)].into(),
             false,
         );
         s.config.fields = Arc::from(vec![

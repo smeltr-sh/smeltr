@@ -211,20 +211,22 @@ pub(crate) struct RaisedIn<'a> {
 /// The tag's type: what `tag_column` writes on a row with exceptions.
 pub(crate) fn tag_type() -> DataType {
     let exception = DataType::Struct(
-        vec![
+        [
             ("step".to_string(), DataType::Str),
             ("kind".to_string(), DataType::Str),
             ("message".to_string(), DataType::Str),
-        ],
+        ]
+        .into(),
         false,
     );
     DataType::Struct(
-        vec![
+        [
             ("route".to_string(), DataType::Str),
             ("routeName".to_string(), DataType::Str),
             ("pipeline".to_string(), DataType::Str),
             ("exceptions".to_string(), DataType::Array(Box::new(exception))),
-        ],
+        ]
+        .into(),
         false,
     )
 }

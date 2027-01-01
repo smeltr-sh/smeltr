@@ -485,7 +485,7 @@ fn data_type(kind: &str) -> DataType {
         "array" => DataType::Array(Box::new(DataType::Str)),
         "null" => DataType::Null,
         "struct" => DataType::Struct(
-            vec![("region".into(), DataType::Str), ("zone".into(), DataType::I64)],
+            [("region".into(), DataType::Str), ("zone".into(), DataType::I64)].into(),
             false,
         ),
         other => unreachable!("{other}"),
@@ -512,7 +512,7 @@ fn leaves(columns: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
 fn record_of(columns: &[(&str, &str)], open: bool) -> DataType {
     let mut fields = vec![("id".to_string(), DataType::I64)];
     fields.extend(columns.iter().map(|(n, k)| (n.to_string(), data_type(k))));
-    DataType::Struct(fields, open)
+    DataType::Struct(fields.into_iter().collect(), open)
 }
 
 /// Whether the seed's record is open, and what its writer writes of the other keys an open one holds.
@@ -1196,7 +1196,7 @@ fn key_arrives(
     let schemas = |fake: &Mutex<Fake>| fake.lock().table.as_ref().map(|t| t.schemas.clone());
     let before = schemas(fake);
     let mut widened = fields.clone();
-    widened.push(("zz_new_key".into(), DataType::Variant));
+    widened.insert("zz_new_key".into(), DataType::Variant);
     let added = |fake: &Mutex<Fake>| {
         (fake.lock().table.as_ref())
             .and_then(|t| t.schema().cloned())

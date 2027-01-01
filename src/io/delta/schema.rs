@@ -1200,7 +1200,7 @@ mod tests {
             (OtherKeys::default(), vec!["a", "o", "o.k", "o.rest", "rest"]),
             (
                 OtherKeys::Column("extra".into()),
-                vec!["a", "o", "o.k", "o.extra", "extra"],
+                vec!["a", "extra", "o", "o.extra", "o.k"],
             ),
             (OtherKeys::Drop, vec!["a", "o", "o.k"]),
         ] {
@@ -1347,13 +1347,13 @@ mod tests {
         let mut got = Vec::new();
         ids(&e.schema.fields, "", &mut got);
         let want: Vec<(String, Option<i64>)> = [
-            "ts",
             "http",
-            "tags",
             "raw",
+            "tags",
+            "ts",
             "v",
-            "http.status",
             "http.hdrs",
+            "http.status",
             "tags.k",
             "tags.rest",
         ]
@@ -1905,11 +1905,11 @@ mod tests {
             types,
             vec![
                 Arrow::Int8,
-                Arrow::Int16,
-                Arrow::Int32,
-                Arrow::Float32,
                 Arrow::Date32,
+                Arrow::Float32,
+                Arrow::Int32,
                 Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+                Arrow::Int16,
             ]
         );
         assert!(
@@ -1999,10 +1999,10 @@ mod tests {
         )
         .unwrap()
         .schema;
-        let Type::Struct(http) = &mut table.fields[1].data_type else {
+        let Type::Struct(http) = &mut table.fields[0].data_type else {
             panic!("http is a struct")
         };
-        http.fields[0].nullable = false;
+        http.fields[1].nullable = false;
         let without = st(&[("http", st(&[("hdrs", arr(DataType::Str))], false))], false);
         assert_eq!(
             table_schema(
@@ -2125,7 +2125,7 @@ mod tests {
         let Arrow::Struct(http) = arrow.field_with_name(http.physical_name()).unwrap().data_type() else {
             panic!("http is a struct")
         };
-        assert_eq!(element_id(&http[1]), Some("8".to_string()));
+        assert_eq!(element_id(&http[0]), Some("8".to_string()));
         assert_eq!(
             element_id(arrow.field_with_name(tags.physical_name()).unwrap()),
             Some("13".to_string())
@@ -2289,14 +2289,14 @@ mod tests {
 
         let http_table = field(&table, "http");
         let http = arrow.field_with_name(http_table.physical_name()).unwrap();
-        assert_eq!(id(http), Some(2));
+        assert_eq!(id(http), Some(1));
         let Arrow::Struct(children) = http.data_type() else {
             panic!("http is a struct")
         };
         let http_fields = &inner(&http_table.data_type).fields;
         assert_eq!(children[0].name(), http_fields[0].physical_name());
         assert_eq!((id(&children[0]), id(&children[1])), (Some(6), Some(7)));
-        let Arrow::List(hdrs) = children[1].data_type() else {
+        let Arrow::List(hdrs) = children[0].data_type() else {
             panic!("hdrs is a list")
         };
         assert_eq!((hdrs.name().as_str(), id(hdrs)), ("item", None));
@@ -2332,7 +2332,7 @@ mod tests {
         .unwrap()
         .schema;
         let same_names = physical(parquet.named(), &plain_table);
-        assert_eq!(same_names.field(0).name(), "ts");
+        assert_eq!(same_names.field(0).name(), "http");
         assert_eq!(id(same_names.field(0)), None);
     }
 
@@ -2402,7 +2402,7 @@ mod tests {
             .insert("delta.generationExpression".into(), json!("now()"));
         assert_eq!(
             refused_column(&schema).unwrap(),
-            "the table's column ts carries delta.generationExpression, which this writer cannot honour"
+            "the table's column http carries delta.generationExpression, which this writer cannot honour"
         );
         for key in ["CURRENT_DEFAULT", "delta.invariants"] {
             let mut s = StructType {

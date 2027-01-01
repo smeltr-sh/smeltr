@@ -781,7 +781,7 @@ mod typing {
     #[test]
     fn an_array_of_non_scalars_is_not_an_array_argument() {
         let nested = arr(arr(DataType::Str));
-        let structs = arr(DataType::Struct(vec![("k".to_string(), DataType::Str)], false));
+        let structs = arr(DataType::Struct([("k".to_string(), DataType::Str)].into(), false));
         for bad in [nested, structs, arr(DataType::Variant)] {
             for func in [StdFunc::IndexOf, StdFunc::Includes] {
                 assert_eq!(

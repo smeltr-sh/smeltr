@@ -597,8 +597,8 @@ fn gather_or_null(child: &Column, indices: &[u32], missing: &[bool], ctx: &mut C
     let rows = indices.len();
     if let DataType::Struct(fields, _) = child.data_type() {
         let parts = fields
-            .iter()
-            .map(|(name, _)| {
+            .keys()
+            .map(|name| {
                 let field = child.field(name).expect("listed from the struct's own type");
                 (name.clone(), gather_or_null(field, indices, missing, ctx))
             })

@@ -116,11 +116,12 @@ pub(crate) fn type_in(e: &Expr, syms: &SymbolTable) -> Option<DataType> {
 }
 
 /// An object's fields, by key, each with its type. None for any other type.
-pub(crate) fn fields_of(ty: &DataType) -> &[(String, DataType)] {
-    match ty {
-        DataType::Struct(fields, _) => fields,
-        _ => &[],
-    }
+pub(crate) fn fields_of(ty: &DataType) -> impl Iterator<Item = (&String, &DataType)> {
+    let fields = match ty {
+        DataType::Struct(fields, _) => Some(fields),
+        _ => None,
+    };
+    fields.into_iter().flatten()
 }
 
 /// A function a call on a value may name: what its first parameter takes, and whether that takes `ty`.
@@ -263,7 +264,7 @@ mod tests {
         assert!(fit(&DataType::I64, "sign").fits);
         assert!(fit(&DataType::Str, "length").fits);
         assert!(!fit(&DataType::Str, "keys").fits);
-        assert!(fit(&DataType::Struct(vec![], true), "keys").fits);
+        assert!(fit(&DataType::Struct(Default::default(), true), "keys").fits);
         assert!(fit(&DataType::Array(Box::new(DataType::Str)), "map").fits);
         assert!(methods_for(&DataType::Variant).is_empty());
     }
