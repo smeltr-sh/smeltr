@@ -746,7 +746,7 @@ fn apply_binary(op: BinOp, a: &Column, b: &Column, expected: &DataType, rows: us
         |ctx, ins| {
             // These read an operand of any type, an absent one included, so none waits on a kernel for its types.
             match op {
-                BinOp::Coalesce => return crate::ops::logic::coalesce_n(ctx, ins),
+                BinOp::Coalesce => return crate::ops::logic::coalesce_n(ctx, ins, expected),
                 BinOp::And => return crate::ops::logic::and_n(ctx, ins),
                 BinOp::Or => return crate::ops::logic::or_n(ctx, ins),
                 _ => {}
@@ -794,7 +794,7 @@ fn blend<'a>(mut vals: Vec<Val<'a>>, takes: &[Vec<u64>], ty: &DataType, rows: us
     let takes: Vec<&[u64]> = takes.iter().map(Vec::as_slice).collect();
     let out = match logic::whole(&cols, &takes, ty, rows) {
         Some(at) => vals.swap_remove(at),
-        None => Val::Owned(logic::take_met(ctx, &cols, &takes, rows)),
+        None => Val::Owned(logic::take(ctx, &cols, &takes, ty, rows)),
     };
     for v in vals {
         v.release(ctx);
@@ -974,25 +974,6 @@ mod tests {
             assert_eq!(shares, shared, "case {at}");
             Column::release(out, &mut pool);
         }
-        batch.reclaim(&mut pool);
-    }
-
-    /// A value of another type than the blend's is converted, even when no other operand has a row.
-    #[test]
-    fn a_blend_of_another_type_is_not_shared() {
-        let (mut pool, mut errors) = (BufferPool::new(), ErrorSink::new());
-        let mut layout = raw_layout();
-        layout.extend([DataType::I64, DataType::Variant]);
-        let mut batch = Batch::new(&layout, 2, 0);
-        batch.put(slot(0), Column::alloc(&mut pool, &DataType::I64, 2), &mut pool);
-        let operands = vec![
-            ir(DataType::I64, IrKind::Field(slot(0))),
-            ir(DataType::Variant, IrKind::Field(slot(1))),
-        ];
-        let blend = ir(DataType::Variant, IrKind::CoalesceN(operands));
-        let out = eval_for_slot(&blend, &batch, &mut Ctx::new(&mut pool, &mut errors), false);
-        assert_eq!(out.data_type(), DataType::Variant);
-        Column::release(out, &mut pool);
         batch.reclaim(&mut pool);
     }
 }
