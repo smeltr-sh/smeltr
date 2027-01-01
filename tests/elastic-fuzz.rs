@@ -2041,8 +2041,7 @@ fn live_seed(seed: u64, url: &str, reached: &mut Reached, pki: &Pki) -> Result<(
     };
     let creates = elastic(&config).creates.is_some();
     if creates {
-        fields.retain(|(name, _)| name != "@timestamp");
-        fields.push(("@timestamp".to_string(), DataType::DateTime));
+        fields.insert("@timestamp".to_string(), DataType::DateTime);
     }
     fields.extend([("n".to_string(), DataType::I64), ("num".to_string(), DataType::I64)]);
     let record = DataType::Struct(fields, open);

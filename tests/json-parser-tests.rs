@@ -1017,7 +1017,7 @@ fn a_parser_declaring_a_name_and_a_path_under_it_is_a_compile_error() {
     let declared = vec![
         DeclaredField {
             name: "a".into(),
-            ty: DataType::Struct(vec![("b".into(), DataType::I64), ("c".into(), DataType::I64)], false),
+            ty: DataType::Struct([("b".into(), DataType::I64), ("c".into(), DataType::I64)].into(), false),
             time_source: None,
         },
         DeclaredField {

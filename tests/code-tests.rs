@@ -6106,10 +6106,10 @@ fn a_later_parser_keeps_what_its_input_lacks() {
         )
     };
     let earlier = || code(0, &json("o: {a: i64, ...}; inner: str;"));
-    let wrong = DataType::Struct(vec![("a".to_string(), DataType::Str)], false);
+    let wrong = DataType::Struct([("a".to_string(), DataType::Str)].into(), false);
     let e = err(vec![earlier(), inner(&[("o", wrong)])]);
     assert!(e.contains("function 1: `o.a` is str"), "{e}");
-    let met = DataType::Struct(vec![("a".to_string(), DataType::I64)], false);
+    let met = DataType::Struct([("a".to_string(), DataType::I64)].into(), false);
     let plan = ok(vec![earlier(), inner(&[("o", met)])]);
     let rows = run(
         &plan,
@@ -6244,18 +6244,18 @@ fn a_parser_reads_the_datetimes_inside_its_declared_objects_and_arrays() {
     let declared = vec![
         DeclaredField {
             name: "r".to_string(),
-            ty: DataType::Array(Box::new(DataType::Struct(vec![at("at"), at("on")], false))),
+            ty: DataType::Array(Box::new(DataType::Struct([at("at"), at("on")].into(), false))),
             time_source: Some(TimeSource::Each(Box::new(fields(vec![("at", format())])))),
         },
         // As the loader gives an object whose datetime is read automatically.
         DeclaredField {
             name: "a".to_string(),
-            ty: DataType::Struct(vec![at("at")], true),
+            ty: DataType::Struct([at("at")].into(), true),
             time_source: Some(fields(vec![("at", TimeSource::Auto)])),
         },
         DeclaredField {
             name: "o".to_string(),
-            ty: DataType::Struct(vec![at("at")], true),
+            ty: DataType::Struct([at("at")].into(), true),
             time_source: Some(fields(vec![("at", format())])),
         },
     ];

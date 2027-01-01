@@ -102,9 +102,8 @@ impl ObjectOp {
         let entry = |e: &DataType| match e {
             DataType::Null => true,
             DataType::Struct(fields, _) => {
-                let of = |n: &str| fields.iter().find(|(k, _)| k == n).map(|(_, t)| t);
                 matches!(
-                    (of("key"), of("value")),
+                    (fields.get("key"), fields.get("value")),
                     (Some(DataType::Str | DataType::Null), Some(_))
                 )
             }
@@ -135,7 +134,10 @@ pub(crate) fn entries(ctx: &mut Ctx, object: &Column, value_ty: &DataType, recur
     entry_list(ctx, object, each, |ctx, keys, values| {
         let total = keys.len();
         let value_col = column_of(ctx, &values, value_ty);
-        Column::struct_from_parts(vec![("key".to_string(), keys), ("value".to_string(), value_col)], total)
+        Column::struct_from_parts(
+            [("key".to_string(), keys), ("value".to_string(), value_col)].into(),
+            total,
+        )
     })
 }
 

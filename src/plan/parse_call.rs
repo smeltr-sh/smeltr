@@ -690,7 +690,7 @@ fn schema_keys(
 /// The type the object type `ty` gives the name `path` under it.
 fn type_under<'t>(ty: &'t DataType, path: &str) -> Option<&'t DataType> {
     tree::segments(path).try_fold(ty, |ty, key| match ty {
-        DataType::Struct(fields, _) => fields.iter().find(|(k, _)| *k == key).map(|(_, ty)| ty),
+        DataType::Struct(fields, _) => fields.get(key.as_ref()),
         _ => None,
     })
 }

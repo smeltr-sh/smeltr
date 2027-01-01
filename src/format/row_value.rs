@@ -109,11 +109,11 @@ impl<'r> Members<'r> {
         (self.0.iter().find(|(key, _)| key == name)).map(|(_, v)| *v)
     }
 
-    /// The members that no field of `fields` names, as one JSON object in their order: the `rest` of an open struct.
+    /// The members that are not `named`, as one JSON object in their order: the `rest` of an open struct.
     /// `None` when no such member has a value.
-    pub(crate) fn rest<T>(&self, fields: &[(String, T)]) -> Option<Vec<u8>> {
+    pub(crate) fn rest(&self, named: impl Fn(&str) -> bool) -> Option<Vec<u8>> {
         let mut out = vec![b'{'];
-        let rest = (self.0.iter()).filter(|(key, v)| !fields.iter().any(|(name, _)| name == key) && v.shows_in_json());
+        let rest = (self.0.iter()).filter(|(key, v)| !named(key) && v.shows_in_json());
         for (key, v) in rest {
             if out.len() > 1 {
                 out.push(b',');

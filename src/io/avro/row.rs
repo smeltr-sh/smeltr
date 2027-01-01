@@ -3,6 +3,8 @@
 //! written as the table in `io::avro` says. A value of another type than the record's is converted by the declared-type
 //! table (`format::typed::encode_as`), as a Parquet column converts it.
 
+use std::collections::BTreeMap;
+
 use super::container::{put_bytes, put_long};
 use crate::core::column::DataType;
 use crate::format::json;
@@ -28,8 +30,9 @@ enum Node {
     /// A variant, written as its string (`json::as_string`).
     Json,
     Array(Box<Node>),
-    /// Its fields, and whether it writes its other keys after them, as a JSON object.
-    Record(Vec<(String, Node)>, bool),
+    Record(BTreeMap<String, Node>),
+    /// The record's other keys, as a JSON object.
+    OtherKeys,
 }
 
 impl RowSchema {
@@ -42,7 +45,7 @@ impl RowSchema {
         let record = &crate::io::parquet::without_empty_structs(record, other_keys);
         Ok(RowSchema {
             text: super::schema_of(written.named())?,
-            root: node(record, matches!(other_keys, OtherKeys::Column(_))),
+            root: node(record, other_keys),
         })
     }
 
@@ -55,27 +58,30 @@ impl RowSchema {
     /// year takes its year from `now`.
     pub(crate) fn write(&self, row: RowValue, now: i64) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        let Node::Record(fields, open) = &self.root else {
+        let Node::Record(fields) = &self.root else {
             unreachable!("`parquet::Schema::new` takes only a struct")
         };
-        record(fields, *open, row, "", now, &mut out)?;
+        record(fields, row, "", now, &mut out)?;
         Ok(out)
     }
 }
 
-/// `ty` as Avro writes it, each open struct writing its other keys when `other_keys` is true.
-fn node(ty: &DataType, other_keys: bool) -> Node {
+/// `ty` as Avro writes it, its other keys written as `other_keys` says.
+fn node(ty: &DataType, other_keys: &OtherKeys) -> Node {
     match ty {
         // Parquet has no column for it (`parquet::columns`), so the schema's text has none.
         ty if !crate::io::parquet::holds_values(ty) => Node::Null,
         DataType::Variant => Node::Json,
         DataType::Array(item) => Node::Array(Box::new(node(item, other_keys))),
-        DataType::Struct(fields, open) => Node::Record(
-            (fields.iter())
+        DataType::Struct(fields, open) => {
+            let mut fields: BTreeMap<_, _> = (fields.iter())
                 .map(|(name, t)| (name.clone(), node(t, other_keys)))
-                .collect(),
-            *open && other_keys,
-        ),
+                .collect();
+            if let (true, OtherKeys::Column(column)) = (open, other_keys) {
+                fields.insert(column.to_string(), Node::OtherKeys);
+            }
+            Node::Record(fields)
+        }
         _ => Node::Leaf(ty.clone()),
     }
 }
@@ -103,19 +109,20 @@ fn field(node: &Node, value: Option<RowValue>, path: &str, now: i64, out: &mut V
 }
 
 fn record(
-    fields: &[(String, Node)],
-    open: bool,
+    fields: &BTreeMap<String, Node>,
     value: RowValue,
     path: &str,
     now: i64,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     let members = value.members(path)?;
+    let named = |key: &str| fields.get(key).is_some_and(|node| !matches!(node, Node::OtherKeys));
     for (name, node) in fields {
-        field(node, members.get(name), &at(path, name), now, out)?;
-    }
-    if open {
-        match members.rest(fields) {
+        if !matches!(node, Node::OtherKeys) {
+            field(node, members.get(name), &at(path, name), now, out)?;
+            continue;
+        }
+        match members.rest(named) {
             None => put_long(out, 0),
             Some(rest) => {
                 put_long(out, 1);
@@ -128,7 +135,7 @@ fn record(
 
 fn put(node: &Node, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) -> Result<(), String> {
     match (node, value.read()) {
-        (Node::Record(fields, open), _) => record(fields, *open, value, path, now, out)?,
+        (Node::Record(fields), _) => record(fields, value, path, now, out)?,
         (Node::Json, _) => {
             let mut text = Vec::new();
             value.write_json(&mut text);
@@ -151,7 +158,7 @@ fn put(node: &Node, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) ->
             LeafValue::Bytes(b) => put_bytes(out, b),
         },
         (Node::Array(_), _) => return Err(value.refused(path, "array")),
-        (Node::Null, _) => {}
+        (Node::Null | Node::OtherKeys, _) => {}
     }
     Ok(())
 }
@@ -206,8 +213,8 @@ mod tests {
         assert_eq!(
             written(&ty, r#"{"s":"us","o":{"k":"v"}}"#).unwrap(),
             record(vec![
-                ("s", some(Avro::String("us".into()))),
                 ("o", some(Avro::String(r#"{"k":"v"}"#.into()))),
+                ("s", some(Avro::String("us".into()))),
             ])
         );
     }
@@ -259,17 +266,15 @@ mod tests {
         assert_eq!(
             written(&ty, json).unwrap(),
             record(vec![
-                ("b", some(Avro::Boolean(true))),
-                ("i", some(Avro::Long(3))),
-                ("f", some(Avro::Double(1.5))),
-                ("s", some(Avro::String("x".into()))),
-                ("t", some(Avro::TimestampMicros(1_767_323_045_000_000))),
-                ("d", some(Avro::Long(7))),
-                ("v", some(Avro::String(r#"{"x":[1,2]}"#.into()))),
                 (
                     "a",
                     some(Avro::Array(vec![some(Avro::Long(1)), none(), some(Avro::Long(2))]))
                 ),
+                ("b", some(Avro::Boolean(true))),
+                ("d", some(Avro::Long(7))),
+                ("f", some(Avro::Double(1.5))),
+                ("gone", none()),
+                ("i", some(Avro::Long(3))),
                 (
                     "o",
                     some(record(vec![
@@ -277,7 +282,9 @@ mod tests {
                         ("rest", some(Avro::String(r#"{"extra":1}"#.into()))),
                     ])),
                 ),
-                ("gone", none()),
+                ("s", some(Avro::String("x".into()))),
+                ("t", some(Avro::TimestampMicros(1_767_323_045_000_000))),
+                ("v", some(Avro::String(r#"{"x":[1,2]}"#.into()))),
             ])
         );
     }
@@ -334,11 +341,11 @@ mod tests {
             written_with(&ty, &OtherKeys::Column("extra".into()), json).unwrap(),
             record(vec![
                 ("a", some(Avro::String("b".into()))),
+                ("extra", some(Avro::String(r#"{"x":{"y":"z"}}"#.into()))),
                 (
                     "o",
                     some(record(vec![("extra", some(Avro::String(r#"{"k":1}"#.into())))]))
                 ),
-                ("extra", some(Avro::String(r#"{"x":{"y":"z"}}"#.into()))),
             ])
         );
         let named = of(vec![("a", DataType::Str), ("extra", DataType::Str)], true);

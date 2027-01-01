@@ -6,6 +6,7 @@
 //! `core::variant`): the unclaimed fields.
 
 use std::borrow::{BorrowMut, Cow};
+use std::collections::BTreeMap;
 
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
@@ -429,24 +430,26 @@ pub(crate) fn member_tag(member: RowValue<'_>) -> Option<Tag<'_>> {
 
 /// The keys of `col`, a struct, that `names` does not name, its own unclaimed fields among them: a variant object per
 /// row. The column is unbound where no row has any.
-pub(crate) fn unclaimed_fields_beyond(col: &Column, names: &[(String, DataType)], pool: &mut BufferPool) -> Column {
+pub(crate) fn unclaimed_fields_beyond(
+    col: &Column,
+    names: &BTreeMap<String, DataType>,
+    pool: &mut BufferPool,
+) -> Column {
     let none = Column::empty(DataType::Variant, col.len());
     let DataType::Struct(fields, _) = col.data_type() else {
         return none;
     };
-    let named = |k: &str| names.iter().any(|(m, _)| m == k);
     let unclaimed = col.unclaimed_fields();
     let names_unclaimed = unclaimed.is_some_and(|u| {
         u.variant().is_ok_and(|v| {
-            (0..u.len())
-                .any(|r| v.validity.is_valid(r) && names.iter().any(|(n, _)| variant::member(v.get(r), n).is_some()))
+            (0..u.len()).any(|r| v.validity.is_valid(r) && names.keys().any(|n| variant::member(v.get(r), n).is_some()))
         })
     });
-    if fields.iter().all(|(n, _)| named(n)) && !names_unclaimed {
+    if fields.keys().all(|n| names.contains_key(n)) && !names_unclaimed {
         return unclaimed.map_or(none, |u| u.deep_copy(pool));
     }
     let values: Vec<Option<Tag<'_>>> = (0..col.len())
-        .map(|row| struct_tag(col, row, |key| !named(key)))
+        .map(|row| struct_tag(col, row, |key| !names.contains_key(key)))
         .collect();
     match values.iter().any(Option::is_some) {
         true => encode_column(&values, pool),
@@ -563,7 +566,7 @@ fn suggested(c: TagCounts, elements: Option<&Suggestion>) -> DataType {
         1 if c.floats > 0 => DataType::F64,
         1 if c.strings > 0 => DataType::Str,
         1 if c.arrays > 0 => DataType::Array(Box::new(elements.map_or(DataType::Null, |e| e.suggest()))),
-        1 => DataType::Struct(Vec::new(), false),
+        1 => DataType::Struct(Default::default(), false),
         2 if c.ints > 0 && c.floats > 0 => DataType::F64,
         _ => DataType::Str,
     }

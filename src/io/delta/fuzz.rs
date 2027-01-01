@@ -393,7 +393,7 @@ fn data_type(rng: &mut Rng, depth: usize) -> DataType {
         10 => DataType::Bytes,
         11 => DataType::Variant,
         12 => DataType::Array(Box::new(data_type(rng, depth + 1))),
-        _ => DataType::Struct(fields(rng, 3, depth + 1), rng.chance(4)),
+        _ => DataType::Struct(fields(rng, 3, depth + 1).into_iter().collect(), rng.chance(4)),
     };
     match &t {
         DataType::Array(_) => reach("type array"),
@@ -422,15 +422,15 @@ fn record(rng: &mut Rng, other_keys: &OtherKeys) -> DataType {
     if open {
         reach("type open struct");
     }
-    DataType::Struct(fields(rng, 5, 0), open)
+    DataType::Struct(fields(rng, 5, 0).into_iter().collect(), open)
 }
 
-/// The record's top-level columns and their types, its other keys' column last when it is open and writes them.
+/// The record's top-level columns and their types, including its other keys' column when it is open and writes them.
 fn top_level(record: &DataType, other_keys: &OtherKeys) -> Vec<(String, DataType)> {
     let DataType::Struct(fields, open) = record else {
         return Vec::new();
     };
-    let mut columns = fields.clone();
+    let mut columns: Vec<_> = fields.clone().into_iter().collect();
     if let (true, OtherKeys::Column(name)) = (*open, other_keys) {
         columns.push((name.to_string(), DataType::Str));
     }
@@ -439,7 +439,7 @@ fn top_level(record: &DataType, other_keys: &OtherKeys) -> Vec<(String, DataType
 
 /// One or two columns of `record` to sort a table by, each of one value.
 fn sort_order(rng: &mut Rng, record: &DataType) -> Vec<String> {
-    fn walk(fields: &[(String, DataType)], path: &str, out: &mut Vec<String>) {
+    fn walk(fields: &std::collections::BTreeMap<String, DataType>, path: &str, out: &mut Vec<String>) {
         for (name, t) in fields {
             match t {
                 DataType::Struct(fields, _) => walk(fields, &format!("{path}{name}."), out),
@@ -1403,7 +1403,7 @@ fn variants(record: &DataType, table: &[schema::StructField], written: &Fields) 
     let DataType::Struct(fields, _) = record else {
         return Ok(());
     };
-    for (name, _) in fields.iter().filter(|(_, t)| *t == DataType::Variant) {
+    for (name, _) in fields.iter().filter(|(_, t)| **t == DataType::Variant) {
         let Some(column) = table.iter().find(|c| c.name == *name) else {
             continue;
         };
@@ -1602,12 +1602,12 @@ fn earlier(rng: &mut Rng, record: &DataType) -> DataType {
     let DataType::Struct(fields, open) = record else {
         unreachable!("a record is a struct")
     };
-    let mut kept: Vec<(String, DataType)> = fields.iter().filter(|_| !rng.chance(3)).cloned().collect();
+    let mut kept: Vec<_> = fields.clone().into_iter().filter(|_| !rng.chance(3)).collect();
     if !kept.is_empty() && rng.chance(8) {
         let at = rng.below(kept.len());
         kept[at].1 = data_type(rng, 1);
     }
-    DataType::Struct(kept, *open && !rng.chance(3))
+    DataType::Struct(kept.into_iter().collect(), *open && !rng.chance(3))
 }
 
 /// Random rows' arrays of type `t`, nulls only where `nullable`.
@@ -2192,7 +2192,7 @@ impl Run {
             return Ok(());
         };
         let mut widened = fields.clone();
-        widened.push(("zz_new_key".into(), DataType::Variant));
+        widened.insert("zz_new_key".into(), DataType::Variant);
         match committer.widen(&DataType::Struct(widened, true)).map_err(String::from) {
             Ok(_)
                 if self.config.changes.evolve_schema
@@ -2855,7 +2855,7 @@ impl Run {
             built.push(("zz".into(), Column::alloc(&mut pool, &DataType::I64, rows)));
             types.push(("zz".into(), DataType::I64));
         }
-        let schema = parquet::Schema::new(&DataType::Struct(types, false)).unwrap();
+        let schema = parquet::Schema::new(&DataType::Struct(types.into_iter().collect(), false)).unwrap();
         let chunk = {
             let view = RecordView::from_named(built.iter().map(|(n, c)| (n.as_str(), c)));
             let at: Vec<u32> = (0..rows as u32).collect();

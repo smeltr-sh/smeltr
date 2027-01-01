@@ -1182,7 +1182,7 @@ mod tests {
         let mut pool = BufferPool::new();
         let deep = vec!["k"; 300].join(".");
         let one = Column::filled(&mut pool, &Scalar::I64(1), 1);
-        let s = Column::struct_from_parts(vec![(deep.clone(), one.deep_copy(&mut pool))], 1);
+        let s = Column::struct_from_parts([(deep.clone(), one.deep_copy(&mut pool))].into(), 1);
         let objects = |doc: &[u8]| doc.iter().filter(|b| **b == b'{').count();
 
         let mut standalone = Vec::new();

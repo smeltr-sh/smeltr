@@ -35,7 +35,7 @@ const LONG: Duration = Duration::from_secs(60);
 const DEADLINE: Duration = Duration::from_secs(10);
 
 fn raw_schema() -> Schema {
-    Schema::new(&DataType::Struct(vec![("_raw".into(), DataType::Str)], false)).unwrap()
+    Schema::new(&DataType::Struct([("_raw".into(), DataType::Str)].into(), false)).unwrap()
 }
 
 /// `texts` as the rows of one `{_raw: str}` chunk, each one a record whose value is its text.
@@ -1275,7 +1275,7 @@ fn the_sixty_fifth_partition_closes_the_least_recently_written_file_and_both_are
 
 /// The record of `{text: str}`: a second schema beside `raw_schema`'s.
 fn text_schema() -> Schema {
-    Schema::new(&DataType::Struct(vec![("text".into(), DataType::Str)], false)).unwrap()
+    Schema::new(&DataType::Struct([("text".into(), DataType::Str)].into(), false)).unwrap()
 }
 
 #[test]
@@ -1664,7 +1664,7 @@ fn many_small_files_of_many_columns_are_each_written_whole() {
     let names: Vec<String> = (0..100).map(|c| format!("c{c}")).collect();
     let mut fields = vec![("_raw".into(), DataType::Str)];
     fields.extend(names.iter().map(|name| (name.as_str().into(), DataType::Str)));
-    let schema = Schema::new(&DataType::Struct(fields, true)).unwrap();
+    let schema = Schema::new(&DataType::Struct(fields.into_iter().collect(), true)).unwrap();
     let mut c = config(&schema, Arc::new(ByFirstChar));
     c.commit_interval = LONG;
     let mut t = table(c, &[]);

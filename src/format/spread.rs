@@ -1086,8 +1086,8 @@ fn keeps(mut ty: &DataType, path: &[Cow<'_, str>]) -> bool {
             ty = t;
         }
         match ty {
-            DataType::Struct(fields, open) => match fields.iter().find(|(name, _)| name == key) {
-                Some((_, t)) => ty = t,
+            DataType::Struct(fields, open) => match fields.get(key.as_ref()) {
+                Some(t) => ty = t,
                 None => return *open,
             },
             _ => return true,

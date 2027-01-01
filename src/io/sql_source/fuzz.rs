@@ -240,7 +240,7 @@ fn x_types() -> Vec<(&'static str, DataType)> {
         ("array<i64>", DataType::Array(Box::new(DataType::I64))),
         (
             "struct",
-            DataType::Struct(vec![("a".into(), DataType::I64), ("b".into(), DataType::Str)], false),
+            DataType::Struct([("a".into(), DataType::I64), ("b".into(), DataType::Str)].into(), false),
         ),
     ]
 }

@@ -283,7 +283,7 @@ fn unclaimed_of(col: &Column, rows: usize, ctx: &mut Ctx) -> Column {
     if col.data_type() != DataType::Variant {
         return Column::empty(DataType::Variant, rows);
     }
-    let (object, _) = convert::coerce_with_refusals(ctx, col, &DataType::Struct(Vec::new(), true));
+    let (object, _) = convert::coerce_with_refusals(ctx, col, &DataType::Struct(Default::default(), true));
     let unclaimed = unclaimed_of(&object, rows, ctx);
     object.reclaim(ctx.pool);
     unclaimed
@@ -308,7 +308,7 @@ fn eval_merge<'a>(layers: &[Layer], batch: &'a Batch, ctx: &mut Ctx, rows: usize
                 let start = ctx.errors.len();
                 for row in 0..rows {
                     if tag::row_encoded(value.as_col(), row).is_some_and(|v| !variant::is_object(v)) {
-                        let to = DataType::Struct(Vec::new(), true);
+                        let to = DataType::Struct(Default::default(), true);
                         ctx.raise(row, ExceptionKind::CoercionRefused { to });
                     }
                 }
@@ -389,7 +389,7 @@ fn eval_object_op(op: ObjectOp, args: &[Ir], ty: &DataType, batch: &Batch, ctx: 
         ObjectOp::Entries | ObjectOp::NestedEntries => {
             let value_ty = match ty {
                 DataType::Array(pair) => match pair.as_ref() {
-                    DataType::Struct(fields, _) => fields.iter().find(|(n, _)| n == "value").map(|(_, t)| t.clone()),
+                    DataType::Struct(fields, _) => fields.get("value").cloned(),
                     _ => None,
                 },
                 _ => None,

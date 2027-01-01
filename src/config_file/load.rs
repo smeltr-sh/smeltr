@@ -2195,7 +2195,7 @@ mod tests {
             DeclaredField {
                 name: "geo".into(),
                 ty: DataType::Struct(
-                    vec![("lat".into(), DataType::F64), ("lon".into(), DataType::F64)],
+                    [("lat".into(), DataType::F64), ("lon".into(), DataType::F64)].into(),
                     false
                 ),
                 time_source: None,
@@ -2368,7 +2368,7 @@ mod tests {
             };
             assert_eq!(
                 declared[0].ty,
-                DataType::Struct(vec![("a".into(), DataType::I64)], false)
+                DataType::Struct([("a".into(), DataType::I64)].into(), false)
             );
         }
     }
@@ -2385,7 +2385,7 @@ mod tests {
             ),
             (
                 r#"{ "type": "struct", "fields": [{ "name": "a", "type": "variant" }] }"#,
-                DataType::Struct(vec![("a".into(), DataType::Variant)], false),
+                DataType::Struct([("a".into(), DataType::Variant)].into(), false),
             ),
         ] {
             let system = load_str(&declaring(ty)).unwrap();

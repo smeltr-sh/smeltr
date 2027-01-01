@@ -4675,7 +4675,7 @@ fn a_parquet_destination_writes_each_routes_own_record() {
         let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(route)].record else {
             panic!("{:?}", compiled.records[&lake]);
         };
-        fields.iter().find(|(name, _)| name == "n").map(|(_, t)| t.clone())
+        fields.get("n").cloned()
     };
     assert_eq!(n(0), Some(DataType::I64));
     assert_eq!(n(1), Some(DataType::F64));
@@ -4722,14 +4722,11 @@ fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
         .find(|d| d.name == "lake")
         .unwrap()
         .id;
-    let expected = DataType::Struct(vec![("exception".into(), DataType::Variant)], false);
+    let expected = DataType::Struct([("exception".into(), DataType::Variant)].into(), false);
     let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(0)].record else {
         panic!("{:?}", compiled.records[&lake]);
     };
-    assert_eq!(
-        fields.iter().find(|(n, _)| n == "smeltr").map(|(_, t)| t),
-        Some(&expected)
-    );
+    assert_eq!(fields.get("smeltr"), Some(&expected));
 }
 
 /// A record no route takes reaches a Parquet destination through the group's answer with its source's record type:
@@ -4762,16 +4759,20 @@ fn a_parquet_destination_only_the_group_answer_reaches_writes_each_source_s_reco
         .unwrap()
         .id;
     let of = |name: &str| &compiled.records[&lake][&smeltr::io::RecordOf::Source(id(name))].record;
-    assert_eq!(*of("s"), DataType::Struct(vec![("_raw".into(), DataType::Str)], false));
+    assert_eq!(
+        *of("s"),
+        DataType::Struct([("_raw".into(), DataType::Str)].into(), false)
+    );
     assert_eq!(
         *of("pg"),
         DataType::Struct(
-            vec![
+            [
                 ("event_id".into(), DataType::I64),
                 ("occurred_at".into(), DataType::DateTime),
                 ("tags".into(), DataType::Array(Box::new(DataType::Str))),
                 ("user_name".into(), DataType::Str),
-            ],
+            ]
+            .into(),
             false
         )
     );

@@ -204,7 +204,7 @@ pub(crate) fn parser(
         }
     };
     let parse = with_value(parse, "splitDots", boolean(kind.split_dots()));
-    let mut read = DataType::Struct(Vec::new(), true);
+    let mut read = DataType::Struct(Default::default(), true);
     let mut before = Vec::new();
     for d in fields {
         nest(&mut read, &d.name, read_type(&d.ty, d.time_source.as_ref()));
@@ -346,7 +346,7 @@ pub(crate) fn lookup(
         typed.push((name, ty, field.and_then(|f| f.time_source.as_ref())));
     }
     options.push(("fields", fields));
-    let mut read = DataType::Struct(Vec::new(), true);
+    let mut read = DataType::Struct(Default::default(), true);
     let mut formats = Vec::new();
     for (name, ty, time) in &typed {
         nest(&mut read, name, ty.clone());
@@ -389,7 +389,7 @@ fn assign<'f>(
         return lowered;
     }
     if let Held::Key = held(into) {
-        let open = coerce(DataType::Struct(Vec::new(), true), field(into));
+        let open = coerce(DataType::Struct(Default::default(), true), field(into));
         lowered.body.push(Stmt::typed(into.to_string(), open));
     }
     let merged = Expr::new(
@@ -427,16 +427,10 @@ fn nest(object: &mut DataType, path: &str, leaf: DataType) {
         return;
     };
     let (key, below) = tree::split_first(path);
-    let at = match fields.iter().position(|(k, _)| *k == key) {
-        Some(at) => at,
-        None => {
-            fields.push((key.into_owned(), DataType::Struct(Vec::new(), true)));
-            fields.len() - 1
-        }
-    };
+    let at = (fields.entry(key.into_owned())).or_insert_with(|| DataType::Struct(Default::default(), true));
     match below {
-        None => fields[at].1 = leaf,
-        Some(below) => nest(&mut fields[at].1, below, leaf),
+        None => *at = leaf,
+        Some(below) => nest(at, below, leaf),
     }
 }
 

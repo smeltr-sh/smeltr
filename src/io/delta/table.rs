@@ -2112,7 +2112,7 @@ mod tests {
     /// other keys are written under another name, or dropped.
     #[test]
     fn a_record_declaring_rest_creates_its_table_when_its_other_keys_go_elsewhere() {
-        let record = DataType::Struct(vec![("rest".into(), DataType::Str)], true);
+        let record = DataType::Struct([("rest".into(), DataType::Str)].into(), true);
         for other_keys in [OtherKeys::Drop, OtherKeys::Column("extra".into())] {
             let table = Table::new();
             table.open_with(&record, &[], &other_keys).unwrap();
@@ -2157,7 +2157,7 @@ mod tests {
     #[test]
     fn a_new_key_is_refused_where_the_schema_may_not_change() {
         let table = Table::new();
-        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let route = DataType::Struct([("a".into(), DataType::Str)].into(), true);
         let changes = TableChanges {
             auto_create: true,
             evolve_schema: false,
@@ -2165,7 +2165,10 @@ mod tests {
         };
         let mut committer = table.open_changing(&route, &[], &OtherKeys::Each, changes).unwrap();
 
-        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let widened = DataType::Struct(
+            [("a".into(), DataType::Str), ("k".into(), DataType::Variant)].into(),
+            true,
+        );
         let why = String::from(committer.widen(&widened).unwrap_err());
         assert!(why.contains("has no columns for: k."), "{why}");
         assert!(table.commit(1).is_none());
@@ -2174,11 +2177,14 @@ mod tests {
     #[test]
     fn a_key_written_in_a_column_of_its_own_adds_the_column_in_a_metadata_commit_as_it_arrives() {
         let table = Table::new();
-        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let route = DataType::Struct([("a".into(), DataType::Str)].into(), true);
         let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
         assert_eq!(committer.schema.fields.len(), 1, "no key has arrived");
 
-        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let widened = DataType::Struct(
+            [("a".into(), DataType::Str), ("k".into(), DataType::Variant)].into(),
+            true,
+        );
         let schema = committer.widen(&widened).unwrap();
         let actions = table.commit(1).unwrap();
         assert_eq!(action(&actions, "commitInfo")["operation"], "ADD COLUMNS");
@@ -2204,7 +2210,7 @@ mod tests {
             &["region"],
             &[defaulted("region", "string", true, "'eu'")],
         );
-        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let route = DataType::Struct([("a".into(), DataType::Str)].into(), true);
         let mut committer = table.open_with(&route, &["region"], &OtherKeys::Each).unwrap();
         let partitioner = committer.partitioner().unwrap();
         let schema = parquet::Schema::route(&route).unwrap();
@@ -2229,7 +2235,7 @@ mod tests {
         assert_eq!(none.values, [(region, "eu".to_string())]);
         // Once the key's column is added, a row without the key still writes the default it partitions by.
         let widened = DataType::Struct(
-            vec![("a".into(), DataType::Str), ("region".into(), DataType::Variant)],
+            [("a".into(), DataType::Str), ("region".into(), DataType::Variant)].into(),
             true,
         );
         committer.widen(&widened).unwrap();
@@ -2246,9 +2252,12 @@ mod tests {
         table
             .open(&st(&[("a", DataType::Str), ("k", DataType::I64)]), &[])
             .unwrap();
-        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let route = DataType::Struct([("a".into(), DataType::Str)].into(), true);
         let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
-        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let widened = DataType::Struct(
+            [("a".into(), DataType::Str), ("k".into(), DataType::Variant)].into(),
+            true,
+        );
         let why = String::from(committer.widen(&widened).unwrap_err());
         assert!(why.contains('k'), "{why}");
         assert!(table.commit(1).is_none());
@@ -3040,7 +3049,7 @@ mod tests {
 
     #[test]
     fn a_key_after_another_writer_changed_the_table_waits_for_it_to_be_read_again() {
-        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let route = DataType::Struct([("host".into(), DataType::Str)].into(), true);
         let table = defaults_table(&route, &[], &[defaulted("n", "long", true, "1")]);
         let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
         let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
@@ -3051,7 +3060,7 @@ mod tests {
         meta["schemaString"] = json!(schema);
         table.put(1, &[json!({"metaData": meta})]);
         let widened = DataType::Struct(
-            vec![("host".into(), DataType::Str), ("k".into(), DataType::Variant)],
+            [("host".into(), DataType::Str), ("k".into(), DataType::Variant)].into(),
             true,
         );
 
@@ -3093,7 +3102,7 @@ mod tests {
 
     #[test]
     fn a_change_another_writer_commits_before_a_keys_column_is_checked_against_the_open_files() {
-        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let route = DataType::Struct([("host".into(), DataType::Str)].into(), true);
         let table = defaults_table(&route, &[], &[defaulted("n", "long", true, "1")]);
         let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
         let files = [file(&committer, &[], &[], None)];
@@ -3105,7 +3114,7 @@ mod tests {
         meta["schemaString"] = json!(schema);
         table.take_next(&[json!({"metaData": meta})]);
         let widened = DataType::Struct(
-            vec![("host".into(), DataType::Str), ("k".into(), DataType::Variant)],
+            [("host".into(), DataType::Str), ("k".into(), DataType::Variant)].into(),
             true,
         );
 
@@ -3125,7 +3134,7 @@ mod tests {
 
     #[test]
     fn a_partitioning_this_writer_cannot_write_that_arrives_before_a_keys_column_refuses_the_open_files() {
-        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let route = DataType::Struct([("host".into(), DataType::Str)].into(), true);
         let table = Table::new();
         let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
         let files = [file(&committer, &[], &[], None)];
@@ -3137,7 +3146,7 @@ mod tests {
         meta["partitionColumns"] = json!(["p"]);
         table.take_next(&[json!({"metaData": meta})]);
         let widened = DataType::Struct(
-            vec![("host".into(), DataType::Str), ("k".into(), DataType::Variant)],
+            [("host".into(), DataType::Str), ("k".into(), DataType::Variant)].into(),
             true,
         );
 
@@ -3156,7 +3165,7 @@ mod tests {
 
     #[test]
     fn a_layout_is_not_given_for_a_table_its_record_does_not_fit_until_it_is_read_again() {
-        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let route = DataType::Struct([("host".into(), DataType::Str)].into(), true);
         let table = defaults_table(&route, &[], &[defaulted("n", "long", true, "1")]);
         let committer = Arc::new(Mutex::new(table.open_with(&route, &[], &OtherKeys::Each).unwrap()));
         let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
@@ -3304,8 +3313,8 @@ mod tests {
             }
         });
         let committer = table.open(&record, &["host"]).unwrap();
-        assert_eq!(committer.partition_columns(), [("host".to_string(), 1)]);
-        assert_eq!(committer.written.field(1).name(), "host");
+        assert_eq!(committer.partition_columns(), [("host".to_string(), 0)]);
+        assert_eq!(committer.written.field(0).name(), "host");
     }
 
     #[test]
@@ -4325,7 +4334,7 @@ mod tests {
             }
             if let Some(metadata) = action.get_mut("metaData") {
                 let mut schema = StructType::parse(metadata["schemaString"].as_str().unwrap()).unwrap();
-                schema.fields[1].data_type = Type::Primitive(schema::VARIANT.to_string());
+                schema.fields[0].data_type = Type::Primitive(schema::VARIANT.to_string());
                 metadata["schemaString"] = json!(schema.to_json());
                 metadata["configuration"] = json!({"delta.enableVariantShredding": asks.to_string()});
             }
@@ -4565,7 +4574,7 @@ mod tests {
                 given.extend(values(&ids, &docs));
                 let schema = committer.file_schema().unwrap();
                 let mut writer = parquet::FileWriter::open(&schema, &committer.config.compression.into());
-                writer.write_batch(RecordBatch::try_new(committer.written.clone(), vec![ids, docs]).unwrap());
+                writer.write_batch(RecordBatch::try_new(committer.written.clone(), vec![docs, ids]).unwrap());
                 let (bytes, footer) = writer.finish();
                 let written = DataFile {
                     size_bytes: bytes.len() as u64,
@@ -5430,8 +5439,8 @@ mod tests {
             let table = table_with(&record, &[], |a| {
                 if let Some(m) = a.get_mut("metaData") {
                     let mut schema: Value = serde_json::from_str(m["schemaString"].as_str().unwrap()).unwrap();
-                    schema["fields"][1]["metadata"]["comment"] = json!("an analyst's");
-                    schema["fields"][2]["metadata"]["comment"] = json!("");
+                    schema["fields"][2]["metadata"]["comment"] = json!("an analyst's");
+                    schema["fields"][1]["metadata"]["comment"] = json!("");
                     m["schemaString"] = json!(schema.to_string());
                 }
             });
@@ -5461,7 +5470,7 @@ mod tests {
             let mut expected = schema(0);
             for (at, comment) in [
                 ("/fields/0", "two lines"),
-                ("/fields/2", "again"),
+                ("/fields/1", "again"),
                 ("/fields/4/type/fields/0", "an address"),
                 ("/fields/5/type/elementType/fields/0", "a name"),
             ] {
@@ -6611,7 +6620,7 @@ mod tests {
         ]);
         let schema = new_schema(&record);
         let p = |name| physical(&schema, name);
-        let Type::Struct(http) = &schema.fields[5].data_type else {
+        let Type::Struct(http) = &schema.fields[1].data_type else {
             panic!("http is a struct")
         };
         let status = Field::new(physical(http, "status"), Arrow::Int64, true);
@@ -6664,7 +6673,7 @@ mod tests {
     fn a_files_stats_hold_its_rows_null_counts_and_bounds_by_physical_names() {
         let (schema, file) = stats_file();
         let p = |name| physical(&schema, name);
-        let Type::Struct(http) = &schema.fields[5].data_type else {
+        let Type::Struct(http) = &schema.fields[1].data_type else {
             panic!("http is a struct")
         };
         let status = physical(http, "status");
@@ -6761,12 +6770,16 @@ mod tests {
     fn only_the_tables_indexed_columns_take_stats() {
         let (schema, file) = stats_file();
         let p = |name| physical(&schema, name);
+        let Type::Struct(http) = &schema.fields[1].data_type else {
+            panic!("http is a struct")
+        };
+        let status = physical(http, "status");
         let meta = metadata(&schema, &[("delta.dataSkippingNumIndexedCols", "2")], &[]);
         let got = stats_of(&file, &schema, &meta, &[], 2);
-        assert_eq!(got["nullCount"], json!({p("ts"): 0, p("host"): 0}));
+        assert_eq!(got["nullCount"], json!({p("host"): 0, p("http"): {status.clone(): 0}}));
         assert_eq!(
             got["minValues"],
-            json!({p("ts"): "2017-11-16T22:31:08.000Z", p("host"): "a".repeat(32)})
+            json!({p("host"): "a".repeat(32), p("http"): {status: 200}})
         );
     }
 
@@ -6788,7 +6801,7 @@ mod tests {
         );
         let meta = metadata(&schema, &[("delta.dataSkippingNumIndexedCols", "3")], &[]);
         let got = stats_of(&file, &schema, &meta, &[], 2);
-        assert_eq!(got["nullCount"], json!({p(&schema, "n"): 1, p(&schema, "ts"): 0}));
+        assert_eq!(got["nullCount"], json!({p(&schema, "n"): 1, p(&schema, "host"): 0}));
     }
 
     #[test]
@@ -6797,16 +6810,20 @@ mod tests {
         let p = |name| physical(&schema, name);
         let meta = metadata(&schema, &[("delta.dataSkippingNumIndexedCols", "1")], &[]);
         let got = stats_of(&file, &schema, &meta, &[vec![p("n")]], 2);
-        assert_eq!(got["nullCount"], json!({p("ts"): 0, p("n"): 1}));
+        assert_eq!(got["nullCount"], json!({p("host"): 0, p("n"): 1}));
     }
 
     #[test]
     fn a_partition_column_takes_no_stats_nor_an_indexed_place() {
         let (schema, file) = stats_file();
         let p = |name| physical(&schema, name);
+        let Type::Struct(http) = &schema.fields[1].data_type else {
+            panic!("http is a struct")
+        };
+        let status = physical(http, "status");
         let meta = metadata(&schema, &[("delta.dataSkippingNumIndexedCols", "2")], &["host"]);
         let got = stats_of(&file, &schema, &meta, &[], 2);
-        assert_eq!(got["nullCount"], json!({p("ts"): 0, p("msg"): 0}));
+        assert_eq!(got["nullCount"], json!({p("http"): {status: 0}, p("msg"): 0}));
     }
 }
 

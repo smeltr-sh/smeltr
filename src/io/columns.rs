@@ -112,7 +112,7 @@ impl SourceMeta {
             match crate::plan::tree::unclaimed_object(&c.name) {
                 Some("") => open = true,
                 // A column of an object's unclaimed fields declares that object open.
-                Some(object) => record.push((object.to_string(), DataType::Struct(Vec::new(), true))),
+                Some(object) => record.push((object.to_string(), DataType::Struct(Default::default(), true))),
                 None => {
                     let ty = crate::expr::parse::parse_type(&c.ty)
                         .map_err(|e| format!("column `{}` has type {:?}, which does not read: {e}", c.name, c.ty))?;
@@ -913,11 +913,12 @@ mod tests {
                 (
                     "who".into(),
                     DataType::Struct(
-                        vec![
+                        [
                             ("name".into(), DataType::Str),
                             ("at".into(), DataType::DateTime),
                             ("took".into(), DataType::Duration),
-                        ],
+                        ]
+                        .into(),
                         false,
                     ),
                 ),
@@ -938,7 +939,7 @@ mod tests {
         );
         assert_eq!(
             records[1].chunk.failed(),
-            &[(1, 0, r#"[1,"x"]"#.to_string()), (1, 2, r#""never""#.to_string())]
+            &[(1, 0, r#"[1,"x"]"#.to_string()), (1, 1, r#""never""#.to_string())]
         );
         assert_eq!(
             meta.record_object(&records[1]),

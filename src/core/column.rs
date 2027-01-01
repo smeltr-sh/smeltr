@@ -22,6 +22,8 @@ mod validity;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
+
 pub use str_builder::StrBuilder;
 pub(crate) use types::key_type;
 pub use types::{DataType, FixedType, TypeError, VarType};
@@ -78,7 +80,7 @@ enum Storage {
     /// object does not name, one object per row. An open object always has that column, unbound where no row holds
     /// such a key, and a closed object never does. No validity of its own: a row is null when every field and the
     /// unclaimed fields are.
-    Struct(Vec<(String, Column)>, Option<Box<Column>>),
+    Struct(BTreeMap<String, Column>, Option<Box<Column>>),
 }
 
 // ---------------------------------------------------------------------------
@@ -442,7 +444,7 @@ impl Column {
     }
 
     /// Build a struct column from its field columns, each `len` rows.
-    pub fn struct_from_parts(fields: Vec<(String, Column)>, len: usize) -> Column {
+    pub fn struct_from_parts(fields: BTreeMap<String, Column>, len: usize) -> Column {
         Column {
             len,
             storage: Storage::Struct(fields, None),
@@ -770,11 +772,11 @@ impl Column {
     }
 
     pub fn field(&self, name: &str) -> Option<&Column> {
-        self.fields()?.iter().find(|(n, _)| n == name).map(|(_, c)| c)
+        self.fields()?.get(name)
     }
 
     /// An object's fields, each with its column. `None` for any other column.
-    pub(crate) fn fields(&self) -> Option<&[(String, Column)]> {
+    pub(crate) fn fields(&self) -> Option<&BTreeMap<String, Column>> {
         match &self.storage {
             Storage::Struct(fields, _) => Some(fields),
             _ => None,
@@ -792,7 +794,7 @@ impl Column {
 
     /// Build a struct column from its field columns and its unclaimed fields, each `len` rows.
     pub(crate) fn struct_with_unclaimed_fields(
-        fields: Vec<(String, Column)>,
+        fields: BTreeMap<String, Column>,
         unclaimed_fields: Option<Column>,
         len: usize,
     ) -> Column {

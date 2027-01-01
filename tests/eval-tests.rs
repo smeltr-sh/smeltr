@@ -823,11 +823,11 @@ fn bare_field_reference_to_a_struct_column_is_deep_copied() {
     // this is what `Column::deep_copy`'s List/Struct arm exists for (before
     // it, this was `unimplemented!()` and this whole test would panic).
     let mut env = Env::new();
-    let struct_ty = DataType::Struct(vec![("x".to_string(), DataType::I64)], false);
+    let struct_ty = DataType::Struct([("x".to_string(), DataType::I64)].into(), false);
     let mut b = Batch::new(&layout(std::slice::from_ref(&struct_ty)), 2, 0);
     let mut inner = Column::alloc(&mut env.pool, &DataType::I64, 2);
     inner.i64_mut().unwrap().values.copy_from_slice(&[1, 2]);
-    let s = Column::struct_from_parts(vec![("x".to_string(), inner)], 2);
+    let s = Column::struct_from_parts([("x".to_string(), inner)].into(), 2);
     b.put(A, s, &mut env.pool);
 
     let out = env.run(&field(A, struct_ty), &b);

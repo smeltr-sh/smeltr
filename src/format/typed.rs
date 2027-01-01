@@ -1149,7 +1149,10 @@ mod tests {
         let mut vb = Rows::new(2);
         vb.set(0, object_tag(vec![("x", Tag::I64(1)), ("y", Tag::Bool(true))]));
         vb.set(1, object_tag(vec![("x", Tag::I64(2))]));
-        let ty = DataType::Struct(vec![("x".into(), DataType::I64), ("y".into(), DataType::Bool)], false);
+        let ty = DataType::Struct(
+            [("x".into(), DataType::I64), ("y".into(), DataType::Bool)].into(),
+            false,
+        );
         let (c, failed, mut pool) = built(vb, &ty);
         assert!(failed.is_empty());
         assert_eq!(c.field("x").unwrap().i64().unwrap().values, &[1, 2]);
@@ -1163,7 +1166,7 @@ mod tests {
     fn pinned_struct_one_bad_field_fails_the_row_without_nulling_its_siblings() {
         let mut vb = Rows::new(1);
         vb.set(0, object_tag(vec![("x", Tag::I64(1)), ("y", Tag::Str("nope".into()))]));
-        let ty = DataType::Struct(vec![("x".into(), DataType::I64), ("y".into(), DataType::I64)], false);
+        let ty = DataType::Struct([("x".into(), DataType::I64), ("y".into(), DataType::I64)].into(), false);
         let (c, failed, mut pool) = built(vb, &ty);
         assert_eq!(failed, vec![0]);
         assert!(c.field("x").unwrap().i64().unwrap().validity.is_valid(0));
@@ -1175,7 +1178,7 @@ mod tests {
     fn pinned_struct_rejects_a_row_thats_not_an_object_at_all() {
         let mut vb = Rows::new(1);
         vb.set(0, Tag::I64(5));
-        let ty = DataType::Struct(vec![("x".into(), DataType::I64)], false);
+        let ty = DataType::Struct([("x".into(), DataType::I64)].into(), false);
         let (c, failed, mut pool) = built(vb, &ty);
         assert_eq!(failed, vec![0]);
         c.reclaim(&mut pool);
@@ -1195,7 +1198,7 @@ mod tests {
     fn staged_text_past_the_budget_is_refused() {
         use crate::core::buffer::{MemoryBudget, catch_over_budget};
         let big = "x".repeat(1 << 16);
-        for ty in [DataType::Str, DataType::Struct(vec![], true)] {
+        for ty in [DataType::Str, DataType::Struct(Default::default(), true)] {
             let mut pool = BufferPool::with_budget(MemoryBudget::new(1 << 12));
             let mut b = TypedBuilder::new(&ty, None, 0, 0, &mut pool);
             let tag = object_tag(vec![("k", Tag::Str(Cow::Borrowed(big.as_str())))]);
@@ -1210,8 +1213,8 @@ mod tests {
     /// A closed object keeps its fields and drops each other key, at any depth, and the row still fits.
     #[test]
     fn a_closed_object_drops_the_keys_it_does_not_name() {
-        let elem = DataType::Struct(vec![("x".into(), DataType::I64)], false);
-        let ty = DataType::Struct(vec![("a".into(), DataType::Array(Box::new(elem)))], false);
+        let elem = DataType::Struct([("x".into(), DataType::I64)].into(), false);
+        let ty = DataType::Struct([("a".into(), DataType::Array(Box::new(elem)))].into(), false);
         let inner = object_tag(vec![("x", Tag::I64(1)), ("y", Tag::I64(2))]);
         let row = object_tag(vec![("a", Tag::Array(vec![Some(inner)])), ("z", Tag::I64(3))]);
         let mut pool = BufferPool::new();
@@ -1234,12 +1237,13 @@ mod tests {
     /// scalar and an object alike, at the top or inside an object. An element that does not fit fails its row.
     #[test]
     fn a_single_value_is_an_arrays_one_element() {
-        let elem = DataType::Struct(vec![("n".into(), DataType::I64)], false);
+        let elem = DataType::Struct([("n".into(), DataType::I64)].into(), false);
         let ty = DataType::Struct(
-            vec![
+            [
                 ("a".into(), DataType::Array(Box::new(DataType::I64))),
                 ("o".into(), DataType::Array(Box::new(elem))),
-            ],
+            ]
+            .into(),
             false,
         );
         let row = object_tag(vec![
@@ -1291,9 +1295,16 @@ mod tests {
     /// fit.
     #[test]
     fn text_under_an_object_type_is_its_text() {
-        let elem = DataType::Struct(vec![(TEXT.into(), DataType::I64), ("@a".into(), DataType::Str)], false);
+        let elem = DataType::Struct(
+            [(TEXT.into(), DataType::I64), ("@a".into(), DataType::Str)].into(),
+            false,
+        );
         let ty = DataType::Struct(
-            vec![("d".into(), elem), ("o".into(), DataType::Struct(vec![], true))],
+            [
+                ("d".into(), elem),
+                ("o".into(), DataType::Struct(Default::default(), true)),
+            ]
+            .into(),
             false,
         );
         let row = object_tag(vec![("d", Tag::Str("42".into()))]);
@@ -1318,7 +1329,7 @@ mod tests {
     /// keeps only the later array: one failing element fails that row whole.
     #[test]
     fn an_array_of_objects_written_twice_keeps_the_later_one() {
-        let ty = DataType::Array(Box::new(DataType::Struct(vec![("a".into(), DataType::I64)], true)));
+        let ty = DataType::Array(Box::new(DataType::Struct([("a".into(), DataType::I64)].into(), true)));
         let first = Tag::Array(vec![Some(object_tag(vec![("a", Tag::I64(1)), ("z", Tag::I64(9))]))]);
         let second = Tag::Array(vec![
             Some(object_tag(vec![("a", Tag::I64(2))])),
