@@ -1114,15 +1114,9 @@ fn resolve_set_element(
         let message = format!("`{array}[...] = value` writes a position of an array, and `{array}` is {ty}");
         return Err(CompileError::new(None, message));
     };
-    // `[]` is an array of any type until a write says which.
-    let elem = if holds_null(elem) {
-        elem.unify(&v.ty)
-    } else {
-        (**elem).clone()
-    };
     let site = Site::Element(format!("{}[{}]", describe_expr(array), describe_expr(index)));
-    let v = assign_ir(v, &elem, &site, value)?;
-    let ty = DataType::Array(Box::new(elem));
+    let v = assign_ir(v, elem, &site, value)?;
+    let ty = DataType::Array(Box::new(v.ty.clone()));
     let a = coerce_ir(a, &ty, span)?;
     Ok(Ir::new(
         ty,
@@ -1812,16 +1806,6 @@ pub(crate) fn undeclared_use(name: &str, hint: &str, syms: &SymbolTable) -> Opti
 pub(crate) fn variant_use(hint: Option<&str>) -> String {
     let hint = hint.unwrap_or("`name: type = name;`");
     format!("is a variant: give it a type first -- {hint}")
-}
-
-/// Whether `t` is `null` or holds it: an array's element, a struct's field.
-pub(crate) fn holds_null(t: &DataType) -> bool {
-    match t {
-        DataType::Null => true,
-        DataType::Array(e) => holds_null(e),
-        DataType::Struct(fields, _) => fields.iter().any(|(_, t)| holds_null(t)),
-        _ => false,
-    }
 }
 
 /// The types an operator takes its operands as, `a` and `b` their own: the one type they meet at, so an `i64` beside an

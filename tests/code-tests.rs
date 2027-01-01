@@ -4080,6 +4080,56 @@ fn a_pushed_value_meets_the_arrays_element_type() {
     );
 }
 
+/// `a[i] = x` and `a = push(a, x)` each assign `x` to the array's element type. Where `x` fits it, they leave the array
+/// one type, and the element they write one value.
+#[test]
+fn an_element_write_and_a_push_leave_the_same_element() {
+    for (array, value, ty, element) in [
+        // An array with no element yet.
+        ("resize([], 1)", "{a: 1}", "array<{a: i64}>", json!({"a": 1})),
+        ("resize([], 1)", "[]", "array<array<null>>", json!([])),
+        // An array of null, and null inside an element.
+        ("[null]", "1", "array<i64>", json!(1)),
+        ("[[]]", "[1]", "array<array<i64>>", json!([1])),
+        (
+            "[{a: null, b: 1.5}]",
+            "{a: 1, b: 2}",
+            "array<{a: i64, b: f64}>",
+            json!({"a": 1, "b": 2.0}),
+        ),
+        // A key the element type lacks.
+        (
+            "[{a: 1}]",
+            "{a: 2, b: \"x\"}",
+            "array<{a: i64, b: str}>",
+            json!({"a": 2, "b": "x"}),
+        ),
+        (
+            "[{a: {b: 1}}]",
+            "{a: {b: 2, c: 3}}",
+            "array<{a: {b: i64, c: i64}}>",
+            json!({"a": {"b": 2, "c": 3}}),
+        ),
+        (
+            "[[{a: 1}]]",
+            "[{a: 2, b: 3}]",
+            "array<array<{a: i64, b: i64}>>",
+            json!([{"a": 2, "b": 3}]),
+        ),
+        // A key of the element type that the value lacks.
+        ("[{a: 1, b: 2}]", "{a: 3}", "array<{a: i64, b: i64}>", json!({"a": 3})),
+        ("[{a: 1}]", "{b: 2}", "array<{a: i64, b: i64}>", json!({"b": 2})),
+    ] {
+        for write in [format!("a[-1] = {value};"), format!("a = push(a, {value});")] {
+            let plan = ok(vec![code(0, &format!("let a = {array}; {write} out = a;"))]);
+            let out = plan.provenance.iter().rfind(|o| o.name() == "out").unwrap();
+            let rows = run(&plan, &["{}"]);
+            let last = rows[0]["out"].as_array().unwrap().last().unwrap();
+            assert_eq!((out.ty.spell().as_ref(), last), (ty, &element), "`{array}`, `{write}`");
+        }
+    }
+}
+
 /// A pushed `F64` value with no valid row in this batch (`parseFloat` on unparseable text) still makes the array
 /// `array<f64>`: the type is the compiler's, not the batch's.
 #[test]
