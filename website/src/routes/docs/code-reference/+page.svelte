@@ -471,9 +471,9 @@
       kind, such as <code>CoercionRefused</code> or <code>DivideByZero</code>. A conversion that
       fails, such as <code>{'"five" as i64'}</code>, gives null and marks the record with a
       <code>CoercionRefused</code> exception. A parser's declared field that the parser cannot read
-      as its type also gives null, and marks the record with an <code>UnparsableField</code>
-      exception. An exception no <code>catch</code> takes stays on the record to the end of the
-      pipeline, where its
+      as its type also gives null, and marks the record with the same exception. An exception no
+      <code>catch</code>
+      takes stays on the record to the end of the pipeline, where its
       <a href="/docs/routing/exceptions#answers">exception answers</a> apply.
     </p>
     <p>
