@@ -77,14 +77,15 @@ fn rename_after_a_dynamic_parser_moves_the_records_keys() {
 }
 
 #[test]
-fn rename_does_not_allocate_a_slot() {
-    let with = ok(vec![code(0, "src = 1;"), code(1, "move(src, dst);")]);
-    let without = ok(vec![code(0, "src = 1;")]);
+fn a_renamed_field_is_written_under_its_new_name_alone() {
+    let plan = ok(vec![code(0, "src = 1;"), code(1, "move(src, dst);")]);
+    let mut env = Env::new();
+    let mut b = raw_batch(&plan, &["{}"], &mut env.pool);
     assert_eq!(
-        with.slot_layout.len(),
-        without.slot_layout.len(),
-        "renaming moves a name, it does not create a column"
+        env.run_json(&plan, &mut b),
+        [serde_json::json!({"_raw": "{}", "dst": 1})]
     );
+    b.reclaim(&mut env.pool);
 }
 
 /// The serializer walks the tree's leaves, so the new name must point at the column the parser wrote under the old one.
