@@ -1026,7 +1026,7 @@ cases! {
         [r#"{"n": "5"}"#],
         Rows(&[(r#"{"a": {"n": "5"}, "b": {"n": "5"}, "c": {"n": "7", "w": "x"}, "d": {"n": "7", "w": "x"}}"#, None)]);
     a_merge_refuses_a_parse_of_another_type: r#"n: i64; Object.assign($, grok(_raw, ["n=%{WORD:n}"]));"#,
-        ["n=5"], Error(&["`n` is i64, and this merges str into it"]);
+        ["n=5"], Error(&["`n` is i64, and `{...$, ...grok("]);
     a_declaration_keeps_the_other_keys_of_a_parse: r#"o: {n: i64, p: {m: i64}} = json(_raw);"#,
         [r#"{"n": "5", "k": "x", "p": {"m": "6", "z": 7}}"#], Rows(&[(r#"{"o": {"n": 5, "k": "x", "p": {"m": 6, "z": 7}}}"#, None)]);
     a_value_that_does_not_fit_the_shape_of_a_parse_is_an_exception: r#"o = grok(_raw, ["n=%{WORD:n}"]) as {n: i64, ...};"#,
@@ -2019,10 +2019,10 @@ fn a_merge_writes_a_field_as_an_assignment_does() {
     );
 }
 
-/// Two values under one key of a new object meet as one type at every depth, so either side may become an `f64`. A name
-/// keeps its type, so a write that would widen it is refused. Two types that disagree are refused too.
+/// Two values under one key of a new object meet as the sides of a `?` do, at every depth: an `i64` and an `f64` give an
+/// `f64`, and types that do not meet give a variant. A name keeps its type, so a value that does not fit it is refused.
 #[test]
-fn a_merge_refuses_only_types_that_disagree() {
+fn values_meet_in_a_new_object_and_fit_in_a_typed_place() {
     for (code, x) in [
         (
             "x = {...{k: [{a: 1, b: 2.5}]}, ...{k: [{a: 1.5, b: 2}]}};",
@@ -2061,9 +2061,27 @@ fn a_merge_refuses_only_types_that_disagree() {
             "xs = [{a: {c: 1.5}}]; p = {k: {a: {c: 1}}}; x = {...p, ...{k: xs[0]}};",
             r#"{"k": {"a": {"c": 1.5}}}"#,
         ),
+        (r#"p = {n: 1}; x = {...p, ...{n: "a"}};"#, r#"{"n": "a"}"#),
+        (r#"p = {n: 1}; x = {...p, ...{n: "a"}}; x.n = true;"#, r#"{"n": true}"#),
+        (r#"p = {n: [1]}; x = {...p, ...{n: ["a"]}};"#, r#"{"n": ["a"]}"#),
+        ("p = {n: {a: 1}}; x = {...p, ...{n: 5}};", r#"{"n": 5}"#),
+        ("p = {n: {a: 1}}; x = {...p, ...{n: [1]}};", r#"{"n": [1]}"#),
+        ("p = {n: 5}; x = {...p, ...{n: {a: 1}}};", r#"{"n": {"a": 1}}"#),
         (
-            r#"p = {n: 1}; v = json("{\"n\": \"7\"}"); x = {...p, ...v}; x = {n: x.n + 1};"#,
-            r#"{"n": 8}"#,
+            r#"p = {k: [{a: 1, b: "s"}]}; x = {...p, ...{k: [{a: "t", b: 2}]}};"#,
+            r#"{"k": [{"a": "t", "b": 2}]}"#,
+        ),
+        (
+            r#"xs = [{a: "s"}]; p = {k: {a: 1}}; x = {...p, ...{k: xs[0]}};"#,
+            r#"{"k": {"a": "s"}}"#,
+        ),
+        (
+            r#"p = {n: 1}; v = json("{\"n\": \"old\"}"); x = {...p, ...v};"#,
+            r#"{"n": "old"}"#,
+        ),
+        (
+            r#"p = {k: {n: 1, m: 2}}; v = json("{\"k\": {\"n\": \"7\"}}"); x = {...p, ...v};"#,
+            r#"{"k": {"n": "7", "m": 2}}"#,
         ),
         (r#"x = [1] + ["a"];"#, r#"[1, "a"]"#),
         (
@@ -2077,20 +2095,11 @@ fn a_merge_refuses_only_types_that_disagree() {
             Rows(&[(&format!(r#"{{"x": {x}}}"#), None)]),
         );
     }
-    for (code, row, exception) in [
-        (
-            r#"p = {n: 1}; v = json("{\"n\": \"old\"}"); x = {...p, ...v}; $ = {x: x};"#,
-            r#"{"x": {"n": 1}}"#,
-            r#"v.n is "old", which could not convert to i64 in x.n"#,
-        ),
-        (
-            r#"n: i64 = _raw == "s" ? 1 : "a"; $ = {n: n};"#,
-            "{}",
-            r#""a", which could not convert to i64 in n"#,
-        ),
-    ] {
-        case(code, &["{}"], Rows(&[(row, Some(exception))]));
-    }
+    case(
+        r#"n: i64 = _raw == "s" ? 1 : "a"; $ = {n: n};"#,
+        &["{}"],
+        Rows(&[("{}", Some(r#""a", which could not convert to i64 in n"#))]),
+    );
     for (code, held) in [
         (
             "xs = [{a: 1, b: 2.5}]; Object.assign($, {xs: [{a: 1.5, b: 2}]});",
@@ -2126,21 +2135,65 @@ fn a_merge_refuses_only_types_that_disagree() {
             "xs = [{a: 2.0}]; p = {k: {a: 1}}; Object.assign(p, {k: xs[0]});",
             "`p.k.a` is i64",
         ),
-        (r#"p = {n: 1}; x = {...p, ...{n: "a"}};"#, "`n` is i64"),
-        (r#"p = {n: [1]}; x = {...p, ...{n: ["a"]}};"#, "`n` is array<i64>"),
-        (r#"p = {n: 1}; o = {n: 2}; o = {...p, ...{n: "a"}};"#, "`n` is i64"),
+        (r#"p = {n: 1}; o = {n: 2}; o = {...p, ...{n: "a"}};"#, "`o.n` is i64"),
+        (r#"p = {n: 1}; o: {n: i64} = {...p, ...{n: "a"}};"#, "`o.n` is i64"),
+        (
+            r#"p = {n: 1}; o = {k: {n: 2}}; o = {k: {...p, ...{n: "a"}}};"#,
+            "`o.k.n` is i64",
+        ),
+        (
+            r#"p = {n: 1}; o = {n: 2}; o = _raw == "r" ? {...p, ...{n: "a"}} : p;"#,
+            "`o.n` is i64",
+        ),
+        (
+            r#"p = {"a.b": 1}; Object.assign(p, {"a.b": "s"});"#,
+            r#"`p["a.b"]` is i64"#,
+        ),
+        (
+            r#"p = {n: 1}; v = json("{\"n\": \"7\"}"); x = {...p, ...v}; y = x.n + 1;"#,
+            "`x.n`",
+        ),
         (
             r#"p = {n: [1]}; o = {n: [2]}; o = {...p, ...{n: ["a"]}};"#,
-            "`n` is array<i64>",
-        ),
-        ("p = {n: {a: 1}}; x = {...p, ...{n: 5}};", "`n` is an object"),
-        (
-            r#"p = {k: [{a: 1, b: "s"}]}; x = {...p, ...{k: [{a: "t", b: 2}]}};"#,
-            "`k` is array<{a: i64, b: str}>",
+            "`o.n` is array<i64>",
         ),
     ] {
         case(code, &[], Error(&[held]));
     }
+}
+
+/// Parsed JSON laid over defaults: an object that has types takes each value at its field's type, and a new object takes
+/// each value as it arrived.
+#[test]
+fn parsed_json_over_defaults_takes_the_types_of_its_target() {
+    let rows = [r#"{"port": 8080}"#, r#"{"port": "8080"}"#, "{}", r#"{"port": "http"}"#];
+    let refused = Some(r#""http", which could not convert to i64 in cfg"#);
+    let [new, text, default, other] = [
+        r#"{"cfg": {"port": 8080}}"#,
+        r#"{"cfg": {"port": "8080"}}"#,
+        r#"{"cfg": {"port": 80}}"#,
+        r#"{"cfg": {"port": "http"}}"#,
+    ];
+    let at_type = [(new, None), (new, None), (default, None), (default, refused)];
+    let as_arrived = [(new, None), (text, None), (default, None), (other, None)];
+    for (code, want) in [
+        ("cfg = {port: 80}; cfg = {...cfg, ...json(_raw)};", at_type),
+        ("cfg = {port: 80}; Object.assign(cfg, json(_raw));", at_type),
+        ("cfg: {port: i64} = {...{port: 80}, ...json(_raw)};", at_type),
+        ("cfg = {...{port: 80}, ...json(_raw)};", as_arrived),
+        ("d = {port: 80}; cfg = {...d, ...json(_raw)};", as_arrived),
+    ] {
+        case(&format!("{code} $ = {{cfg: cfg}};"), &rows, Rows(&want));
+    }
+    // A key that has a dot has a type of its own.
+    case(
+        r#"o = {"a.b": 1}; o = {...o, ...json(_raw)}; $ = {o: o};"#,
+        &[r#"{"a.b": "7"}"#, r#"{"a.b": "x"}"#],
+        Rows(&[
+            (r#"{"o": {"a.b": 7}}"#, None),
+            (r#"{"o": {"a.b": 1}}"#, Some("could not convert to i64")),
+        ]),
+    );
 }
 
 /// `__destination` holds what the code wrote there and nothing else: a key of that name in a record's data does not say
@@ -2304,14 +2357,6 @@ fn a_merge_keeps_the_old_value_where_the_new_one_is_refused() {
                 ]),
             );
         }
-    }
-    // A new object made of two is made as a merge is.
-    for a in ["{n: v.n}", "v"] {
-        case(
-            &format!("let v = json(_raw); let p = {{n: 1}}; let a = {a}; let q = {{...p, ...a}}; $ = {{n: q.n}};"),
-            &[r#"{"n": "bad"}"#, r#"{"n": "2"}"#],
-            Rows(&[(r#"{"n": 1}"#, Some("could not convert to i64")), (r#"{"n": 2}"#, None)]),
-        );
     }
     // A `try` still undoes the whole write.
     case(
