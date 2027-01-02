@@ -1460,11 +1460,12 @@ fn a_fold_answers_as_the_general_loop_does() {
         r#"{"xs":[],"flag":true}"#,
         r#"{"xs":[1],"flag":true}"#,
         r#"{"xs":[2],"flag":true}"#,
+        r#"{"xs":[2],"flag":false}"#,
     ];
     for (update, want) in [
-        ("a = v > 1 && a;", [true, false, true]),
-        ("a = v > 1 || a;", [true, true, true]),
-        ("a = v > 1;", [true, false, true]),
+        ("a = v > 1 && a;", [true, false, true, false]),
+        ("a = v > 1 || a;", [true, true, true, true]),
+        ("a = v > 1;", [true, false, true, true]),
     ] {
         for extra in ["", " if (a) { n = n + 1; }"] {
             let body = format!("let a = flag ?? false; let n = 0; for (let v of xs) {{ {update}{extra} }} out = a;");
