@@ -461,6 +461,12 @@ pub struct Rejection {
 
 impl std::error::Error for IoError {}
 
+impl From<IoError> for String {
+    fn from(e: IoError) -> String {
+        e.message
+    }
+}
+
 /// A source of records, driven by one reader thread. `Send` so it may be built on one thread and run on another.
 ///
 /// # A source must bring its own work assignment

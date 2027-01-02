@@ -310,6 +310,13 @@ impl Catalog {
             .read_json()
             .unwrap();
         let user = format!("oidc~{}", account["id"].as_str().expect("an id"));
+        // Made here because Lakekeeper 0.15.2 answers 500 to some of the first requests of a user it does not know yet,
+        // when several arrive at once.
+        self.manage(
+            "POST",
+            "user",
+            json!({"id": user, "name": name, "user-type": "application"}),
+        );
         // The prefix Lakekeeper gives a warehouse is the warehouse's id.
         self.manage(
             "POST",
