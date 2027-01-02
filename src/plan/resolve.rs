@@ -1099,7 +1099,6 @@ fn resolve_set_element(
     refuse_variant(&a, array, syms)?;
     let i = resolve(index, syms, res)?;
     refuse_variant(&i, index, syms)?;
-    let v = resolve(value, syms, res)?;
     let i = match &i.ty {
         DataType::Null | DataType::I64 => i,
         other => {
@@ -1115,6 +1114,7 @@ fn resolve_set_element(
         return Err(CompileError::new(None, message));
     };
     let site = Site::Element(format!("{}[{}]", describe_expr(array), describe_expr(index)));
+    let v = resolve_into(value, elem, &site, syms, res)?;
     let v = assign_ir(v, elem, &site, "", value)?;
     let elem = assigned_type(elem, &v.ty);
     let v = coerce_ir(v, &elem, value.span)?;
@@ -1209,7 +1209,7 @@ fn resolve_array(
 type Take<'a> = &'a dyn Fn(&str, Ir) -> Result<Ir, CompileError>;
 
 /// Resolves `value`, which `site` writes where the type is `ty`. What an object literal merges is assigned key by key, so
-/// that each value is given the type of its own place.
+/// that each value is given the type of its own place. The caller then assigns the whole value with `assign_ir`.
 pub(crate) fn resolve_into(
     value: &Expr,
     ty: &DataType,

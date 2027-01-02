@@ -2142,6 +2142,10 @@ fn values_meet_in_a_new_object_and_fit_in_a_typed_place() {
             "`o.k.n` is i64",
         ),
         (
+            r#"p = {n: 1}; xs = [{n: 2}]; xs[0] = {...p, ...{n: "a"}};"#,
+            "`xs[0].n` is i64",
+        ),
+        (
             r#"p = {n: 1}; o = {n: 2}; o = _raw == "r" ? {...p, ...{n: "a"}} : p;"#,
             "`o.n` is i64",
         ),
@@ -2192,6 +2196,15 @@ fn parsed_json_over_defaults_takes_the_types_of_its_target() {
         Rows(&[
             (r#"{"o": {"a.b": 7}}"#, None),
             (r#"{"o": {"a.b": 1}}"#, Some("could not convert to i64")),
+        ]),
+    );
+    // An element of an array has types as a name does.
+    case(
+        "e = {n: 1}; let v = json(_raw); xs = [{n: 2}]; xs[0] = {...e, ...v}; $ = {xs: xs};",
+        &[r#"{"n": "7"}"#, r#"{"n": "x"}"#],
+        Rows(&[
+            (r#"{"xs": [{"n": 7}]}"#, None),
+            (r#"{"xs": [{"n": 1}]}"#, Some("could not convert to i64")),
         ]),
     );
 }
