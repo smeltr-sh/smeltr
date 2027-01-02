@@ -424,7 +424,9 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
 
         ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, e.span)?,
 
-        ExprKind::Check { ty, value, site } => assign_ir(resolve(value, syms, res)?, ty, site, value)?,
+        ExprKind::Check { ty, value, site } => {
+            assign_ir(resolve_into(value, ty, site, syms, res)?, ty, site, "", value)?
+        }
 
         ExprKind::SetElement { array, index, value } => resolve_set_element(array, index, value, e.span, syms, res)?,
 
@@ -500,7 +502,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
         ExprKind::Call { name, args } => resolve_call(name, args, e.span, syms, res)?,
         ExprKind::Index { base, index } => resolve_element_access(base, index, e.span, syms, res)?,
         ExprKind::Array(items) => resolve_array(items, e.span, syms, res)?,
-        ExprKind::Object(entries) => resolve_object(entries, e.span, syms, res)?,
+        ExprKind::Object(entries) => resolve_object("", entries, e.span, &|_, ir| Ok(ir), syms, res)?,
         ExprKind::Arrow(_) => {
             return Err(CompileError::new(
                 None,
@@ -961,13 +963,16 @@ fn reads_parts(ir: &Ir) -> bool {
 }
 
 /// Assigns the value `ir` to `site`, which has the type `to`: gives the value to store there, or the compile error that
-/// refuses a value that does not fit (`fits`). `value` is what the code assigns.
-pub(crate) fn assign_ir(ir: Ir, to: &DataType, site: &Site, value: &Expr) -> Result<Ir, CompileError> {
+/// refuses a value that does not fit (`fits`). `value` is what the code assigns, and `ir` is the part of it at the key
+/// path `path`, or all of it where `path` is empty.
+pub(crate) fn assign_ir(ir: Ir, to: &DataType, site: &Site, path: &str, value: &Expr) -> Result<Ir, CompileError> {
     let to = &assigned_type(&ir.ty, to);
-    if let Some((path, from, to)) = misfit(&ir.ty, to) {
-        return Err(CompileError::new(None, wrong_type(site, &path, value, from, to)));
+    if let Some((below, from, to)) = misfit(&ir.ty, to) {
+        let message = wrong_type(site, &tree::join(path, &below), value, from, to);
+        return Err(CompileError::new(None, message));
     }
-    coerce_ir(ir, to, value.span)
+    let span = ir.span;
+    coerce_ir(ir, to, span)
 }
 
 /// The type of a value of type `from` once it is assigned where the type is `to`. Each key that `to` names has the type
@@ -1094,7 +1099,6 @@ fn resolve_set_element(
     refuse_variant(&a, array, syms)?;
     let i = resolve(index, syms, res)?;
     refuse_variant(&i, index, syms)?;
-    let v = resolve(value, syms, res)?;
     let i = match &i.ty {
         DataType::Null | DataType::I64 => i,
         other => {
@@ -1110,7 +1114,8 @@ fn resolve_set_element(
         return Err(CompileError::new(None, message));
     };
     let site = Site::Element(format!("{}[{}]", describe_expr(array), describe_expr(index)));
-    let v = assign_ir(v, elem, &site, value)?;
+    let v = resolve_into(value, elem, &site, syms, res)?;
+    let v = assign_ir(v, elem, &site, "", value)?;
     let elem = assigned_type(elem, &v.ty);
     let v = coerce_ir(v, &elem, value.span)?;
     let ty = DataType::Array(Box::new(elem));
@@ -1199,11 +1204,39 @@ fn resolve_array(
     Ok(Ir::new(result_ty, span, IrKind::Array(elem_irs)))
 }
 
-/// Resolves an object literal: a new object that takes `entries` in order. A key replaces all of what is under it, and a
-/// spread lays its object's keys over what is there.
+/// Gives a value at the type of the place that the path names, or the compile error where it does not fit. A new object
+/// has no types yet and takes each value as it is.
+type Take<'a> = &'a dyn Fn(&str, Ir) -> Result<Ir, CompileError>;
+
+/// Resolves `value`, which `site` writes where the type is `ty`. What an object literal merges is assigned key by key, so
+/// that each value is given the type of its own place. The caller then assigns the whole value with `assign_ir`.
+pub(crate) fn resolve_into(
+    value: &Expr,
+    ty: &DataType,
+    site: &Site,
+    syms: &mut SymbolTable,
+    res: &mut ResourceBuilder,
+) -> Result<Ir, CompileError> {
+    let ExprKind::Object(entries) = &value.kind else {
+        return resolve(value, syms, res);
+    };
+    let take = |path: &str, ir| {
+        let to = tree::segments(path).fold(ty, |ty, key| match ty {
+            DataType::Struct(fields, _) => fields.get(key.as_ref()).unwrap_or(&DataType::Null),
+            _ => &DataType::Null,
+        });
+        assign_ir(ir, to, site, path, value)
+    };
+    resolve_object("", entries, value.span, &take, syms, res)
+}
+
+/// Resolves an object literal at `path`: a new object that takes `entries` in order, each at the type `take` gives it. A
+/// key replaces all of what is under it, and a spread lays its object's keys over what is there.
 fn resolve_object(
+    path: &str,
     entries: &[(Option<String>, Expr)],
     span: Span,
+    take: Take,
     syms: &mut SymbolTable,
     res: &mut ResourceBuilder,
 ) -> Result<Ir, CompileError> {
@@ -1216,13 +1249,17 @@ fn resolve_object(
                 return fail(format!("object literal has a duplicate key `{key}`"));
             }
             seen.push(key);
-            let value = resolve(value, syms, res)?;
+            let at = tree::join(path, key);
+            let value = match &value.kind {
+                ExprKind::Object(entries) => resolve_object(&at, entries, value.span, take, syms, res)?,
+                _ => take(&at, resolve(value, syms, res)?)?,
+            };
             let keys: Vec<Cow<str>> = tree::segments(key).collect();
             object = put_key(object, "", &keys, value, syms)?;
             continue;
         }
         let over = match &value.kind {
-            ExprKind::Object(entries) => resolve_object(entries, value.span, syms, res)?,
+            ExprKind::Object(entries) => resolve_object(path, entries, value.span, take, syms, res)?,
             _ => resolve(value, syms, res)?,
         };
         // Each key is read from the value, which must be computed once.
@@ -1233,7 +1270,7 @@ fn resolve_object(
         }
         object = match over.ty {
             DataType::Null => object,
-            DataType::Variant | DataType::Struct(..) => lay("", object, over, syms)?,
+            DataType::Variant | DataType::Struct(..) => lay(path, object, over, take, syms)?,
             t => return fail(format!("a spread takes an object, not {}", t.spell())),
         };
     }
@@ -1299,44 +1336,19 @@ fn put_key(object: Ir, above: &str, keys: &[Cow<str>], value: Ir, syms: &SymbolT
     Ok(make_object(fields, unclaimed, span))
 }
 
-/// `over` merged over `under`, the value at `key`: each key of `over` that is not null is written there, and where both
+/// `over` merged over `under`, the value at `path`: each key of `over` that is not null is written there, and where both
 /// are objects their keys are merged the same way. A variant may be an object on some rows, so its keys reach the
-/// fields too. Any other value takes the place of one that is no object. Two types that disagree
-/// (`DataType::meets`) do not merge, which is a compile error.
-fn lay(key: &str, under: Ir, mut over: Ir, syms: &SymbolTable) -> Result<Ir, CompileError> {
+/// fields too. Any other value takes the place of the one there, at the type the two meet at. `take` gives each value at
+/// the type of the place it goes to.
+fn lay(path: &str, under: Ir, over: Ir, take: Take, syms: &SymbolTable) -> Result<Ir, CompileError> {
     let built = |ir: &Ir| matches!(ir.kind, IrKind::Object { .. });
     if over.ty == DataType::Null {
         return Ok(under);
     }
-    if under.ty == DataType::Null {
-        return Ok(over);
-    }
-    let objects = built(&under) && built(&over);
-    if !objects && !under.ty.meets(&over.ty) {
-        let of = |ir: &Ir| {
-            if built(ir) {
-                "an object".to_string()
-            } else {
-                ir.ty.spell()
-            }
-        };
-        return Err(CompileError::new(
-            None,
-            format!(
-                "`{key}` is {}, and this merges {} into it; to change its type, write `name: type = …` with its whole \
-                 name",
-                of(&under),
-                of(&over)
-            ),
-        ));
-    }
-    if !built(&under) {
-        // Converted before it is laid over `under`: a value that does not convert is null here, so the row keeps the
-        // value in `under`.
-        if over.ty == DataType::Variant {
-            let span = over.span;
-            over = coerce_ir(over, &under.ty, span)?;
-        }
+    if !built(&under) || !may_be_object(&over) {
+        // Taken at its type before it is laid: a value that does not convert is null here, so the row keeps what is in
+        // `under`.
+        let over = take(path, over)?;
         return lay_ir(over, under);
     }
     let span = under.span;
@@ -1356,7 +1368,7 @@ fn lay(key: &str, under: Ir, mut over: Ir, syms: &SymbolTable) -> Result<Ir, Com
                 continue;
             }
             let under = std::mem::replace(field, null_ir(DataType::Null, span));
-            *field = lay(key, under, key_of(keys, key)?, syms)?;
+            *field = lay(&tree::child(path, key), under, key_of(keys, key)?, take, syms)?;
         }
     }
     for (key, over) in named {
@@ -1367,7 +1379,7 @@ fn lay(key: &str, under: Ir, mut over: Ir, syms: &SymbolTable) -> Result<Ir, Com
                 if built(&over) { object_of(under, span) } else { under }
             }
         };
-        let laid = lay(&key, under, over, syms)?;
+        let laid = lay(&tree::child(path, &key), under, over, take, syms)?;
         fields.insert(key, laid);
     }
     let unclaimed = match (unclaimed, keys) {
@@ -1807,10 +1819,11 @@ pub(crate) fn variant_use(hint: Option<&str>) -> String {
 /// so an `i64` beside an `f64` is an `f64` and null takes the other's type. Where that is a variant, each is taken as it
 /// is.
 fn operand_types(a: &DataType, b: &DataType) -> (DataType, DataType) {
-    match a.clone().unify(b) {
-        DataType::Variant => (a.clone(), b.clone()),
-        met => (met.clone(), met),
+    if !a.meets(b) {
+        return (a.clone(), b.clone());
     }
+    let met = a.clone().unify(b);
+    (met.clone(), met)
 }
 
 /// The type of `a op b`, or the message that refuses it.
@@ -1880,8 +1893,8 @@ pub(crate) fn select(arms: Vec<(Ir, Ir)>, else_: Ir) -> Ir {
 /// `value ?? beneath`, at the type the two meet at, as `select`'s is.
 fn coalesce(value: Ir, beneath: Ir) -> Ir {
     let (ty, span) = (value.ty.clone().unify(&beneath.ty), value.span);
-    // What is beneath a value that is null on no row is never read.
-    if value.ty == ty && is_written_out(&value) {
+    // Null beneath a value changes nothing, and what is beneath a value that is null on no row is never read.
+    if value.ty == ty && (beneath.ty == DataType::Null || is_written_out(&value)) {
         return value;
     }
     let met = |ir| Box::new(coerce_ir(ir, &ty, span).expect("a type takes what meets it"));

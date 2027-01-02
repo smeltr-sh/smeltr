@@ -6260,24 +6260,20 @@ fn a_dotted_key_in_brackets_on_an_object_value_is_one_key() {
     assert_eq!(cols(&rows, &["out", "path"]), rows![[8, 7]]);
 }
 
-/// A spread lays each of its fields over the target's field of that name. A scalar field laid over an object field
-/// does not meet it, so it is a compile error. A field whose name holds a dot is another key, and the spread lays its
-/// field beside it.
+/// A spread in a new object lays each of its fields over the field of that name, and a scalar takes an object's place. A
+/// field whose name has a dot is another key, and the spread lays its field beside it.
 #[test]
-fn a_spread_field_over_an_object_field_is_a_compile_error() {
-    let v = || code(0, &json("v: {a: i64};"));
-    let e = err(vec![v(), code(1, "u = {k: {a: {b: 1}, ...v}};")]);
-    assert!(
-        e.contains(
-            "function 1: `a` is an object, and this merges i64 into it; to change its type, write `name: type = …` with its whole name"
-        ),
-        "{e}"
-    );
-    let plan = ok(vec![v(), code(1, "u = {k: {\"a.b\": 1, ...v}};")]);
-    assert_eq!(
-        run(&plan, &[r#"{"v":{"a":5}}"#])[0]["u"],
-        json!({"k": {"a": 5, "a.b": 1}})
-    );
+fn a_spread_field_takes_the_place_of_an_object_field() {
+    for (literal, k) in [
+        ("{a: {b: 1}, ...v}", json!({"a": 5})),
+        ("{\"a.b\": 1, ...v}", json!({"a": 5, "a.b": 1})),
+    ] {
+        let plan = ok(vec![
+            code(0, &json("v: {a: i64};")),
+            code(1, &format!("u = {{k: {literal}}};")),
+        ]);
+        assert_eq!(run(&plan, &[r#"{"v":{"a":5}}"#])[0]["u"], json!({"k": k}));
+    }
 }
 
 /// A literal's quoted key holding a dot is one key: beside a key a spread laid as a value it is another key, and a

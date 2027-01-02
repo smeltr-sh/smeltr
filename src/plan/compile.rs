@@ -28,8 +28,8 @@ use crate::plan::optimize;
 use crate::plan::parse_call::Calls;
 use crate::plan::resolve::{
     Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, assign_ir, coerce_ir, describe_expr, field_ir, is_builtin,
-    is_condition, lay_key, null_ir, null_test, object_key, object_parts, reads_slot, refuse_variant, resolve, select,
-    value_ir, variant_use, without_key,
+    is_condition, lay_key, null_ir, null_test, object_key, object_parts, reads_slot, refuse_variant, resolve,
+    resolve_into, select, value_ir, variant_use, without_key,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 use crate::plan::verify::verify;
@@ -1692,7 +1692,7 @@ impl<'p> Compiler<'p> {
             }
             let any = coerce_ir(value.clone(), &DataType::Variant, span)?;
             let field = tree::join(name, path);
-            let coerced = assign_ir(any, ty, &assignment(&field, target), written)?;
+            let coerced = assign_ir(any, ty, &assignment(&field, target), "", written)?;
             let named = select(vec![(named.clone(), coerced)], null_ir(ty.clone(), span));
             let slot = self.syms.alloc(tree::join(name, path), named.ty.clone(), Origin::Temp);
             Ok(self.computed(named, slot, here))
@@ -1757,19 +1757,24 @@ impl<'p> Compiler<'p> {
         retypes: bool,
         here: Here,
     ) -> Result<(), CompileError> {
-        let ir = self.expr_ast(value, here)?;
         let (name, _) = self.syms.named(target);
+        let held = self.assigned_to(name).filter(|_| !declares && !retypes);
+        let site = assignment(name, target);
+        let ir = self.resolved(here, |syms, res| match &held {
+            Some(held) => resolve_into(value, held, &site, syms, res),
+            None => resolve(value, syms, res),
+        })?;
         if target == tree::ROOT {
             self.check_record(&ir, value, here)?;
         } else if ir.ty == DataType::Null && (retypes || self.syms.is_free(name) && !self.syms.is_local_itself(name)) {
             return self.delete(name, here);
         }
-        let ir = match declares || retypes {
-            true => {
-                self.syms.unbind(name);
-                ir
-            }
-            false => self.at_type(name, ir, (name, value)).map_err(|e| e.of(here.id))?,
+        if declares || retypes {
+            self.syms.unbind(name);
+        }
+        let ir = match &held {
+            Some(held) => assign_ir(ir, held, &site, "", value).map_err(|e| e.of(here.id))?,
+            None => ir,
         };
         self.bind_writes(name, ir, here)
     }
@@ -1819,15 +1824,10 @@ impl<'p> Compiler<'p> {
         }
     }
 
-    /// The value `ir` at the type `name` has, an object's fields each at theirs, for
-    /// the assignment `target = value`. A name without a type takes any value,
-    /// and null leaves every type as it is. A value that does not fit is a compile error.
-    fn at_type(&self, name: &str, ir: Ir, (target, value): (&str, &Expr)) -> Result<Ir, CompileError> {
-        let Some(node) = self.syms.named(name).1.filter(|_| !self.syms.is_free(name)) else {
-            return Ok(ir);
-        };
-        let held = node_type(&self.syms, &node);
-        assign_ir(ir, &held, &assignment(name, target), value)
+    /// The type `name` has, which what is assigned to it must fit. `None` where it takes any value.
+    fn assigned_to(&self, name: &str) -> Option<DataType> {
+        let node = self.syms.named(name).1.filter(|_| !self.syms.is_free(name))?;
+        Some(node_type(&self.syms, &node))
     }
 
     /// Notes the names `value` lists where `name`, which it is written to, is a `ColumnList`, and refuses any value but a
