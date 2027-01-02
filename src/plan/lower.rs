@@ -72,6 +72,7 @@ pub(crate) fn names(
             declared,
         } => {
             typed(input, "input", None);
+            typed(into, "into", None);
             // Each names a field, and a blank one names none.
             *input = tree::parse_name(input)?;
             *into = tree::parse_name(into)?;
@@ -89,6 +90,7 @@ pub(crate) fn names(
         }
         FunctionKind::Lookup(step) => {
             typed(&step.input, "input", None);
+            typed(&step.into, "into", None);
             for (at, output) in step.outputs.iter().enumerate() {
                 typed(output, "outputs", Some(at));
             }
@@ -220,7 +222,7 @@ pub(crate) fn parser(
     let parse = with_value(parse, "splitDots", boolean(kind.split_dots()));
     let mut read = DataType::Struct(Default::default(), true);
     let mut before = Vec::new();
-    for (d, &at) in fields.iter().zip(&spans[1..]) {
+    for (d, &at) in fields.iter().zip(&spans[2..]) {
         nest(&mut read, &d.name, read_type(&d.ty, d.time_source.as_ref()));
         let name = tree::join(PARSED, &d.name);
         let value = d.time_source.as_ref().and_then(|time| convert(&name, time));
@@ -231,8 +233,8 @@ pub(crate) fn parser(
         before.insert(0, Stmt::local(PARSED.to_string(), parse));
         parse = field(PARSED);
     }
-    let declared = (fields.iter().zip(&spans[1..])).map(|(d, &at)| (d.name.as_str(), &d.ty, at));
-    let mut lowered = assign(into, declared, parse, held);
+    let declared = (fields.iter().zip(&spans[2..])).map(|(d, &at)| (d.name.as_str(), &d.ty, at));
+    let mut lowered = assign(into, spans[1], declared, parse, held);
     lowered.body.splice(0..0, before);
     lowered.body.extend(rebuild(input, kind));
     lowered
@@ -376,33 +378,34 @@ pub(crate) fn lookup(
         ],
     );
     let parse = coerce(read, with_option(parse, "formats", formats));
-    let typed = (typed.iter().zip(&spans[1..])).map(|((name, ty, _), &at)| (name.as_str(), ty, at));
-    Ok(assign(into, typed, parse, held))
+    let typed = (typed.iter().zip(&spans[2..])).map(|((name, ty, _), &at)| (name.as_str(), ty, at));
+    Ok(assign(into, spans[1], typed, parse, held))
 }
 
 /// `Object.assign(into, parse)`, or `into := parse` where `into` is unbound: `parse` is an open object of `fields`. A
 /// field the record may already have is converted after the merge, so it has its type on every row.
 fn assign<'f>(
     into: &str,
+    at: Span,
     fields: impl Iterator<Item = (&'f str, &'f DataType, Span)>,
     parse: Expr,
     held: impl Fn(&str) -> Held,
 ) -> Lowered {
-    let mut lowered = Lowered::default();
-    for (key, ty, at) in fields {
+    let (mut lowered, parse) = (Lowered::default(), Expr { span: at, ..parse });
+    for (key, ty, own) in fields {
         let name = tree::join(into, key);
         match held(&name) {
             Held::Bound(t) if t == *ty => {}
             // Refused: the name has another type.
             Held::Bound(_) => lowered.body.push(Stmt::Declare {
                 name,
-                name_span: at,
+                name_span: own,
                 ty: ty.clone(),
             }),
             Held::Free => {}
             Held::Key => {
                 let converted = coerce(ty.clone(), field(&name));
-                lowered.after.push(Stmt::typed(name, Expr { span: at, ..converted }));
+                lowered.after.push(Stmt::typed(name, Expr { span: own, ..converted }));
             }
         }
     }
@@ -412,12 +415,11 @@ fn assign<'f>(
     }
     if let Held::Key = held(into) {
         let open = coerce(DataType::Struct(Default::default(), true), field(into));
-        lowered.body.push(Stmt::typed(into.to_string(), open));
+        lowered
+            .body
+            .push(Stmt::typed(into.to_string(), Expr { span: at, ..open }));
     }
-    let merged = Expr::new(
-        Span::default(),
-        ExprKind::Object(vec![(None, field(into)), (None, parse)]),
-    );
+    let merged = Expr::new(at, ExprKind::Object(vec![(None, field(into)), (None, parse)]));
     lowered.body.push(Stmt::write(into.to_string(), merged));
     lowered
 }
