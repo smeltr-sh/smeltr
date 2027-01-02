@@ -358,7 +358,7 @@ fn parse_into_columns(plan: &mut Plan) {
 
     let mut columns: HashMap<(SlotId, String), SlotId> = HashMap::new();
     every_parse(&mut plan.instrs, &mut |instrs, at| {
-        let function = instrs[at].function;
+        let Instr { function, span, .. } = instrs[at];
         let Op::Call {
             outputs,
             call: Call::Parse { objects, .. },
@@ -387,6 +387,7 @@ fn parse_into_columns(plan: &mut Plan) {
                 let origin = Origin::Function(function);
                 let slot = new_slot(&mut plan.slot_layout, &mut plan.provenance, place, ty.clone(), origin);
                 outputs.push(Output {
+                    span,
                     name,
                     slot,
                     ty,
@@ -448,6 +449,7 @@ fn parse_into_types(plan: &mut Plan) {
                 };
                 output.time_source = auto_time(to);
                 output.ty = to.clone();
+                output.span = conversion.span.or(instr.span);
                 slot_layout[output.slot] = to.clone();
                 // The exception names what the instruction writes, as the conversion's did.
                 provenance[output.slot].place = provenance[instr.out].place.clone();

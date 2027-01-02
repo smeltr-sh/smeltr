@@ -293,6 +293,9 @@ fn reads_of(instrs: &[Instr], own: impl Fn(SlotId) -> bool) -> Vec<SlotId> {
 /// One output of an `Op::Call`, with its slot.
 #[derive(Clone, Debug)]
 pub struct Output {
+    /// The text that an exception of this output is about: its key where the step has one, else the input. An output that
+    /// does a conversion for code (`optimize::parse_into_types`) has the place of the conversion.
+    pub(crate) span: Span,
     /// What the call knows it by: a parse's key under its target, a lookup's column or record path.
     pub(crate) name: String,
     pub(crate) slot: SlotId,
@@ -4339,6 +4342,80 @@ mod tests {
                 })
                 .collect();
             places.dedup();
+            assert_eq!(places, want, "{kind:?}");
+        }
+    }
+
+    /// Each key that a parse or a lookup reads at a declared type has the place of the key where the type is written: its
+    /// entry in a GUI step, and its name in the type in code.
+    #[test]
+    fn a_declared_key_has_its_own_place() {
+        let declared = |name: &str, ty| DeclaredField {
+            name: name.into(),
+            ty,
+            time_source: None,
+        };
+        let users = LookupTable {
+            source: LookupSource::Inline {
+                headers: ["id", "age"].map(String::from).to_vec(),
+                rows: Vec::new(),
+            },
+            fields: vec![declared("age", DataType::I64)],
+        };
+        let object = DataType::Struct([("c".to_string(), DataType::I64)].into(), false);
+        let code = |body: &str| FunctionKind::Code { body: body.into() };
+        let cases = [
+            (
+                FunctionKind::Parser {
+                    input: "_raw".into(),
+                    into: "$".into(),
+                    kind: ParserKind::Json { split_dots: false },
+                    declared: vec![declared("a.b", DataType::I64), declared("o", object)],
+                },
+                vec!["a.b at a.b", "o.c at o"],
+            ),
+            (
+                FunctionKind::Lookup(LookupStep {
+                    input: "_raw".into(),
+                    into: "$".into(),
+                    table: "users".into(),
+                    match_kind: MatchKind::Exact,
+                    multiplicity: Multiplicity::Best,
+                    key_column: "id".into(),
+                    outputs: vec!["age".into()],
+                }),
+                vec!["age at age"],
+            ),
+            (
+                code(
+                    r#"o = json(_raw) as {a: i64, b: {c: i64, "d.e": str, xs: array<{f: i64}>}, g.h: {i: i64}, ...};"#,
+                ),
+                vec!["a at a", "b.c at c", r#"b["d.e"] at "d.e""#, "b.xs at xs", "g.h.i at i"],
+            ),
+            // A field declared before the parse is converted by the merge, so it has the merge's place.
+            (
+                code("let t: {z: i64} = {z: 1}; n: i64; Object.assign($, json(_raw));"),
+                vec!["n at Object.assign($, json(_raw))"],
+            ),
+            // No type names these keys. Code reads the first, and converts the second.
+            (
+                code("x = json(_raw, {splitDots: false}).a; y = json(_raw, {splitDots: false}).b as i64;"),
+                vec!["a at _raw", "b at json(_raw, {splitDots: false}).b as i64"],
+            ),
+        ];
+        for (kind, want) in cases {
+            let mut p = code_pipeline("");
+            p.body = vec![Step::Function(FunctionConfig::new(FunctionId::new(0), kind.clone()))];
+            p.lookup_tables.insert("users".into(), Ok(users.clone()));
+            let plan = compile(&p, &SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
+            let outputs = plan.instrs.iter().filter_map(|instr| match &instr.op {
+                Op::Call { outputs, .. } => Some(outputs),
+                _ => None,
+            });
+            // A record's own `_raw` may be one of the keys a parse into it finds.
+            let places: Vec<String> = (outputs.flatten().filter(|o| o.name != "_raw"))
+                .map(|o| format!("{} at {}", o.name, o.span.slice(&plan.text.all)))
+                .collect();
             assert_eq!(places, want, "{kind:?}");
         }
     }
