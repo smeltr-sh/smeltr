@@ -674,7 +674,7 @@ mod tests {
     fn a_metrics_source_is_filled_and_woken_only_once_its_bucket_has_elapsed() {
         let metrics = Arc::new(Metrics::new());
         metrics.incr("smeltr_fill_test_total", &[], 1);
-        let bucket = Duration::from_millis(50);
+        let bucket = Duration::from_secs(60);
         let mut source = MetricsSource::new(metrics.clone(), MetricsSourceConfig { bucket });
         let fill = source.filler().expect("a metrics source is filled");
         let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -692,7 +692,7 @@ mod tests {
         source.serve().unwrap();
         assert_eq!(woke(), 1, "not due until the bucket has elapsed");
         assert!(fill.fill(crate::io::next_batch_id(), 100, 1 << 20).records.is_empty());
-        std::thread::sleep(bucket);
+        source.0.state.lock().last_drain = Some(Instant::now() - bucket);
         source.serve().unwrap();
         assert_eq!(woke(), 2, "due once the bucket has elapsed");
         assert!(!fill.fill(crate::io::next_batch_id(), 100, 1 << 20).records.is_empty());
