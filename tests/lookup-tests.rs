@@ -228,6 +228,26 @@ fn multiple_outputs_land_in_their_own_fields() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// A Lookup step and the same lookup written as code give the same records.
+#[test]
+fn a_lookup_step_and_its_code_agree() {
+    let users = [("users", inline(&["id", "name", "team"], &[&["1", "ann", "red"]]))];
+    let lookup = FunctionKind::Lookup(LookupStep {
+        input: "_raw".into(),
+        into: "$".into(),
+        table: "users".into(),
+        match_kind: MatchKind::Exact,
+        multiplicity: Multiplicity::Best,
+        key_column: "id".into(),
+        outputs: vec!["name".into(), "team".into()],
+    });
+    let written = r#"Object.assign($, lookup("users", _raw, {column: "id", fields: {name: "name", team: "team"}}));"#;
+    let rows = |step| Env::new().run_raw(&compile_ok_with(vec![step], &users), &["1", "2"]);
+    let got = rows(func(0, lookup));
+    assert_eq!(got[0]["name"], "ann", "{}", got[0]);
+    assert_eq!(got, rows(code(0, written)));
+}
+
 /// A Lookup step's output may lie under an object a parser closed, as an Eval's write there may.
 #[test]
 fn a_lookup_step_writes_under_a_closed_object() {

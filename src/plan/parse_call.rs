@@ -403,9 +403,11 @@ impl ParseCall<'_> {
             _ => self.run_parse(&input.ty, ty, calls, syms)?,
         };
         let (guard, id) = (calls.rows, calls.here.id);
+        // A parser's instructions have the place of its input, because that is the text it may fail to read.
+        let span = self.input.span;
         let mut emit = |op, ty: DataType, guard, syms: &mut SymbolTable| {
             let out = syms.temp(ty.clone(), Origin::Temp);
-            calls.instrs.push(Instr::new(op, out, ty, guard, id));
+            calls.instrs.push(Instr::new(op, out, ty, guard, id, span));
             out
         };
         let input = match input.kind {

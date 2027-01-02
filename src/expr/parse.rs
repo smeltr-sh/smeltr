@@ -256,26 +256,19 @@ struct Parser<'s> {
 /// The one message for a `break` a `switch` case cannot take: anywhere but the last statement of the case.
 const BREAK_ENDS_A_CASE: &str = "`break` ends a case; nothing may follow it in the same case";
 
-/// Move a span from a template hole's fragment back onto the original input.
-fn shift_span(span: Span, offset: usize) -> Span {
-    Span::new(span.start as usize + offset, span.end as usize + offset)
-}
-
-fn shift_expr_spans(e: &mut Expr, offset: usize) {
-    e.span = shift_span(e.span, offset);
-    for c in e.children_mut() {
-        shift_expr_spans(c, offset);
-    }
-}
-
 /// Parse one expression; the whole input must be consumed.
 pub(crate) fn parse_expr(src: &str) -> Result<Expr, ParseError> {
-    parse_expr_within(src, Depth::default()).map(|(e, _)| e)
+    parse_expr_from(src, 0)
+}
+
+/// The expression that `src` has from `start` to its end. Its spans are places in `src`.
+pub(crate) fn parse_expr_from(src: &str, start: usize) -> Result<Expr, ParseError> {
+    parse_expr_within(src, start, Depth::default()).map(|(e, _)| e)
 }
 
 /// `parse_expr`, with the text's [`Shape`].
 pub(crate) fn parse_expr_shaped(src: &str) -> Result<(Expr, Shape), ParseError> {
-    let mut p = Parser::new(src)?;
+    let mut p = Parser::new(src, 0)?;
     let e = p.expr_bp(0)?;
     p.expect_eof()?;
     Ok((e, p.shape))
@@ -290,8 +283,8 @@ const HOLE_DEPTH: u32 = 16;
 /// hangs off the template's, so its nesting counts against the same `MAX_DEPTH`; a parser starting at 0 would let
 /// templates nested in templates grow the tree, and the stack that walks it, without bound. Also returns how deep the
 /// fragment's deepest node stands, so a fold after the template counts it.
-fn parse_expr_within(src: &str, depth: Depth) -> Result<(Expr, Depth), ParseError> {
-    let mut p = Parser::new(src)?;
+fn parse_expr_within(src: &str, start: usize, depth: Depth) -> Result<(Expr, Depth), ParseError> {
+    let mut p = Parser::new(src, start)?;
     p.depth = depth;
     let e = p.expr_bp(0)?;
     p.expect_eof()?;
@@ -300,7 +293,7 @@ fn parse_expr_within(src: &str, depth: Depth) -> Result<(Expr, Depth), ParseErro
 
 /// Parse one type as a declaration spells it (`DataType::spell`); the whole input must be consumed.
 pub(crate) fn parse_type(src: &str) -> Result<DataType, ParseError> {
-    let mut p = Parser::new(src)?;
+    let mut p = Parser::new(src, 0)?;
     let ty = p.type_expr()?;
     p.expect_eof()?;
     Ok(ty)
@@ -331,12 +324,12 @@ pub(crate) fn declared(name: &str, ty: Option<DataType>, value: Expr) -> Expr {
 
 /// Parse a `Code` body: a statement list with no enclosing braces.
 pub(crate) fn parse_block(src: &str) -> Result<Vec<Stmt>, ParseError> {
-    parse_block_shaped(src).map(|(stmts, _)| stmts)
+    parse_block_shaped(src, 0).map(|(stmts, _)| stmts)
 }
 
-/// `parse_block`, with the text's [`Shape`].
-pub(crate) fn parse_block_shaped(src: &str) -> Result<(Vec<Stmt>, Shape), ParseError> {
-    let mut p = Parser::new(src)?;
+/// `parse_block` of what `src` has from `start` to its end, with the text's [`Shape`]. Every span is a place in `src`.
+pub(crate) fn parse_block_shaped(src: &str, start: usize) -> Result<(Vec<Stmt>, Shape), ParseError> {
+    let mut p = Parser::new(src, start)?;
     let mut out = Vec::new();
     while !p.at_eof() {
         p.stmt(&mut out)?;
@@ -349,10 +342,10 @@ pub(crate) fn parse_block_shaped(src: &str) -> Result<(Vec<Stmt>, Shape), ParseE
 }
 
 impl<'s> Parser<'s> {
-    fn new(src: &'s str) -> Result<Parser<'s>, ParseError> {
+    fn new(src: &'s str, start: usize) -> Result<Parser<'s>, ParseError> {
         Ok(Parser {
             src,
-            tokens: Lexer::tokenize(src)?,
+            tokens: Lexer::tokenize(src, start)?,
             pos: 0,
             depth: Depth::default(),
             reached: Depth::default(),
@@ -491,7 +484,7 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `` `a ${x} b` `` is `"a " + toString(x) + " b"`. A hole's spans are shifted back onto the original input.
+    /// `` `a ${x} b` `` is `"a " + toString(x) + " b"`.
     fn template(&mut self, parts: Vec<TemplatePart>, sp: Span) -> Result<Expr, ParseError> {
         if parts.is_empty() {
             return Ok(Expr::new(sp, ExprKind::Literal(Value::Str(String::new()))));
@@ -506,14 +499,10 @@ impl<'s> Parser<'s> {
             chain -= u32::from(acc.is_some());
             let piece = match part {
                 TemplatePart::Lit(text) => Expr::new(sp, ExprKind::Literal(Value::Str(text))),
-                TemplatePart::Hole { src, offset } => {
-                    let (mut e, reached) =
-                        parse_expr_within(&src, self.fits(chain + HOLE_DEPTH)?).map_err(|mut e| {
-                            e.span = shift_span(e.span, offset);
-                            e
-                        })?;
+                TemplatePart::Hole(hole) => {
+                    let (src, depth) = (&self.src[..hole.end as usize], self.fits(chain + HOLE_DEPTH)?);
+                    let (e, reached) = parse_expr_within(src, hole.start as usize, depth)?;
                     self.reached = self.reached.max(reached);
-                    shift_expr_spans(&mut e, offset);
                     Expr::new(
                         e.span,
                         ExprKind::Call {

@@ -14,7 +14,7 @@ export interface ApiError {
    * editor and its callee's steps once inlined. */
   step: string | null;
   function: number | null;
-  /** The eval assignment, by its position in the step's own list. Kept in
+  /** The entry this is about, by its position in the step's list. Kept in
    * step with `PreviewError`'s own field (`pipeline.ts`) so the two share one
    * shape for `errorsByStep`. */
   assignmentIndex: number | null;

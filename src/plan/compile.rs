@@ -20,7 +20,7 @@ use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::{declared, parse_block_shaped};
 use crate::ops::BinOp;
 use crate::plan::config::{
-    CompileError, FunctionKind, GrokPatterns, LookupTable, ParserKind, PipelineConfig, Step, TimeSource,
+    CompileError, FunctionKind, GrokPatterns, LookupTable, ParserKind, PipelineConfig, PipelineText, Step, TimeSource,
 };
 use crate::plan::fields::{COLUMN_DESCRIPTIONS, ColumnList, Placement, SourceMeta};
 use crate::plan::lower;
@@ -34,20 +34,16 @@ use crate::plan::resolve::{
 use crate::plan::tree::{self, Node, Object, Place};
 use crate::plan::verify::verify;
 
-/// The setting of a step of `kind` that holds the code the author wrote, by its name in the file.
-fn text_field(kind: &FunctionKind) -> Option<&'static str> {
-    match kind {
-        FunctionKind::Code { .. } => Some("body"),
-        FunctionKind::Eval { .. } => Some("expr"),
-        FunctionKind::Drop { .. } => Some("condition"),
-        _ => None,
-    }
-}
-
 /// Parse an expression's source, the error naming the step it belongs to.
 pub fn parse(src: &str, fid: Option<FunctionId>) -> Result<Expr, CompileError> {
-    crate::expr::parse::parse_expr(src)
-        .map_err(|e| CompileError::new(fid, format!("parse error in `{src}`: {}", e.message)).at(Some(e.span)))
+    parse_from(src, 0, fid)
+}
+
+/// [`parse`] of what `src` has from `start` to its end.
+fn parse_from(src: &str, start: usize, fid: Option<FunctionId>) -> Result<Expr, CompileError> {
+    crate::expr::parse::parse_expr_from(src, start).map_err(|e| {
+        CompileError::new(fid, format!("parse error in `{}`: {}", &src[start..], e.message)).at(Some(e.span))
+    })
 }
 
 /// The places the runtime fills, in slot order: `core::batch`'s prefix, the record's entries, then the source's
@@ -218,11 +214,13 @@ pub struct Instr {
     /// reader set `reuse` rests on; a slot liveness did not see read is already a slot it would hand away.
     pub constant_ok: bool,
     pub function: FunctionId,
+    /// Where the user wrote what it carries out.
+    pub(crate) span: Span,
 }
 
 impl Instr {
     /// An instruction as the compiler emits it, before `liveness` says what its slots allow.
-    pub(crate) fn new(op: Op, out: SlotId, out_ty: DataType, guard: SlotId, function: FunctionId) -> Instr {
+    pub(crate) fn new(op: Op, out: SlotId, out_ty: DataType, guard: SlotId, function: FunctionId, span: Span) -> Instr {
         Instr {
             op,
             out,
@@ -232,6 +230,7 @@ impl Instr {
             reuse: None,
             constant_ok: false,
             function,
+            span,
         }
     }
 
@@ -503,6 +502,8 @@ pub struct Plan {
     pub provenance: Slots<SlotOrigin>,
     /// What compiles but looks like a mistake, each naming its step. The preview returns them with its records.
     pub warnings: Vec<CompileError>,
+    /// What the user typed in the steps, which every span in the plan is a place in.
+    pub(crate) text: PipelineText,
     /// Each column that a step names in a `ColumnList`.
     pub(crate) listed_columns: BTreeSet<(FunctionId, ColumnList, String)>,
     /// What the pipeline describes in `__destination.columnDescriptions`: a field's keys, dotted, to the step that
@@ -666,6 +667,10 @@ struct Compiler<'p> {
     probe: Option<std::rc::Rc<Probe>>,
     /// What the Parser step being compiled gives its parse. Empty where code calls one.
     parser: ParserStep<'p>,
+    /// What the user typed in the steps compiled so far.
+    text: PipelineText,
+    /// The place of the statement being compiled, or of its step.
+    at: Span,
     /// Each name a write of a `ColumnList` lists, with the step that writes it.
     listed_columns: BTreeSet<(FunctionId, ColumnList, String)>,
     /// Each name in `__destination.columnDescriptions` given text so far, with the step that gave it last and the text.
@@ -753,6 +758,8 @@ impl<'p> Compiler<'p> {
             exits: Vec::new(),
             probe,
             parser: ParserStep::default(),
+            text: PipelineText::default(),
+            at: Span::default(),
         }
     }
 
@@ -774,8 +781,9 @@ impl<'p> Compiler<'p> {
     /// answer `answer_probe` gave where the step begins.
     fn answer_cut(&self, e: &Expr, step: FunctionId) {
         let probe = self.probe.as_ref().filter(|p| p.step == step);
+        let written = self.text.setting(e.span).map(|(_, within)| within.start);
         // The statement reads what the dot follows, with the step's locals renamed as the step's own code is.
-        if let Some(probe) = probe.filter(|p| p.cut.as_ref().is_some_and(|c| c.at == e.span.start))
+        if let Some(probe) = probe.filter(|p| p.cut.as_ref().is_some_and(|c| Some(c.at) == written))
             && let ExprKind::Call { args, .. } = &e.kind
             && let Some(arg) = args.first()
         {
@@ -831,6 +839,7 @@ pub(crate) fn compile_steps(
     let mut c = Compiler::new(p, &ingest, None);
 
     if let Err(error) = c.block(&p.body, LIVE) {
+        let error = error.located(&c.text);
         tracing::trace!(name: "compile_failed", target: "pipelines", %error, "a pipeline did not compile");
         return Err(error);
     }
@@ -865,6 +874,7 @@ pub(crate) fn compile_steps(
         instrs: c.instrs,
         provenance: c.syms.origins,
         warnings: c.syms.warnings,
+        text: c.text,
         listed_columns: c.listed_columns,
         column_descriptions: (c.column_descriptions.into_iter())
             // A name that a later write or `delete` took away is no longer bound, so it keeps no description.
@@ -886,6 +896,7 @@ pub(crate) fn compile_steps(
     }
     let unread = unread_writes(&plan, &read, &c.syms.local_slots, &c.syms.nulls, &c.syms.deleted);
     plan.warnings.extend(unread);
+    plan.warnings = (plan.warnings.into_iter().map(|w| w.located(&plan.text))).collect();
     // A function's code is compiled at each call, which repeats a warning about it.
     let mut seen = HashSet::new();
     plan.warnings.retain(|w| seen.insert(w.clone()));
@@ -1283,19 +1294,6 @@ impl Compiler<'_> {
         self.syms.warnings.push(CompileError::new(Some(id), msg).at(Some(span)));
     }
 
-    /// Runs `f`, and gives the error it returns, or each warning it records, to `name`, which says where in the step it is.
-    fn placed<T>(
-        &mut self,
-        name: impl Fn(&mut CompileError),
-        f: impl FnOnce(&mut Self) -> Result<T, CompileError>,
-    ) -> Result<T, CompileError> {
-        let before = self.syms.warnings.len();
-        let mut result = f(self);
-        let warnings = self.syms.warnings[before..].iter_mut();
-        warnings.chain(result.as_mut().err()).for_each(name);
-        result
-    }
-
     /// Whether a loop body is being compiled.
     fn in_loop(&self) -> bool {
         !self.outer.is_empty()
@@ -1585,10 +1583,16 @@ impl<'p> Compiler<'p> {
         self.emit_under(LIVE, op, out, out_ty, function);
     }
 
-    /// Parses and resolves the expression `src` of step `f`, a condition or a filter, which calls no parse or lookup.
-    fn expr(&mut self, src: &str, f: FunctionId) -> Result<Ir, CompileError> {
-        let ir = resolve(&parse(src, Some(f))?, &mut self.syms, &mut self.res);
-        ir.map(flatten).map_err(|e| e.of(f))
+    /// Adds the expression `src`, which step `f` has in its setting `field`, to the pipeline's text, and parses it there.
+    fn parse(
+        &mut self,
+        src: &str,
+        field: &'static str,
+        index: Option<usize>,
+        f: FunctionId,
+    ) -> Result<Expr, CompileError> {
+        self.at = self.text.add(src, field, index);
+        parse_from(&self.text.all, self.at.start as usize, Some(f))
     }
 
     /// Resolves `ast`, an expression of the code at `here`, against the names as they stand.
@@ -1619,7 +1623,7 @@ impl<'p> Compiler<'p> {
     /// Adds an instruction for only the rows of `reach`, computed ahead of the guarded expression that reads it. It may
     /// still run on every row, and an exception it raises outside `reach` is taken back (`plan::exec::run_instr`).
     fn emit_under(&mut self, reach: Rows, op: Op, out: SlotId, out_ty: DataType, f: FunctionId) {
-        self.push(Instr::new(op, out, out_ty, self.now(reach), f));
+        self.push(Instr::new(op, out, out_ty, self.now(reach), f, self.at));
     }
 
     /// The mask of `rows` now: for the rows in a region, what the last instruction to take rows from it wrote.
@@ -1736,13 +1740,11 @@ impl<'p> Compiler<'p> {
         if is_condition(&ir.ty) {
             return Ok(ir);
         }
-        fail(
-            Some(id),
-            match &ir.ty {
-                DataType::Variant => format!("{what} {}", variant_use(None)),
-                other => format!("{what} must be bool, found {} (no truthiness)", other.spell()),
-            },
-        )
+        let message = match &ir.ty {
+            DataType::Variant => format!("{what} {}", variant_use(None)),
+            other => format!("{what} must be bool, found {} (no truthiness)", other.spell()),
+        };
+        Err(CompileError::new(Some(id), message).at(Some(ir.span)))
     }
 
     /// Carries out one assignment: computes `value`, settles the type of `target`, and writes the value at that type. A
@@ -2265,7 +2267,7 @@ impl<'p> Compiler<'p> {
         if let (Some(to), false) = (to, self.unchecked.is_empty()) {
             let covers = std::mem::take(&mut self.unchecked);
             let out = self.syms.temp(DataType::Bool, Origin::Temp);
-            let mut check = Instr::new(Op::Check { covers }, out, DataType::Bool, self.now(LIVE), id);
+            let mut check = Instr::new(Op::Check { covers }, out, DataType::Bool, self.now(LIVE), id, self.at);
             check.exits = self.exits(to);
             self.instrs.push(check);
         }
@@ -2278,7 +2280,7 @@ impl<'p> Compiler<'p> {
             self.outward.push(to);
         }
         let out = self.syms.temp(DataType::Bool, Origin::Temp);
-        let mut leave = Instr::new(Op::Leave { to }, out, DataType::Bool, self.now(rows), id);
+        let mut leave = Instr::new(Op::Leave { to }, out, DataType::Bool, self.now(rows), id, self.at);
         leave.exits = self.exits(region);
         self.push(leave);
     }
@@ -2426,11 +2428,15 @@ impl<'p> Compiler<'p> {
 
     /// Compile one statement under `here`'s guard. An error with no place of its own takes the statement's.
     fn statement(&mut self, stmt: &Stmt, here: Here) -> Result<(), CompileError> {
-        let place = |e: CompileError| CompileError {
-            span: e.span.or_else(|| stmt.head_span()),
+        // A statement the inliner adds has no text of its own.
+        let at = stmt.head_span().unwrap_or_default().or(self.at);
+        let outer = std::mem::replace(&mut self.at, at);
+        let compiled = self.statement_parts(stmt, here);
+        self.at = outer;
+        compiled.map_err(|e| CompileError {
+            span: Some(e.span.unwrap_or_default().or(at)),
             ..e
-        };
-        self.statement_parts(stmt, here).map_err(place)
+        })
     }
 
     /// Compiles one statement. An error may lack its place, which `statement` adds.
@@ -2869,6 +2875,7 @@ impl<'p> Compiler<'p> {
 
     /// Compiles the steps of a pipeline or of an `If` step in order, on the rows `guard` selects.
     fn block(&mut self, body: &[Step], guard: Rows) -> Result<(), CompileError> {
+        let at = self.at;
         for step in body {
             match step {
                 Step::If { id, cond, then, else_ } => {
@@ -2888,31 +2895,26 @@ impl<'p> Compiler<'p> {
                     let filter = (f.filter.as_deref().filter(|src| src.trim() != "true"))
                         .map(|src| self.step_condition(src, "a filter", "filter", f.id))
                         .transpose()?;
-                    let at_text = |e: &mut CompileError| {
-                        if let Some(field) = text_field(&f.kind) {
-                            e.field.get_or_insert(field);
-                        }
-                    };
                     let before = self.path(Some(guard));
-                    self.placed(at_text, |c| {
-                        let mut after = Vec::new();
-                        let mut run = |c: &mut Self, guard| {
-                            after = c.function(&f.kind, Here { guard, id: f.id })?;
-                            Ok(())
-                        };
-                        // A filter is an `if` around the step.
-                        match filter {
-                            None => run(c, guard)?,
-                            Some(cond) => {
-                                c.branches(guard, cond, [true, false], f.id, |c, _, mask| run(c, mask))?;
-                            }
+                    let mut after = Vec::new();
+                    let mut run = |c: &mut Self, guard| {
+                        after = c.function(&f.kind, Here { guard, id: f.id })?;
+                        Ok(())
+                    };
+                    // A filter is an `if` around the step.
+                    match filter {
+                        None => run(self, guard)?,
+                        Some(cond) => {
+                            self.branches(guard, cond, [true, false], f.id, |c, _, mask| run(c, mask))?;
                         }
-                        c.code_block(&after, Here { guard, id: f.id })
-                    })?;
+                    }
+                    self.code(&after, Here { guard, id: f.id })?;
                     self.steps.push((f.id, before, self.syms.root().clone()));
                 }
             }
         }
+        // What is compiled after an arm has the condition's place.
+        self.at = at;
         Ok(())
     }
 
@@ -2924,49 +2926,40 @@ impl<'p> Compiler<'p> {
         field: &'static str,
         id: FunctionId,
     ) -> Result<Ir, CompileError> {
-        let at_field = |e: &mut CompileError| _ = e.field.get_or_insert(field);
-        self.placed(at_field, |c| {
-            let ir = c.expr(src, id)?;
-            let ir = c.condition(ir, what, id)?;
-            c.note_constant(&ir, src, id);
-            Ok(ir)
-        })
+        // A condition calls no parse or lookup.
+        let ast = self.parse(src, field, None, id)?;
+        let ir = resolve(&ast, &mut self.syms, &mut self.res).map_err(|e| e.of(id))?;
+        let ir = self.condition(flatten(ir), what, id)?;
+        self.note_constant(&ir, src, id);
+        Ok(ir)
     }
 
     /// Compiles one step as the code it means, on the rows of `here`'s guard. Gives the statements to run after it, on the
     /// rows its filter leaves out too.
     fn function(&mut self, kind: &FunctionKind, here: Here) -> Result<Vec<Stmt>, CompileError> {
         let Here { id, .. } = here;
-        let kind = match lower::names(kind) {
-            Ok(kind) => kind,
-            Err(message) => return fail(Some(id), message),
-        };
+        let mut spans = Vec::new();
+        let named = lower::names(kind, |text, field, index| spans.push(self.text.add(text, field, index)));
+        self.at = spans.iter().copied().reduce(Span::join).unwrap_or(self.at);
+        let kind = named.map_err(|message| CompileError::new(Some(id), message))?;
         let lowered = match &kind {
             FunctionKind::Comment { .. } => return Ok(Vec::new()),
             // Each assignment is a one-line code block, and compiles as one.
             FunctionKind::Eval { assignments } => {
                 for (index, (target, src)) in assignments.iter().enumerate() {
-                    let assignment_index = Some(index as u32);
-                    let value = parse(src, Some(id)).map_err(|e| CompileError { assignment_index, ..e })?;
-                    let at_assignment = |e: &mut CompileError| {
-                        e.assignment_index = assignment_index;
-                        // The target is a setting of its own, so an error at its empty span is the target's.
-                        if e.span == Some(Span::default()) {
-                            (e.field, e.span) = (Some("target"), None);
-                        }
-                    };
-                    self.placed(at_assignment, |c| {
-                        let assign = lower::assignment(target, value)
-                            .map_err(|message| CompileError::new(Some(id), message).at(Some(Span::default())))?;
-                        c.code(&[assign], here)
-                    })?;
+                    let at = self.text.add(target, "target", Some(index));
+                    let value = self.parse(src, "expr", Some(index), id)?;
+                    let assign = lower::assignment(target, at, value)
+                        .map_err(|message| CompileError::new(Some(id), message).at(Some(at)))?;
+                    self.code(&[assign], here)?;
                 }
                 return Ok(Vec::new());
             }
             FunctionKind::Code { body } => {
                 let cut = self.probe_cut(id);
                 let body = cut.as_deref().unwrap_or(body);
-                let (stmts, shape) = parse_block_shaped(body).map_err(|e| {
+                self.at = self.text.add(body, "body", None);
+                let (stmts, shape) = parse_block_shaped(&self.text.all, self.at.start as usize).map_err(|e| {
                     CompileError::new(Some(id), format!("parse error in code block: {}", e.message)).at(Some(e.span))
                 })?;
                 for ender in shape.unreachable {
@@ -2975,7 +2968,7 @@ impl<'p> Compiler<'p> {
                 let mut idle = Vec::new();
                 idle_statements(&stmts, &mut idle);
                 for span in idle {
-                    let text = span.slice(body);
+                    let text = span.slice(&self.text.all);
                     self.warn_at(id, span, format!("the result of `{text}` is not used"));
                 }
                 self.code(&stmts, here)?;
@@ -2984,13 +2977,12 @@ impl<'p> Compiler<'p> {
             FunctionKind::Drop { cond } => {
                 let cond = match cond.trim() {
                     "" => None,
-                    // Parsed as written, so its spans are places in the author's text.
-                    _ => Some(parse(cond, Some(id))?),
+                    _ => Some(self.parse(cond, "condition", None, id)?),
                 };
                 lower::Lowered::from(lower::drop(cond))
             }
-            FunctionKind::Rename { pairs } => lower::Lowered::from(lower::rename(pairs)),
-            FunctionKind::Remove { fields } => lower::Lowered::from(lower::remove(fields)),
+            FunctionKind::Rename { pairs } => lower::Lowered::from(lower::rename(pairs, &spans)),
+            FunctionKind::Remove { fields } => lower::Lowered::from(lower::remove(fields, &spans)),
             FunctionKind::Parser {
                 input,
                 into,
@@ -3005,12 +2997,13 @@ impl<'p> Compiler<'p> {
                         _ => Vec::new(),
                     },
                 };
-                lower::parser(input, into, kind, declared, |n| self.held(n))
+                lower::parser(input, into, kind, declared, |n| self.held(n), &spans)
             }
             FunctionKind::Lookup(step) => {
                 let table = self.tables.get(&step.table).and_then(|t| t.as_ref().ok());
                 let fields = table.map_or(&[][..], |t| &t.fields);
-                lower::lookup(step, fields, |n| self.held(n)).map_err(|message| CompileError::new(Some(id), message))?
+                lower::lookup(step, fields, |n| self.held(n), &spans)
+                    .map_err(|message| CompileError::new(Some(id), message))?
             }
             FunctionKind::Unroll {
                 field,
@@ -3018,26 +3011,20 @@ impl<'p> Compiler<'p> {
             } => lower::Lowered::from(vec![Stmt::Unroll {
                 field: field.clone(),
                 keep: *keep_parent_fields,
-                span: Span::default(),
+                span: self.at,
             }]),
         };
         // A step is the code it lowers to, compiled as code is.
-        let expanded = (crate::expr::inline::expand(&lowered.body))
-            .and_then(|body| Ok((body, crate::expr::inline::expand(&lowered.after)?)));
-        let (body, after) = match expanded {
-            Ok(both) => both,
-            Err(e) => return fail(Some(id), e.message),
-        };
-        self.code_block(&body, here)?;
+        self.code(&lowered.body, here)?;
         self.parser = ParserStep::default();
-        Ok(after)
+        Ok(lowered.after)
     }
 
     /// Compiles the code `stmts`, with each function it calls written out in place.
     fn code(&mut self, stmts: &[Stmt], here: Here) -> Result<(), CompileError> {
         let Here { id, .. } = here;
-        let stmts =
-            crate::expr::inline::expand(stmts).map_err(|e| CompileError::new(Some(id), e.message).at(Some(e.span)))?;
+        let stmts = crate::expr::inline::expand(stmts)
+            .map_err(|e| CompileError::new(Some(id), e.message).at(Some(e.span.or(self.at))))?;
         self.code_block(&stmts, here)
     }
 
@@ -3184,7 +3171,9 @@ mod tests {
     use crate::core::column::{StrBuilder, VarType};
     use crate::core::ctx::Ctx;
     use crate::core::error::ErrorSink;
-    use crate::plan::config::{FunctionConfig, PipelineConfig};
+    use crate::plan::config::{
+        DeclaredField, FunctionConfig, LookupSource, LookupStep, MatchKind, Multiplicity, PipelineConfig,
+    };
     use crate::plan::fields::SourceMeta;
 
     fn eval_pipeline(assignments: &[(&str, &str)]) -> PipelineConfig {
@@ -4172,6 +4161,38 @@ mod tests {
         };
         f.filter = Some("x ==".into());
         assert_eq!(only(&filtered).0, Some("filter"));
+
+        // The error in a text that ends in a `\` stops where the text ends.
+        let regex = r"match(_raw, /a\";
+        assert_eq!(only(&code_pipeline(regex)), (Some("body"), Some((12, 15))));
+        assert_eq!(only(&code_pipeline(r#"x = `${"a\"#)), (Some("body"), Some((4, 10))));
+        let error = compile(&eval_pipeline(&[("good", "1"), ("bad", regex)]), &SourceMeta::NONE).unwrap_err();
+        assert_eq!((error.field, error.assignment_index), (Some("expr"), Some(1)));
+
+        // A condition of the wrong type, and one that the inliner refuses.
+        let Step::Function(f) = &mut filtered.body[0] else {
+            unreachable!("code_pipeline holds one function")
+        };
+        f.filter = Some(" 1 + 1".into());
+        assert_eq!(only(&filtered), (Some("filter"), Some((1, 6))));
+        assert_eq!(drop("__inlx == 1"), (Some("condition"), Some((0, 6))));
+
+        // A parse into a field that is no object, and a parse of one that is no text.
+        let parser = |input: &str, into: &str| {
+            let mut p = code_pipeline("out = 1;");
+            let parser = FunctionKind::Parser {
+                input: input.into(),
+                into: into.into(),
+                kind: ParserKind::Json { split_dots: false },
+                declared: Vec::new(),
+            };
+            p.body
+                .push(Step::Function(FunctionConfig::new(FunctionId::new(1), parser)));
+            let error = compile(&p, &SourceMeta::KAFKA).unwrap_err();
+            (error.field, error.span)
+        };
+        assert_eq!(parser("_raw", "out"), (Some("into"), Some(Span::new(0, 3))));
+        assert_eq!(parser("out", "$"), (None, None));
     }
 
     /// A type error underlines the innermost expression that raised it, not the whole text.
@@ -4222,7 +4243,104 @@ mod tests {
     #[test]
     fn an_error_about_an_eval_target_is_the_targets() {
         let error = compile(&eval_pipeline(&[("__inlx", "1 + 2")]), &SourceMeta::NONE).unwrap_err();
-        assert_eq!((error.field, error.span), (Some("target"), None), "{}", error.message);
+        assert_eq!(
+            (error.field, error.span),
+            (Some("target"), Some(Span::new(0, 6))),
+            "{}",
+            error.message
+        );
+    }
+
+    /// Each instruction of a GUI step has the place of the setting it carries out, or of all the step's settings where it
+    /// carries out more than one. It never has a place in another step.
+    #[test]
+    fn a_steps_instructions_are_at_the_text_of_its_settings() {
+        let declared = |name: &str, format: Option<&str>| DeclaredField {
+            name: name.into(),
+            ty: format.map_or(DataType::I64, |_| DataType::DateTime),
+            time_source: format.map(|format| TimeSource::Format(format.into())),
+        };
+        let users = LookupTable {
+            source: LookupSource::Inline {
+                headers: ["id", "name", "team"].map(String::from).to_vec(),
+                rows: Vec::new(),
+            },
+            fields: vec![declared("team", None)],
+        };
+        let lookup = LookupStep {
+            input: "_raw".into(),
+            into: "$".into(),
+            table: "users".into(),
+            match_kind: MatchKind::Exact,
+            multiplicity: Multiplicity::Best,
+            key_column: "id".into(),
+            outputs: vec!["name".into(), "team".into()],
+        };
+        let eval = vec![("a".into(), "n + 1".into()), ("b".into(), "n + 2".into())];
+        let pairs = vec![("n".into(), "a".into()), ("xs".into(), "b.c".into())];
+        let fields = vec!["n".into(), "o.k".into()];
+        let cases = [
+            (
+                None,
+                FunctionKind::Eval { assignments: eval },
+                vec!["target 0: a", "target 1: b"],
+            ),
+            (
+                None,
+                FunctionKind::Drop { cond: "n == 1".into() },
+                vec!["condition: n == 1"],
+            ),
+            (
+                Some("n > 3"),
+                FunctionKind::Rename { pairs },
+                vec!["filter: n > 3", "step: n xs"],
+            ),
+            (None, FunctionKind::Remove { fields }, vec!["fields 1: o.k"]),
+            (
+                None,
+                FunctionKind::Unroll {
+                    field: "xs".into(),
+                    keep_parent_fields: true,
+                },
+                vec!["field: xs"],
+            ),
+            (
+                None,
+                FunctionKind::Parser {
+                    input: "_raw".into(),
+                    into: "$".into(),
+                    kind: ParserKind::Json { split_dots: false },
+                    declared: vec![declared("m", None), declared("t", Some("%Y"))],
+                },
+                vec!["input: _raw", "declared 1: t", "into: $"],
+            ),
+            (None, FunctionKind::Lookup(lookup), vec!["input: _raw"]),
+        ];
+        for (filter, kind, want) in cases {
+            let mut step = FunctionConfig::new(FunctionId::new(1), kind.clone());
+            step.filter = filter.map(Into::into);
+            let mut p = code_pipeline("n = 1; xs = [1, 2]; o = json(_raw);");
+            p.body.push(Step::Function(step));
+            p.lookup_tables.insert("users".into(), Ok(users.clone()));
+            let plan = compile(&p, &SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
+            let places = plan.instrs.iter().filter(|instr| instr.function == FunctionId::new(1));
+            let mut places: Vec<String> = places
+                .map(|instr| {
+                    let text = instr.span.slice(&plan.text.all).replace('\n', " ");
+                    match plan
+                        .text
+                        .setting(instr.span)
+                        .map(|(setting, _)| (setting.field, setting.index))
+                    {
+                        Some((field, None)) => format!("{field}: {text}"),
+                        Some((field, Some(index))) => format!("{field} {index}: {text}"),
+                        None => format!("step: {text}"),
+                    }
+                })
+                .collect();
+            places.dedup();
+            assert_eq!(places, want, "{kind:?}");
+        }
     }
 
     /// A target with a type is the typed assignment a Code step takes: it changes the type a name keeps.

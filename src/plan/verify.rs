@@ -2,10 +2,11 @@
 //! a dev build checks every plan after the compiler makes it and after each pass over it. A mistake in the compiler then
 //! fails there, naming the pass and the instruction, rather than as a wrong record.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::core::column::DataType;
-use crate::core::id::SlotId;
+use crate::core::id::{FunctionId, SlotId};
+use crate::expr::ast::Span;
 use crate::expr::ir::{Ir, IrKind};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::Arg;
@@ -20,6 +21,7 @@ use crate::plan::resolve::{binop_result, coercible, is_condition, unop_result};
 /// - Every expression has the type that its parts make.
 /// - Every region that begins ends, the innermost first.
 /// - Every slot of the record is written, and so is every slot that a step leaves under a name.
+/// - Every instruction has a span, and it is in the text of its own step.
 pub(crate) fn verify(plan: &Plan, pass: &str) {
     if cfg!(debug_assertions)
         && let Err(message) = check(plan)
@@ -34,8 +36,17 @@ fn check(plan: &Plan) -> Result<(), String> {
     let mut check = Check {
         plan,
         made: written.clone(),
+        texts: HashMap::new(),
     };
     check.instrs(&plan.instrs, &mut written)?;
+    let mut texts: Vec<Span> = check.texts.values().copied().collect();
+    texts.sort_by_key(|text| text.start);
+    if let Some(steps) = texts.windows(2).find(|steps| steps[0].end > steps[1].start) {
+        return Err(format!(
+            "two steps have instructions at `{}`",
+            steps[1].slice(&plan.text.all)
+        ));
+    }
     // An unroll clears `__source.bytes` where no step reads it: a destination takes it from the source's record.
     let payload = plan.tree.leaf(SOURCE_BYTES);
     if let Some(slot) = (plan.tree.slots().into_iter()).find(|slot| !written.contains(slot) && Some(*slot) != payload) {
@@ -51,6 +62,8 @@ struct Check<'p> {
     plan: &'p Plan,
     /// Every slot an instruction has written so far, inside loops too.
     made: HashSet<SlotId>,
+    /// For each step, the stretch of the pipeline's text that covers the places of its instructions so far.
+    texts: HashMap<FunctionId, Span>,
 }
 
 impl Check<'_> {
@@ -71,6 +84,11 @@ impl Check<'_> {
                     self.slot(slot)
                 ));
             }
+            if instr.span == Span::default() {
+                return Err(format!("no text of the pipeline is given for {instr:?}"));
+            }
+            let text = self.texts.entry(instr.function).or_insert(instr.span);
+            *text = text.join(instr.span);
             match &instr.op {
                 Op::Eval { ir } => {
                     self.typed(ir)?;
@@ -237,7 +255,6 @@ impl Check<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::id::FunctionId;
     use crate::expr::ast::Value as Literal;
     use crate::plan::compile::compile;
     use crate::plan::config::{FunctionConfig, FunctionKind, PipelineConfig, Step};
@@ -266,7 +283,17 @@ mod tests {
     #[test]
     fn a_broken_plan_is_caught() {
         type Break = fn(&mut Plan);
-        let cases: [(&str, Break, &str); 9] = [
+        let cases: [(&str, Break, &str); 11] = [
+            (
+                "a = 1;",
+                |p| p.instrs[0].span = Span::default(),
+                "no text of the pipeline",
+            ),
+            (
+                "a = 1; b = 2; c = 3;",
+                |p| p.instrs[1].function = FunctionId::new(1),
+                "two steps have instructions at `b`",
+            ),
             (
                 "a = 1; b = a + 1;",
                 |p| p.instrs.swap(0, 1),

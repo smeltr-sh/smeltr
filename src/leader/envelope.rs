@@ -292,8 +292,8 @@ impl From<&config_file::ValidationError> for Refusal {
 
 /// One thing wrong, attributed to where it came from when that is known. `function` is the `FunctionId` the GUI's
 /// step tree assigns in document order; `step` is that step's own id, stable across a `call` step's inlining where
-/// `function` alone is not. `assignment_index` names the one eval assignment this came from, where the compiler or
-/// the bundle's validation knows it, and `field` the setting, where validation names one.
+/// `function` alone is not. `assignment_index` is the position in the step's list of the entry this is about, such as an
+/// eval assignment, and `field` is the setting. Each is there where the compiler or the bundle's validation knows it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiError {
@@ -344,7 +344,7 @@ impl ApiError {
     }
 
     /// From a compiled pipeline's own `CompileError`, keeping which step it named the same way `from_validation`
-    /// does, plus the assignment within it where the compiler tracked one.
+    /// does, plus the setting and the entry within it where the compiler knows them.
     pub(crate) fn from_compile(e: &plan::config::CompileError, step: Option<String>) -> Self {
         ApiError {
             pipeline: None,

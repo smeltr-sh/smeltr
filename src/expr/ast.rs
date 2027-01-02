@@ -20,6 +20,11 @@ impl Span {
         }
     }
 
+    /// This place, or `other` where this is none.
+    pub(crate) fn or(self, other: Span) -> Span {
+        if self == Span::default() { other } else { self }
+    }
+
     pub(crate) fn join(self, other: Span) -> Span {
         Span {
             start: self.start.min(other.start),
