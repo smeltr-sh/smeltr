@@ -4178,6 +4178,19 @@ mod tests {
         f.filter = Some(" 1 + 1".into());
         assert_eq!(only(&filtered), (Some("filter"), Some((1, 6))));
         assert_eq!(drop("__inlx == 1"), (Some("condition"), Some((0, 6))));
+
+        // A parse into a field that is no object.
+        let mut into = code_pipeline("out = 1;");
+        let parser = FunctionKind::Parser {
+            input: "_raw".into(),
+            into: "out".into(),
+            kind: ParserKind::Json { split_dots: false },
+            declared: Vec::new(),
+        };
+        into.body
+            .push(Step::Function(FunctionConfig::new(FunctionId::new(1), parser)));
+        let error = compile(&into, &SourceMeta::KAFKA).unwrap_err();
+        assert_eq!((error.field, error.span), (Some("into"), Some(Span::new(0, 3))));
     }
 
     /// A type error underlines the innermost expression that raised it, not the whole text.
@@ -4297,7 +4310,7 @@ mod tests {
                     kind: ParserKind::Json { split_dots: false },
                     declared: vec![declared("m", None), declared("t", Some("%Y"))],
                 },
-                vec!["input: _raw", "declared 1: t", "step: _raw m t"],
+                vec!["input: _raw", "declared 1: t", "into: $"],
             ),
             (None, FunctionKind::Lookup(lookup), vec!["input: _raw"]),
         ];

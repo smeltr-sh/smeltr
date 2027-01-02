@@ -63,8 +63,9 @@ that text, and every instruction has one.
   condition. An expression in an instruction has its own.
 - A parse or a lookup has the span of its input.
 - A step that is not code lowers to statements, and each has the span of the
-  setting it carries out. A statement that carries out more than one has the
-  span of all the step's settings.
+  setting it carries out. The statement of a Rename has the span of the old
+  name. A statement that carries out more than one setting has the span of all
+  the step's settings.
 - An instruction that the compiler adds has the span of what it is added for.
 
 A table says which setting each part of the text comes from. So a compile
