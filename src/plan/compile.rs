@@ -4177,18 +4177,22 @@ mod tests {
         assert_eq!(only(&filtered), (Some("filter"), Some((1, 6))));
         assert_eq!(drop("__inlx == 1"), (Some("condition"), Some((0, 6))));
 
-        // A parse into a field that is no object.
-        let mut into = code_pipeline("out = 1;");
-        let parser = FunctionKind::Parser {
-            input: "_raw".into(),
-            into: "out".into(),
-            kind: ParserKind::Json { split_dots: false },
-            declared: Vec::new(),
+        // A parse into a field that is no object, and a parse of one that is no text.
+        let parser = |input: &str, into: &str| {
+            let mut p = code_pipeline("out = 1;");
+            let parser = FunctionKind::Parser {
+                input: input.into(),
+                into: into.into(),
+                kind: ParserKind::Json { split_dots: false },
+                declared: Vec::new(),
+            };
+            p.body
+                .push(Step::Function(FunctionConfig::new(FunctionId::new(1), parser)));
+            let error = compile(&p, &SourceMeta::KAFKA).unwrap_err();
+            (error.field, error.span)
         };
-        into.body
-            .push(Step::Function(FunctionConfig::new(FunctionId::new(1), parser)));
-        let error = compile(&into, &SourceMeta::KAFKA).unwrap_err();
-        assert_eq!((error.field, error.span), (Some("into"), Some(Span::new(0, 3))));
+        assert_eq!(parser("_raw", "out"), (Some("into"), Some(Span::new(0, 3))));
+        assert_eq!(parser("out", "$"), (None, None));
     }
 
     /// A type error underlines the innermost expression that raised it, not the whole text.

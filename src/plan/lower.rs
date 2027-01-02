@@ -234,7 +234,7 @@ pub(crate) fn parser(
         parse = field(PARSED);
     }
     let declared = (fields.iter().zip(&spans[2..])).map(|(d, &at)| (d.name.as_str(), &d.ty, at));
-    let mut lowered = assign(into, spans[1], declared, parse, held);
+    let mut lowered = assign(into, spans, declared, parse, held);
     lowered.body.splice(0..0, before);
     lowered.body.extend(rebuild(input, kind));
     lowered
@@ -379,19 +379,23 @@ pub(crate) fn lookup(
     );
     let parse = coerce(read, with_option(parse, "formats", formats));
     let typed = (typed.iter().zip(&spans[2..])).map(|((name, ty, _), &at)| (name.as_str(), ty, at));
-    Ok(assign(into, spans[1], typed, parse, held))
+    Ok(assign(into, spans, typed, parse, held))
 }
 
 /// `Object.assign(into, parse)`, or `into := parse` where `into` is unbound: `parse` is an open object of `fields`. A
 /// field the record may already have is converted after the merge, so it has its type on every row.
 fn assign<'f>(
     into: &str,
-    at: Span,
+    spans: &[Span],
     fields: impl Iterator<Item = (&'f str, &'f DataType, Span)>,
     parse: Expr,
     held: impl Fn(&str) -> Held,
 ) -> Lowered {
-    let (mut lowered, parse) = (Lowered::default(), Expr { span: at, ..parse });
+    let at = spans[1];
+    // An error in the parse is about the step, and not about `into`.
+    let step = spans[0].join(spans[spans.len() - 1]);
+    let parse = Expr { span: step, ..parse };
+    let mut lowered = Lowered::default();
     for (key, ty, own) in fields {
         let name = tree::join(into, key);
         match held(&name) {
