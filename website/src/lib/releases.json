@@ -51,6 +51,10 @@
             "prs": [2261, 2269]
           },
           {
+            "text": "`Object.assign` no longer compiles when it gives a field a value of another type, such as text for an `i64` field.",
+            "prs": [2274]
+          },
+          {
             "text": "Read Smeltr's CSV files by column name, not position. Smeltr now writes the columns sorted by name, so `rest`, the column for an open object's other keys, is no longer last.",
             "prs": [2263]
           },

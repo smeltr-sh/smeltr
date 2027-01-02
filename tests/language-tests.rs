@@ -2019,6 +2019,130 @@ fn a_merge_writes_a_field_as_an_assignment_does() {
     );
 }
 
+/// Two values under one key of a new object meet as one type at every depth, so either side may become an `f64`. A name
+/// keeps its type, so a write that would widen it is refused. Two types that disagree are refused too.
+#[test]
+fn a_merge_refuses_only_types_that_disagree() {
+    for (code, x) in [
+        (
+            "x = {...{k: [{a: 1, b: 2.5}]}, ...{k: [{a: 1.5, b: 2}]}};",
+            r#"{"k": [{"a": 1.5, "b": 2.0}]}"#,
+        ),
+        (
+            "p = {k: [{a: 1, b: 2.5}]}; q = {k: [{a: 1.5, b: 2}]}; x = {...p, ...q};",
+            r#"{"k": [{"a": 1.5, "b": 2.0}]}"#,
+        ),
+        (
+            "p = {k: [[{a: 1, b: 2.5}]]}; x = {...p, ...{k: [[{a: 1.5, b: 2}]]}};",
+            r#"{"k": [[{"a": 1.5, "b": 2.0}]]}"#,
+        ),
+        (
+            "p = {k: [{a: 1}]}; x = {...p, ...{k: [{b: 2}]}};",
+            r#"{"k": [{"b": 2}]}"#,
+        ),
+        (
+            "p = {k: [{a: 1, c: 1}]}; x = {...p, ...{k: [{a: 1.5, b: 2}]}};",
+            r#"{"k": [{"a": 1.5, "b": 2}]}"#,
+        ),
+        ("p = {n: 1}; x = {...p, ...{n: 1.5}};", r#"{"n": 1.5}"#),
+        (
+            "xs = [{a: 1.5, b: 2}]; p = {k: {a: 1, b: 2.5}}; x = {...p, ...{k: xs[0]}};",
+            r#"{"k": {"a": 1.5, "b": 2.0}}"#,
+        ),
+        (
+            "xs = [{a: 1.5}]; p = {k: {a: 1, b: 7}}; x = {...p, ...{k: xs[0]}};",
+            r#"{"k": {"a": 1.5, "b": 7}}"#,
+        ),
+        (
+            r#"o = json("{\"b\": 7}"); o.a = 1.5; xs = [o]; p = {k: {a: 1}}; x = {...p, ...{k: xs[0]}};"#,
+            r#"{"k": {"a": 1.5, "b": 7}}"#,
+        ),
+        (
+            "xs = [{a: {c: 1.5}}]; p = {k: {a: {c: 1}}}; x = {...p, ...{k: xs[0]}};",
+            r#"{"k": {"a": {"c": 1.5}}}"#,
+        ),
+        (
+            r#"p = {n: 1}; v = json("{\"n\": \"7\"}"); x = {...p, ...v}; x = {n: x.n + 1};"#,
+            r#"{"n": 8}"#,
+        ),
+        (r#"x = [1] + ["a"];"#, r#"[1, "a"]"#),
+        (
+            "x = [{a: 1, b: 2.5}] + [{a: 1.5, b: 2}];",
+            r#"[{"a": 1.0, "b": 2.5}, {"a": 1.5, "b": 2.0}]"#,
+        ),
+    ] {
+        case(
+            &format!("{code} $ = {{x: x}};"),
+            &["{}"],
+            Rows(&[(&format!(r#"{{"x": {x}}}"#), None)]),
+        );
+    }
+    for (code, row, exception) in [
+        (
+            r#"p = {n: 1}; v = json("{\"n\": \"old\"}"); x = {...p, ...v}; $ = {x: x};"#,
+            r#"{"x": {"n": 1}}"#,
+            r#"v.n is "old", which could not convert to i64 in x.n"#,
+        ),
+        (
+            r#"n: i64 = _raw == "s" ? 1 : "a"; $ = {n: n};"#,
+            "{}",
+            r#""a", which could not convert to i64 in n"#,
+        ),
+    ] {
+        case(code, &["{}"], Rows(&[(row, Some(exception))]));
+    }
+    for (code, held) in [
+        (
+            "xs = [{a: 1, b: 2.5}]; Object.assign($, {xs: [{a: 1.5, b: 2}]});",
+            "`xs` is array<{a: i64, b: f64}>",
+        ),
+        (
+            "p = {k: [{a: 1, b: 2.5}]}; Object.assign(p, {k: [{a: 1.5, b: 2}]});",
+            "`p.k` is array<{a: i64, b: f64}>",
+        ),
+        (
+            "p = {k: [{a: 1, c: 1}]}; Object.assign(p, {k: [{a: 1.5, b: 2}]});",
+            "`p.k` is array<{a: i64, b: i64, c: i64}>",
+        ),
+        (
+            r#"xs: array<{a: i64, b: f64}> = [{a: 1, b: 2.5}]; if (_raw == "r") { Object.assign($, {xs: [{a: 1.5, b: 2}]}); }"#,
+            "`xs` is array<{a: i64, b: f64}>",
+        ),
+        (
+            r#"xs: array<i64> = [1]; Object.assign($, {xs: ["a"]});"#,
+            "`xs` is array<i64>",
+        ),
+        (
+            r#"xs: array<i64> = [1]; $ = {...$, ...{xs: ["a"]}};"#,
+            "`xs` is array<i64>",
+        ),
+        (r#"n = 1; Object.assign($, {n: "a"});"#, "`n` is i64"),
+        ("n = 1; Object.assign($, {n: 1.5});", "`n` is i64"),
+        (
+            "xs = [{a: 1.5, b: 2}]; p = {k: {a: 1, b: 2.5}}; Object.assign(p, {k: xs[0]});",
+            "`p.k.a` is i64",
+        ),
+        (
+            "xs = [{a: 2.0}]; p = {k: {a: 1}}; Object.assign(p, {k: xs[0]});",
+            "`p.k.a` is i64",
+        ),
+        (r#"p = {n: 1}; x = {...p, ...{n: "a"}};"#, "`n` is i64"),
+        (r#"p = {n: [1]}; x = {...p, ...{n: ["a"]}};"#, "`n` is array<i64>"),
+        (r#"p = {n: 1}; o = {n: 2}; o = {...p, ...{n: "a"}};"#, "`n` is i64"),
+        (
+            r#"p = {n: [1]}; o = {n: [2]}; o = {...p, ...{n: ["a"]}};"#,
+            "`n` is array<i64>",
+        ),
+        ("p = {n: {a: 1}}; x = {...p, ...{n: 5}};", "`n` is an object"),
+        (
+            r#"p = {k: [{a: 1, b: "s"}]}; x = {...p, ...{k: [{a: "t", b: 2}]}};"#,
+            "`k` is array<{a: i64, b: str}>",
+        ),
+    ] {
+        case(code, &[], Error(&[held]));
+    }
+}
+
 /// `__destination` holds what the code wrote there and nothing else: a key of that name in a record's data does not say
 /// where the record goes.
 #[test]
