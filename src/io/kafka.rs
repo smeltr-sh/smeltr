@@ -3004,16 +3004,14 @@ mod tests {
         // A source may place its partitions one after another, so reading from one partition does not show that the
         // other is placed.
         let poll_until_committed = |source: &mut KafkaSource, want: &[(Offset, String)]| {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                let committed = committed_of(&mock, group, topic, 2);
-                if committed == want {
-                    return;
-                }
-                assert!(Instant::now() < deadline, "committed {committed:?}, not {want:?}");
+            let mut committed = Vec::new();
+            let _ = crate::wait::wait_for("the commits", Duration::from_secs(30), || {
                 let read = crate::fake::poll(source, 100, 1 << 20, Duration::from_millis(100)).unwrap();
                 assert!(read.is_empty(), "read again");
-            }
+                committed = committed_of(&mock, group, topic, 2);
+                (committed == want).then_some(())
+            });
+            assert_eq!(committed, want);
         };
 
         // Untagged: read on, and tagged from now on.
