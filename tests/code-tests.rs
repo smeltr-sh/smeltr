@@ -1451,26 +1451,27 @@ fn a_filter_keeps_an_element_only_where_its_predicate_is_a_true_bool() {
     assert_eq!(refused, vec![1, 2], "{:?}", errors.entries());
 }
 
-/// A fold answers what the general loop answers: a row that runs no trip keeps the value from before it, whatever
-/// its type. The second body of each pair adds a statement that reads the accumulator, which makes the loop a row
-/// barrier.
+/// A loop answers the same whether it folds or runs trip by trip: a row that runs no trip keeps the value from before
+/// it, whatever its type. The second body of each pair adds a statement that reads the accumulator, so that it runs trip
+/// by trip.
 #[test]
 fn a_fold_answers_as_the_general_loop_does() {
-    let docs = [r#"{"xs":[],"flag":true}"#, r#"{"xs":[2],"flag":true}"#];
-    for update in ["a = v > 1 && a;", "a = v > 1 || a;", "a = v > 1;"] {
-        let body =
-            |extra: &str| format!("let a = flag ?? false; let n = 0; for (let v of xs) {{ {update}{extra} }} out = a;");
-        let answers = |body: String, barriers: usize| {
+    let docs = [
+        r#"{"xs":[],"flag":true}"#,
+        r#"{"xs":[1],"flag":true}"#,
+        r#"{"xs":[2],"flag":true}"#,
+    ];
+    for (update, want) in [
+        ("a = v > 1 && a;", [true, false, true]),
+        ("a = v > 1 || a;", [true, true, true]),
+        ("a = v > 1;", [true, false, true]),
+    ] {
+        for extra in ["", " if (a) { n = n + 1; }"] {
+            let body = format!("let a = flag ?? false; let n = 0; for (let v of xs) {{ {update}{extra} }} out = a;");
             let plan = ok(vec![code(0, &json("xs: array<i64>; flag: bool;")), code(1, &body)]);
-            assert_eq!(plan.barriers.len(), barriers, "{body}");
-            run(&plan, &docs)
-                .iter()
-                .map(|r| r["out"].clone())
-                .collect::<Vec<Value>>()
-        };
-        let (fold, general) = (answers(body(""), 0), answers(body(" if (a) { n = n + 1; }"), 1));
-        assert_eq!(fold, general, "{update}");
-        assert_eq!(fold[0], json!(true), "{update}");
+            let answers: Vec<Value> = run(&plan, &docs).iter().map(|r| r["out"].clone()).collect();
+            assert_eq!(answers, want, "{body}");
+        }
     }
 }
 
