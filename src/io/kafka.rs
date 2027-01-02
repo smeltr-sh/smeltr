@@ -3001,17 +3001,28 @@ mod tests {
             ..range_config(&mock, &[topic], group)
         };
         let both = |tag: &str, at: [i64; 2]| at.map(|v| (Offset::Offset(v), tag.to_string())).to_vec();
+        // A source may place its partitions one after another, so reading from one partition does not show that the
+        // other is placed.
+        let poll_until_committed = |source: &mut KafkaSource, want: &[(Offset, String)]| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let committed = committed_of(&mock, group, topic, 2);
+                if committed == want {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "committed {committed:?}, not {want:?}");
+                let read = crate::fake::poll(source, 100, 1 << 20, Duration::from_millis(100)).unwrap();
+                assert!(read.is_empty(), "read again");
+            }
+        };
 
         // Untagged: read on, and tagged from now on.
         produce_to(&mock, topic, 0, 1);
         let mut source = KafkaSource::new(&config(StartPosition::Latest, 100), None, &Default::default()).unwrap();
         let read = read_and_commit(&mut source, topic, 1);
         assert_eq!(offsets_of(&read, topic, 0), [5], "an untagged commit is read on from");
+        poll_until_committed(&mut source, &both("smeltr-start=latest;at=100", [6, 5]));
         drop(source);
-        assert_eq!(
-            committed_of(&mock, group, topic, 2)[0],
-            (Offset::Offset(6), "smeltr-start=latest;at=100".to_string())
-        );
 
         // A newer commit with another start: both partitions move there once.
         let moved = "smeltr-start=earliest;at=200";
@@ -3042,18 +3053,12 @@ mod tests {
                 read_for(&mut source, Duration::from_millis(500)).is_empty(),
                 "{start:?} at {at} read again"
             );
-            drop(source);
-            assert_eq!(committed_of(&mock, group, topic, 2), both(tag, [7 + n as i64, 5]));
+            poll_until_committed(&mut source, &both(tag, [7 + n as i64, 5]));
         }
 
         // A newer commit, to the end: committed there at once, before any record is read.
         let mut source = KafkaSource::new(&config(StartPosition::Latest, 400), None, &Default::default()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let latest = "smeltr-start=latest;at=400";
-        while committed_of(&mock, group, topic, 2) != both(latest, [8, 5]) {
-            assert!(Instant::now() < deadline, "{:?}", committed_of(&mock, group, topic, 2));
-            let _ = crate::fake::poll(&mut source, 100, 1 << 20, Duration::from_millis(100)).unwrap();
-        }
+        poll_until_committed(&mut source, &both("smeltr-start=latest;at=400", [8, 5]));
         produce_to(&mock, topic, 1, 1);
         let read = read_and_commit(&mut source, topic, 1);
         assert_eq!(offsets_of(&read, topic, 1), [5], "only what came after the move");
