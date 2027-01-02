@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 use crate::core::column::DataType;
 use crate::core::id::SlotId;
+use crate::expr::ast::Span;
 use crate::expr::ir::{Ir, IrKind};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::Arg;
@@ -70,6 +71,9 @@ impl Check<'_> {
                     "{} is read where it has no value, in {instr:?}",
                     self.slot(slot)
                 ));
+            }
+            if instr.span == Span::default() {
+                return Err(format!("no text of the pipeline is given for {instr:?}"));
             }
             match &instr.op {
                 Op::Eval { ir } => {

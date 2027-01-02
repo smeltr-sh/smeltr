@@ -222,7 +222,7 @@ fn string_literal(s: &str) -> Option<(String, usize)> {
     if !s.starts_with(['"', '\'']) {
         return None;
     }
-    match crate::expr::lex::Lexer::new(s).next_token().ok()? {
+    match crate::expr::lex::Lexer::new(s, 0).next_token().ok()? {
         crate::expr::lex::Spanned {
             token: crate::expr::lex::Token::Str(key),
             span,

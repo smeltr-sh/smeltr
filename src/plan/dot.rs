@@ -36,7 +36,7 @@ fn read(src: &str, dot: usize) -> Option<(Vec<Spanned>, Before, usize)> {
         return None;
     }
     // The dot itself is a token only where it is not in a string, a comment or a number.
-    let mut toks = Lexer::tokenize(&src[..=dot]).ok()?;
+    let mut toks = Lexer::tokenize(&src[..=dot], 0).ok()?;
     toks.retain(|t| t.token != Token::Eof);
     if toks
         .pop()

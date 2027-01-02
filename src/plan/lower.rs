@@ -40,8 +40,13 @@ impl From<Vec<Stmt>> for Lowered {
 
 /// `kind` with each field of the step that holds a name read into its spelling (`tree::parse_name`), so a key that
 /// is not plain is the one key it spells. A blank field that must name something is an error. Any other blank field stays
-/// blank, so that the step reports its own error. `Err` names the field that does not read as a name.
-pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
+/// blank, so that the step reports its own error. `Err` names the field that does not read as a name. `typed` is
+/// called for each name that a statement of the step is about, with the name as the user wrote it, its setting's name in
+/// the file, and its position where the setting is a list.
+pub(crate) fn names(
+    kind: &FunctionKind,
+    mut typed: impl FnMut(&str, &'static str, Option<usize>),
+) -> Result<FunctionKind, String> {
     let name = |text: &str| match text.trim() {
         "" => Ok(text.to_string()),
         _ => tree::parse_name(text),
@@ -49,12 +54,14 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
     let mut kind = kind.clone();
     match &mut kind {
         FunctionKind::Rename { pairs } => {
-            for (from, to) in pairs {
+            for (at, (from, to)) in pairs.iter_mut().enumerate() {
+                typed(from, "from", Some(at));
                 (*from, *to) = (name(from)?, name(to)?);
             }
         }
         FunctionKind::Remove { fields } => {
-            for field in fields {
+            for (at, field) in fields.iter_mut().enumerate() {
+                typed(field, "fields", Some(at));
                 *field = name(field)?;
             }
         }
@@ -64,10 +71,12 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
             kind,
             declared,
         } => {
+            typed(input, "input", None);
             // Each names a field, and a blank one names none.
             *input = tree::parse_name(input)?;
             *into = tree::parse_name(into)?;
-            for d in declared.iter_mut() {
+            for (at, d) in declared.iter_mut().enumerate() {
+                typed(&d.name, "declared", Some(at));
                 // A csv column is a header, the key the parser reads: its name is that key's.
                 d.name = match kind {
                     ParserKind::Csv(c) => tree::name_of(&d.name, c.split_dots).into_owned(),
@@ -79,10 +88,17 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
             }
         }
         FunctionKind::Lookup(step) => {
+            typed(&step.input, "input", None);
+            for (at, output) in step.outputs.iter().enumerate() {
+                typed(output, "outputs", Some(at));
+            }
             step.input = name(&step.input)?;
             step.into = tree::parse_name(&step.into)?;
         }
-        FunctionKind::Unroll { field, .. } => *field = name(field)?,
+        FunctionKind::Unroll { field, .. } => {
+            typed(field, "field", None);
+            *field = name(field)?;
+        }
         FunctionKind::Comment { .. }
         | FunctionKind::Code { .. }
         | FunctionKind::Drop { .. }
@@ -103,44 +119,41 @@ pub(crate) fn declares_both(declared: &[DeclaredField]) -> Option<String> {
 
 /// `target = value;`, or `name: type = value;` where `target` is `name: type`. A colon and a space begin a type, so
 /// `soap:Body` is a name. `Err` says what is wrong with `target`.
-pub(crate) fn assignment(target: &str, value: Expr) -> Result<Stmt, String> {
+pub(crate) fn assignment(target: &str, span: Span, value: Expr) -> Result<Stmt, String> {
     let typed = (target.match_indices(": "))
         .find_map(|(colon, _)| Some((tree::parse_name(target[..colon].trim_end()).ok()?, &target[colon + 1..])));
     let (target, ty) = match typed {
         Some((name, ty)) => (name, Some(parse_type(ty).map_err(|e| e.message)?)),
         None => (tree::parse_name(target)?, None),
     };
-    // An empty span, which no part of the expression has: an error at it is the target's.
     Ok(Stmt::Assign {
         retypes: ty.is_some(),
         value: declared(&target, ty, value),
         target,
-        target_span: Span::default(),
+        target_span: span,
     })
 }
 
 /// `move(from, to)` for each pair that names two places.
-pub(crate) fn rename(pairs: &[(String, String)]) -> Vec<Stmt> {
-    pairs
-        .iter()
-        .flat_map(|(from, to)| move_stmts(from, to, Span::default()))
+pub(crate) fn rename(pairs: &[(String, String)], typed: &[Span]) -> Vec<Stmt> {
+    (pairs.iter().zip(typed))
+        .flat_map(|((from, to), &at)| move_stmts(from, to, at))
         .collect()
 }
 
 /// `delete(fields)`. A blank name removes nothing.
-pub(crate) fn remove(fields: &[String]) -> Vec<Stmt> {
-    (fields.iter())
-        .filter(|f| !f.trim().is_empty())
-        .map(|f| Stmt::delete(f.clone(), Span::default()))
+pub(crate) fn remove(fields: &[String], typed: &[Span]) -> Vec<Stmt> {
+    (fields.iter().zip(typed))
+        .filter(|(f, _)| !f.trim().is_empty())
+        .map(|(f, &at)| Stmt::delete(f.clone(), at))
         .collect()
 }
 
 /// `if (cond) drop()`. A blank condition drops nothing.
 pub(crate) fn drop(cond: Option<Expr>) -> Vec<Stmt> {
-    let span = Span::default();
     cond.map(|cond| Stmt::If {
+        then: vec![Stmt::Drop(cond.span)],
         cond,
-        then: vec![Stmt::Drop(span)],
         else_: Vec::new(),
     })
     .into_iter()
@@ -160,8 +173,9 @@ pub(crate) fn parser(
     kind: &ParserKind,
     fields: &[DeclaredField],
     held: impl Fn(&str) -> Held,
+    typed: &[Span],
 ) -> Lowered {
-    let text = field(input);
+    let text = Expr::new(typed[0], ExprKind::Field(input.to_string()));
     let parse = match kind {
         ParserKind::Json { .. } => call("json", vec![text]),
         ParserKind::Cef { .. } => call("cef", vec![text]),
@@ -206,19 +220,19 @@ pub(crate) fn parser(
     let parse = with_value(parse, "splitDots", boolean(kind.split_dots()));
     let mut read = DataType::Struct(Default::default(), true);
     let mut before = Vec::new();
-    for d in fields {
+    for (d, &at) in fields.iter().zip(&typed[1..]) {
         nest(&mut read, &d.name, read_type(&d.ty, d.time_source.as_ref()));
         let name = tree::join(PARSED, &d.name);
         let value = d.time_source.as_ref().and_then(|time| convert(&name, time));
-        before.extend(value.map(|value| Stmt::typed(name, value)));
+        before.extend(value.map(|value| Stmt::typed(name, Expr { span: at, ..value })));
     }
     let mut parse = coerce(read, parse);
     if !before.is_empty() {
         before.insert(0, Stmt::local(PARSED.to_string(), parse));
         parse = field(PARSED);
     }
-    let typed = fields.iter().map(|d| (d.name.as_str(), &d.ty));
-    let mut lowered = assign(into, typed, parse, held);
+    let declared = (fields.iter().zip(&typed[1..])).map(|(d, &at)| (d.name.as_str(), &d.ty, at));
+    let mut lowered = assign(into, declared, parse, held);
     lowered.body.splice(0..0, before);
     lowered.body.extend(rebuild(input, kind));
     lowered
@@ -304,6 +318,7 @@ pub(crate) fn lookup(
     step: &LookupStep,
     declared: &[DeclaredField],
     held: impl Fn(&str) -> Held,
+    places: &[Span],
 ) -> Result<Lowered, String> {
     let LookupStep {
         input,
@@ -352,9 +367,16 @@ pub(crate) fn lookup(
         nest(&mut read, name, ty.clone());
         formats.extend(time.and_then(time_expr).map(|format| (name.as_str(), format)));
     }
-    let parse = call("lookup", vec![string(table), field(input), object(options)]);
+    let parse = call(
+        "lookup",
+        vec![
+            string(table),
+            Expr::new(places[0], ExprKind::Field(input.clone())),
+            object(options),
+        ],
+    );
     let parse = coerce(read, with_option(parse, "formats", formats));
-    let typed = typed.iter().map(|(name, ty, _)| (name.as_str(), ty));
+    let typed = (typed.iter().zip(&places[1..])).map(|((name, ty, _), &at)| (name.as_str(), ty, at));
     Ok(assign(into, typed, parse, held))
 }
 
@@ -362,25 +384,25 @@ pub(crate) fn lookup(
 /// field the record may already have is converted after the merge, so it has its type on every row.
 fn assign<'f>(
     into: &str,
-    fields: impl Iterator<Item = (&'f str, &'f DataType)>,
+    fields: impl Iterator<Item = (&'f str, &'f DataType, Span)>,
     parse: Expr,
     held: impl Fn(&str) -> Held,
 ) -> Lowered {
     let mut lowered = Lowered::default();
-    for (key, ty) in fields {
+    for (key, ty, at) in fields {
         let name = tree::join(into, key);
         match held(&name) {
             Held::Bound(t) if t == *ty => {}
             // Refused: the name has another type.
             Held::Bound(_) => lowered.body.push(Stmt::Declare {
                 name,
-                name_span: Span::default(),
+                name_span: at,
                 ty: ty.clone(),
             }),
             Held::Free => {}
             Held::Key => {
                 let converted = coerce(ty.clone(), field(&name));
-                lowered.after.push(Stmt::typed(name, converted));
+                lowered.after.push(Stmt::typed(name, Expr { span: at, ..converted }));
             }
         }
     }

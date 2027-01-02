@@ -20,10 +20,23 @@ impl Span {
         }
     }
 
+    /// This place, or `other` where this is none.
+    pub(crate) fn or(self, other: Span) -> Span {
+        if self == Span::default() { other } else { self }
+    }
+
     pub(crate) fn join(self, other: Span) -> Span {
         Span {
             start: self.start.min(other.start),
             end: self.end.max(other.end),
+        }
+    }
+
+    /// This place, counted from `start`.
+    pub(crate) fn from(self, start: u32) -> Span {
+        Span {
+            start: self.start - start,
+            end: self.end - start,
         }
     }
 

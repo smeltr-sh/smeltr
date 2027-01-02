@@ -44,6 +44,32 @@ step's guard. Two things follow:
   if       if (…) { … }
 ```
 
+## Every instruction has a place
+
+The compiler keeps the texts the user typed in a pipeline's steps end to end,
+as one source. A span is a place in the source, and every instruction has one.
+
+```text
+  Parser   input: _raw     declared: status: i64
+  Code     body: y = a / b
+
+  source   _raw | status | y = a / b
+                           ^^^^^^^^^    y = a / b
+                               ^^^^^    a / b
+```
+
+- An instruction compiled from code has the span of its statement, and each
+  expression in it has its own.
+- One compiled from any other step has the span of the setting it carries out.
+  Where it carries out more than one, it has the span of all the step's
+  settings.
+- One the compiler adds has the span of the statement or setting it is added
+  for.
+
+A table says which setting each part of the source comes from. So a compile
+error names the setting, and the place in its text. A development build stops at a
+plan that has an instruction with no span.
+
 ## Slots
 
 The compiler binds names to slots in one pass. It emits instructions in static

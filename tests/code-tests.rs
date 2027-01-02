@@ -13,7 +13,9 @@ use smeltr::core::error::{ErrorSink, ExceptionKind};
 use smeltr::core::id::FunctionId;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::{Op, Plan, compile};
-use smeltr::plan::config::{DeclaredField, FunctionKind, ParserKind, PipelineConfig, Step, TimeSource};
+use smeltr::plan::config::{
+    CsvConfig, DeclaredField, FunctionKind, GrokConfig, KvConfig, ParserKind, PipelineConfig, Step, TimeSource,
+};
 use smeltr::plan::exec::{DEFAULT_LOOP_BUDGET, run_scoped};
 use smeltr::plan::output::run_to_json_marked;
 use std::time::Instant;
@@ -1960,6 +1962,140 @@ fn a_parameter_holds_its_argument_as_the_call_found_it() {
          a = h(); b = k(1); c = m();",
     )]);
     assert_eq!(cols(&run(&plan, &["{}"]), &["a", "b", "c"]), rows![[1, 1, 1]]);
+}
+
+/// A GUI step and the same step written as code give the same records and the same exceptions.
+#[test]
+fn a_step_and_its_code_agree() {
+    let declared = |name: &str, format: Option<&str>| DeclaredField {
+        name: name.into(),
+        ty: format.map_or(DataType::I64, |_| DataType::DateTime),
+        time_source: format.map(|format| TimeSource::Format(format.into())),
+    };
+    let parser = |kind| FunctionKind::Parser {
+        input: "_raw".into(),
+        into: "$".into(),
+        kind,
+        declared: vec![declared("n", None)],
+    };
+    let outcome = |step: Step, docs: &[&str], first: &str| {
+        let plan = ok(vec![code(0, first), step]);
+        let errors = run_scoped_on(&plan, docs, None);
+        let mut rows = run(&plan, docs);
+        for row in &mut rows {
+            // Its message names the local that the parse is written to, which the step has no name for.
+            row.as_object_mut().unwrap().remove("smeltr");
+        }
+        let exceptions = errors.entries().iter().map(|e| (e.row, e.kind.clone()));
+        (rows, exceptions.collect::<Vec<_>>())
+    };
+
+    let split_dots = false;
+    let csv = CsvConfig {
+        headers: vec![Some("n".into()), Some("s".into())],
+        split_dots,
+        ..CsvConfig::default()
+    };
+    let grok = GrokConfig {
+        patterns: vec!["%{WORD:n} %{WORD:s}".into()],
+        custom_patterns: Vec::new(),
+        split_dots,
+    };
+    let kv = KvConfig {
+        split_dots,
+        ..KvConfig::default()
+    };
+    let as_n = "as {n: i64, ...}";
+    let parsers = [
+        (
+            ParserKind::Json { split_dots },
+            "json(_raw, {splitDots: false})",
+            [r#"{"n": "1", "s": "a"}"#, r#"{"n": "x"}"#, "no"],
+        ),
+        (
+            ParserKind::Xml { split_dots },
+            "xml(_raw, {splitDots: false})",
+            ["<r><n>1</n><s>a</s></r>", "<r><n>x</n></r>", "no"],
+        ),
+        (
+            ParserKind::Cef { split_dots },
+            "cef(_raw, {splitDots: false})",
+            ["CEF:0|a|b|c|d|e|5|n=1 s=a", "CEF:0|a|b|c|d|e|5|n=x", "no"],
+        ),
+        (
+            ParserKind::Csv(csv),
+            r#"csv(_raw, ["n", "s"], {splitDots: false})"#,
+            ["1,a", "x,b", "2"],
+        ),
+        (
+            ParserKind::KeyValue(kv),
+            "kv(_raw, {splitDots: false})",
+            ["n=1 s=a", "n=x", "no"],
+        ),
+        (
+            ParserKind::Grok(grok),
+            r#"grok(_raw, ["%{WORD:n} %{WORD:s}"], {splitDots: false})"#,
+            ["1 a", "x b", "no"],
+        ),
+    ];
+    for (kind, call, docs) in parsers {
+        let want = outcome(code(1, &format!("Object.assign($, {call} {as_n});")), &docs, "");
+        assert!(!want.1.is_empty(), "{call} raised nothing");
+        assert_eq!(outcome(func(1, parser(kind)), &docs, ""), want, "{call}");
+    }
+
+    let times = FunctionKind::Parser {
+        input: "_raw".into(),
+        into: "o".into(),
+        kind: ParserKind::Json { split_dots },
+        declared: vec![declared("n", None), declared("t", Some("%Y-%m-%d"))],
+    };
+    let steps = [
+        (
+            times,
+            r#"let p = json(_raw) as {n: i64, t: str, ...}; p.t := parseTime(p.t, "%Y-%m-%d"); Object.assign(o, p);"#,
+        ),
+        (
+            FunctionKind::Eval {
+                assignments: vec![("a".into(), "s as i64".into()), ("b".into(), "a / n".into())],
+            },
+            "a = s as i64; b = a / n;",
+        ),
+        (
+            FunctionKind::Drop {
+                cond: "1 / n == 1".into(),
+            },
+            "if (1 / n == 1) { drop(); }",
+        ),
+        (
+            FunctionKind::Rename {
+                pairs: vec![("s".into(), "o.s".into()), ("xs".into(), "n".into())],
+            },
+            "move(s, o.s); move(xs, n);",
+        ),
+        (
+            FunctionKind::Remove {
+                fields: vec!["s".into(), "o.k".into()],
+            },
+            "delete(s); delete(o.k);",
+        ),
+        (
+            FunctionKind::Unroll {
+                field: "xs".into(),
+                keep_parent_fields: true,
+            },
+            "unroll(xs, true);",
+        ),
+    ];
+    let docs = [
+        r#"{"n": 1, "s": "4", "t": "2026-01-02", "xs": [1, 2], "o": {"k": 1}}"#,
+        r#"{"n": 0, "s": "x", "t": "no", "xs": [], "o": {"k": 1}}"#,
+    ];
+    let first = "Object.assign($, json(_raw) as {n: i64, s: str, t: str, xs: array<i64>, o: {k: i64, ...}, ...});";
+    for (step, body) in steps {
+        let got = outcome(func(1, step), &docs, first);
+        assert_eq!(got, outcome(code(1, body), &docs, first), "{body}");
+    }
 }
 
 /// An Eval step's assignment is a one-line code block: it calls a function as code does.

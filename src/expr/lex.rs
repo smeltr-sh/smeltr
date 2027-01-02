@@ -40,8 +40,8 @@ impl Token {
 pub(crate) enum TemplatePart {
     /// Literal text between holes, escapes already resolved.
     Lit(String),
-    /// One `${...}`; `offset` is where `src` begins in the original input.
-    Hole { src: String, offset: usize },
+    /// One `${...}`: where the text in the braces is.
+    Hole(Span),
 }
 
 /// Every reserved word and the keyword it lexes as.
@@ -144,17 +144,18 @@ pub(crate) struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    pub(crate) fn new(text: &'a str) -> Lexer<'a> {
+    pub(crate) fn new(text: &'a str, start: usize) -> Lexer<'a> {
         Lexer {
             src: text.as_bytes(),
             text,
-            pos: 0,
+            pos: start,
             prev_ends_expr: false,
         }
     }
 
-    pub(crate) fn tokenize(text: &'a str) -> Result<Vec<Spanned>, ParseError> {
-        let mut lx = Lexer::new(text);
+    /// The tokens of `text` from `start` on, each with its place in `text`.
+    pub(crate) fn tokenize(text: &'a str, start: usize) -> Result<Vec<Spanned>, ParseError> {
+        let mut lx = Lexer::new(text, start);
         let mut out = Vec::new();
         loop {
             let t = lx.next_token()?;
@@ -435,10 +436,7 @@ impl<'a> Lexer<'a> {
                     }
                     self.pos += 1;
                 }
-                parts.push(TemplatePart::Hole {
-                    src: self.text[hole_start..self.pos].to_string(),
-                    offset: hole_start,
-                });
+                parts.push(TemplatePart::Hole(Span::new(hole_start, self.pos)));
                 self.pos += 1; // `}`
                 continue;
             }
@@ -663,14 +661,15 @@ mod tests {
     /// A `}` inside a nested object literal must not close the hole.
     #[test]
     fn a_template_hole_tracks_brace_depth() {
-        let t = toks("`${ {\"a\": 1} }`");
+        let src = "`${ {\"a\": 1} }`";
+        let t = toks(src);
         let Token::Template(parts) = &t[0] else {
             panic!("expected a template, got {:?}", t[0]);
         };
         let holes: Vec<&str> = parts
             .iter()
             .filter_map(|p| match p {
-                TemplatePart::Hole { src, .. } => Some(src.as_str()),
+                TemplatePart::Hole(hole) => Some(hole.slice(src)),
                 TemplatePart::Lit(_) => None,
             })
             .collect();
@@ -683,13 +682,14 @@ mod tests {
 
     #[test]
     fn a_template_hole_skips_braces_inside_strings() {
-        let t = toks("`${ \"}\" }`");
+        let src = "`${ \"}\" }`";
+        let t = toks(src);
         let Token::Template(parts) = &t[0] else {
             panic!("expected a template");
         };
         assert!(matches!(
             &parts[0],
-            TemplatePart::Hole { src, .. } if src == " \"}\" "
+            TemplatePart::Hole(hole) if hole.slice(src) == " \"}\" "
         ));
     }
 
@@ -702,13 +702,13 @@ mod tests {
             Token::Template(vec![TemplatePart::Lit("\0 \u{e9} \u{1F44B} ' \" ` $".into())])
         );
         assert!(
-            Lexer::tokenize(r"`\u12`").is_err(),
+            Lexer::tokenize(r"`\u12`", 0).is_err(),
             "a short \\u escape is refused, as in a string"
         );
     }
 
     fn toks(s: &str) -> Vec<Token> {
-        Lexer::tokenize(s).unwrap().into_iter().map(|t| t.token).collect()
+        Lexer::tokenize(s, 0).unwrap().into_iter().map(|t| t.token).collect()
     }
 
     /// `\uXXXX` takes hex digits and nothing else, so what follows a short escape is never sliced through.
@@ -716,7 +716,7 @@ mod tests {
     fn a_short_unicode_escape_is_an_error_not_a_panic() {
         assert_eq!(toks(r#""\u00e9""#)[0], Token::Str("\u{e9}".into()));
         for src in [r#""\u12€""#, r#""\u12""#, r#""\u""#] {
-            let err = Lexer::tokenize(src).unwrap_err();
+            let err = Lexer::tokenize(src, 0).unwrap_err();
             assert!(err.message.contains("bad \\u escape"), "{src}: {}", err.message);
         }
     }
@@ -750,7 +750,7 @@ mod tests {
             ("a + naïve.b", "naïve.b", 'ï'),
             ("x#1 == 2", "x#1", '#'),
         ] {
-            let e = Lexer::tokenize(src).err().unwrap_or_else(|| panic!("{src} lexed"));
+            let e = Lexer::tokenize(src, 0).err().unwrap_or_else(|| panic!("{src} lexed"));
             assert_eq!(
                 e.message,
                 format!(
@@ -760,7 +760,7 @@ mod tests {
                 "{src}"
             );
         }
-        let e = Lexer::tokenize(r"a\b@c").expect_err("lexed");
+        let e = Lexer::tokenize(r"a\b@c", 0).expect_err("lexed");
         assert!(e.message.ends_with(r#"is written `$["a\\b@c"]`"#), "{}", e.message);
     }
 
@@ -846,15 +846,15 @@ mod tests {
     #[test]
     fn a_flag_that_does_nothing_is_rejected() {
         for src in ["/x/g", "/x/d", "/x/u", "/x/v", "/x/y"] {
-            let e = Lexer::tokenize(src).expect_err(src);
+            let e = Lexer::tokenize(src, 0).expect_err(src);
             assert!(e.message.contains("unknown regex flag"), "{src}: {}", e.message);
         }
     }
 
     #[test]
     fn unterminated_regex_is_an_error() {
-        assert!(Lexer::tokenize("/abc").is_err());
-        assert!(Lexer::tokenize("/abc\nx/").is_err());
+        assert!(Lexer::tokenize("/abc", 0).is_err());
+        assert!(Lexer::tokenize("/abc\nx/", 0).is_err());
     }
 
     #[test]
@@ -877,7 +877,7 @@ mod tests {
     #[test]
     fn a_number_too_large_for_a_float_is_refused() {
         for src in ["1e400", &"9".repeat(400)] {
-            let err = Lexer::tokenize(src).unwrap_err();
+            let err = Lexer::tokenize(src, 0).unwrap_err();
             assert!(err.message.contains("too large for a float"), "{src}: {}", err.message);
         }
     }
@@ -901,7 +901,7 @@ mod tests {
             ("\"a\\", "unterminated escape"),
             ("`a\\", "unterminated escape in template literal"),
         ] {
-            let err = Lexer::tokenize(src).unwrap_err();
+            let err = Lexer::tokenize(src, 0).unwrap_err();
             assert_eq!((err.message.as_str(), err.span.start), (message, 0), "{src}");
         }
     }
@@ -914,7 +914,7 @@ mod tests {
 
     #[test]
     fn unterminated_string_is_an_error() {
-        assert!(Lexer::tokenize(r#""abc"#).is_err());
+        assert!(Lexer::tokenize(r#""abc"#, 0).is_err());
     }
 
     #[test]
@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn spans_point_at_the_source() {
         let src = "abc + 1";
-        let t = Lexer::tokenize(src).unwrap();
+        let t = Lexer::tokenize(src, 0).unwrap();
         assert_eq!(t[0].span.slice(src), "abc");
         assert_eq!(t[1].span.slice(src), "+");
         assert_eq!(t[2].span.slice(src), "1");

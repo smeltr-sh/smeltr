@@ -35,7 +35,7 @@ pub(crate) fn format(src: &str, kind: Kind) -> Option<String> {
 fn parsed(src: &str, kind: Kind) -> Option<(String, Shape)> {
     let (tree, shape) = match kind {
         Kind::Expr => parse::parse_expr_shaped(src).map(|(e, shape)| (format!("{e:?}"), shape)),
-        Kind::Block => parse::parse_block_shaped(src).map(|(b, shape)| (format!("{b:?}"), shape)),
+        Kind::Block => parse::parse_block_shaped(src, 0).map(|(b, shape)| (format!("{b:?}"), shape)),
     }
     .ok()?;
     static SPANS: std::sync::LazyLock<regex::Regex> =
@@ -59,7 +59,7 @@ fn pieces<'a>(src: &'a str, shape: &Shape) -> Option<Vec<Piece<'a>>> {
     cuts.sort_unstable();
     let mut out = Vec::new();
     let mut end = 0;
-    for t in Lexer::tokenize(src).ok()? {
+    for t in Lexer::tokenize(src, 0).ok()? {
         let mut start = t.span.start;
         let inside = cuts.iter().copied().filter(|&c| c > start && c < t.span.end);
         let bounds: Vec<u32> = inside.chain([t.span.end]).collect();
@@ -70,7 +70,7 @@ fn pieces<'a>(src: &'a str, shape: &Shape) -> Option<Vec<Piece<'a>>> {
                 t.token.clone()
             } else {
                 // Each part of a split token is a punctuation token of its own.
-                Lexer::tokenize(text).ok()?.into_iter().next()?.token
+                Lexer::tokenize(text, 0).ok()?.into_iter().next()?.token
             };
             let gap = if i == 0 { &src[end as usize..start as usize] } else { "" };
             out.push(Piece { token, text, span, gap });

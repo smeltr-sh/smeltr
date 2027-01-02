@@ -658,6 +658,49 @@ pub struct LookupOutput {
     pub time_source: Option<TimeSource>,
 }
 
+/// The texts the user typed in a pipeline's steps, end to end. A span in a compiled pipeline is a place in it.
+#[derive(Clone, Debug, Default)]
+pub struct Source {
+    text: String,
+    typed: Vec<Typed>,
+}
+
+/// One text in a [`Source`]: a setting of a step, or one entry of the list the setting has.
+#[derive(Clone, Debug)]
+pub(crate) struct Typed {
+    pub(crate) span: Span,
+    /// The setting, by its name in the file.
+    pub(crate) field: &'static str,
+    /// The entry's position in the setting's list.
+    pub(crate) index: Option<u32>,
+}
+
+impl Source {
+    /// Adds `text` and gives its place.
+    pub(crate) fn add(&mut self, text: &str, field: &'static str, index: Option<usize>) -> Span {
+        // No text starts at 0, so an empty one has a place of its own too, and no text's place is `Span::default()`.
+        self.text.push('\n');
+        let start = self.text.len();
+        self.text.push_str(text);
+        let span = Span::new(start, self.text.len());
+        // A step has far fewer entries than a `u32` counts.
+        let index = index.map(|index| index as u32);
+        self.typed.push(Typed { span, field, index });
+        span
+    }
+
+    /// The source up to the end of `span`, which is where a parser of the text at `span` stops.
+    pub(crate) fn to_end(&self, span: Span) -> &str {
+        &self.text[..span.end as usize]
+    }
+
+    /// The text that `span` is in. `None` where it covers more than one.
+    pub(crate) fn typed(&self, span: Span) -> Option<&Typed> {
+        let after = self.typed.partition_point(|t| t.span.start <= span.start);
+        self.typed[..after].last().filter(|t| span.end <= t.span.end)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct CompileError {
     pub function: Option<FunctionId>,
@@ -723,6 +766,17 @@ impl CompileError {
 
     pub(crate) fn at(mut self, span: Option<Span>) -> Self {
         self.span = span;
+        self
+    }
+
+    /// Turns the error's place in `source` into the setting that place is in, and the place within that setting.
+    pub(crate) fn located(mut self, source: &Source) -> Self {
+        if let Some(span) = self.span.take()
+            && let Some(typed) = source.typed(span)
+        {
+            (self.field, self.assignment_index) = (Some(typed.field), typed.index);
+            self.span = Some(span.from(typed.span.start));
+        }
         self
     }
 }
