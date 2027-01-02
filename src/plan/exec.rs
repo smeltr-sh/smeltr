@@ -179,7 +179,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             ctx.regions.pop().flatten().expect("a region is open");
         }
         // Their rows leave below.
-        Op::Leave { .. } | Op::Check { .. } => {}
+        Op::Leave { .. } | Op::Check => {}
         Op::Try(TryStep::Throw { caught, handled }) => {
             if let Some((_, kept)) = ctx.caught.iter_mut().find(|(s, _)| s == caught) {
                 // Taken once: a row a second `throw` reaches has nothing left to raise.
@@ -208,7 +208,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
     }
     let to = match instr.op {
         Op::Leave { to } => Some(to),
-        Op::Check { .. } => None,
+        Op::Check => None,
         _ => return Column::release(guard, ctx.pool),
     };
     let mut leaving: Vec<u32> = match to {

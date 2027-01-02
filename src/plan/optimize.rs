@@ -10,7 +10,7 @@ use crate::expr::ir::{Ir, IrKind, Layer, key_read, rewrite};
 use crate::ops::BinOp;
 use crate::ops::stdfuncs::StdFunc;
 use crate::plan::compile::{
-    Accumulator, ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval, every_instr,
+    Accumulator, ArrayFold, Call, Fold, FoldOp, Instr, Loop, Op, Output, Plan, Use, auto_time, every_eval,
     every_instr_mut, every_read,
 };
 use crate::plan::resolve::{Origin, SlotOrigin, new_slot, null_ir, select};
@@ -41,12 +41,6 @@ fn forward_copies(plan: &mut Plan) {
         IrKind::Field(slot) if plan.slot_layout[slot] == plan.slot_layout[out] => _ = copies.insert(out, slot),
         _ => {}
     });
-    // A copy raises no exception, so no `Check` need come after it.
-    every_instr_mut(&mut plan.instrs, &mut |instr| {
-        if let Op::Check { covers } = &mut instr.op {
-            covers.retain(|slot| !copies.contains_key(slot));
-        }
-    });
     let copied = |mut slot: SlotId| {
         while let Some(&from) = copies.get(&slot) {
             slot = from;
@@ -64,39 +58,29 @@ fn forward_copies(plan: &mut Plan) {
 /// so there this drops only copies and merges, which raise none.
 fn drop_unread(plan: &mut Plan) {
     let mut live = plan.held();
-    let checked = checked(&plan.instrs);
-    sweep(&mut plan.instrs, &checked, &mut live);
-    every_instr_mut(&mut plan.instrs, &mut |instr| {
-        if let Op::Check { covers } = &mut instr.op {
-            covers.retain(|slot| live.contains(slot));
-        }
-    });
+    sweep(&mut plan.instrs, &mut live);
 }
 
 /// Drops what `drop_unread` drops from `instrs`. `live` is the set of slots used after them, and this adds the slots that
 /// they use. It goes backwards, because an instruction reads only what an earlier one wrote.
-fn sweep(instrs: &mut Vec<Instr>, checked: &HashSet<SlotId>, live: &mut HashSet<SlotId>) {
+fn sweep(instrs: &mut Vec<Instr>, live: &mut HashSet<SlotId>) {
     for at in (0..instrs.len()).rev() {
         let instr = &mut instrs[at];
         if let Op::Eval { ir } = &instr.op
             && !live.contains(&instr.out)
-            && (joins(ir) || !checked.contains(&instr.out))
+            && (joins(ir) || !instr.in_try)
         {
             instrs.remove(at);
             continue;
         }
         live.insert(instr.out);
-        let covers = match &instr.op {
-            Op::Check { covers } => &covers[..],
-            _ => &[],
-        };
         instr.uses(&mut |used, slot| {
-            if matches!(used, Use::Read | Use::Take) && !covers.contains(slot) {
+            if matches!(used, Use::Read | Use::Take) {
                 live.insert(*slot);
             }
         });
         if let Some(body) = instr.body_mut() {
-            sweep(body, checked, live);
+            sweep(body, live);
         }
     }
 }
@@ -116,26 +100,14 @@ fn every_body(instrs: &mut Vec<Instr>, f: &mut impl FnMut(&mut Vec<Instr>)) {
     every_instr_mut(instrs, &mut |instr| instr.body_mut().into_iter().for_each(&mut *f));
 }
 
-/// What a `Check` covers: each slot an instruction writes in a `try`, where an exception it raises takes the row out.
-fn checked(instrs: &[Instr]) -> HashSet<SlotId> {
-    let mut checked = HashSet::new();
-    every_instr(instrs, &mut |instr| {
-        if let Op::Check { covers } = &instr.op {
-            checked.extend(covers);
-        }
-    });
-    checked
-}
-
 /// Runs each `for` whose trips do not depend on one another as one pass over every element (`Op::ArrayFold`).
 fn fold_loops(plan: &mut Plan) {
-    let checked = checked(&plan.instrs);
     let (layout, provenance) = (&mut plan.slot_layout, &mut plan.provenance);
     every_instr_mut(&mut plan.instrs, &mut |instr| {
         if let Op::Loop(l) = &mut instr.op
             && let Some((array, element_slot)) = l.array
             && let Some(folds) = (l.accumulators.iter())
-                .map(|&held| fold_op(l, held, &checked, layout, provenance))
+                .map(|&held| fold_op(l, held, layout, provenance))
                 .collect()
         {
             instr.op = Op::ArrayFold(ArrayFold {
@@ -150,8 +122,7 @@ fn fold_loops(plan: &mut Plan) {
     });
 }
 
-/// How the trips of `l` fold into `held`. `checked` is every slot a `Check` covers. `None` where the loop must run trip
-/// by trip:
+/// How the trips of `l` fold into `held`. `None` where the loop must run trip by trip:
 /// - a trip uses what the earlier trips left, other than to keep it, write over it or add to it in one way;
 /// - a trip adds to a number twice;
 /// - another accumulator ends with a value taken from this one;
@@ -159,7 +130,6 @@ fn fold_loops(plan: &mut Plan) {
 fn fold_op(
     l: &Loop,
     held: Accumulator,
-    checked: &HashSet<SlotId>,
     layout: &mut Slots<DataType>,
     provenance: &mut Slots<SlotOrigin>,
 ) -> Option<Fold> {
@@ -170,7 +140,7 @@ fn fold_op(
     for instr in &l.body {
         let mut reads = Vec::new();
         instr.reads(&mut |slot| reads.extend(versions.contains_key(&slot).then_some(slot)));
-        if reads.is_empty() || matches!(instr.op, Op::Check { .. }) {
+        if reads.is_empty() {
             continue;
         }
         let Op::Eval { ir } = &instr.op else { return None };
@@ -199,7 +169,7 @@ fn fold_op(
         // A trip adds to a number once. A second sum would be computed without what the earlier trips left, so its
         // exception could differ from the loop's.
         let sums = ir.ty.is_numeric() && matches!(ir.kind, IrKind::Binary { .. });
-        if sums && (changed || checked.contains(&instr.out)) || op.zip(does).is_some_and(|(was, does)| was != does) {
+        if sums && (changed || instr.in_try) || op.zip(does).is_some_and(|(was, does)| was != does) {
             return None;
         }
         op = does.or(op);
@@ -409,7 +379,7 @@ fn parse_into_columns(plan: &mut Plan) {
 /// Gives each output of `parse_into_columns` the type code converts it to, where one conversion is all that reads it
 /// and runs on every row the parse read. The parse then raises the exception the conversion would have.
 fn parse_into_types(plan: &mut Plan) {
-    let (reads, checked) = (read_counts(plan), checked(&plan.instrs));
+    let reads = read_counts(plan);
     let Plan {
         instrs,
         slot_layout,
@@ -418,7 +388,7 @@ fn parse_into_types(plan: &mut Plan) {
     } = plan;
     every_parse(instrs, &mut |instrs, at| {
         // An exception the parse raises there stops the row before its keys are converted.
-        if checked.contains(&instrs[at].out) {
+        if instrs[at].in_try {
             return;
         }
         let (parse, after) = instrs[at..].split_first_mut().expect("it is at `at`");

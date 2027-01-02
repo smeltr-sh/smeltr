@@ -19,6 +19,7 @@ use crate::plan::resolve::{binop_result, coercible, is_condition, unop_result};
 /// - A slot is written before anything reads it, and nothing reads it once an instruction reuses or clears it.
 /// - Every expression has the type that its parts make.
 /// - Every region that begins ends, the innermost first.
+/// - Every instruction that computes in a `try` has a `Check` after it, before the next region end or `Leave`.
 /// - Every slot of the record is written, and so is every slot that a step leaves under a name.
 pub(crate) fn verify(plan: &Plan, pass: &str) {
     if cfg!(debug_assertions)
@@ -57,8 +58,16 @@ impl Check<'_> {
     /// Checks `instrs`, a plan's or a loop's body, in order. `written` is the slots an instruction here may read, and takes
     /// those they write.
     fn instrs(&mut self, instrs: &[Instr], written: &mut HashSet<SlotId>) -> Result<(), String> {
-        let mut open = Vec::new();
+        let (mut open, mut unchecked) = (Vec::new(), None);
         for instr in instrs {
+            match instr.op {
+                Op::Check => unchecked = None,
+                Op::End { .. } | Op::Leave { .. } if let Some(slot) = unchecked => {
+                    return Err(format!("no check follows {}", self.slot(slot)));
+                }
+                _ if instr.in_try => unchecked = Some(instr.out),
+                _ => {}
+            }
             let mut early = None;
             instr.reads(&mut |s| {
                 if !written.contains(&s) {
@@ -302,11 +311,9 @@ mod tests {
             (
                 "try { a = length(_raw) + 1; } catch { a = 0; }",
                 |p| {
-                    let check = p.instrs.iter().position(|i| matches!(i.op, Op::Check { .. }));
-                    let check = check.expect("the `try` has a check");
-                    p.instrs.swap(check - 1, check);
+                    p.instrs.retain(|i| !matches!(i.op, Op::Check));
                 },
-                "is read where it has no value",
+                "no check follows",
             ),
             // The value an element write writes has the element type.
             (
@@ -395,26 +402,23 @@ mod tests {
         assert_eq!(old, None, "{text}");
     }
 
-    /// A `Check` covers exactly what the instructions in a `try` write, in a loop's body too, so a pass that asks
-    /// whether an exception takes the row out asks the checks. A loop's body ends, after its last check, with the
-    /// merges of the ways a row ended the trip, which no check covers.
+    /// `Instr::in_try` is set on exactly the instructions that compute in a `try`, in a loop's body too, so a pass that
+    /// asks whether an exception takes the row out reads it.
     #[test]
-    fn a_check_covers_what_is_written_in_a_try() {
-        fn tried(instrs: &[Instr], around: Option<bool>, found: &mut Vec<(SlotId, bool)>) {
-            let mut open = vec![around == Some(true)];
-            let merges = instrs.iter().rposition(|instr| matches!(instr.op, Op::End { .. }));
-            let checked = merges.filter(|_| around.is_some()).map_or(instrs.len(), |end| end + 1);
-            for (at, instr) in instrs.iter().enumerate() {
+    fn what_computes_in_a_try_is_marked() {
+        fn tried(instrs: &[Instr], around: bool, found: &mut Vec<(SlotId, bool)>) {
+            let mut open = vec![around];
+            for instr in instrs {
                 match &instr.op {
                     Op::Begin { region, .. } => open.push(matches!(region, crate::expr::ast::Region::Try { .. })),
                     Op::End { .. } => _ = open.pop(),
                     _ => {}
                 }
                 if matches!(instr.op, Op::Eval { .. } | Op::Call { .. } | Op::Loop(_)) {
-                    found.push((instr.out, at < checked && open.contains(&true)));
+                    found.push((instr.out, open.contains(&true)));
                 }
                 if let Some(body) = instr.body() {
-                    tried(body, Some(open.contains(&true)), found);
+                    tried(body, open.contains(&true), found);
                 }
             }
         }
@@ -424,17 +428,17 @@ mod tests {
             try { q = parseInt(a); } finally { r = 1; }
             s = a + 'y';";
         let plan = crate::plan::compile::compile_simple(&pipeline(code), &SourceMeta::KAFKA).unwrap();
-        let mut covered = HashSet::new();
+        let mut marked = HashSet::new();
         crate::plan::compile::every_instr(&plan.instrs, &mut |instr| {
-            if let Op::Check { covers } = &instr.op {
-                covered.extend(covers.iter().copied());
+            if instr.in_try {
+                marked.insert(instr.out);
             }
         });
         let mut found = Vec::new();
-        tried(&plan.instrs, None, &mut found);
+        tried(&plan.instrs, false, &mut found);
         assert!(found.iter().any(|&(_, tried)| tried) && found.iter().any(|&(_, tried)| !tried));
         for (slot, tried) in found {
-            assert_eq!(covered.contains(&slot), tried, "{slot:?}");
+            assert_eq!(marked.contains(&slot), tried, "{slot:?}");
         }
     }
 
