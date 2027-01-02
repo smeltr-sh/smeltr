@@ -17,7 +17,7 @@ use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -55,44 +55,31 @@ pub(super) enum Refused {
     WorkerFull,
 }
 
-/// A connection's mark while the receiver is not waiting on it: never idle.
-const BUSY: u64 = u64::MAX;
-
 struct Open {
     peer: IpAddr,
-    /// Since when the receiver has waited on it for a read, in milliseconds since `Connections::epoch`; or [`BUSY`].
-    read: Arc<AtomicU64>,
-    /// The requests it is answering, for a connection served over HTTP ([`Counting`]).
-    in_flight: Arc<AtomicUsize>,
-    shut: Arc<Shut>,
+    status: Arc<Mutex<Status>>,
     abort: Option<AbortHandle>,
 }
 
-impl Open {
-    /// Since when it has been idle, as the stream's `read` mark is kept; or [`BUSY`]. hyper reads a connection while
-    /// it answers a request, to see whether the client hung up, so a request in flight keeps it busy too.
-    fn idle_since(&self) -> u64 {
-        match self.in_flight.load(Ordering::Relaxed) {
-            0 => self.read.load(Ordering::Relaxed),
-            _ => BUSY,
-        }
-    }
-}
-
-/// How a connection is closed from outside the task that serves it: its stream fails every read and write once
-/// `closed`, and `waiting`, the reader that was last left waiting, is woken to find that.
+/// What a connection's entry shares with the stream and the HTTP service that serve it: how long it has been idle, and
+/// whether it is closed.
 #[derive(Default)]
-struct Shut {
-    closed: AtomicBool,
-    waiting: Mutex<Option<Waker>>,
+pub(super) struct Status {
+    /// Since when the receiver has waited on the connection, or `None` while it is not waiting.
+    waiting_since: Option<Instant>,
+    /// The requests it is answering, for a connection served over HTTP ([`Counting`]).
+    in_flight: usize,
+    /// Once set, the stream fails every read and write.
+    closed: bool,
+    /// The reader that was last left waiting, woken to find the connection closed.
+    reader: Option<Waker>,
 }
 
-impl Shut {
-    fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        if let Some(waker) = self.waiting.lock().take() {
-            waker.wake();
-        }
+impl Status {
+    /// Since when the connection has been idle, if it is. hyper reads a connection while it answers a request, to see
+    /// whether the client hung up, so a request in flight keeps it busy too.
+    fn idle_since(&self) -> Option<Instant> {
+        self.waiting_since.filter(|_| self.in_flight == 0)
     }
 }
 
@@ -100,7 +87,6 @@ impl Shut {
 pub(super) struct Connections {
     limits: ConnectionLimits,
     budget: Arc<Budget>,
-    epoch: Instant,
     next: u64,
     open: HashMap<u64, Open>,
 }
@@ -213,26 +199,30 @@ impl Budget {
         };
         let (receiver, id, _) = (receivers.iter())
             .filter_map(|r| {
-                let (id, idle) = r.lock().idlest(None)?;
-                Some((r, id, idle))
+                let (id, since) = r.lock().idlest(None)?;
+                Some((r, id, since))
             })
-            .max_by_key(|(_, _, idle)| *idle)?;
+            .min_by_key(|(_, _, since)| *since)?;
         let mut receiver = receiver.lock();
         // It may have read since it was found, so it is checked again before it is closed.
-        match receiver.idle_for(id)? >= EVICTABLE_AFTER {
+        match receiver.idle_since(id)?.elapsed() >= EVICTABLE_AFTER {
             true => receiver.close(id),
             false => None,
         }
     }
 }
 
-/// A connection's place among the receiver's: its id, and the clock its stream marks its waits on.
+/// A connection's place among the receiver's connections, given up when dropped.
 pub(super) struct Place {
     pub(super) id: u64,
-    pub(super) read: Arc<AtomicU64>,
-    pub(super) in_flight: Arc<AtomicUsize>,
-    shut: Arc<Shut>,
-    epoch: Instant,
+    pub(super) status: Arc<Mutex<Status>>,
+    open: Arc<Mutex<Connections>>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.open.lock().remove(self.id);
+    }
 }
 
 impl Connections {
@@ -246,7 +236,6 @@ impl Connections {
         let open = Arc::new(Mutex::new(Connections {
             limits,
             budget: budget.clone(),
-            epoch: Instant::now(),
             next: 0,
             open: HashMap::new(),
         }));
@@ -254,10 +243,6 @@ impl Connections {
         receivers.retain(|r| r.strong_count() > 0);
         receivers.push(Arc::downgrade(&open));
         open
-    }
-
-    fn now(&self) -> u64 {
-        self.epoch.elapsed().as_millis() as u64
     }
 
     pub(super) fn limits(&self) -> ConnectionLimits {
@@ -276,43 +261,35 @@ impl Connections {
         open: &Arc<Mutex<Connections>>,
         peer: IpAddr,
     ) -> (Vec<(IpAddr, Closed)>, Result<Place, Refused>) {
+        let status = Arc::<Mutex<Status>>::default();
         let (mut closed, id, budget) = {
             let mut c = open.lock();
-            let (closed, id) = c.make_room(peer);
+            let (closed, id) = c.make_room(peer, status.clone());
             let id = match id {
                 Ok(id) => id,
                 Err(why) => return (closed, Err(why)),
             };
             (closed, id, c.budget.clone())
         };
+        let place = Place {
+            id,
+            status,
+            open: open.clone(),
+        };
         // Its own lock is let go first: making room on the worker locks each receiver in turn, this one too.
         if budget.held.load(Ordering::Relaxed) > budget.most {
             match budget.close_idlest() {
                 Some(gone) => closed.push((gone, Closed::ForNewOnWorker)),
-                None => {
-                    open.lock().remove(id);
-                    return (closed, Err(Refused::WorkerFull));
-                }
+                None => return (closed, Err(Refused::WorkerFull)),
             }
         }
-        let c = open.lock();
-        let Some(admitted) = c.open.get(&id) else {
-            return (closed, Err(Refused::WorkerFull));
-        };
-        admitted.read.store(c.now(), Ordering::Relaxed);
-        let place = Place {
-            id,
-            read: admitted.read.clone(),
-            in_flight: admitted.in_flight.clone(),
-            shut: admitted.shut.clone(),
-            epoch: c.epoch,
-        };
+        place.status.lock().waiting_since = Some(Instant::now());
         (closed, Ok(place))
     }
 
     /// Makes room for a connection from `peer` within this receiver's own limits, and holds its place, busy so
     /// nothing closes it before it is admitted on the worker too.
-    fn make_room(&mut self, peer: IpAddr) -> (Vec<(IpAddr, Closed)>, Result<u64, Refused>) {
+    fn make_room(&mut self, peer: IpAddr, status: Arc<Mutex<Status>>) -> (Vec<(IpAddr, Closed)>, Result<u64, Refused>) {
         let mut closed = Vec::new();
         if let Some(cap) = self.limits.per_sender
             && self.open.values().filter(|o| o.peer == peer).count() >= cap
@@ -336,9 +313,7 @@ impl Connections {
             id,
             Open {
                 peer,
-                read: Arc::new(AtomicU64::new(BUSY)),
-                in_flight: Arc::new(AtomicUsize::new(0)),
-                shut: Arc::new(Shut::default()),
+                status,
                 abort: None,
             },
         );
@@ -361,30 +336,24 @@ impl Connections {
         }
     }
 
-    /// Connection `id` has ended.
-    pub(super) fn ended(&mut self, id: u64) {
-        self.remove(id);
-    }
-
-    /// The connection, of `peer`'s where given, that has been idle longest, and how long.
-    fn idlest(&self, peer: Option<IpAddr>) -> Option<(u64, Duration)> {
-        let (&id, _) = (self.open.iter())
+    /// The connection, of `peer`'s where given, that has been idle longest, if any is idle, and since when.
+    fn idlest(&self, peer: Option<IpAddr>) -> Option<(u64, Instant)> {
+        (self.open.iter())
             .filter(|(_, o)| peer.is_none_or(|p| o.peer == p))
-            .min_by_key(|(_, o)| o.idle_since())?;
-        Some((id, self.idle_for(id)?))
+            .filter_map(|(&id, o)| Some((id, o.status.lock().idle_since()?)))
+            .min_by_key(|(_, since)| *since)
     }
 
-    /// How long connection `id` has been idle.
-    fn idle_for(&self, id: u64) -> Option<Duration> {
-        let since = self.open.get(&id)?.idle_since();
-        Some(Duration::from_millis(self.now().saturating_sub(since)))
+    /// Since when connection `id` has been idle, if it is.
+    fn idle_since(&self, id: u64) -> Option<Instant> {
+        self.open.get(&id)?.status.lock().idle_since()
     }
 
     /// Closes the connection, of `peer`'s where given, that has been idle longest, if it has been idle for
     /// [`EVICTABLE_AFTER`]. Returns the sender of the connection it closed.
     fn close_idlest(&mut self, peer: Option<IpAddr>) -> Option<IpAddr> {
         match self.idlest(peer)? {
-            (id, idle) if idle >= EVICTABLE_AFTER => self.close(id),
+            (id, since) if since.elapsed() >= EVICTABLE_AFTER => self.close(id),
             _ => None,
         }
     }
@@ -395,10 +364,9 @@ impl Connections {
         let Some(idle) = self.limits.idle else {
             return Vec::new();
         };
-        let now = self.now();
-        let idle = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
+        let now = Instant::now();
         let idle: Vec<u64> = (self.open.iter())
-            .filter(|(_, o)| now.saturating_sub(o.idle_since()) >= idle)
+            .filter(|(_, o)| (o.status.lock().idle_since()).is_some_and(|since| now.duration_since(since) >= idle))
             .map(|(&id, _)| id)
             .collect();
         idle.into_iter().filter_map(|id| self.close(id)).collect()
@@ -406,7 +374,14 @@ impl Connections {
 
     fn close(&mut self, id: u64) -> Option<IpAddr> {
         let open = self.remove(id)?;
-        open.shut.close();
+        let reader = {
+            let mut status = open.status.lock();
+            status.closed = true;
+            status.reader.take()
+        };
+        if let Some(reader) = reader {
+            reader.wake();
+        }
         if let Some(abort) = open.abort {
             abort.abort();
         }
@@ -490,70 +465,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Lingering<S> {
 /// It fails once the receiver closes the connection, and dropping it gives up the connection's place.
 pub(super) struct Marked<S> {
     stream: Lingering<S>,
-    id: u64,
-    open: Arc<Mutex<Connections>>,
-    read: Arc<AtomicU64>,
-    shut: Arc<Shut>,
-    epoch: Instant,
-    waiting: bool,
+    place: Place,
 }
 
 impl<S> Marked<S> {
-    /// `stream`, the connection given `place` among `open`.
-    pub(super) fn new(stream: S, place: &Place, open: &Arc<Mutex<Connections>>) -> Marked<S> {
+    /// `stream`, as the connection that has `place`.
+    pub(super) fn new(stream: S, place: Place) -> Marked<S> {
         Marked {
             stream: Lingering::new(stream),
-            id: place.id,
-            open: open.clone(),
-            read: place.read.clone(),
-            shut: place.shut.clone(),
-            epoch: place.epoch,
-            waiting: false,
+            place,
         }
     }
 
     fn closed(&self) -> Option<std::io::Error> {
-        self.shut.closed.load(Ordering::Relaxed).then(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::ConnectionAborted,
-                "the receiver closed the connection to keep its limits",
-            )
-        })
+        self.place.status.lock().closed.then(closed)
     }
 }
 
-impl<S> Drop for Marked<S> {
-    fn drop(&mut self) {
-        self.open.lock().ended(self.id);
-    }
+/// What a connection's stream fails with once the receiver has closed it.
+fn closed() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "the receiver closed the connection to keep its limits",
+    )
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Marked<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        if let Some(e) = self.closed() {
-            return Poll::Ready(Err(e));
-        }
         let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
+        let mut status = self.place.status.lock();
+        if status.closed {
+            return Poll::Ready(Err(closed()));
+        }
         match polled {
-            Poll::Ready(_) => {
-                self.read.store(BUSY, Ordering::Relaxed);
-                self.waiting = false;
-            }
+            Poll::Ready(_) => status.waiting_since = None,
             Poll::Pending => {
-                if !self.waiting {
-                    self.read
-                        .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    self.waiting = true;
-                }
-                let mut waiting = self.shut.waiting.lock();
-                if !waiting.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                    *waiting = Some(cx.waker().clone());
-                }
-                drop(waiting);
-                // Re-check: if the connection was closed after the check above, nothing would wake this reader, so
-                // fail now.
-                if let Some(e) = self.closed() {
-                    return Poll::Ready(Err(e));
+                status.waiting_since.get_or_insert_with(Instant::now);
+                if !status.reader.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                    status.reader = Some(cx.waker().clone());
                 }
             }
         }
@@ -585,51 +534,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Marked<S> {
     }
 }
 
-/// A connection's HTTP service, `inner`, which counts the requests it is answering in `in_flight`, so the connection
-/// is not idle while it answers one.
+/// A connection's HTTP service, `inner`, which counts the requests it is answering, so the connection is not idle
+/// while it answers one, and its idle time starts once it has answered.
 /// A response's body is written after the answer is given and is not counted, so the connection may look idle while
 /// it is written; a receiver's answers are small, so this does not matter.
 #[derive(Clone)]
 pub(super) struct Counting<S> {
     pub(super) inner: S,
-    pub(super) in_flight: Arc<AtomicUsize>,
+    pub(super) status: Arc<Mutex<Status>>,
 }
 
-impl<S: tower_service::Service<R>, R> tower_service::Service<R> for Counting<S> {
+impl<S: tower_service::Service<R>, R> tower_service::Service<R> for Counting<S>
+where
+    S::Future: Send + 'static,
+{
     type Response = S::Response;
     type Error = S::Error;
-    type Future = Answering<S::Future>;
+    type Future = Pin<Box<dyn Future<Output = Result<S::Response, S::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, request: R) -> Self::Future {
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        Answering {
-            answer: Box::pin(self.inner.call(request)),
-            in_flight: self.in_flight.clone(),
-        }
+        self.status.lock().in_flight += 1;
+        let answering = Answering(self.status.clone());
+        let answer = self.inner.call(request);
+        Box::pin(async move {
+            let _answering = answering;
+            answer.await
+        })
     }
 }
 
-/// A request's answer, counted in flight until it is given or dropped.
-pub(super) struct Answering<F> {
-    answer: Pin<Box<F>>,
-    in_flight: Arc<AtomicUsize>,
-}
+/// A request in flight, until its answer is given or dropped.
+struct Answering(Arc<Mutex<Status>>);
 
-impl<F: std::future::Future> std::future::Future for Answering<F> {
-    type Output = F::Output;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        self.answer.as_mut().poll(cx)
-    }
-}
-
-impl<F> Drop for Answering<F> {
+impl Drop for Answering {
     fn drop(&mut self) {
-        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        let mut status = self.0.lock();
+        status.in_flight -= 1;
+        status.waiting_since = Some(Instant::now());
     }
 }
 
@@ -660,31 +605,23 @@ mod tests {
 
     /// Ages connection `id` by `by`, as though it read nothing that long.
     fn age(c: &Arc<Mutex<Connections>>, id: u64, by: Duration) {
-        let mut c = c.lock();
-        // The clock runs `by` ahead, and every other connection reads at its new now.
-        c.epoch -= by;
-        for (other, o) in &c.open {
-            if *other != id && o.read.load(Ordering::Relaxed) != BUSY {
-                o.read.fetch_add(by.as_millis() as u64, Ordering::Relaxed);
-            }
-        }
+        let c = c.lock();
+        let mut status = c.open[&id].status.lock();
+        status.waiting_since = status.waiting_since.and_then(|since| since.checked_sub(by));
     }
 
     #[test]
     fn under_the_cap_every_connection_is_admitted() {
         let c = alone(limits(3, None));
-        for i in 0..3 {
-            let (closed, place) = admit(&c, ip(i));
-            assert!(closed.is_empty());
-            assert!(place.is_ok());
-        }
+        let admitted: Vec<_> = (0..3).map(|i| admit(&c, ip(i))).collect();
+        assert!((admitted.iter()).all(|(closed, place)| closed.is_empty() && place.is_ok()));
     }
 
     #[test]
     fn at_the_cap_a_new_connection_is_refused_while_none_has_idled_long_enough() {
         let c = alone(limits(2, None));
-        admit(&c, ip(1)).1.unwrap();
-        admit(&c, ip(2)).1.unwrap();
+        let _first = admit(&c, ip(1)).1.unwrap();
+        let _second = admit(&c, ip(2)).1.unwrap();
         let (closed, place) = admit(&c, ip(3));
         assert!(closed.is_empty());
         assert_eq!(place.err(), Some(Refused::Full));
@@ -694,7 +631,7 @@ mod tests {
     fn at_the_cap_a_new_connection_takes_the_place_of_the_one_idle_longest() {
         let c = alone(limits(2, None));
         let first = admit(&c, ip(1)).1.unwrap();
-        admit(&c, ip(2)).1.unwrap();
+        let _second = admit(&c, ip(2)).1.unwrap();
         age(&c, first.id, EVICTABLE_AFTER);
         let (closed, place) = admit(&c, ip(3));
         assert_eq!(closed, vec![(ip(1), Closed::ForNew)]);
@@ -707,7 +644,7 @@ mod tests {
         let c = alone(limits(10, Some(2)));
         let other = admit(&c, ip(9)).1.unwrap();
         let first = admit(&c, ip(1)).1.unwrap();
-        admit(&c, ip(1)).1.unwrap();
+        let _second = admit(&c, ip(1)).1.unwrap();
         age(&c, other.id, EVICTABLE_AFTER * 2);
         assert_eq!(admit(&c, ip(1)).1.err(), Some(Refused::FullFromSender));
         age(&c, first.id, EVICTABLE_AFTER);
@@ -725,7 +662,7 @@ mod tests {
             idle: Some(Duration::from_secs(30)),
         });
         let quiet = admit(&c, ip(1)).1.unwrap();
-        admit(&c, ip(2)).1.unwrap();
+        let _other = admit(&c, ip(2)).1.unwrap();
         age(&c, quiet.id, Duration::from_secs(30));
         let mut c = c.lock();
         assert_eq!(c.close_idle(), vec![ip(1)]);
@@ -741,8 +678,8 @@ mod tests {
             idle: Some(Duration::from_secs(30)),
         });
         let busy = admit(&c, ip(1)).1.unwrap();
-        busy.read.store(BUSY, Ordering::Relaxed);
-        c.lock().epoch -= EVICTABLE_AFTER * 2;
+        age(&c, busy.id, EVICTABLE_AFTER * 2);
+        busy.status.lock().waiting_since = None;
         assert!(c.lock().close_idle().is_empty());
         assert_eq!(admit(&c, ip(2)).1.err(), Some(Refused::Full));
     }
@@ -767,8 +704,8 @@ mod tests {
             Connections::within(ConnectionLimits::default(), &budget),
         );
         let quiet = admit(&a, ip(1)).1.unwrap();
-        admit(&a, ip(2)).1.unwrap();
-        admit(&b, ip(3)).1.unwrap();
+        let _second = admit(&a, ip(2)).1.unwrap();
+        let _third = admit(&b, ip(3)).1.unwrap();
         assert_eq!(admit(&b, ip(4)).1.err(), Some(Refused::WorkerFull));
         assert_eq!(budget.held.load(Ordering::Relaxed), 3);
         age(&a, quiet.id, EVICTABLE_AFTER);
@@ -787,7 +724,7 @@ mod tests {
         let a = Connections::within(ConnectionLimits::default(), &budget);
         let place = admit(&a, ip(1)).1.unwrap();
         assert_eq!(admit(&a, ip(2)).1.err(), Some(Refused::WorkerFull));
-        a.lock().ended(place.id);
+        drop(place);
         assert!(admit(&a, ip(2)).1.is_ok());
     }
 

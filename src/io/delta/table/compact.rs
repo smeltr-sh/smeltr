@@ -280,10 +280,7 @@ impl DeltaMaintainer {
             if batch.is_empty() || self.commit_together(fit, &batch)? {
                 break;
             }
-            let Some(wait) = retry.next(&CommitError::Conflict, Instant::now()) else {
-                return Err(retry.conflicted());
-            };
-            std::thread::sleep(wait);
+            retry.again(CommitError::Conflict)?;
         }
         Ok(batch.len())
     }

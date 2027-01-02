@@ -22,7 +22,7 @@ use super::{Fit, IcebergMaintainer, WriteSettings, snapshot_id};
 use crate::core::time::{DateTime, at_millis};
 use crate::io::compact::{self, By, FileOrder, Group, Rewrite, Rewritten, Run};
 use crate::io::files::{CommitError, Retry};
-use crate::io::iceberg::catalog::{CommitFailure, Update};
+use crate::io::iceberg::catalog::Update;
 use crate::io::iceberg::manifest::{self, DataFileEntry, FileContent, Status};
 use crate::io::iceberg::metadata::Snapshot;
 use crate::io::iceberg::read::{Deletes, Listed, last_updated, row_id};
@@ -220,13 +220,9 @@ impl IcebergMaintainer {
             let statistics = fit.statistics(&self.subject, &self.config, snapshot_id, &[]);
             match fit.commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
                 Ok(()) => return Ok(Committed::Yes),
-                Err(CommitFailure::Conflict) => {}
-                Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
+                Err(CommitError::Conflict) => retry.again(CommitError::Conflict)?,
+                Err(e) => return Err(e.to_string()),
             }
-            let Some(wait) = retry.next(&CommitError::Conflict, Instant::now()) else {
-                return Err(retry.conflicted());
-            };
-            std::thread::sleep(wait);
         }
     }
 }

@@ -5604,8 +5604,8 @@ fn the_references_sample_is_one_a_leader_saves() {
 /// The API reference's operations that a leader built for the tests cannot answer as a reader's leader would, and why.
 /// Their examples in the reference are written by hand.
 const BY_HAND: &[(&str, &str)] = &[
-    ("GET /api/docs", "a build for the tests holds no docs"),
-    ("GET /api/docs/page", "a build for the tests holds no docs"),
+    ("GET /api/docs", "a build for the tests may have no docs"),
+    ("GET /api/docs/page", "a build for the tests may have no docs"),
     ("GET /api/system", "only a release build has a release"),
     ("POST /api/settings/updates/check", "only a release build checks"),
 ];
