@@ -324,7 +324,6 @@ fmt-check: need-rust
 # The Rust tests but the fuzzers that `filter`, a nextest filter, picks: `check` names them. A change to a fuzzer
 # alone picks none, and passes.
 [private]
-[env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
 [env("TMPDIR", check_tmp / "check-tests")]
 [env("TMP", check_tmp / "check-tests")]
@@ -335,7 +334,6 @@ check-tests filter: need-nextest stable fips-dll (fresh-tmp "check-tests")
 # The store steps since the last release that stop an older build opening the store, printed last so a person sees them.
 # It never fails.
 [private]
-[env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
 breaking-steps: need-nextest fips-dll
     cargo nextest run --workspace --lib --run-ignored only --cargo-quiet --show-progress none --status-level none --final-status-level none --success-output final -E "binary_id(=smeltr) & test(=releases::breaking_steps)"
@@ -415,17 +413,14 @@ profiling := "--test record-cost --test logs-cost --test memory-budget-cost --te
 clippy_target := env("CARGO_TARGET_DIR", justfile_directory() / "target") / "clippy"
 
 [private]
-[env("SMELTR_NO_GUI", "1")]
 [env("CARGO_TARGET_DIR", clippy_target)]
 clippy: stable
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy {{profiling}} -- -D warnings
 
 # fmt and the Rust tests but the fuzzers, fastest-failing first. Then the language
-# cases not built yet, reported but never failing the check. No test needs
-# the GUI, and `check-frontend` builds it, so the binary embeds none.
+# cases not built yet, reported but never failing the check.
 [private]
-[env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
 [env("TMPDIR", check_tmp / "check-rust")]
 [env("TMP", check_tmp / "check-rust")]
@@ -445,7 +440,6 @@ check-fuzz: fuzz-crate fuzz-gui fuzz-journey fuzz-pipeline fuzz-demo
 # The crate's offline fuzzers. One that fails does not stop the others, so a run reports every failure.
 # `SMELTR_FUZZ_ROUND=n` runs seeds no other round does.
 [doc("The crate's offline fuzzers.")]
-[env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
 [env("TMPDIR", check_tmp / "fuzz-crate")]
 [env("TMP", check_tmp / "fuzz-crate")]
@@ -563,7 +557,8 @@ api-examples: need-rust
     cargo test --test integration gate_tests::the_references_examples_are_what_a_leader_answers
 
 # The build prerenders every route, so a broken internal link fails here.
-# `npm ci`, as `check-frontend` installs.
+# `npm ci`, as `check-frontend` installs. The leader's docs go to `target/leader-docs-check`. The build
+# empties the folder it writes, and the Rust checks alongside embed `website/leader-docs`.
 
 # The public site: prettier, svelte-check and the prerendering build.
 [private]
@@ -571,7 +566,7 @@ website: need-node
     npm --prefix website ci
     npm --prefix website run format:check
     npm --prefix website run check
-    npm --prefix website run build
+    npm --prefix website run build -- ../target/leader-docs-check/
 
 # `--wait` blocks on tests/live/compose.live.yaml's healthchecks. The fixture topics
 # need four partitions each; an auto-created topic gets one. These recipes
@@ -654,7 +649,6 @@ check-live: check-all live-tests
 [env("SOCKET_SENDER_TEST_IMAGE", "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7")]
 [env("S2S_FORWARDER_TEST_IMAGE", "splunk/universalforwarder:10.6.2.5@sha256:fb73808011a463088931cf4766d8986e587737fd60bc3f68cf0a4ce1202a3c63")]
 [env("SMELTR_LIVE_TESTS", "required")]
-[env("SMELTR_NO_GUI", "1")]
 live-tests: need-docker
     #!/usr/bin/env bash
     # Built before the services start: compiling the crate's unit tests takes about 9 GB, and a runner has 16 GB for

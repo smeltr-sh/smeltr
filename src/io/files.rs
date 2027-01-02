@@ -221,9 +221,9 @@ pub enum CommitError {
     /// for it. Retried as `Transient`; the committer looks for it in the table before committing again. A destination
     /// that gives up after one keeps its files, which the table may name.
     Unknown(String),
-    /// Another writer changed the table so these files do not fit it. Never retried: the file writer sends the rows
-    /// again, in the layout [`FileConfig::reopen`] returns, and deletes the files, unless an earlier try of the commit
-    /// was `Unknown`, when the table may name them.
+    /// The commit would be refused again, as when another writer changed the table so these files do not fit it. Never
+    /// retried: the file writer sends the rows again, in the layout [`FileConfig::reopen`] returns, and deletes the
+    /// files, unless an earlier try of the commit was `Unknown`, because then the table may name them.
     Unfit(String),
 }
 
@@ -232,6 +232,15 @@ impl std::fmt::Display for CommitError {
         match self {
             CommitError::Conflict => f.write_str("other writers committed first"),
             CommitError::Transient(why) | CommitError::Unknown(why) | CommitError::Unfit(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<IoError> for CommitError {
+    fn from(e: IoError) -> CommitError {
+        match e.is_rejection() {
+            true => CommitError::Unfit(e.to_string()),
+            false => CommitError::Transient(e.to_string()),
         }
     }
 }
@@ -285,6 +294,9 @@ pub enum Refused {
     /// No row can be written until the table is read again, because another writer changed the table or it could not
     /// be reached. The batch is sent again.
     Unfit(String),
+    /// There is no column yet for a key of the row, or no value reserved for one of its columns.
+    /// [`FileFormat::prepare`] adds the column or reserves the value.
+    Waits,
 }
 
 impl From<String> for Refused {
@@ -293,10 +305,22 @@ impl From<String> for Refused {
     }
 }
 
+/// Only a rejection is about the row. After any other failure, the table may take the row the next time it is asked.
+impl From<IoError> for Refused {
+    fn from(e: IoError) -> Refused {
+        match e.is_rejection() {
+            true => Refused::Row(e.to_string()),
+            false => Refused::Unfit(e.to_string()),
+        }
+    }
+}
+
 impl From<Refused> for String {
     fn from(refused: Refused) -> String {
-        let (Refused::Row(why) | Refused::Unfit(why)) = refused;
-        why
+        match refused {
+            Refused::Row(why) | Refused::Unfit(why) => why,
+            Refused::Waits => "the row waits for a column or a value".to_string(),
+        }
     }
 }
 
@@ -305,6 +329,9 @@ pub trait FileFormat: Send + Sync + 'static {
     /// `row`, whose partition is `partition`, as its file takes it; `Err` is why it is not.
     /// The format may move the row to another of its parts, as a widening does (`other_keys::Parts`).
     fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused>;
+    /// Does the work that `admit` of `row` leaves to it, which may wait on the network. `rows` is the size of the row's
+    /// batch. `admit` then says whether it was done.
+    fn prepare(&self, _row: &OwnedRecord, _partition: &Partition, _rows: u64) {}
     /// A new file's encoder for `partition`.
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder>;
     /// The most that one open file's codecs hold besides the bytes they encode. For Parquet, that includes its columns'
@@ -441,21 +468,14 @@ impl FileFormat for ParquetFormat {
         let record = partition.part;
         let (part, schema) = match &self.widen {
             None => (record, self.parts.schema(record)?),
-            Some((widen, routes)) => {
+            Some((_, routes)) => {
                 // A part's columns are its route's (`Schema::with_keys`), so this check stands for the part's below.
                 let route = routes.get(record).and_then(Option::as_ref);
                 if route.is_some_and(|r| !r.matches(columns)) {
                     return Err(NOT_ITS_SCHEMA.to_string().into());
                 }
                 let keys = route.map_or_else(Vec::new, |r| super::parquet::keys_of_row(r, columns));
-                self.parts.place(record, &keys, |widened| {
-                    widen(record, widened).inspect(|s| {
-                        (self.codec_bytes).fetch_max(
-                            super::parquet::codec_bytes(s, &self.options.read().0),
-                            Ordering::Relaxed,
-                        );
-                    })
-                })?
+                self.parts.place(record, &keys, |_| Err(Refused::Waits))?
             }
         };
         if self.widen.is_none() && !schema.matches(columns) {
@@ -475,6 +495,27 @@ impl FileFormat for ParquetFormat {
         schema.admit(columns)?;
         partition.part = part;
         Ok(FileRow::Columns(columns.clone()))
+    }
+
+    fn prepare(&self, row: &OwnedRecord, partition: &Partition, rows: u64) {
+        let record = partition.part;
+        if let (Some((widen, routes)), Some(columns)) = (&self.widen, &row.columns)
+            && let Some(Some(route)) = routes.get(record)
+            && route.matches(columns)
+        {
+            let keys = super::parquet::keys_of_row(route, columns);
+            self.parts.widen(record, &keys, |widened| {
+                widen(record, widened).inspect(|s| {
+                    (self.codec_bytes).fetch_max(
+                        super::parquet::codec_bytes(s, &self.options.read().0),
+                        Ordering::Relaxed,
+                    );
+                })
+            });
+        }
+        if let Ok((_, schema)) = self.parts.place(record, &[], |_| Err(Refused::Waits)) {
+            schema.prepare(rows);
+        }
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
@@ -849,6 +890,61 @@ impl FileDestination {
         e
     }
 
+    /// Opens the tables `records` write that are not open, each for the record type of the first row for it, and asks
+    /// each for what its rows list.
+    fn open_tables(&self, records: &[OwnedRecord]) -> Result<(), IoError> {
+        let Some(tables) = &self.tables else {
+            return Ok(());
+        };
+        // A row whose record type the destination does not write does not decide its table's record type: a table
+        // opens for the first row naming it whose record type is written, and is refused, with its rows, when no row
+        // has one.
+        let mut named = HashMap::new();
+        for row in records {
+            let record = row.record_of.and_then(|of| tables.records.get(&of));
+            let (first, lists, comment) = named.entry(self.table(row)).or_insert((record, Vec::new(), None));
+            *first = first.or(record);
+            *comment = comment.take().or_else(|| one_line(row.table_description.as_deref()?));
+            if let Some(listed) = &row.listed
+                && !lists.contains(listed)
+            {
+                lists.push(listed.clone());
+            }
+        }
+        for (table, (record, mut lists, comment)) in named {
+            let name = table.map(Arc::from);
+            // Read apart, so the lock is free while a catalog is asked: a commit takes it with the table's own held.
+            let opened = self.shared.targets.open.read().get(&name).cloned();
+            if let Some(opened) = opened {
+                if let Ok(target) = opened {
+                    target.used.store(true, Ordering::Relaxed);
+                    target.ask(&lists);
+                }
+                continue;
+            }
+            let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
+            if !tables.sort_order.is_empty() && lists.iter().all(|l| l.sort_order.is_none()) {
+                lists.push(Arc::new(ListedColumns {
+                    sort_order: Some(tables.sort_order.clone()),
+                    ..Default::default()
+                }));
+            }
+            let listed = ListedColumns::joined(&lists);
+            let opened = match record
+                .and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &listed, comment))
+            {
+                Ok(target) => {
+                    target.ask(&lists);
+                    Ok(Arc::new(target))
+                }
+                Err(e) if e.is_rejection() => Err(e.to_string()),
+                Err(e) => return Err(e),
+            };
+            self.shared.targets.open.write().insert(name, opened);
+        }
+        Ok(())
+    }
+
     /// The table `row` names, or None for the default table.
     fn table<'r>(&self, row: &'r OwnedRecord) -> Option<&'r str> {
         let tables = self.tables.as_ref()?;
@@ -869,7 +965,7 @@ struct Polled {
 impl Destination for FileDestination {
     /// Admits each row and hands the batch to the writer thread by partition. A batch with no row admitted is
     /// answered at the next poll. A batch with rows for a table that is not open, or that list what the table was not
-    /// asked for, waits for `prepare`.
+    /// asked for, or that bring a key with no column yet, waits for `prepare`.
     fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
         let mut refused = Vec::new();
         let mut groups: Vec<Group> = Vec::new();
@@ -923,6 +1019,7 @@ impl Destination for FileDestination {
                     (groups, refused, unfit) = (Vec::new(), Vec::new(), Some((target.clone(), why)));
                     break;
                 }
+                Err(Refused::Waits) => return Err(Unsent::Waits),
             };
             let group = *at.entry(partition.clone()).or_insert_with(|| {
                 let (target, layout) = (target.clone(), layout.clone());
@@ -955,58 +1052,18 @@ impl Destination for FileDestination {
         Ok(refused)
     }
 
-    /// Opens the tables `records` write that are not open, each for the record type of the first row for it, and asks
-    /// each for what its rows list.
+    /// Opens the tables `records` write (`open_tables`), and adds a column to each for the keys its rows bring.
     fn prepare(&self, records: &[OwnedRecord]) -> Result<(), IoError> {
-        let Some(tables) = &self.tables else {
-            return Ok(());
-        };
         let _preparing = self.shared.targets.preparing.lock();
-        // A row whose record type the destination does not write does not decide its table's record type: a table
-        // opens for the first row naming it whose record type is written, and is refused, with its rows, when no row
-        // has one.
-        let mut named = HashMap::new();
-        for row in records {
-            let record = row.record_of.and_then(|of| tables.records.get(&of));
-            let (first, lists, comment) = named.entry(self.table(row)).or_insert((record, Vec::new(), None));
-            *first = first.or(record);
-            *comment = comment.take().or_else(|| one_line(row.table_description.as_deref()?));
-            if let Some(listed) = &row.listed
-                && !lists.contains(listed)
-            {
-                lists.push(listed.clone());
-            }
-        }
-        for (table, (record, mut lists, comment)) in named {
-            let name = table.map(Arc::from);
-            // Read apart, so the lock is free while a catalog is asked: a commit takes it with the table's own held.
-            let opened = self.shared.targets.open.read().get(&name).cloned();
-            if let Some(opened) = opened {
-                if let Ok(target) = opened {
-                    target.used.store(true, Ordering::Relaxed);
-                    target.ask(&lists);
-                }
+        self.open_tables(records)?;
+        for row in records.iter().filter(|row| row.unfit.is_none()) {
+            let Some(target) = self.shared.target(&self.table(row).map(Arc::from)) else {
                 continue;
-            }
-            let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
-            if !tables.sort_order.is_empty() && lists.iter().all(|l| l.sort_order.is_none()) {
-                lists.push(Arc::new(ListedColumns {
-                    sort_order: Some(tables.sort_order.clone()),
-                    ..Default::default()
-                }));
-            }
-            let listed = ListedColumns::joined(&lists);
-            let opened = match record
-                .and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &listed, comment))
-            {
-                Ok(target) => {
-                    target.ask(&lists);
-                    Ok(Arc::new(target))
-                }
-                Err(e) if e.is_rejection() => Err(e.to_string()),
-                Err(e) => return Err(e),
             };
-            self.shared.targets.open.write().insert(name, opened);
+            let layout = target.layout();
+            if let Ok(partition) = layout.partitioner.partition(row) {
+                layout.format.prepare(row, &partition, records.len() as u64);
+            }
         }
         Ok(())
     }
@@ -1873,8 +1930,22 @@ impl Retry {
         }
     }
 
+    /// Makes `attempt` until it succeeds, and waits after each failure (`again`). Err is why it was given up.
+    pub(crate) fn run<T>(
+        stall_after: Duration,
+        mut attempt: impl FnMut() -> Result<T, CommitError>,
+    ) -> Result<T, IoError> {
+        let mut retry = Retry::new(Instant::now(), stall_after);
+        loop {
+            match attempt() {
+                Ok(done) => return Ok(done),
+                Err(error) => retry.again(error)?,
+            }
+        }
+    }
+
     /// How long to wait before the next attempt, or `None` to give up.
-    pub(crate) fn next(&mut self, error: &CommitError, now: Instant) -> Option<Duration> {
+    fn next(&mut self, error: &CommitError, now: Instant) -> Option<Duration> {
         self.failed += 1;
         if now >= self.deadline {
             return None;
@@ -1889,11 +1960,21 @@ impl Retry {
         }
     }
 
-    /// The error of a commit given up on, when every attempt was a `Conflict`.
-    pub(crate) fn conflicted(&self) -> String {
+    /// Waits until the next attempt. Err is why there is none.
+    pub(crate) fn again(&mut self, error: CommitError) -> Result<(), IoError> {
+        if let Some(wait) = self.next(&error, Instant::now()) {
+            std::thread::sleep(wait);
+            return Ok(());
+        }
         let (within, failed) = (self.stall_after, self.failed);
         let times = if failed == 1 { "time" } else { "times" };
-        format!("commit did not land within {within:?}: other writer commits interrupted the write {failed} {times}")
+        Err(match error {
+            CommitError::Conflict => IoError::transient(format!(
+                "commit did not land within {within:?}: other writer commits interrupted the write {failed} {times}"
+            )),
+            CommitError::Transient(why) | CommitError::Unknown(why) => IoError::transient(why),
+            CommitError::Unfit(why) => IoError::rejected(why),
+        })
     }
 }
 
@@ -2161,6 +2242,7 @@ mod tests {
             path: Vec::new(),
             values: Vec::new(),
         };
+        format.prepare(&row, &partition, 1);
         assert!(matches!(format.admit(&row, &mut partition), Ok(FileRow::Columns(_))));
         assert_eq!(
             partition.part, 1,
@@ -2172,6 +2254,86 @@ mod tests {
         };
         let names: Vec<&str> = o.iter().map(|f| f.name().as_str()).collect();
         assert_eq!(names, [super::super::parquet::OTHER_KEYS, "j"]);
+    }
+
+    /// Admitting a row never waits on the table, not even while a new key's column is being added. Once the table must be
+    /// read again, it is not asked to add a column for any other new key.
+    #[test]
+    fn under_each_rows_are_admitted_while_a_new_keys_column_is_added() {
+        use crate::io::parquet::tests::{record_with_other_keys, row_with_other_keys};
+        let record = record_with_other_keys();
+        let route = Schema::route(&record).unwrap();
+        let row = |others: &str| OwnedRecord {
+            columns: Some(row_with_other_keys(&route, 2, others)),
+            ..Default::default()
+        };
+        let partition = Partition {
+            table: None,
+            part: 0,
+            path: Vec::new(),
+            values: Vec::new(),
+        };
+        let (asked, asks) = channel();
+        let (answer, answers) = channel();
+        let answers = Mutex::new(answers);
+        const DEADLINE: Duration = Duration::from_secs(10);
+        let (built, calls) = (Schema::route(&record).unwrap(), AtomicUsize::new(0));
+        // The table takes the record, then the key `x` that every row has. It is asked for any other key.
+        let widen = move |_: usize, widened: &DataType| match calls.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => Ok(built.clone().with_keys(widened)?),
+            _ => {
+                asked.send(()).unwrap();
+                answers.lock().recv_timeout(DEADLINE).unwrap()
+            }
+        };
+        let format = ParquetFormat::widening(&[&record], Box::new(widen), Compression::None.into());
+        let admit = |others: &str| format.admit(&row(others), &mut partition.clone()).map(|_| ());
+
+        format.prepare(&row("{}"), &partition, 1);
+        assert_eq!(admit(r#"{"j":3}"#), Err(Refused::Waits));
+        std::thread::scope(|scope| {
+            scope.spawn(|| format.prepare(&row(r#"{"j":3}"#), &partition, 1));
+            asks.recv_timeout(DEADLINE).unwrap();
+            assert_eq!(admit("{}"), Ok(()), "a row with no new key");
+            assert_eq!(admit(r#"{"j":3}"#), Err(Refused::Waits));
+            answer.send(Err(Refused::Unfit("down".into()))).unwrap();
+        });
+        format.prepare(&row(r#"{"m":3}"#), &partition, 1);
+        assert!(asks.try_recv().is_err(), "the table is not asked again");
+        for others in [r#"{"j":3}"#, r#"{"m":3}"#] {
+            assert_eq!(admit(others), Err(Refused::Unfit("down".into())));
+        }
+        assert_eq!(admit("{}"), Ok(()));
+    }
+
+    #[test]
+    fn a_refused_rows_new_key_adds_no_column() {
+        use crate::io::parquet::tests::{record_with_other_keys, row_with_other_keys};
+        let record = record_with_other_keys();
+        let route = Schema::route(&record).unwrap();
+        let (schema, asked) = (route.clone(), Arc::new(Mutex::new(Vec::new())));
+        let record_types = asked.clone();
+        let widen = move |_: usize, widened: &DataType| {
+            record_types.lock().push(format!("{widened:?}"));
+            Ok(schema.clone().with_keys(widened)?)
+        };
+        let format = ParquetFormat::widening(&[&record], Box::new(widen), Compression::None.into());
+        let share = 1 << 20;
+        let account = crate::memory_bank::MemoryBank::new(share).open(share);
+        let destination = every_ten_minutes(Arc::new(format), account);
+        let row = |others: &str, unfit: Option<&str>| OwnedRecord {
+            columns: Some(row_with_other_keys(&route, 2, others)),
+            unfit: unfit.map(str::to_string),
+            ..OwnedRecord::default()
+        };
+        let rows = [
+            row(r#"{"bad":1}"#, Some("it is not a record")),
+            row(r#"{"good":1}"#, None),
+        ];
+        destination.prepare(&rows).unwrap();
+        let asked = asked.lock();
+        assert!(asked.iter().any(|record| record.contains("good")), "{asked:?}");
+        assert!(!asked.iter().any(|record| record.contains("bad")), "{asked:?}");
     }
 
     /// A destination starts encoders by the columns its files gained when shredded, not by the most they may gain.
@@ -2392,10 +2554,14 @@ mod tests {
 
     /// A destination that writes lines, with an interval too long to pass in a test. `account` is its egress queue's.
     fn lines_every_ten_minutes(account: Arc<MemoryAccount>) -> FileDestination {
-        let format = Arc::new(crate::io::lines::LineFormat::new(
+        let format = crate::io::lines::LineFormat::new(
             crate::io::settings::ObjectFormat::Ndjson,
             crate::io::settings::Compression::None,
-        ));
+        );
+        every_ten_minutes(Arc::new(format), account)
+    }
+
+    fn every_ten_minutes(format: Arc<dyn FileFormat>, account: Arc<MemoryAccount>) -> FileDestination {
         let layout = Layout {
             format,
             partitioner: Arc::new(Unpartitioned),
