@@ -19,6 +19,7 @@ use crate::plan::resolve::{binop_result, coercible, is_condition, unop_result};
 /// - A slot is written before anything reads it, and nothing reads it once an instruction reuses or clears it.
 /// - Every expression has the type that its parts make.
 /// - Every region that begins ends, the innermost first.
+/// - Every instruction that computes in a `try` has a `Check` after it, before the next region end or `Leave`.
 /// - Every slot of the record is written, and so is every slot that a step leaves under a name.
 pub(crate) fn verify(plan: &Plan, pass: &str) {
     if cfg!(debug_assertions)
