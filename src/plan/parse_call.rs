@@ -383,10 +383,11 @@ fn fail<T>(message: impl Into<String>) -> Result<T, CompileError> {
 
 impl ParseCall<'_> {
     /// Resolves the call to the object it returns, and adds the instruction that runs it. A field that the object type
-    /// `ty` names has the type given there.
+    /// `ty` names has the type given there. `keys` says where each is written.
     pub(crate) fn resolve(
         &self,
         ty: &DataType,
+        keys: &[(String, Span)],
         syms: &mut SymbolTable,
         res: &mut ResourceBuilder,
     ) -> Result<Ir, CompileError> {
@@ -398,13 +399,18 @@ impl ParseCall<'_> {
         }
         let input = resolve(self.input, syms, res)?;
         let calls = res.calls.as_mut().expect("checked above");
-        let Run { call, outputs, object } = match self.name {
-            "lookup" => self.run_lookup(&input.ty, ty, calls, syms)?,
-            _ => self.run_parse(&input.ty, ty, calls, syms)?,
-        };
-        let (guard, id) = (calls.rows, calls.here.id);
         // A parser's instructions have the place of its input, because that is the text it may fail to read.
         let span = self.input.span;
+        // A field of a declared object takes the place of its own key, or else of the object's key.
+        let at = |field: &str| {
+            let keys = keys.iter().filter(|(key, _)| tree::at_or_under(field, key));
+            keys.max_by_key(|(key, _)| key.len()).map_or(span, |(_, at)| *at)
+        };
+        let Run { call, outputs, object } = match self.name {
+            "lookup" => self.run_lookup(&input.ty, ty, &at, calls, syms)?,
+            _ => self.run_parse(&input.ty, ty, &at, calls, syms)?,
+        };
+        let (guard, id) = (calls.rows, calls.here.id);
         let mut emit = |op, ty: DataType, guard, syms: &mut SymbolTable| {
             let out = syms.temp(ty.clone(), Origin::Temp);
             calls.instrs.push(Instr::new(op, out, ty, guard, id, span));
@@ -431,6 +437,7 @@ impl ParseCall<'_> {
         &self,
         input: &DataType,
         ty: &DataType,
+        at: &impl Fn(&str) -> Span,
         calls: &Calls,
         syms: &mut SymbolTable,
     ) -> Result<Run, CompileError> {
@@ -515,6 +522,7 @@ impl ParseCall<'_> {
                 let slot = syms.temp(ty.clone(), Origin::Function(id));
                 object.put(&name, slot);
                 Output {
+                    span: at(&name),
                     name,
                     slot,
                     ty,
@@ -533,6 +541,7 @@ impl ParseCall<'_> {
         &self,
         input: &DataType,
         ty: &DataType,
+        at: &impl Fn(&str) -> Span,
         calls: &Calls,
         syms: &mut SymbolTable,
     ) -> Result<Run, CompileError> {
@@ -623,6 +632,7 @@ impl ParseCall<'_> {
                     let slot = syms.temp(held, Origin::Function(calls.here.id));
                     object.put(&field, slot);
                     Output {
+                        span: at(&field),
                         name: source,
                         slot,
                         ty,

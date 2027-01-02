@@ -1371,6 +1371,7 @@ mod tests {
         let outputs: Vec<Output> = outputs
             .iter()
             .map(|&(name, slot, _)| Output {
+                span: Default::default(),
                 name: name.into(),
                 slot,
                 ty: DataType::Str,

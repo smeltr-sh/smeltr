@@ -219,14 +219,15 @@ pub(crate) fn parser(
     };
     let parse = with_value(parse, "splitDots", boolean(kind.split_dots()));
     let mut read = DataType::Struct(Default::default(), true);
-    let mut before = Vec::new();
+    let (mut before, mut keys) = (Vec::new(), Vec::new());
     for (d, &at) in fields.iter().zip(&spans[1..]) {
         nest(&mut read, &d.name, read_type(&d.ty, d.time_source.as_ref()));
+        keys.push((d.name.clone(), at));
         let name = tree::join(PARSED, &d.name);
         let value = d.time_source.as_ref().and_then(|time| convert(&name, time));
         before.extend(value.map(|value| Stmt::typed(name, Expr { span: at, ..value })));
     }
-    let mut parse = coerce(read, parse);
+    let mut parse = coerce(read, parse, keys);
     if !before.is_empty() {
         before.insert(0, Stmt::local(PARSED.to_string(), parse));
         parse = field(PARSED);
@@ -375,7 +376,8 @@ pub(crate) fn lookup(
             object(options),
         ],
     );
-    let parse = coerce(read, with_option(parse, "formats", formats));
+    let keys = (typed.iter().zip(&spans[1..])).map(|((name, ..), &at)| (name.clone(), at));
+    let parse = coerce(read, with_option(parse, "formats", formats), keys.collect());
     let typed = (typed.iter().zip(&spans[1..])).map(|((name, ty, _), &at)| (name.as_str(), ty, at));
     Ok(assign(into, typed, parse, held))
 }
@@ -401,7 +403,7 @@ fn assign<'f>(
             }),
             Held::Free => {}
             Held::Key => {
-                let converted = coerce(ty.clone(), field(&name));
+                let converted = coerce(ty.clone(), field(&name), Vec::new());
                 lowered.after.push(Stmt::typed(name, Expr { span: at, ..converted }));
             }
         }
@@ -411,7 +413,7 @@ fn assign<'f>(
         return lowered;
     }
     if let Held::Key = held(into) {
-        let open = coerce(DataType::Struct(Default::default(), true), field(into));
+        let open = coerce(DataType::Struct(Default::default(), true), field(into), Vec::new());
         lowered.body.push(Stmt::typed(into.to_string(), open));
     }
     let merged = Expr::new(
@@ -464,10 +466,10 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::new(Span::default(), kind)
 }
 
-/// `value as ty`.
-fn coerce(ty: DataType, value: Expr) -> Expr {
+/// `value as ty`, with where each key of `ty` is written.
+fn coerce(ty: DataType, value: Expr, keys: Vec<(String, Span)>) -> Expr {
     let value = Box::new(value);
-    Expr::new(Span::default(), ExprKind::Coerce { ty, value })
+    Expr::new(Span::default(), ExprKind::Coerce { keys, ty, value })
 }
 
 /// `param => value`.

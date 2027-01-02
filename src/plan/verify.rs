@@ -84,7 +84,12 @@ impl Check<'_> {
                     self.slot(slot)
                 ));
             }
-            if instr.span == Span::default() {
+            let outputs = match &instr.op {
+                Op::Call { outputs, .. } => &outputs[..],
+                _ => &[],
+            };
+            let mut spans = outputs.iter().map(|output| output.span).chain([instr.span]);
+            if spans.any(|span| span == Span::default()) {
                 return Err(format!("no text of the pipeline is given for {instr:?}"));
             }
             let text = self.texts.entry(instr.function).or_insert(instr.span);

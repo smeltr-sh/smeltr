@@ -411,18 +411,18 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
         }
 
         // A parse reads each key at the type its object is converted to.
-        ExprKind::Coerce { ty, value }
+        ExprKind::Coerce { ty, value, keys }
             if matches!(ty, DataType::Struct(..))
                 && let Some(call) = ParseCall::of(value) =>
         {
-            call.resolve(&assigned_type(&DataType::Variant, ty), syms, res)?
+            call.resolve(&assigned_type(&DataType::Variant, ty), keys, syms, res)?
         }
 
         ExprKind::Call { .. } if let Some(call) = ParseCall::of(e) => {
-            call.resolve(&DataType::Struct(Default::default(), true), syms, res)?
+            call.resolve(&DataType::Struct(Default::default(), true), &[], syms, res)?
         }
 
-        ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, e.span)?,
+        ExprKind::Coerce { ty, value, .. } => coerce_ir(resolve(value, syms, res)?, ty, e.span)?,
 
         ExprKind::Check { ty, value, site } => assign_ir(resolve(value, syms, res)?, ty, site, value)?,
 
@@ -893,7 +893,7 @@ pub(crate) fn describe_expr(e: &Expr) -> String {
             };
             format!("{} {} {}", side(lhs), op.symbol(), side(rhs))
         }
-        ExprKind::Coerce { ty, value } => format!("{} as {}", describe_expr(value), ty.spell()),
+        ExprKind::Coerce { ty, value, .. } => format!("{} as {}", describe_expr(value), ty.spell()),
         ExprKind::Array(items) => {
             let items: Vec<String> = items.iter().map(describe_expr).collect();
             format!("[{}]", items.join(", "))

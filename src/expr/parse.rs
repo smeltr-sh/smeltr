@@ -251,6 +251,8 @@ struct Parser<'s> {
     split_at: Option<u32>,
     /// How many types are being read, one inside another: only the outermost is recorded.
     in_type: u32,
+    /// Each key of the type being read, as `ExprKind::Coerce` has them.
+    keys: Vec<(String, Span)>,
 }
 
 /// The one message for a `break` a `switch` case cannot take: anywhere but the last statement of the case.
@@ -355,6 +357,7 @@ impl<'s> Parser<'s> {
             shape: Shape::default(),
             split_at: None,
             in_type: 0,
+            keys: Vec::new(),
         })
     }
 
@@ -1250,7 +1253,11 @@ impl<'s> Parser<'s> {
                 };
                 p.expect_punct(Punct::Colon, "`:` after the field name")?;
                 let keys = u32::try_from(path.len() - 1).expect("tree::segments yields at most MAX_NESTING keys");
+                let under = p.keys.len();
                 let ty = p.deeper_by(keys, Self::type_expr)?;
+                let name = path.iter().fold(String::new(), |above, key| tree::child(&above, key));
+                (p.keys[under..].iter_mut()).for_each(|(key, _)| *key = tree::join(&name, key));
+                p.keys.push((name, span));
                 entries.push((span, path, ty));
                 Ok(())
             })?;
@@ -1397,11 +1404,13 @@ impl<'s> Parser<'s> {
             if AS_BP >= min_bp && self.peek() == &Token::Keyword(Keyword::As) {
                 self.lower(1)?;
                 self.advance();
+                self.keys.clear();
                 let ty = self.type_expr()?;
                 let span = lhs.span.join(self.last_span());
                 lhs = Expr::new(
                     span,
                     ExprKind::Coerce {
+                        keys: std::mem::take(&mut self.keys),
                         ty,
                         value: Box::new(lhs),
                     },
@@ -1900,7 +1909,7 @@ mod tests {
                     f.param_names().cloned().collect::<Vec<_>>().join(", ")
                 ),
             },
-            ExprKind::Coerce { ty, value } => format!("({} as {ty})", sexp(value)),
+            ExprKind::Coerce { ty, value, .. } => format!("({} as {ty})", sexp(value)),
             ExprKind::Check { ty, value, .. } => format!("({} is {ty})", sexp(value)),
         }
     }

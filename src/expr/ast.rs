@@ -203,6 +203,8 @@ pub(crate) enum ExprKind {
     /// `value`, coerced to `ty` by the coercion table: what `name: type = expr` and `let x: type = expr` desugar
     /// to. Built by the parser and the inliner, never spelled.
     Coerce {
+        /// Each key of `ty` by its path, with where it is written.
+        keys: Vec<(String, Span)>,
         ty: DataType,
         value: Box<Expr>,
     },
