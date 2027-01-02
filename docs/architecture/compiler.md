@@ -46,29 +46,31 @@ step's guard. Two things follow:
 
 ## Every instruction has a place
 
-The compiler keeps the texts the user typed in a pipeline's steps end to end,
-as one source. A span is a place in the source, and every instruction has one.
+A pipeline has one text: the settings of its steps that have a name, an
+expression or code, end to end, as the user typed them. A span is a place in
+that text, and every instruction has one.
 
 ```text
-  Parser   input: _raw     declared: status: i64
-  Code     body: y = a / b
+  Parser     input: _raw     declared: status: i64
+  Code       body: y = a / b
 
-  source   _raw | status | y = a / b
-                           ^^^^^^^^^    y = a / b
-                               ^^^^^    a / b
+  the text   _raw | status | y = a / b
+             ^^^^            ^           the parse, and the write of y
+                                 ^^^^^   a / b, which the write computes
 ```
 
-- An instruction compiled from code has the span of its statement, and each
-  expression in it has its own.
-- One compiled from any other step has the span of the setting it carries out.
-  Where it carries out more than one, it has the span of all the step's
-  settings.
-- One the compiler adds has the span of the statement or setting it is added
-  for.
+- A statement's instructions have the span of the name it writes, or of its
+  condition. An expression in an instruction has its own.
+- A parse or a lookup has the span of its input.
+- A step that is not code lowers to statements, and each has the span of the
+  setting it carries out. A statement that carries out more than one has the
+  span of all the step's settings.
+- An instruction that the compiler adds has the span of what it is added for.
 
-A table says which setting each part of the source comes from. So a compile
-error names the setting, and the place in its text. A development build stops at a
-plan that has an instruction with no span.
+A table says which setting each part of the text comes from. So a compile
+error names the setting, and the place in it. A development build stops at a
+plan that has an instruction with no span, or with a span in another step's
+text.
 
 ## Slots
 

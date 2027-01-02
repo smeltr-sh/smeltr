@@ -660,14 +660,14 @@ pub struct LookupOutput {
 
 /// The texts the user typed in a pipeline's steps, end to end. A span in a compiled pipeline is a place in it.
 #[derive(Clone, Debug, Default)]
-pub struct Source {
-    text: String,
-    typed: Vec<Typed>,
+pub struct PipelineText {
+    pub(crate) all: String,
+    settings: Vec<Setting>,
 }
 
-/// One text in a [`Source`]: a setting of a step, or one entry of the list the setting has.
+/// One text in a [`PipelineText`]: a setting of a step, or one entry of the list the setting has.
 #[derive(Clone, Debug)]
-pub(crate) struct Typed {
+pub(crate) struct Setting {
     pub(crate) span: Span,
     /// The setting, by its name in the file.
     pub(crate) field: &'static str,
@@ -675,29 +675,27 @@ pub(crate) struct Typed {
     pub(crate) index: Option<u32>,
 }
 
-impl Source {
+impl PipelineText {
     /// Adds `text` and gives its place.
     pub(crate) fn add(&mut self, text: &str, field: &'static str, index: Option<usize>) -> Span {
         // No text starts at 0, so an empty one has a place of its own too, and no text's place is `Span::default()`.
-        self.text.push('\n');
-        let start = self.text.len();
-        self.text.push_str(text);
-        let span = Span::new(start, self.text.len());
+        self.all.push('\n');
+        let start = self.all.len();
+        self.all.push_str(text);
+        let span = Span::new(start, self.all.len());
         // A step has far fewer entries than a `u32` counts.
         let index = index.map(|index| index as u32);
-        self.typed.push(Typed { span, field, index });
+        self.settings.push(Setting { span, field, index });
         span
     }
 
-    /// The source up to the end of `span`, which is where a parser of the text at `span` stops.
-    pub(crate) fn to_end(&self, span: Span) -> &str {
-        &self.text[..span.end as usize]
-    }
-
-    /// The text that `span` is in. `None` where it covers more than one.
-    pub(crate) fn typed(&self, span: Span) -> Option<&Typed> {
-        let after = self.typed.partition_point(|t| t.span.start <= span.start);
-        self.typed[..after].last().filter(|t| span.end <= t.span.end)
+    /// The text that `span` is in, and the place within it. `None` where `span` covers more than one.
+    pub(crate) fn setting(&self, span: Span) -> Option<(&Setting, Span)> {
+        let after = self.settings.partition_point(|s| s.span.start <= span.start);
+        let setting = self.settings[..after].last().filter(|s| span.end <= s.span.end)?;
+        let start = span.start - setting.span.start;
+        let end = span.end - setting.span.start;
+        Some((setting, Span { start, end }))
     }
 }
 
@@ -708,10 +706,9 @@ pub struct CompileError {
     /// count at every pipeline), so once more than one pipeline is compiled together a bare `function` is
     /// ambiguous without this.
     pub(crate) pipeline: Option<usize>,
-    /// An eval step's assignment this error happened while compiling, by its position in the step's own
-    /// assignment list. `None` for every other kind of error, including one raised elsewhere in an eval step (its
-    /// filter, say) -- there is no assignment to place it at. The editor uses this to put the message on the one
-    /// row it is about, rather than only on the step as a whole.
+    /// The entry this error is about, by its position in its step's list: an Eval's assignment, a Remove's field, a
+    /// Rename's pair, a Parser's declared field or a Lookup's output. `None` where it is about no one entry, such as an
+    /// Eval's filter. The editor puts the message on the row of that assignment.
     ///
     /// By position, not by the assignment's own target field: `Eval` clobbers-always (a reassignment binds a
     /// fresh slot), so two assignments can share one target, and a name would then place every error naming it
@@ -724,9 +721,8 @@ pub struct CompileError {
     pub rule: Option<u32>,
     /// The destination this is about, for an error about no route or step.
     pub(crate) destination: Option<DestId>,
-    /// The setting at fault: a step's text, by its name in the file (`filter`, `condition`, `body` or `expr`), or a
-    /// destination's setting. `None` for a route's error, whose `rule` says which text, and for an error about no one
-    /// setting.
+    /// The setting at fault, by its name in the file: a step's, such as `filter` or `expr`, or a destination's. `None`
+    /// for a route's error, whose `rule` says which text, and for an error about no one setting.
     pub(crate) field: Option<&'static str>,
     /// The part of that text at fault, so an editor can underline it. `None` where the compiler cannot place it.
     pub(crate) span: Option<Span>,
@@ -769,13 +765,12 @@ impl CompileError {
         self
     }
 
-    /// Turns the error's place in `source` into the setting that place is in, and the place within that setting.
-    pub(crate) fn located(mut self, source: &Source) -> Self {
-        if let Some(span) = self.span.take()
-            && let Some(typed) = source.typed(span)
-        {
-            (self.field, self.assignment_index) = (Some(typed.field), typed.index);
-            self.span = Some(span.from(typed.span.start));
+    /// Turns the error's place in `text` into the setting that place is in, and the place within that setting.
+    pub(crate) fn located(mut self, text: &PipelineText) -> Self {
+        if let Some((setting, span)) = self.span.take().and_then(|span| text.setting(span)) {
+            self.field = Some(setting.field);
+            self.assignment_index = setting.index;
+            self.span = Some(span);
         }
         self
     }

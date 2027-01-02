@@ -135,15 +135,15 @@ pub(crate) fn assignment(target: &str, span: Span, value: Expr) -> Result<Stmt, 
 }
 
 /// `move(from, to)` for each pair that names two places.
-pub(crate) fn rename(pairs: &[(String, String)], typed: &[Span]) -> Vec<Stmt> {
-    (pairs.iter().zip(typed))
+pub(crate) fn rename(pairs: &[(String, String)], spans: &[Span]) -> Vec<Stmt> {
+    (pairs.iter().zip(spans))
         .flat_map(|((from, to), &at)| move_stmts(from, to, at))
         .collect()
 }
 
 /// `delete(fields)`. A blank name removes nothing.
-pub(crate) fn remove(fields: &[String], typed: &[Span]) -> Vec<Stmt> {
-    (fields.iter().zip(typed))
+pub(crate) fn remove(fields: &[String], spans: &[Span]) -> Vec<Stmt> {
+    (fields.iter().zip(spans))
         .filter(|(f, _)| !f.trim().is_empty())
         .map(|(f, &at)| Stmt::delete(f.clone(), at))
         .collect()
@@ -173,9 +173,9 @@ pub(crate) fn parser(
     kind: &ParserKind,
     fields: &[DeclaredField],
     held: impl Fn(&str) -> Held,
-    typed: &[Span],
+    spans: &[Span],
 ) -> Lowered {
-    let text = Expr::new(typed[0], ExprKind::Field(input.to_string()));
+    let text = Expr::new(spans[0], ExprKind::Field(input.to_string()));
     let parse = match kind {
         ParserKind::Json { .. } => call("json", vec![text]),
         ParserKind::Cef { .. } => call("cef", vec![text]),
@@ -220,7 +220,7 @@ pub(crate) fn parser(
     let parse = with_value(parse, "splitDots", boolean(kind.split_dots()));
     let mut read = DataType::Struct(Default::default(), true);
     let mut before = Vec::new();
-    for (d, &at) in fields.iter().zip(&typed[1..]) {
+    for (d, &at) in fields.iter().zip(&spans[1..]) {
         nest(&mut read, &d.name, read_type(&d.ty, d.time_source.as_ref()));
         let name = tree::join(PARSED, &d.name);
         let value = d.time_source.as_ref().and_then(|time| convert(&name, time));
@@ -231,7 +231,7 @@ pub(crate) fn parser(
         before.insert(0, Stmt::local(PARSED.to_string(), parse));
         parse = field(PARSED);
     }
-    let declared = (fields.iter().zip(&typed[1..])).map(|(d, &at)| (d.name.as_str(), &d.ty, at));
+    let declared = (fields.iter().zip(&spans[1..])).map(|(d, &at)| (d.name.as_str(), &d.ty, at));
     let mut lowered = assign(into, declared, parse, held);
     lowered.body.splice(0..0, before);
     lowered.body.extend(rebuild(input, kind));
@@ -318,7 +318,7 @@ pub(crate) fn lookup(
     step: &LookupStep,
     declared: &[DeclaredField],
     held: impl Fn(&str) -> Held,
-    places: &[Span],
+    spans: &[Span],
 ) -> Result<Lowered, String> {
     let LookupStep {
         input,
@@ -371,12 +371,12 @@ pub(crate) fn lookup(
         "lookup",
         vec![
             string(table),
-            Expr::new(places[0], ExprKind::Field(input.clone())),
+            Expr::new(spans[0], ExprKind::Field(input.clone())),
             object(options),
         ],
     );
     let parse = coerce(read, with_option(parse, "formats", formats));
-    let typed = (typed.iter().zip(&places[1..])).map(|((name, ty, _), &at)| (name.as_str(), ty, at));
+    let typed = (typed.iter().zip(&spans[1..])).map(|((name, ty, _), &at)| (name.as_str(), ty, at));
     Ok(assign(into, typed, parse, held))
 }
 

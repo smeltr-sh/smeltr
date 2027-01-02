@@ -194,7 +194,8 @@ impl<'a> Lexer<'a> {
     }
 
     fn err(&self, start: usize, msg: impl Into<String>) -> ParseError {
-        ParseError::new(Span::new(start, self.pos), msg)
+        // A `\` that ends the text leaves `pos` past the end.
+        ParseError::new(Span::new(start, self.pos.min(self.src.len())), msg)
     }
 
     fn peek(&self) -> Option<u8> {

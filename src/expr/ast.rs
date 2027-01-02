@@ -32,14 +32,6 @@ impl Span {
         }
     }
 
-    /// This place, counted from `start`.
-    pub(crate) fn from(self, start: u32) -> Span {
-        Span {
-            start: self.start - start,
-            end: self.end - start,
-        }
-    }
-
     pub(crate) fn slice<'a>(&self, src: &'a str) -> &'a str {
         &src[self.start as usize..self.end as usize]
     }

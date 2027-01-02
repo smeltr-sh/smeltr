@@ -53,7 +53,7 @@ pub struct ValidationError {
     /// `function`, resolved to the step's own string id through that pipeline's `step_ids`. Stable across a `call`
     /// step's inlining, where `function` alone is not.
     pub step: Option<String>,
-    /// The eval assignment, by its position in the step's own list. See `CompileError::assignment_index`.
+    /// The entry this is about, by its position in the step's list. See `CompileError::assignment_index`.
     pub assignment_index: Option<u32>,
     /// The item this is about, such as a source, a destination or a route.
     pub item: Option<ItemRef>,

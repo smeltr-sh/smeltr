@@ -1071,19 +1071,18 @@ export function parsePipelineDtoJson(text: string): {
  * is the id of the step that produced it, or `null` for an error raised
  * before any step was compiled. `function` is the compiler's own index,
  * kept because the compiler reports it, and not used to place anything.
- * `assignmentIndex` names the one eval assignment this came from, by its
- * position in the step's own assignment list -- `null` for every other kind
- * of error, including one raised elsewhere in an eval step (its filter,
- * say). By position rather than by the assignment's own target field: an
- * eval step clobbers-always, so two assignments can share a target, and a
- * name would then place an error naming it on every one of them. */
+ * `assignmentIndex` is the position in the step's list of the entry this is
+ * about, such as an eval assignment or a declared field -- `null` where it is
+ * about no one entry, such as an eval step's filter. By position rather than
+ * by the assignment's own target field: an eval step clobbers-always, so two
+ * assignments can share a target, and a name would then place an error naming
+ * it on every one of them. */
 export interface PreviewError {
   step: string | null;
   function: number | null;
   assignmentIndex: number | null;
-  /** The step's setting this is about, by its name in the file: one of the
-   * assignment's two boxes, `target` or `expr`, or `filter`, `condition` or
-   * `body`. */
+  /** The step's setting this is about, by its name in the file, such as
+   * `filter` or `body`. An assignment's two boxes are `target` and `expr`. */
   field?: string | null;
   /** The part of `field`'s text at fault, where the compiler places it. */
   span?: ByteSpan | null;

@@ -20,7 +20,7 @@ use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::{declared, parse_block_shaped};
 use crate::ops::BinOp;
 use crate::plan::config::{
-    CompileError, FunctionKind, GrokPatterns, LookupTable, ParserKind, PipelineConfig, Source, Step, TimeSource,
+    CompileError, FunctionKind, GrokPatterns, LookupTable, ParserKind, PipelineConfig, PipelineText, Step, TimeSource,
 };
 use crate::plan::fields::{COLUMN_DESCRIPTIONS, ColumnList, Placement, SourceMeta};
 use crate::plan::lower;
@@ -503,7 +503,7 @@ pub struct Plan {
     /// What compiles but looks like a mistake, each naming its step. The preview returns them with its records.
     pub warnings: Vec<CompileError>,
     /// What the user typed in the steps, which every span in the plan is a place in.
-    pub(crate) source: Source,
+    pub(crate) text: PipelineText,
     /// Each column that a step names in a `ColumnList`.
     pub(crate) listed_columns: BTreeSet<(FunctionId, ColumnList, String)>,
     /// What the pipeline describes in `__destination.columnDescriptions`: a field's keys, dotted, to the step that
@@ -667,8 +667,8 @@ struct Compiler<'p> {
     probe: Option<std::rc::Rc<Probe>>,
     /// What the Parser step being compiled gives its parse. Empty where code calls one.
     parser: ParserStep<'p>,
-    /// What the steps compiled so far have in their settings.
-    source: Source,
+    /// What the user typed in the steps compiled so far.
+    text: PipelineText,
     /// The place of the statement being compiled, or of its step.
     at: Span,
     /// Each name a write of a `ColumnList` lists, with the step that writes it.
@@ -758,7 +758,7 @@ impl<'p> Compiler<'p> {
             exits: Vec::new(),
             probe,
             parser: ParserStep::default(),
-            source: Source::default(),
+            text: PipelineText::default(),
             at: Span::default(),
         }
     }
@@ -781,7 +781,7 @@ impl<'p> Compiler<'p> {
     /// answer `answer_probe` gave where the step begins.
     fn answer_cut(&self, e: &Expr, step: FunctionId) {
         let probe = self.probe.as_ref().filter(|p| p.step == step);
-        let written = self.source.typed(e.span).map(|text| e.span.from(text.span.start).start);
+        let written = self.text.setting(e.span).map(|(_, within)| within.start);
         // The statement reads what the dot follows, with the step's locals renamed as the step's own code is.
         if let Some(probe) = probe.filter(|p| p.cut.as_ref().is_some_and(|c| Some(c.at) == written))
             && let ExprKind::Call { args, .. } = &e.kind
@@ -839,7 +839,7 @@ pub(crate) fn compile_steps(
     let mut c = Compiler::new(p, &ingest, None);
 
     if let Err(error) = c.block(&p.body, LIVE) {
-        let error = error.located(&c.source);
+        let error = error.located(&c.text);
         tracing::trace!(name: "compile_failed", target: "pipelines", %error, "a pipeline did not compile");
         return Err(error);
     }
@@ -874,7 +874,7 @@ pub(crate) fn compile_steps(
         instrs: c.instrs,
         provenance: c.syms.origins,
         warnings: c.syms.warnings,
-        source: c.source,
+        text: c.text,
         listed_columns: c.listed_columns,
         column_descriptions: (c.column_descriptions.into_iter())
             // A name that a later write or `delete` took away is no longer bound, so it keeps no description.
@@ -896,7 +896,7 @@ pub(crate) fn compile_steps(
     }
     let unread = unread_writes(&plan, &read, &c.syms.local_slots, &c.syms.nulls, &c.syms.deleted);
     plan.warnings.extend(unread);
-    plan.warnings = (plan.warnings.into_iter().map(|w| w.located(&plan.source))).collect();
+    plan.warnings = (plan.warnings.into_iter().map(|w| w.located(&plan.text))).collect();
     // A function's code is compiled at each call, which repeats a warning about it.
     let mut seen = HashSet::new();
     plan.warnings.retain(|w| seen.insert(w.clone()));
@@ -1583,15 +1583,16 @@ impl<'p> Compiler<'p> {
         self.emit_under(LIVE, op, out, out_ty, function);
     }
 
-    /// Parses and resolves the expression at `span` of step `f`, a condition or a filter, which calls no parse or lookup.
-    fn expr(&mut self, span: Span, f: FunctionId) -> Result<Ir, CompileError> {
-        let ir = resolve(&self.parse(span, f)?, &mut self.syms, &mut self.res);
-        ir.map(flatten).map_err(|e| e.of(f))
-    }
-
-    /// Parses the expression at `span` of step `f`.
-    fn parse(&self, span: Span, f: FunctionId) -> Result<Expr, CompileError> {
-        parse_from(self.source.to_end(span), span.start as usize, Some(f))
+    /// Adds the expression `src`, which step `f` has in its setting `field`, to the pipeline's text, and parses it there.
+    fn parse(
+        &mut self,
+        src: &str,
+        field: &'static str,
+        index: Option<usize>,
+        f: FunctionId,
+    ) -> Result<Expr, CompileError> {
+        self.at = self.text.add(src, field, index);
+        parse_from(&self.text.all, self.at.start as usize, Some(f))
     }
 
     /// Resolves `ast`, an expression of the code at `here`, against the names as they stand.
@@ -1739,13 +1740,11 @@ impl<'p> Compiler<'p> {
         if is_condition(&ir.ty) {
             return Ok(ir);
         }
-        fail(
-            Some(id),
-            match &ir.ty {
-                DataType::Variant => format!("{what} {}", variant_use(None)),
-                other => format!("{what} must be bool, found {} (no truthiness)", other.spell()),
-            },
-        )
+        let message = match &ir.ty {
+            DataType::Variant => format!("{what} {}", variant_use(None)),
+            other => format!("{what} must be bool, found {} (no truthiness)", other.spell()),
+        };
+        Err(CompileError::new(Some(id), message).at(Some(ir.span)))
     }
 
     /// Carries out one assignment: computes `value`, settles the type of `target`, and writes the value at that type. A
@@ -2909,7 +2908,7 @@ impl<'p> Compiler<'p> {
                             self.branches(guard, cond, [true, false], f.id, |c, _, mask| run(c, mask))?;
                         }
                     }
-                    self.code_block(&after, Here { guard, id: f.id })?;
+                    self.code(&after, Here { guard, id: f.id })?;
                     self.steps.push((f.id, before, self.syms.root().clone()));
                 }
             }
@@ -2927,9 +2926,10 @@ impl<'p> Compiler<'p> {
         field: &'static str,
         id: FunctionId,
     ) -> Result<Ir, CompileError> {
-        self.at = self.source.add(src, field, None);
-        let ir = self.expr(self.at, id)?;
-        let ir = self.condition(ir, what, id)?;
+        // A condition calls no parse or lookup.
+        let ast = self.parse(src, field, None, id)?;
+        let ir = resolve(&ast, &mut self.syms, &mut self.res).map_err(|e| e.of(id))?;
+        let ir = self.condition(flatten(ir), what, id)?;
         self.note_constant(&ir, src, id);
         Ok(ir)
     }
@@ -2938,20 +2938,18 @@ impl<'p> Compiler<'p> {
     /// rows its filter leaves out too.
     fn function(&mut self, kind: &FunctionKind, here: Here) -> Result<Vec<Stmt>, CompileError> {
         let Here { id, .. } = here;
-        let mut typed = Vec::new();
-        let named = lower::names(kind, |text, field, index| {
-            typed.push(self.source.add(text, field, index))
-        });
-        self.at = typed.iter().copied().reduce(Span::join).unwrap_or(self.at);
+        let mut spans = Vec::new();
+        let named = lower::names(kind, |text, field, index| spans.push(self.text.add(text, field, index)));
+        self.at = spans.iter().copied().reduce(Span::join).unwrap_or(self.at);
         let kind = named.map_err(|message| CompileError::new(Some(id), message))?;
         let lowered = match &kind {
             FunctionKind::Comment { .. } => return Ok(Vec::new()),
             // Each assignment is a one-line code block, and compiles as one.
             FunctionKind::Eval { assignments } => {
                 for (index, (target, src)) in assignments.iter().enumerate() {
-                    let at = self.source.add(target, "target", Some(index));
-                    self.at = self.source.add(src, "expr", Some(index));
-                    let assign = lower::assignment(target, at, self.parse(self.at, id)?)
+                    let at = self.text.add(target, "target", Some(index));
+                    let value = self.parse(src, "expr", Some(index), id)?;
+                    let assign = lower::assignment(target, at, value)
                         .map_err(|message| CompileError::new(Some(id), message).at(Some(at)))?;
                     self.code(&[assign], here)?;
                 }
@@ -2960,9 +2958,8 @@ impl<'p> Compiler<'p> {
             FunctionKind::Code { body } => {
                 let cut = self.probe_cut(id);
                 let body = cut.as_deref().unwrap_or(body);
-                self.at = self.source.add(body, "body", None);
-                let code = self.source.to_end(self.at);
-                let (stmts, shape) = parse_block_shaped(code, self.at.start as usize).map_err(|e| {
+                self.at = self.text.add(body, "body", None);
+                let (stmts, shape) = parse_block_shaped(&self.text.all, self.at.start as usize).map_err(|e| {
                     CompileError::new(Some(id), format!("parse error in code block: {}", e.message)).at(Some(e.span))
                 })?;
                 for ender in shape.unreachable {
@@ -2971,7 +2968,7 @@ impl<'p> Compiler<'p> {
                 let mut idle = Vec::new();
                 idle_statements(&stmts, &mut idle);
                 for span in idle {
-                    let text = span.slice(self.source.to_end(span));
+                    let text = span.slice(&self.text.all);
                     self.warn_at(id, span, format!("the result of `{text}` is not used"));
                 }
                 self.code(&stmts, here)?;
@@ -2980,15 +2977,12 @@ impl<'p> Compiler<'p> {
             FunctionKind::Drop { cond } => {
                 let cond = match cond.trim() {
                     "" => None,
-                    _ => {
-                        self.at = self.source.add(cond, "condition", None);
-                        Some(self.parse(self.at, id)?)
-                    }
+                    _ => Some(self.parse(cond, "condition", None, id)?),
                 };
                 lower::Lowered::from(lower::drop(cond))
             }
-            FunctionKind::Rename { pairs } => lower::Lowered::from(lower::rename(pairs, &typed)),
-            FunctionKind::Remove { fields } => lower::Lowered::from(lower::remove(fields, &typed)),
+            FunctionKind::Rename { pairs } => lower::Lowered::from(lower::rename(pairs, &spans)),
+            FunctionKind::Remove { fields } => lower::Lowered::from(lower::remove(fields, &spans)),
             FunctionKind::Parser {
                 input,
                 into,
@@ -3003,12 +2997,12 @@ impl<'p> Compiler<'p> {
                         _ => Vec::new(),
                     },
                 };
-                lower::parser(input, into, kind, declared, |n| self.held(n), &typed)
+                lower::parser(input, into, kind, declared, |n| self.held(n), &spans)
             }
             FunctionKind::Lookup(step) => {
                 let table = self.tables.get(&step.table).and_then(|t| t.as_ref().ok());
                 let fields = table.map_or(&[][..], |t| &t.fields);
-                lower::lookup(step, fields, |n| self.held(n), &typed)
+                lower::lookup(step, fields, |n| self.held(n), &spans)
                     .map_err(|message| CompileError::new(Some(id), message))?
             }
             FunctionKind::Unroll {
@@ -3021,22 +3015,16 @@ impl<'p> Compiler<'p> {
             }]),
         };
         // A step is the code it lowers to, compiled as code is.
-        let expanded = (crate::expr::inline::expand(&lowered.body))
-            .and_then(|body| Ok((body, crate::expr::inline::expand(&lowered.after)?)));
-        let (body, after) = match expanded {
-            Ok(both) => both,
-            Err(e) => return fail(Some(id), e.message),
-        };
-        self.code_block(&body, here)?;
+        self.code(&lowered.body, here)?;
         self.parser = ParserStep::default();
-        Ok(after)
+        Ok(lowered.after)
     }
 
     /// Compiles the code `stmts`, with each function it calls written out in place.
     fn code(&mut self, stmts: &[Stmt], here: Here) -> Result<(), CompileError> {
         let Here { id, .. } = here;
-        let stmts =
-            crate::expr::inline::expand(stmts).map_err(|e| CompileError::new(Some(id), e.message).at(Some(e.span)))?;
+        let stmts = crate::expr::inline::expand(stmts)
+            .map_err(|e| CompileError::new(Some(id), e.message).at(Some(e.span.or(self.at))))?;
         self.code_block(&stmts, here)
     }
 
@@ -3184,7 +3172,7 @@ mod tests {
     use crate::core::ctx::Ctx;
     use crate::core::error::ErrorSink;
     use crate::plan::config::{
-        DeclaredField, FunctionConfig, LookupSource, LookupStep, MatchKind, Multiplicity, PipelineConfig, Typed,
+        DeclaredField, FunctionConfig, LookupSource, LookupStep, MatchKind, Multiplicity, PipelineConfig,
     };
     use crate::plan::fields::SourceMeta;
 
@@ -4173,6 +4161,21 @@ mod tests {
         };
         f.filter = Some("x ==".into());
         assert_eq!(only(&filtered).0, Some("filter"));
+
+        // The error in a text that ends in a `\` stops where the text ends.
+        let regex = r"match(_raw, /a\";
+        assert_eq!(only(&code_pipeline(regex)), (Some("body"), Some((12, 15))));
+        assert_eq!(only(&code_pipeline(r#"x = `${"a\"#)), (Some("body"), Some((4, 10))));
+        let error = compile(&eval_pipeline(&[("good", "1"), ("bad", regex)]), &SourceMeta::NONE).unwrap_err();
+        assert_eq!((error.field, error.assignment_index), (Some("expr"), Some(1)));
+
+        // A condition of the wrong type, and one that the inliner refuses.
+        let Step::Function(f) = &mut filtered.body[0] else {
+            unreachable!("code_pipeline holds one function")
+        };
+        f.filter = Some(" 1 + 1".into());
+        assert_eq!(only(&filtered), (Some("filter"), Some((1, 6))));
+        assert_eq!(drop("__inlx == 1"), (Some("condition"), Some((0, 6))));
     }
 
     /// A type error underlines the innermost expression that raised it, not the whole text.
@@ -4258,6 +4261,7 @@ mod tests {
         };
         let eval = vec![("a".into(), "n + 1".into()), ("b".into(), "n + 2".into())];
         let pairs = vec![("n".into(), "a".into()), ("xs".into(), "b.c".into())];
+        let fields = vec!["n".into(), "o.k".into()];
         let cases = [
             (
                 None,
@@ -4274,6 +4278,7 @@ mod tests {
                 FunctionKind::Rename { pairs },
                 vec!["filter: n > 3", "step: n xs"],
             ),
+            (None, FunctionKind::Remove { fields }, vec!["fields 1: o.k"]),
             (
                 None,
                 FunctionKind::Unroll {
@@ -4297,21 +4302,21 @@ mod tests {
         for (filter, kind, want) in cases {
             let mut step = FunctionConfig::new(FunctionId::new(1), kind.clone());
             step.filter = filter.map(Into::into);
-            let mut p = code_pipeline("n = 1; xs = [1, 2];");
+            let mut p = code_pipeline("n = 1; xs = [1, 2]; o = json(_raw);");
             p.body.push(Step::Function(step));
             p.lookup_tables.insert("users".into(), Ok(users.clone()));
             let plan = compile(&p, &SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
             let places = plan.instrs.iter().filter(|instr| instr.function == FunctionId::new(1));
             let mut places: Vec<String> = places
                 .map(|instr| {
-                    let text = instr.span.slice(plan.source.to_end(instr.span)).replace('\n', " ");
-                    match plan.source.typed(instr.span) {
-                        Some(Typed { field, index: None, .. }) => format!("{field}: {text}"),
-                        Some(Typed {
-                            field,
-                            index: Some(index),
-                            ..
-                        }) => format!("{field} {index}: {text}"),
+                    let text = instr.span.slice(&plan.text.all).replace('\n', " ");
+                    match plan
+                        .text
+                        .setting(instr.span)
+                        .map(|(setting, _)| (setting.field, setting.index))
+                    {
+                        Some((field, None)) => format!("{field}: {text}"),
+                        Some((field, Some(index))) => format!("{field} {index}: {text}"),
                         None => format!("step: {text}"),
                     }
                 })
