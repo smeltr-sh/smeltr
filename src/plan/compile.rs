@@ -293,7 +293,8 @@ fn reads_of(instrs: &[Instr], own: impl Fn(SlotId) -> bool) -> Vec<SlotId> {
 /// One output of an `Op::Call`, with its slot.
 #[derive(Clone, Debug)]
 pub struct Output {
-    /// The text that an exception of this output is about: its key where the step has one, else the input.
+    /// The text that an exception of this output is about: its key where the step has one, else the input. An output that
+    /// does a conversion for code (`optimize::parse_into_types`) has the place of the conversion.
     pub(crate) span: Span,
     /// What the call knows it by: a parse's key under its target, a lookup's column or record path.
     pub(crate) name: String,
@@ -4395,6 +4396,11 @@ mod tests {
             (
                 code("let t: {z: i64} = {z: 1}; n: i64; Object.assign($, json(_raw));"),
                 vec!["n at Object.assign($, json(_raw))"],
+            ),
+            // No type names these keys. Code reads the first, and converts the second.
+            (
+                code("x = json(_raw, {splitDots: false}).a; y = json(_raw, {splitDots: false}).b as i64;"),
+                vec!["a at _raw", "b at json(_raw, {splitDots: false}).b as i64"],
             ),
         ];
         for (kind, want) in cases {

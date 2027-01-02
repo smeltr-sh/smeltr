@@ -61,7 +61,9 @@ that text, and every instruction has one.
 
 - A statement's instructions have the span of the name it writes, or of its
   condition. An expression in an instruction has its own.
-- A parse or a lookup has the span of its input.
+- A parse or a lookup has the span of its input. Each field that it reads at a
+  declared type has the span of that field's key, where the type is written. A
+  field with no type has the span of the input.
 - A step that is not code lowers to statements, and each has the span of the
   setting it carries out. The statement of a Rename has the span of the old
   name. A statement that carries out more than one setting has the span of all
@@ -70,8 +72,8 @@ that text, and every instruction has one.
 
 A table says which setting each part of the text comes from. So a compile
 error names the setting, and the place in it. A development build stops at a
-plan that has an instruction with no span, or with a span in another step's
-text.
+plan that has an instruction, or a field that a parse or a lookup reads, with no
+span or with a span in another step's text.
 
 ## Slots
 

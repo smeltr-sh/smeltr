@@ -21,7 +21,7 @@ use crate::plan::resolve::{binop_result, coercible, is_condition, unop_result};
 /// - Every expression has the type that its parts make.
 /// - Every region that begins ends, the innermost first.
 /// - Every slot of the record is written, and so is every slot that a step leaves under a name.
-/// - Every instruction has a span, and it is in the text of its own step.
+/// - Every instruction has a span, and so has every output of a parse or a lookup. Each is in the text of its own step.
 pub(crate) fn verify(plan: &Plan, pass: &str) {
     if cfg!(debug_assertions)
         && let Err(message) = check(plan)
@@ -88,12 +88,13 @@ impl Check<'_> {
                 Op::Call { outputs, .. } => &outputs[..],
                 _ => &[],
             };
-            let mut spans = outputs.iter().map(|output| output.span).chain([instr.span]);
-            if spans.any(|span| span == Span::default()) {
-                return Err(format!("no text of the pipeline is given for {instr:?}"));
+            for span in outputs.iter().map(|output| output.span).chain([instr.span]) {
+                if span == Span::default() {
+                    return Err(format!("no text of the pipeline is given for {instr:?}"));
+                }
+                let text = self.texts.entry(instr.function).or_insert(span);
+                *text = text.join(span);
             }
-            let text = self.texts.entry(instr.function).or_insert(instr.span);
-            *text = text.join(instr.span);
             match &instr.op {
                 Op::Eval { ir } => {
                     self.typed(ir)?;
@@ -288,7 +289,7 @@ mod tests {
     #[test]
     fn a_broken_plan_is_caught() {
         type Break = fn(&mut Plan);
-        let cases: [(&str, Break, &str); 11] = [
+        let cases: [(&str, Break, &str); 12] = [
             (
                 "a = 1;",
                 |p| p.instrs[0].span = Span::default(),
@@ -298,6 +299,19 @@ mod tests {
                 "a = 1; b = 2; c = 3;",
                 |p| p.instrs[1].function = FunctionId::new(1),
                 "two steps have instructions at `b`",
+            ),
+            (
+                "a = 1; o = json(_raw) as {n: i64};",
+                |p| {
+                    p.instrs[0].function = FunctionId::new(1);
+                    let of_another = p.instrs[0].span;
+                    let outputs = p.instrs.iter_mut().find_map(|i| match &mut i.op {
+                        Op::Call { outputs, .. } => Some(outputs),
+                        _ => None,
+                    });
+                    outputs.expect("the plan has a parse")[0].span = of_another;
+                },
+                "two steps have instructions at",
             ),
             (
                 "a = 1; b = a + 1;",

@@ -221,7 +221,8 @@ pub(crate) fn parser(
     };
     let parse = with_value(parse, "splitDots", boolean(kind.split_dots()));
     let mut read = DataType::Struct(Default::default(), true);
-    let (mut before, mut keys) = (Vec::new(), Vec::new());
+    let mut before = Vec::new();
+    let mut keys = Vec::new();
     for (d, &at) in fields.iter().zip(&spans[2..]) {
         nest(&mut read, &d.name, read_type(&d.ty, d.time_source.as_ref()));
         keys.push((d.name.clone(), at));
